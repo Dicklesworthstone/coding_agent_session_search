@@ -108,7 +108,10 @@ const DEPENDENCY_SPECS: &[DependencySpec] = &[
         package: "frankensearch",
         manifest_table: "dependencies",
         manifest_key: "frankensearch",
-        source_kind: "registry",
+        // Cargo.toml pins the whole family by git rev for GH #548 (the
+        // positional-prefix executor and legacy_v9 identity adapter are not
+        // in a registry release); switch back to "registry" with that release.
+        source_kind: "git",
         repo_rel: "../frankensearch",
         required_tests: &[STRICT_CHECK_COMMAND, FULL_CHECK_COMMAND],
     },
