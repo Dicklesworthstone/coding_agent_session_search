@@ -2565,7 +2565,17 @@
         },
         {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy)",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
@@ -2684,7 +2694,17 @@
         },
         {
           "name": "include-skills",
-          "description": "Include skill content in export (default: stripped for privacy). Skills injected by Claude Code/Codex contain proprietary SKILL.md content that should not appear in shared/published exports",
+          "description": "Include the full content of injected skills",
+          "arg_type": "flag",
+          "required": false,
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
+          "name": "include-system-reminders",
+          "description": "Include injected system reminders and hook metadata",
           "arg_type": "flag",
           "required": false,
           "enum_values": [
