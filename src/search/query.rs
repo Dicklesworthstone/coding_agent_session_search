@@ -11714,6 +11714,7 @@ mod tests {
         let connection = pack_context_fixture_connection()?;
         let client = cass_layer_b_test_client(Some(connection.into_connection()));
         let anchor = pack_context_anchor(&client, 11)?;
+        #[allow(clippy::type_complexity)]
         let mutations: [(&str, fn(&mut SearchHit)); 13] = [
             ("conversation", |hit| hit.conversation_id = Some(999)),
             ("missing conversation", |hit| hit.conversation_id = None),

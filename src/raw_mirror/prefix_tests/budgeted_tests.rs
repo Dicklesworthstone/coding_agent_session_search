@@ -62,7 +62,7 @@ fn prefix_capture_pauses_or_reuses_chunks_without_a_second_full_temp_copy() -> R
         let root = directory.path();
         let source = root.join("rollout-no-temp.jsonl");
         let mut prefix = Vec::new();
-        for fill in [b'a', b'b'] {
+        for fill in *b"ab" {
             let header = b"{\"text\":\"";
             let suffix = b"\"}\n";
             prefix.extend_from_slice(header);

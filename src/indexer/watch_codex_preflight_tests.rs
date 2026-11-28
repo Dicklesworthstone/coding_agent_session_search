@@ -160,6 +160,7 @@ impl Fixture {
             );
         }
         let db_path = data_dir.join("archive.db");
+        #[allow(clippy::arc_with_non_send_sync)]
         let storage = Arc::new(Mutex::new(FrankenStorage::open(&db_path)?));
         let index_path = index_dir(&data_dir)?;
         let index = Mutex::new(Some(TantivyIndex::open_or_create(&index_path)?));

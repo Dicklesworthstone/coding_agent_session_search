@@ -3329,7 +3329,7 @@ mod tests {
             assert_eq!(after.len(), 4);
             assert_eq!(after[0].segment_id, planned[0].output_segment_id);
             assert_eq!(after[3].segment_id, planned[2].output_segment_id);
-            for (merged, sources) in after.iter().zip(before.chunks_exact(2)) {
+            for (merged, sources) in after.iter().zip(before.as_chunks::<2>().0) {
                 assert_eq!(merged.docid_lo, sources[0].docid_lo);
                 assert_eq!(merged.docid_hi, sources[1].docid_hi);
                 assert_eq!(merged.doc_count, 2);

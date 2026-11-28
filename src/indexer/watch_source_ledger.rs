@@ -369,7 +369,7 @@ impl WatchSourceLedger {
             if let Some(key) = key {
                 let invalidation = if prefix_provider.is_some() {
                     match saved_observation
-                        .map(|value| invalidated_prefix_observation(value))
+                        .map(invalidated_prefix_observation)
                         .transpose()
                     {
                         Ok(value) => value.flatten(),

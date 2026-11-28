@@ -419,7 +419,7 @@ fn table_hasher(table: &str, columns: &[String]) -> Result<Sha256> {
 }
 
 fn hash_row(hasher: &mut Sha256, values: &[SqliteValue]) -> Result<()> {
-    hasher.update([b'r']);
+    hasher.update(b"r");
     hasher.update(u64::try_from(values.len())?.to_le_bytes());
     for value in values {
         match value {
@@ -434,7 +434,7 @@ fn hash_row(hasher: &mut Sha256, values: &[SqliteValue]) -> Result<()> {
 }
 
 fn finish(hasher: Sha256) -> String {
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn json_cell(value: &SqliteValue) -> Value {

@@ -756,7 +756,7 @@ fn gh574_explicit_reingest_warms_mirror_receipts_in_both_modes() {
             .unwrap();
             let key = format!("composerData:{fixture_id}");
             let encoded: String = conn
-                .query_row_compat(
+                .query_row_map(
                     "SELECT value FROM cursorDiskKV WHERE key = ?1",
                     coding_agent_search::franken_sync::params![key.as_str()],
                     |row| row.get_typed(0),
