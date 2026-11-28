@@ -71,10 +71,14 @@ impl Fixture {
         }
         drop(file);
         self.append(&path, id, text)?;
-        age_source(&path)?;
         Ok(path)
     }
 
+    /// Append one record as a writer that has finished: the source is closed
+    /// and, like a new source, carries an old mtime. Activity is modeled only
+    /// by a held advisory lock. Stable-prefix admission treats a write inside
+    /// the recent-write window as an active source and defers it, regardless
+    /// of the active-source filter these tests build.
     fn append(&self, path: &Path, id: &str, text: &str) -> Result<()> {
         let record = if self.kind == ConnectorKind::Codex {
             serde_json::json!({
@@ -91,7 +95,8 @@ impl Fixture {
         };
         let mut file = OpenOptions::new().append(true).open(path)?;
         writeln!(file, "{record}")?;
-        Ok(())
+        drop(file);
+        age_source(path)
     }
 
     fn roots(&self) -> [(ConnectorKind, ScanRoot); 1] {
@@ -560,17 +565,40 @@ fn gh538_failed_full_watch_census_preserves_durable_watermarks_until_publication
     Ok(())
 }
 
+/// Count the durable publication receipts. Before a stable prefix can change
+/// canonical rows, watch persists an invalidated receipt holding its overlap
+/// proof (docs/planning/CODEX_STABLE_PREFIX_INGEST_2026-11-23.md, "Publication
+/// ordering and crash recovery"). Only the lexical commit replaces it, so an
+/// unfinished publication leaves that row in the same ledger. It certifies
+/// nothing; every other row must be a published receipt.
 fn assert_publication_receipts(handles: &Handles, expected: usize) -> Result<()> {
     let entries = handles
         .storage
         .lock()
         .unwrap()
         .source_ingest_ledger_entries()?;
-    assert_eq!(entries.len(), expected, "durable source receipt count");
+    let mut published = 0;
     for observation in entries.values() {
         let observation: serde_json::Value = serde_json::from_str(observation)?;
-        assert_eq!(observation["watch_published"], true, "{observation}");
+        if observation["watch_published"] == true {
+            assert_ne!(
+                observation["publication_invalidated"], true,
+                "{observation}"
+            );
+            published += 1;
+            continue;
+        }
+        assert_eq!(observation["watch_published"], false, "{observation}");
+        assert_eq!(
+            observation["publication_invalidated"], true,
+            "{observation}"
+        );
+        assert!(
+            crate::connectors::codex::observation_receipt(&observation)?.is_some(),
+            "an unpublished row must hold a prefix overlap proof: {observation}"
+        );
     }
+    assert_eq!(published, expected, "durable source receipt count");
     Ok(())
 }
 
