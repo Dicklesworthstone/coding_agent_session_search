@@ -3424,6 +3424,7 @@ schemas: (auto-generated from contract)
         - other_ms: integer
         - rerank_ms: integer
         - search_ms: integer
+      - title_search: object
       - tokens_estimated: ?
       - wildcard_fallback: boolean
       - wildcard_fallback_skipped: ?

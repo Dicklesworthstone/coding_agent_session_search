@@ -61469,6 +61469,17 @@
                             }
                           }
                         },
+                        "title_search": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "type": "boolean"
+                            }
+                          }
+                        },
                         "semantic_fallback_reason": {
                           "type": "object",
                           "properties": {

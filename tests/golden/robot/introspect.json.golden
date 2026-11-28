@@ -33067,6 +33067,10 @@
               ],
               "additionalProperties": false
             },
+            "title_search": {
+              "type": "object",
+              "additionalProperties": true
+            },
             "semantic_fallback_reason": {
               "type": [
                 "string",
