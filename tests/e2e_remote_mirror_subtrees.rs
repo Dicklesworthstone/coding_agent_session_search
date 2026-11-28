@@ -654,12 +654,15 @@ fn gh574_explicit_reingest_warms_mirror_receipts_in_both_modes() {
         fs::write(home.join(".env"), "").unwrap();
         let source = "~/.config/Cursor/User/workspaceStorage";
         let fixture_id = "gh574reingest";
+        // `cass sources sync` rsyncs a source without a trailing slash into
+        // its container as `<container>/<basename>`; the Cursor reader only
+        // resolves that layout for such a source.
         let file = data
             .join("remotes")
             .join(SOURCE_ID)
             .join("mirror")
             .join(path_to_safe_dirname(source))
-            .join("selected/state.vscdb");
+            .join("workspaceStorage/selected/state.vscdb");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         cursor_database(&file, fixture_id);
         gh574_preserve_old_mtime(&file);
