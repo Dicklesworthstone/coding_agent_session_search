@@ -3072,6 +3072,7 @@ schemas: (auto-generated from contract)
         - status: string
       - pending: object
         - lexical_replay: ?
+        - lexical_replay_roots: array
         - orphaned: boolean
         - sessions: integer
         - watch_active: boolean
@@ -3638,6 +3639,7 @@ schemas: (auto-generated from contract)
     - initialized: boolean
     - pending: object
       - lexical_replay: ?
+      - lexical_replay_roots: array
       - orphaned: boolean
       - sessions: integer
       - watch_active: boolean
@@ -4076,6 +4078,7 @@ schemas: (auto-generated from contract)
     - initialized: boolean
     - pending: object
       - lexical_replay: ?
+      - lexical_replay_roots: array
       - orphaned: boolean
       - sessions: integer
       - watch_active: boolean
@@ -4389,6 +4392,7 @@ schemas: (auto-generated from contract)
       - pending: object
         - inspected: boolean
         - lexical_replay: ?
+        - lexical_replay_roots: array
         - orphaned: boolean
         - sessions: integer
         - watch_active: boolean

@@ -1192,6 +1192,263 @@ fn pending_watch_replay_hint_names_a_command_that_clears_it() {
     );
 }
 
+/// GH #578: an agent that runs the first writing entry of `recommended_commands`
+/// until status settles must clear pending watch replay. A plain `cass index`
+/// never clears it, so a list that offers one keeps such an agent looping.
+/// The archive holds an OpenCode database and a Claude Code root, each with
+/// the exact debt row an interrupted watch of that source leaves behind.
+#[test]
+fn pending_watch_replay_recommended_commands_clear_it_when_followed() {
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::franken_sync::{Connection, params};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use serde_json::Value;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("cass-gh578-replay-commands-")
+        .tempdir()
+        .unwrap();
+    let home = tmp.path();
+    // Do not let dotenv search ancestors of the private HOME.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join(".env"))
+        .unwrap();
+    let data = home.join("data");
+    let claude_root = home.join(".claude/projects");
+    let session = claude_root.join("health/session.jsonl");
+    fs::create_dir_all(session.parent().unwrap()).unwrap();
+    fs::write(
+        &session,
+        include_str!("fixtures/claude_code_real/projects/-test-project/agent-test123.jsonl"),
+    )
+    .unwrap();
+    // An OpenCode 1.2+ store with one session, in its default location.
+    let opencode_db = home.join(".local/share/opencode/opencode.db");
+    fs::create_dir_all(opencode_db.parent().unwrap()).unwrap();
+    {
+        let conn = Connection::open(opencode_db.to_string_lossy().as_ref()).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE session (
+                id TEXT PRIMARY KEY, project_id TEXT, title TEXT, directory TEXT,
+                time_created INTEGER, time_updated INTEGER
+             );
+             CREATE TABLE message (
+                id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL,
+                time_created INTEGER, time_updated INTEGER
+             );
+             CREATE TABLE part (
+                id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                data TEXT NOT NULL, time_created INTEGER, time_updated INTEGER
+             );",
+        )
+        .unwrap();
+        let timestamp = 1_767_225_600_000_i64;
+        conn.execute_compat(
+            "INSERT INTO session VALUES ('ses-gh578', 'project', 'gh578', '/work', ?1, ?1)",
+            params![timestamp],
+        )
+        .unwrap();
+        conn.execute_compat(
+            "INSERT INTO message VALUES ('msg-gh578', 'ses-gh578', ?1, ?2, ?2)",
+            params![
+                json!({"role": "user", "time": {"created": timestamp}}).to_string(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute_compat(
+            "INSERT INTO part VALUES ('prt-gh578', 'msg-gh578', 'ses-gh578', ?1, ?2, ?2)",
+            params![
+                json!({"type": "text", "text": "cassgh578opencodereplay"}).to_string(),
+                timestamp
+            ],
+        )
+        .unwrap();
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            // The fixtures are seconds old. Inside the active-session window
+            // watch-once treats them as still being written and keeps the debt.
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(60));
+        cmd
+    };
+    let status = || -> Value {
+        let output = cass().args(["status", "--json"]).output().unwrap();
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("status: {error}: {output:?}"))
+    };
+
+    let full = cass()
+        .args(["index", "--full", "--json", "--no-progress-events"])
+        .output()
+        .unwrap();
+    assert!(full.status.success(), "initial full index: {full:?}");
+    let claude_root = fs::canonicalize(&claude_root).unwrap();
+    let opencode_db = fs::canonicalize(&opencode_db).unwrap();
+    {
+        // WatchLexicalReplayDebt serializes its fields in declaration order
+        // (connector code, source id, path), and its key is the BLAKE3 hash
+        // of exactly that value.
+        let storage = FrankenStorage::open(&data.join("agent_search.db")).unwrap();
+        for (connector, root) in [("cd", &claude_root), ("oc", &opencode_db)] {
+            let value = format!(
+                r#"{{"connector":"{connector}","source_id":"local","path":{}}}"#,
+                serde_json::to_string(root).unwrap()
+            );
+            let key = format!(
+                "watch_lexical_replay_v1:{}",
+                blake3::hash(value.as_bytes()).to_hex()
+            );
+            storage
+                .raw()
+                .execute_compat(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key.as_str(), value.as_str()],
+                )
+                .unwrap();
+        }
+        storage.close().unwrap();
+    }
+    let pending = status();
+    assert_eq!(pending["pending"]["lexical_replay"], true, "{pending}");
+
+    // Follow the list the way an agent does: run its first command that is
+    // not a read-only probe, then read status again.
+    let mut followed: Vec<String> = Vec::new();
+    let mut settled = None;
+    for _ in 0..4 {
+        let state = status();
+        if state["pending"]["lexical_replay"] == false {
+            settled = Some(state);
+            break;
+        }
+        let commands = state["recommended_commands"]
+            .as_array()
+            .unwrap_or_else(|| panic!("recommended_commands missing: {state}"));
+        let next = commands
+            .iter()
+            .find(|command| command["safety"] != "read-only")
+            .unwrap_or_else(|| panic!("no writing command to follow: {state}"));
+        let line = next["command"].as_str().unwrap();
+        let argv = shell_words::split(line).unwrap();
+        assert_eq!(argv.first().map(String::as_str), Some("cass"), "{line}");
+        let output = cass().args(&argv[1..]).output().unwrap();
+        assert!(output.status.success(), "{line}: {output:?}");
+        followed.push(next["id"].as_str().unwrap_or_default().to_string());
+    }
+    let settled = settled.unwrap_or_else(|| {
+        panic!(
+            "following recommended_commands must clear watch replay debt; \
+             ran {followed:?} and it is still pending: {}",
+            status()
+        )
+    });
+    assert!(
+        settled["recommended_commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|command| ![
+                "finish-watch-replay-full",
+                "replay-watch-root",
+                "verify-watch-replay"
+            ]
+            .contains(&command["id"].as_str().unwrap_or_default())),
+        "{settled}"
+    );
+    // A full scan acknowledges the OpenCode database's debt; the Claude
+    // root needs a watch-once of that whole root.
+    assert_eq!(
+        followed,
+        ["finish-watch-replay-full", "replay-watch-root"],
+        "{settled}"
+    );
+
+    let roots = pending["pending"]["lexical_replay_roots"]
+        .as_array()
+        .unwrap_or_else(|| panic!("pending roots missing: {pending}"));
+    let mut listed: Vec<(String, String, bool)> = roots
+        .iter()
+        .map(|root| {
+            assert_eq!(root["source_id"], "local", "{root}");
+            (
+                root["connector"].as_str().unwrap().to_string(),
+                root["path"].as_str().unwrap().to_string(),
+                root["full_index_clears"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            (
+                "claude".to_string(),
+                claude_root.display().to_string(),
+                false
+            ),
+            (
+                "opencode".to_string(),
+                opencode_db.display().to_string(),
+                true
+            ),
+        ],
+        "{pending}"
+    );
+    let commands = pending["recommended_commands"].as_array().unwrap();
+    let ids: Vec<&str> = commands
+        .iter()
+        .map(|command| command["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "finish-watch-replay-full",
+            "replay-watch-root",
+            "verify-watch-replay"
+        ],
+        "{pending}"
+    );
+    assert!(
+        shell_words::split(commands[1]["command"].as_str().unwrap())
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair[0] == "--watch-once" && Path::new(&pair[1]) == claude_root.as_path()),
+        "{pending}"
+    );
+    assert_eq!(
+        settled["pending"]["lexical_replay_roots"],
+        Value::Null,
+        "{settled}"
+    );
+}
+
 #[test]
 fn status_and_health_json_surface_ingest_quarantine_as_nonfatal_degraded() {
     let test_home = tempfile::tempdir().expect("tempdir");

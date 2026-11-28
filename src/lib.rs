@@ -22726,6 +22726,10 @@ struct StateDbSnapshot {
     /// healthy lease. This is source-root debt, not a known session count.
     /// None means the bounded metadata probe could not establish its absence.
     watch_lexical_replay_pending: Option<bool>,
+    /// GH #578: up to 16 decoded pending replay roots, so readiness can name
+    /// a command that clears each. Empty unless replay is pending; debt this
+    /// build cannot decode stays pending without a listed root.
+    watch_lexical_replay_roots: Vec<crate::indexer::WatchLexicalReplayRoot>,
     /// i6upe: result of the bounded real-column integrity probe. `None` when
     /// the probe did not run (watermarks-only health path, unopened DB) or
     /// could not classify (busy/transient error). A probe, not a proof:
@@ -23339,6 +23343,31 @@ fn probe_state_db_strict_worker(
             None
         }
     };
+    if snapshot.watch_lexical_replay_pending == Some(true) {
+        // Same bounded primary-key range. A failure here lists no root, which
+        // keeps the generic advice; it never turns pending debt into success.
+        set_phase("watch_lexical_replay_roots");
+        match conn.query_map_collect(
+            "SELECT value FROM meta WHERE key >= 'watch_lexical_replay_v1:' \
+             AND key < 'watch_lexical_replay_v1;' ORDER BY key LIMIT 16",
+            &[],
+            |row| row.get_typed::<String>(0),
+        ) {
+            Ok(values) => {
+                snapshot.watch_lexical_replay_roots = values
+                    .iter()
+                    .filter_map(|value| crate::indexer::watch_lexical_replay_root(value))
+                    .collect();
+            }
+            Err(error) => {
+                tracing::warn!(
+                    db_path = %db_path.display(),
+                    %error,
+                    "could not list pending watch replay roots"
+                );
+            }
+        }
+    }
 
     // i6upe: real-column corruption probe on the status surface, gated by the
     // physical bundle ceiling (GH #413) — the exact configuration in which
@@ -24524,6 +24553,7 @@ fn state_meta_json_inner(
     let last_scan_ts = db_snapshot.last_scan_ts;
     let mut last_indexed_at = db_snapshot.last_indexed_at;
     let watch_lexical_replay_pending = db_snapshot.watch_lexical_replay_pending;
+    let watch_lexical_replay_roots = db_snapshot.watch_lexical_replay_roots;
     let db_opened = db_snapshot.opened;
     let db_open_error = db_snapshot.open_error;
     let db_open_retryable = db_snapshot.open_retryable;
@@ -25188,6 +25218,27 @@ fn state_meta_json_inner(
         if let Some(coverage) = &tier.coverage {
             state["semantic"][name]["coverage"] = serde_json::json!(coverage);
         }
+    }
+    // GH #578: name the pending replay roots additively, only while replay is
+    // pending, so existing status/health JSON is byte-identical otherwise.
+    if watch_lexical_replay_pending == Some(true)
+        && let Some(pending) = state.get_mut("pending").and_then(|v| v.as_object_mut())
+    {
+        let roots = watch_lexical_replay_roots
+            .iter()
+            .map(|root| {
+                serde_json::json!({
+                    "connector": root.connector,
+                    "source_id": root.source_id,
+                    "path": root.path.display().to_string(),
+                    "full_index_clears": root.full_index_clears,
+                })
+            })
+            .collect();
+        pending.insert(
+            "lexical_replay_roots".to_string(),
+            serde_json::Value::Array(roots),
+        );
     }
     // zn1xn: emit the "canonical FTS shadow may be half-rebuilt" signal
     // additively — present only when the last full index run left the shadow
@@ -26185,6 +26236,94 @@ fn readiness_recommended_commands(
         return commands;
     }
 
+    // GH #578: pending watch replay outlives a plain `cass index`, so an agent
+    // following the generic refresh below would loop. Name the command that
+    // clears each listed root. Debt this build cannot decode lists no root
+    // and keeps the generic advice.
+    let replay_roots: Vec<&serde_json::Value> = if state
+        .pointer("/pending/lexical_replay")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        state
+            .pointer("/pending/lexical_replay_roots")
+            .and_then(serde_json::Value::as_array)
+            .map(|roots| roots.iter().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !replay_roots.is_empty() {
+        let full_index_clears = |root: &serde_json::Value| {
+            root.get("full_index_clears")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        };
+        if replay_roots.iter().any(|root| full_index_clears(root)) {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "finish-watch-replay-full",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["index", "--full", "--json", "--no-progress-events"],
+                    ),
+                    purpose: "Finish the pending watch replay of an OpenCode database with a complete source scan.",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run when pending.lexical_replay_roots lists a root with full_index_clears=true.",
+                    success_signal: "success=true, then pending.lexical_replay_roots no longer lists that database",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
+        let mut replayed: BTreeSet<&str> = BTreeSet::new();
+        for root in replay_roots.iter().filter(|root| !full_index_clears(root)) {
+            let Some(path) = root.get("path").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if !replayed.insert(path) {
+                continue;
+            }
+            let quoted_path = shell_quote_arg(path);
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "replay-watch-root",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &[
+                            "index",
+                            "--watch-once",
+                            &quoted_path,
+                            "--json",
+                            "--no-progress-events",
+                        ],
+                    ),
+                    purpose: "Replay the pending watch recovery of one source root.",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run while no agent is writing to a session under this root. A watch-once of one session file or subdirectory leaves the root's replay pending.",
+                    success_signal: "success=true, then pending.lexical_replay_roots no longer lists this root",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "verify-watch-replay",
+                command: cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+                purpose: "Confirm the pending watch replay is cleared.",
+                safety: "read-only",
+                run_when: "Run after the replay commands finish. If an OpenCode database is still listed, run 'cass index --watch-once <database>' while OpenCode is closed.",
+                success_signal: "pending.lexical_replay=false",
+                parse_fields: &["status", "healthy", "pending", "recommended_commands"],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
     // Only project the source-scan advice actually selected by the caller.
     // Quarantine and corruption advice must keep priority even when a scan is old.
     let source_scan_overdue = healthy
@@ -26603,6 +26742,109 @@ mod readiness_projection_tests {
                 assert_eq!(commands[0]["id"], "inspect-archive-health", "{state}");
                 assert_eq!(commands[0]["safety"], "read-only");
             }
+        }
+    }
+
+    /// GH #578: pending watch replay outlives a plain `cass index`, so the
+    /// list must name a command that clears each listed root.
+    #[test]
+    fn gh578_watch_replay_commands_name_a_clearing_command_per_root() {
+        let data_dir = std::path::Path::new("/archive with spaces");
+        let db_path = data_dir.join("agent_search.db");
+        let claude = "/home/u/My Projects/.claude/projects";
+        let opencode = "/home/u/.local/share/opencode/opencode.db";
+        let codex = "/home/u/.codex/sessions";
+        let mut state = json!({
+            "index": { "exists": true, "status": "stale", "fresh": false },
+            "database": { "exists": true, "opened": true },
+            "pending": {
+                "sessions": 2,
+                "lexical_replay": true,
+                "lexical_replay_roots": [
+                    { "connector": "claude", "source_id": "local", "path": claude, "full_index_clears": false },
+                    { "connector": "opencode", "source_id": "local", "path": opencode, "full_index_clears": true },
+                    { "connector": "codex", "source_id": "local", "path": codex, "full_index_clears": false },
+                    // Discovery-only and publication debt can name one root.
+                    { "connector": "codex", "source_id": "local", "path": codex, "full_index_clears": false }
+                ]
+            },
+            "rebuild": { "active": false }
+        });
+        let action = Some(super::WATCH_REPLAY_PENDING_RECOMMENDED_ACTION);
+        let recommend = |state: &serde_json::Value, status: &str, action: Option<&str>| {
+            super::readiness_recommended_commands(
+                data_dir, &db_path, state, status, false, false, action,
+            )
+        };
+        let commands = recommend(&state, "unhealthy", action);
+        let listed: Vec<(&str, &str, &str)> = commands
+            .iter()
+            .map(|command| {
+                (
+                    command["id"].as_str().unwrap(),
+                    command["command"].as_str().unwrap(),
+                    command["safety"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (
+                    "finish-watch-replay-full",
+                    "cass index --full --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "replay-watch-root",
+                    "cass index --watch-once '/home/u/My Projects/.claude/projects' --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "replay-watch-root",
+                    "cass index --watch-once /home/u/.codex/sessions --json --no-progress-events --data-dir '/archive with spaces'",
+                    "writes-cass-archive-and-derived-index",
+                ),
+                (
+                    "verify-watch-replay",
+                    "cass status --json --data-dir '/archive with spaces'",
+                    "read-only",
+                ),
+            ]
+        );
+        assert_eq!(
+            commands[3]["success_signal"],
+            "pending.lexical_replay=false"
+        );
+
+        // Only OpenCode databases need the full scan; other roots never get it.
+        state["pending"]["lexical_replay_roots"] = json!([
+            { "connector": "claude", "source_id": "local", "path": claude, "full_index_clears": false }
+        ]);
+        let commands = recommend(&state, "unhealthy", action);
+        let ids: Vec<&str> = commands
+            .iter()
+            .map(|command| command["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["replay-watch-root", "verify-watch-replay"]);
+
+        // Higher-priority blockers keep their advice.
+        state["rebuild"]["active"] = json!(true);
+        let commands = recommend(&state, "rebuilding", action);
+        assert_eq!(commands[0]["id"], "poll-active-rebuild");
+        state["rebuild"]["active"] = json!(false);
+        state["database"]["integrity"] = json!("corrupt");
+        let commands = recommend(&state, "unhealthy", action);
+        assert_eq!(commands[0]["id"], "inspect-archive-health");
+        state["database"]["integrity"] = json!("ok");
+
+        // Debt this build cannot decode lists no root; the generic refresh
+        // stays, as does every state without pending replay.
+        for (replay, roots) in [(json!(true), json!([])), (json!(false), json!(null))] {
+            state["pending"]["lexical_replay"] = replay;
+            state["pending"]["lexical_replay_roots"] = roots;
+            let commands = recommend(&state, "unhealthy", None);
+            assert_eq!(commands[0]["id"], "refresh-lexical-index", "{state}");
         }
     }
 
@@ -93957,6 +94199,8 @@ mod cli_read_db_tests {
         assert_eq!(clean["index"]["status"], "ready", "{clean}");
         assert_eq!(clean["pending"]["lexical_replay"], false);
         assert_eq!(clean["pending"]["watch_active"], true);
+        // GH #578: the root list is additive, present only while pending.
+        assert!(clean["pending"].get("lexical_replay_roots").is_none());
 
         {
             let storage = FrankenStorage::open(&db_path).expect("open debt writer");
@@ -93978,6 +94222,13 @@ mod cli_read_db_tests {
             assert_eq!(state["pending"]["lexical_replay"], true, "{state}");
             assert_eq!(state["pending"]["watch_active"], true);
             assert_eq!(state["pending"]["sessions"], 0);
+            // Undecodable debt names no root, so readiness keeps the
+            // generic advice rather than recommending a guessed command.
+            assert_eq!(
+                state["pending"]["lexical_replay_roots"],
+                serde_json::json!([]),
+                "{state}"
+            );
             assert_eq!(state["index"]["status"], "stale");
             assert_eq!(state["index"]["fresh"], false);
             assert_eq!(state["index"]["partial"], true);
@@ -104290,6 +104541,19 @@ fn response_schema_pending_state() -> serde_json::Value {
         "properties": {
             "sessions": { "type": "integer" },
             "lexical_replay": { "type": ["boolean", "null"] },
+            // GH #578: present only while lexical_replay=true.
+            "lexical_replay_roots": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "connector": { "type": "string" },
+                        "source_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "full_index_clears": { "type": "boolean" }
+                    }
+                }
+            },
             "watch_active": { "type": "boolean" },
             "orphaned": { "type": "boolean" }
         }

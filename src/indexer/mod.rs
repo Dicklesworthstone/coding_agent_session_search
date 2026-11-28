@@ -38534,6 +38534,33 @@ impl WatchLexicalReplayDebt {
     }
 }
 
+/// One pending watch replay root as readiness surfaces list it (GH #578).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WatchLexicalReplayRoot {
+    pub(crate) connector: &'static str,
+    pub(crate) source_id: String,
+    pub(crate) path: PathBuf,
+    /// A complete `cass index --full` acknowledges this debt: it names an
+    /// OpenCode SQLite store and is not discovery-only. This mirrors
+    /// `OpenCodeSqliteScanCoverage::covers`, which also requires the store to
+    /// be the first one that origin's scan emits.
+    pub(crate) full_index_clears: bool,
+}
+
+/// Decode one stored debt value. `None` for a value this build cannot read;
+/// such debt still counts as pending.
+pub(crate) fn watch_lexical_replay_root(value: &str) -> Option<WatchLexicalReplayRoot> {
+    let debt: WatchLexicalReplayDebt = serde_json::from_str(value).ok()?;
+    let full_index_clears =
+        debt.connector == ConnectorKind::OpenCode && !debt.discovery_only && debt.path.is_file();
+    Some(WatchLexicalReplayRoot {
+        connector: debt.connector.slug(),
+        source_id: debt.source_id,
+        path: debt.path,
+        full_index_clears,
+    })
+}
+
 /// Evidence carried only by successful canonical persistence. The pinned
 /// OpenCode reader finishes every required SQLite query before emitting any
 /// conversation from a store; a failed store emits none. This follows its

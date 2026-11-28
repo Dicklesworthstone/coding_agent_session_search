@@ -30785,6 +30785,26 @@
                     "null"
                   ]
                 },
+                "lexical_replay_roots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "connector": {
+                        "type": "string"
+                      },
+                      "source_id": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "full_index_clears": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
                 "watch_active": {
                   "type": "boolean"
                 },
@@ -33971,6 +33991,26 @@
                         "null"
                       ]
                     },
+                    "lexical_replay_roots": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "connector": {
+                            "type": "string"
+                          },
+                          "source_id": {
+                            "type": "string"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "full_index_clears": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    },
                     "watch_active": {
                       "type": "boolean"
                     },
@@ -35493,6 +35533,26 @@
                 "boolean",
                 "null"
               ]
+            },
+            "lexical_replay_roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connector": {
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "full_index_clears": {
+                    "type": "boolean"
+                  }
+                }
+              }
             },
             "watch_active": {
               "type": "boolean"
@@ -37993,6 +38053,26 @@
                 "boolean",
                 "null"
               ]
+            },
+            "lexical_replay_roots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "connector": {
+                    "type": "string"
+                  },
+                  "source_id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "full_index_clears": {
+                    "type": "boolean"
+                  }
+                }
+              }
             },
             "watch_active": {
               "type": "boolean"
@@ -40500,6 +40580,26 @@
                     "boolean",
                     "null"
                   ]
+                },
+                "lexical_replay_roots": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "connector": {
+                        "type": "string"
+                      },
+                      "source_id": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "full_index_clears": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
                 },
                 "watch_active": {
                   "type": "boolean"
