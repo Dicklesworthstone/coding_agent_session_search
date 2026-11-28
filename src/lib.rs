@@ -111295,7 +111295,9 @@ fn try_load_indexed_conversation_from_db_with_source(
         CliError {
             code: if retryable { 7 } else { 5 },
             kind: if retryable {
-                CliErrorKind::LockBusy.kind_str()
+                // CliErrorKind has no lock variant; exit code 7 is reported
+                // as "lock-busy" everywhere else.
+                "lock-busy"
             } else {
                 CliErrorKind::Storage.kind_str()
             },
