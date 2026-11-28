@@ -1270,13 +1270,20 @@ mod tests {
             "\"pin\":1234,\"token_count\":7,\"note\":\"kept café\"}",
             "\n~~~\nPublic follow-up."
         );
-        let expected = concat!(
-            "Registration response:\n~~~json\n",
-            "{\"note\":\"kept café\",\"pin\":\"[REDACTED]\",",
-            "\"registration_token\":\"[REDACTED]\",",
-            "\"token_count\":7}",
-            "\n~~~\nPublic follow-up."
+        // A redacted fragment is re-serialized through serde_json, whose map
+        // order is a build feature (dependencies enable `preserve_order`), not
+        // redaction policy. Render the expected payload the same way, in the
+        // input's key order, so the comparison stays byte-exact either way.
+        let expected = format!(
+            "Registration response:\n~~~json\n{}\n~~~\nPublic follow-up.",
+            serde_json::json!({
+                "registration_token": "[REDACTED]",
+                "pin": "[REDACTED]",
+                "token_count": 7,
+                "note": "kept café"
+            })
         );
+        let expected = expected.as_str();
         assert_eq!(redact_swarm_text(input), expected);
         assert_eq!(redact_swarm_text(expected), expected);
 
