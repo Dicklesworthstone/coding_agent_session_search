@@ -315,7 +315,10 @@ mod tests {
     use super::*;
 
     fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
-        let root = tempfile::tempdir()?;
+        fixture_at(tempfile::tempdir()?)
+    }
+
+    fn fixture_at(root: tempfile::TempDir) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
         let input = root.path().join("history.jsonl");
         std::fs::write(&input, b"interchange input")?;
         let data = root.path().join("recovered");
@@ -543,7 +546,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn maintenance_special_files_are_refused_without_opening_them() -> Result<()> {
-        let (_root, input, data) = fixture()?;
+        // Unix socket paths have a SUN_LEN ceiling that a TMPDIR inside a long
+        // checkout path can exceed, so root this fixture under /tmp.
+        let (_root, input, data) = fixture_at(
+            tempfile::Builder::new()
+                .prefix("cass-archive-")
+                .tempdir_in("/tmp")?,
+        )?;
         let socket = data.join("index-run.lock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
         let error = ArchiveIndexPlan::prepare(&data.join("agent_search.db"), &input)

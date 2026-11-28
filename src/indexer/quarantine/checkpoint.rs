@@ -325,7 +325,12 @@ mod tests {
         let module = module_path!().split_once("::").unwrap().1;
         let test_name = format!("{module}::nonregular_checkpoint_reads_refuse_without_blocking");
         for kind in ["fifo", "socket", "directory", "symlink", "dangling_symlink"] {
-            let dir = tempfile::tempdir()?;
+            // The socket case binds at the checkpoint paths. Unix socket paths
+            // have a SUN_LEN ceiling that a TMPDIR inside a long checkout path
+            // can exceed, so use a short private root under /tmp.
+            let dir = tempfile::Builder::new()
+                .prefix("cass-quarantine-")
+                .tempdir_in("/tmp")?;
             fs::create_dir(dir.path().join("quarantine"))?;
             let target = dir.path().join("retained-target.json");
             let target_bytes = serde_json::to_vec(&state("retained"))?;

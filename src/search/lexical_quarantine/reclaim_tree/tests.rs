@@ -14,7 +14,21 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_temp(tempfile::tempdir().unwrap())
+    }
+
+    /// Unix socket paths have a SUN_LEN ceiling that a TMPDIR inside a long
+    /// checkout path can exceed, so socket cases use a short root under /tmp.
+    fn in_short_root() -> Self {
+        Self::in_temp(
+            tempfile::Builder::new()
+                .prefix("cass-reclaim-")
+                .tempdir_in("/tmp")
+                .unwrap(),
+        )
+    }
+
+    fn in_temp(temp: tempfile::TempDir) -> Self {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -222,7 +236,7 @@ fn non_utf8_names_are_removed_by_exact_bytes_and_traversal_names_are_refused() {
 
 #[test]
 fn a_replaced_special_file_is_observed_without_opening_its_payload() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::in_short_root();
     let (plan, mut budget) = fixture.capture();
     let path = fixture.target.join("index/nested/z");
     fs::rename(&path, fixture.temp.path().join("saved-payload")).unwrap();

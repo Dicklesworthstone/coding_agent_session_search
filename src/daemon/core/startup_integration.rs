@@ -22,6 +22,15 @@ fn control(peer: &mut UnixStream, request: Request) -> anyhow::Result<Response> 
     Ok(response.payload)
 }
 
+/// The control socket lives in the fixture directory. Unix socket paths have
+/// a SUN_LEN ceiling that a TMPDIR inside a long checkout path can exceed, so
+/// the fixtures use a short private root under /tmp.
+fn short_socket_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix("cass-daemon-")
+        .tempdir_in("/tmp")
+}
+
 fn daemon_for(dir: &Path) -> ModelDaemon {
     ModelDaemon::new(
         DaemonConfig {
@@ -40,7 +49,7 @@ fn daemon_for(dir: &Path) -> ModelDaemon {
 
 #[test]
 fn health_status_and_shutdown_work_before_warmup_finishes() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = short_socket_dir()?;
     let daemon = Arc::new(daemon_for(dir.path()));
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -105,7 +114,7 @@ fn health_status_and_shutdown_work_before_warmup_finishes() -> anyhow::Result<()
 
 #[test]
 fn startup_panic_stops_the_serving_loop_and_cleans_up_owned_work() -> anyhow::Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = short_socket_dir()?;
     let daemon = daemon_for(dir.path());
     let result = daemon.run_with_model_warmup(|| panic!("injected startup failure"));
     anyhow::ensure!(result.is_err());

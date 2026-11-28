@@ -1183,7 +1183,12 @@ mod tests {
             return Ok(());
         }
 
-        let dir = tempfile::tempdir()?;
+        // The socket case binds at the artifact path. Unix socket paths have a
+        // SUN_LEN ceiling that a TMPDIR inside a long checkout path can exceed,
+        // so use a short private root under /tmp.
+        let dir = tempfile::Builder::new()
+            .prefix("cass-fsvi-")
+            .tempdir_in("/tmp")?;
         for role in ["FSVI", "FSVI WAL"] {
             for kind in ["fifo", "socket", "directory"] {
                 let fsvi_path = dir.path().join(format!("{}-{kind}.fsvi", role.replace(' ', "-")));

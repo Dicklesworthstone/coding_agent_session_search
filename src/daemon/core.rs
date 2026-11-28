@@ -1043,6 +1043,16 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::TempDir;
 
+    /// Unix socket paths have a SUN_LEN ceiling (108 bytes on Linux). A
+    /// TMPDIR inside a long checkout path can exceed it on its own, so the
+    /// socket-binding fixtures use a short private root under /tmp.
+    fn short_socket_tempdir() -> TempDir {
+        tempfile::Builder::new()
+            .prefix("cass-sock-")
+            .tempdir_in("/tmp")
+            .expect("short socket tempdir")
+    }
+
     fn test_attestation_state(data_dir: &Path) -> DaemonAttestationState {
         let (authority, generation) =
             initialize_daemon_attestation_authority(data_dir).expect("test authority");
@@ -1158,7 +1168,7 @@ mod tests {
     /// the private runtime dir).
     #[test]
     fn test_bind_follows_symlinked_socket_parent() {
-        let tmp = TempDir::new().expect("tempdir");
+        let tmp = short_socket_tempdir();
         // real_tmp plays /private/tmp: a real, world-writable directory.
         let real_tmp = tmp.path().join("private").join("tmp");
         fs::create_dir_all(&real_tmp).expect("create real tmp");
@@ -1195,7 +1205,7 @@ mod tests {
     /// parent binds the socket directly at the requested path.
     #[test]
     fn test_bind_symlinked_owner_only_parent_binds_directly() {
-        let tmp = TempDir::new().expect("tempdir");
+        let tmp = short_socket_tempdir();
         let real_dir = tmp.path().join("real-private");
         fs::create_dir_all(&real_dir).expect("create dir");
         fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -1341,7 +1351,7 @@ mod tests {
 
     #[test]
     fn test_owner_only_bind_uses_private_runtime_dir_for_public_parent() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = short_socket_tempdir();
         let public_dir = temp_dir.path().join("public");
         fs::create_dir(&public_dir).unwrap();
         fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o777)).unwrap();
@@ -1391,7 +1401,7 @@ mod tests {
 
     #[test]
     fn test_owner_only_bind_accepts_symlinked_public_parent() {
-        let temp_dir = TempDir::new().unwrap();
+        let temp_dir = short_socket_tempdir();
         // Keep names short: RCH's worker-side target path is already long and
         // Unix-domain socket paths have a platform SUN_LEN ceiling.
         let real_public_dir = temp_dir.path().join("r");
