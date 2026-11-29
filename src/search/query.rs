@@ -23041,13 +23041,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_boolean_query_empty_quoted_phrase_ignored() {
+    fn parse_boolean_query_keeps_empty_quoted_phrase_operand() {
+        // The pinned frankensearch parser keeps a present quoted operand even
+        // when it is empty, so `foo AND ""` cannot silently drop a requirement
+        // (upstream `empty_quoted_operands_remain_required_in_boolean_queries`).
         let tokens = parse_boolean_query("\"\"");
-        assert!(tokens.is_empty());
+        let expected: QueryTokenList = vec![QueryToken::Phrase(String::new())];
+        assert_eq!(tokens, expected);
 
         let tokens = parse_boolean_query("foo \"\" bar");
         let expected: QueryTokenList = vec![
             QueryToken::Term("foo".into()),
+            QueryToken::Phrase(String::new()),
             QueryToken::Term("bar".into()),
         ];
         assert_eq!(tokens, expected);
