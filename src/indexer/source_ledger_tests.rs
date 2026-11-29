@@ -647,10 +647,19 @@ fn gh538_source_ledger_identity_preserves_existing_unicode_keys() {
     let ctx = ScanContext::with_roots(temp.path().to_path_buf(), vec![root], None);
     // Persisted source keys came from json! Values. Direct serialization of
     // structs can change object field order; keep the existing key contract.
+    // 424822c00 (gh574) bound each root's platform and mirrored source path
+    // into the identity, invalidating older keys once on purpose.
     let mappings: Vec<_> = ctx
         .scan_roots
         .iter()
-        .map(|root| serde_json::json!([root.path, root.workspace_rewrites]))
+        .map(|root| {
+            serde_json::json!([
+                root.path,
+                root.platform,
+                root.mirrored_source_path,
+                root.workspace_rewrites
+            ])
+        })
         .collect();
     let identity = serde_json::json!([
         source.provider_slug,
