@@ -138,7 +138,7 @@ fn source_is_unlocked(file: &File) -> bool {
 /// nonblocking mode to the actual open, then validate the opened object before
 /// any reads. Ordinary snapshot reads deliberately keep following symlinks to
 /// regular files; the stricter active-source exemption has its own opener.
-pub(super) fn open_regular_source(path: &Path) -> io::Result<(File, Metadata)> {
+pub(in super::super) fn open_regular_source(path: &Path) -> io::Result<(File, Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -151,7 +151,7 @@ pub(super) fn open_regular_source(path: &Path) -> io::Result<(File, Metadata)> {
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Codex source snapshot is not a regular file",
+            "Codex source is not a regular file",
         ));
     }
     Ok((file, metadata))
@@ -525,7 +525,7 @@ mod tests {
         // a successful empty test selection cannot satisfy this regression.
         assert_eq!(
             fs::read(root.path().join("snapshot-fifo-receipt"))?,
-            b"plain,compressed,symlink,replace-after-discovery,retry"
+            b"plain,compressed,symlink,enrichment,replace-after-discovery,replace-after-primary,retry"
         );
         Ok(())
     }
@@ -548,6 +548,15 @@ mod tests {
             Ok(())
         };
 
+        let (_template_root, _, template_ctx) = fixture("jsonl")?;
+        let mut parsed = CodexConnector::new().scan(&template_ctx)?;
+        assert_eq!(
+            parsed.len(),
+            1,
+            "real primary parser must produce the fixture"
+        );
+        let template = parsed.pop().context("parsed Codex fixture")?;
+
         // No writer is ever opened. A blocking read-open would therefore wait
         // forever; the parent kills this test process if that regresses.
         for extension in ["jsonl", "jsonl.zst"] {
@@ -557,12 +566,25 @@ mod tests {
                 .err()
                 .context("a FIFO cannot be admitted as a source snapshot")?;
             assert_kind(&error, io::ErrorKind::InvalidInput);
+
+            let mut conversation = template.clone();
+            conversation.source_path = fifo;
+            let error = augment_modern_codex_messages(&mut conversation, None)
+                .expect_err("enrichment must reject a FIFO before reading or decoding it");
+            assert_kind(&error, io::ErrorKind::InvalidInput);
+            assert_eq!(conversation.messages.len(), 1);
+            assert_eq!(conversation.messages[0].content, "original");
         }
         let alias = root.join("rollout-fifo-alias.jsonl");
         std::os::unix::fs::symlink(root.join("rollout-no-writer.jsonl"), &alias)?;
         let error = SourceSnapshot::capture(&alias)
             .err()
             .context("a symlink to a FIFO cannot be admitted")?;
+        assert_kind(&error, io::ErrorKind::InvalidInput);
+        let mut conversation = template;
+        conversation.source_path = alias;
+        let error = augment_modern_codex_messages(&mut conversation, None)
+            .expect_err("enrichment must inspect the actual symlink target before reading");
         assert_kind(&error, io::ErrorKind::InvalidInput);
 
         // Exercise the real connector boundary, where an earlier discovery
@@ -623,9 +645,85 @@ mod tests {
         )?;
         assert_eq!((delivered, completed), (1, 1));
         assert_eq!(fs::read(&path)?, original);
+        // The earlier admission check is insufficient: substitute the source
+        // after the real primary parser and spanning validation have run, at
+        // the enrichment callback's actual reopen boundary.
+        for (extension, through_symlink) in [
+            ("jsonl", false),
+            ("jsonl", true),
+            ("jsonl.zst", false),
+            ("jsonl.zst", true),
+        ] {
+            let (_fixture, path, ctx) = fixture(extension)?;
+            if extension == "jsonl.zst" {
+                fs::write(
+                    &path,
+                    zstd::stream::encode_all(content("jsonl", "original").as_bytes(), 0)?,
+                )?;
+            }
+            let retained = path.with_extension("retained");
+            let original = fs::read(&path)?;
+            let mut enriched = 0;
+            let mut complete = |_: &SourceCompletion| {
+                panic!("a source replaced before enrichment cannot complete")
+            };
+            let mut hooks = SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut complete),
+            };
+            let error = scan(
+                &CodexConnector::new(),
+                &ctx,
+                &mut hooks,
+                &mut |_| panic!("a source replaced before enrichment cannot be delivered"),
+                |conversation| {
+                    assert_eq!(conversation.messages.len(), 1);
+                    assert_eq!(conversation.messages[0].content, "original");
+                    enriched += 1;
+                    fs::rename(&path, &retained)?;
+                    if through_symlink {
+                        std::os::unix::fs::symlink(root.join("rollout-no-writer.jsonl"), &path)?;
+                    } else {
+                        make_fifo(&path)?;
+                    }
+                    augment_modern_codex_messages(conversation, None)
+                },
+            )
+            .unwrap_err();
+            assert_kind(&error, io::ErrorKind::InvalidInput);
+            assert_eq!(enriched, 1, "substitution must occur after primary parsing");
+            assert_eq!(fs::read(&retained)?, original);
+
+            fs::rename(&path, path.with_extension("retained-substitution"))?;
+            fs::rename(&retained, &path)?;
+            let mut delivered = 0;
+            let mut completed = 0;
+            let mut complete = |_: &SourceCompletion| {
+                completed += 1;
+                Ok(())
+            };
+            let mut hooks = SourceScanHooks {
+                should_scan_source: None,
+                on_source_complete: Some(&mut complete),
+            };
+            scan(
+                &CodexConnector::new(),
+                &ctx,
+                &mut hooks,
+                &mut |conversation| {
+                    assert_eq!(conversation.messages.len(), 1);
+                    assert_eq!(conversation.messages[0].content, "original");
+                    delivered += 1;
+                    Ok(())
+                },
+                |conversation| augment_modern_codex_messages(conversation, None),
+            )?;
+            assert_eq!((delivered, completed), (1, 1));
+            assert_eq!(fs::read(&path)?, original);
+        }
         fs::write(
             root.join("snapshot-fifo-receipt"),
-            b"plain,compressed,symlink,replace-after-discovery,retry",
+            b"plain,compressed,symlink,enrichment,replace-after-discovery,replace-after-primary,retry",
         )?;
         Ok(())
     }
@@ -633,7 +731,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ordinary_snapshot_preserves_regular_symlink_reads_and_identity_checks() -> Result<()> {
-        let (root, path, _) = fixture("jsonl")?;
+        let (root, path, mut ctx) = fixture("jsonl")?;
         let alias = root.path().join("rollout-regular-alias.jsonl");
         std::os::unix::fs::symlink(&path, &alias)?;
         let snapshot = SourceSnapshot::capture(&alias)?;
@@ -644,6 +742,26 @@ mod tests {
         assert!(!can_attempt_active_jsonl_source(&alias));
         let _guard = snapshot.guard_complete_delivery(&alias)?;
         assert!(!guarded_active_jsonl_source(&alias));
+
+        ctx.scan_roots = vec![ScanRoot::local(alias.clone())];
+        let mut delivered = 0;
+        scan(
+            &CodexConnector::new(),
+            &ctx,
+            &mut SourceScanHooks::default(),
+            &mut |conversation| {
+                assert_eq!(conversation.messages.len(), 1);
+                assert_eq!(conversation.messages[0].content, "original");
+                delivered += 1;
+                Ok(())
+            },
+            |conversation| augment_modern_codex_messages(conversation, None),
+        )?;
+        assert_eq!(
+            delivered,
+            1,
+            "ordinary enrichment still follows regular symlinks"
+        );
 
         let error = SourceSnapshot::capture_with_limit(&alias, snapshot.len() - 1)
             .err()

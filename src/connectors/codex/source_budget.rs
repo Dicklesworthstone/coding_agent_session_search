@@ -16,6 +16,7 @@ mod recovery;
 mod snapshot;
 
 pub(crate) use recovery::{SourceAdmissionFailures, SourceFailureReason, for_each_source_failure};
+pub(super) use snapshot::open_regular_source;
 pub(crate) use snapshot::{can_attempt_active_jsonl_source, guarded_active_jsonl_source};
 
 use std::cell::RefCell;

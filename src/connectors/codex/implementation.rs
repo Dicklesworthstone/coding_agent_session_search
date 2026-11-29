@@ -13,7 +13,6 @@ pub(crate) use source_budget::{
 };
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 use anyhow::{Context, Result};
@@ -137,20 +136,16 @@ fn augment_modern_codex_messages(
         return Ok(());
     }
 
-    let file = File::open(&conversation.source_path).with_context(|| {
-        format!(
-            "open Codex enrichment source {}",
-            conversation.source_path.display()
-        )
-    })?;
-    let before = file.metadata().context("inspect Codex enrichment source")?;
-    if !before.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Codex enrichment source is not a regular file",
-        )
-        .into());
-    }
+    // The spanning snapshot check cannot protect this later pathname open.
+    // Reuse its nonblocking descriptor check so a FIFO substituted between
+    // parsing and enrichment cannot wait indefinitely for a writer.
+    let (file, before) = source_budget::open_regular_source(&conversation.source_path)
+        .with_context(|| {
+            format!(
+                "open Codex enrichment source {}",
+                conversation.source_path.display()
+            )
+        })?;
     if compressed {
         // GH #513: FAD decoded this text under its rollout budget, which the
         // source policy sets, so the same budget holds here. The decoder ends
@@ -1108,6 +1103,7 @@ fn tool_call_content_has_name(content: &str, tool_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn message(content: &str, call_id: Option<&str>) -> NormalizedMessage {
