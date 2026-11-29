@@ -17661,6 +17661,14 @@ fn run_streaming_consumer(
     Ok((discovered_names, ingest_outcome))
 }
 
+/// Explicit mirror reingest must reread sources even when their durable
+/// receipts match. Keep this separate from full lexical rebuild selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceReuse {
+    Allowed,
+    Disabled,
+}
+
 /// Run indexing using streaming architecture with backpressure.
 ///
 /// This spawns producer threads for each connector that send batches through
@@ -17677,6 +17685,7 @@ fn run_streaming_index(
     local_connector_roots: LocalConnectorRootsOverride,
     scan_start_ts: Option<i64>,
     progress_bump: Option<&Arc<AtomicI64>>,
+    source_reuse: SourceReuse,
 ) -> Result<NonWatchIngestOutcome> {
     run_streaming_index_with_connector_factories(
         storage,
@@ -17691,6 +17700,7 @@ fn run_streaming_index(
         ),
         scan_start_ts,
         progress_bump,
+        source_reuse,
     )
 }
 
@@ -17749,6 +17759,7 @@ fn run_streaming_index_with_connector_factories<F>(
     connector_factories: Vec<(&'static str, F)>,
     scan_start_ts: Option<i64>,
     progress_bump: Option<&Arc<AtomicI64>>,
+    source_reuse: SourceReuse,
 ) -> Result<NonWatchIngestOutcome>
 where
     F: Fn() -> Box<dyn Connector + Send> + Send + Sync + 'static,
@@ -17799,16 +17810,17 @@ where
     // Create bounded channel for backpressure
     let (tx, rx) = bounded::<IndexMessage>(STREAMING_CHANNEL_SIZE);
     let mut source_ledger = storage.source_ingest_ledger_entries()?;
-    if opts.full
+    if source_reuse == SourceReuse::Disabled
+        || opts.full
         || opts.force_rebuild
         || matches!(
             lexical_strategy,
             LexicalPopulationStrategy::InlineRebuildFromScan
         )
     {
-        // Rebuilding disables reuse, not overlap verification. Canonical rows
-        // may survive these scans, so dropping a prior prefix proof would let
-        // a rewrite collide with existing message indices.
+        // Reingesting and rebuilding disable reuse, not overlap verification.
+        // Canonical rows may survive these scans, so dropping a prior prefix
+        // proof would let a rewrite collide with existing message indices.
         source_ledger = prefix_integrity_observations(source_ledger);
     }
     let producer_config = StreamingProducerConfig {
@@ -17936,6 +17948,7 @@ fn run_batch_index(
     local_connector_roots: LocalConnectorRootsOverride,
     scan_start_ts: Option<i64>,
     progress_bump: Option<&Arc<AtomicI64>>,
+    source_reuse: SourceReuse,
 ) -> Result<NonWatchIngestOutcome> {
     run_batch_index_with_connector_factories(
         storage,
@@ -17950,6 +17963,7 @@ fn run_batch_index(
         ),
         scan_start_ts,
         progress_bump,
+        source_reuse,
     )
 }
 
@@ -17965,6 +17979,7 @@ fn run_batch_index_with_connector_factories<F>(
     connector_factories: Vec<(&'static str, F)>,
     scan_start_ts: Option<i64>,
     progress_bump: Option<&Arc<AtomicI64>>,
+    source_reuse: SourceReuse,
 ) -> Result<NonWatchIngestOutcome>
 where
     F: Fn() -> Box<dyn Connector + Send> + Send + Sync + 'static,
@@ -17984,6 +17999,7 @@ where
             boundary,
             scan_start_ts,
             progress_bump,
+            source_reuse,
         )?;
         if fallback.is_empty() {
             return Ok(completed);
@@ -18022,6 +18038,7 @@ where
             fallback,
             scan_start_ts,
             progress_bump,
+            source_reuse,
         );
         if let (
             Some(progress),
@@ -20603,6 +20620,11 @@ fn run_index_with_storage_ownership(
                         mirror_source_ids.is_none(),
                     );
                 let scan_watermark = mirror_source_ids.is_none().then_some(scan_start_ts);
+                let source_reuse = if mirror_source_ids.is_some() {
+                    SourceReuse::Disabled
+                } else {
+                    SourceReuse::Allowed
+                };
                 let scan_requires_tantivy =
                     lexical_population_strategy_requires_inline_tantivy(lexical_strategy);
 
@@ -20633,6 +20655,7 @@ fn run_index_with_storage_ownership(
                         local_connector_roots.clone(),
                         scan_watermark,
                         Some(&progress_bump),
+                        source_reuse,
                     )?;
                     // F4 (cass tech debt): a completed scan is a real
                     // forward-progress boundary; bump the atomic so the
@@ -20663,6 +20686,7 @@ fn run_index_with_storage_ownership(
                         local_connector_roots.clone(),
                         scan_watermark,
                         Some(&progress_bump),
+                        source_reuse,
                     )?;
                     bump_index_run_lock_progress_atomic(&progress_bump);
                     scan_canonical_mutations =
@@ -39971,6 +39995,7 @@ mod mirror_scan_skip_tests {
                     vec![(name, factory)],
                     Some(456_789),
                     None,
+                    SourceReuse::Allowed,
                 )?;
                 assert!(!outcome.scan_had_errors);
                 assert_eq!(outcome.incomplete_remote_sources, !completed);
@@ -52182,6 +52207,7 @@ mod tests {
             vec![("codex", failing_explicit_file_root_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .expect("failed scan should not abort batch indexing");
         *FAILING_EXPLICIT_FILE_ROOT
@@ -65572,6 +65598,7 @@ mod tests {
             vec![("claude", watermark_sensitive_remote_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .context(
             "configured remote roots should scan from the root despite the global watermark",
@@ -65655,6 +65682,7 @@ mod tests {
             vec![("claude", watermark_sensitive_remote_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .context("configured local roots should keep the connector incremental watermark")?;
 
@@ -65702,6 +65730,7 @@ mod tests {
             vec![("claude", panic_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .expect_err("producer panic should abort streaming indexing");
         let message = error.to_string();
@@ -65784,6 +65813,7 @@ mod tests {
             factories,
             None,
             None,
+            SourceReuse::Allowed,
         )?;
         assert_eq!(outcome.inserted_conversations, 1);
         assert_eq!(outcome.inserted_messages, 2);
@@ -65956,6 +65986,7 @@ mod tests {
             vec![("claude", watermark_sensitive_remote_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .context(
             "configured remote roots should scan from the root despite the global watermark",
@@ -66037,6 +66068,7 @@ mod tests {
             vec![("claude", watermark_sensitive_remote_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .context("configured local roots should keep the connector incremental watermark")?;
 
@@ -66090,6 +66122,7 @@ mod tests {
                 vec![("codex", failing_explicit_file_root_connector_factory)],
                 Some(FrankenStorage::now_millis()),
                 None,
+                SourceReuse::Allowed,
             )?;
 
             assert_eq!(
@@ -66179,6 +66212,7 @@ mod tests {
             ],
             Some(scan_start_ts),
             None,
+            SourceReuse::Allowed,
         )?;
 
         assert_eq!(
@@ -66206,6 +66240,7 @@ mod tests {
             vec![("codex", safe_batch_watermark_connector_factory)],
             Some(next_scan_ts),
             None,
+            SourceReuse::Allowed,
         )?;
         assert!(deferred.scan_had_errors);
         assert!(deferred.scanned_connectors.is_empty());
@@ -66226,6 +66261,7 @@ mod tests {
             vec![("codex", safe_batch_watermark_connector_factory)],
             Some(next_scan_ts),
             None,
+            SourceReuse::Allowed,
         )?;
         assert!(!retried.scan_had_errors);
         assert_eq!(
@@ -66275,6 +66311,7 @@ mod tests {
             vec![("codex", deferred_batch_connector_factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .expect("deferred batch ingest should not require a Tantivy writer");
 
@@ -86781,6 +86818,7 @@ c.close()
             vec![("codex", factory)],
             Some(FrankenStorage::now_millis()),
             None,
+            SourceReuse::Allowed,
         )
         .unwrap();
         assert_eq!(outcome.canonical_mutations.inserted_conversations, 1);

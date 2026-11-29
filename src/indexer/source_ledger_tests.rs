@@ -1638,6 +1638,7 @@ fn gh574_failed_local_scan_preserves_completed_ssh_source_reuse() -> Result<()> 
                     vec![(name, factory)],
                     Some(456_789),
                     None,
+                    SourceReuse::Allowed,
                 )?;
                 assert!(
                     outcome.scan_had_errors,

@@ -440,6 +440,10 @@ fn gh574_assert_scanned(report: &Value, expected: &[(&str, u64, u64)]) {
         report["indexing_stats"]["scan_had_errors"], false,
         "{report}"
     );
+    assert_eq!(
+        report["indexing_stats"]["incomplete_remote_sources"], false,
+        "{report}"
+    );
     let mut actual = BTreeMap::new();
     for connector in report["indexing_stats"]["connectors"]
         .as_array()
@@ -470,6 +474,8 @@ fn gh574_assert_scanned(report: &Value, expected: &[(&str, u64, u64)]) {
 /// receipts must coexist, and changing one transcript must not reparse its
 /// unchanged siblings. rsync preserves remote mtimes, so both newly delivered
 /// files and appends deliberately retain timestamps older than every scan.
+/// Explicit mirror reingest must bypass both root and per-file receipts while
+/// leaving the next ordinary index free to reuse its completed scans.
 #[test]
 fn gh574_ssh_mirrors_index_only_changed_sessions_in_both_modes() {
     for streaming in ["0", "1"] {
@@ -538,6 +544,14 @@ fn gh574_ssh_mirrors_index_only_changed_sessions_in_both_modes() {
         };
         let incremental = ["index", "--json", "--no-progress-events"];
         let full = ["index", "--full", "--json", "--no-progress-events"];
+        let reingest = [
+            "sources",
+            "reingest",
+            "--from-mirror",
+            "--source",
+            SOURCE_ID,
+            "--json",
+        ];
 
         gh574_assert_scanned(&run(&full), &[("pi_agent", 2, 4), ("omp", 2, 4)]);
         let initial = snapshot(&data);
@@ -552,6 +566,19 @@ fn gh574_ssh_mirrors_index_only_changed_sessions_in_both_modes() {
             gh574_assert_scanned(&run(&incremental), &[]);
             assert_eq!(snapshot(&data), initial);
         }
+
+        // Pi/OMP expose source boundaries, so a warm per-file ledger must not
+        // defeat an explicit reingest even when the whole-root skip is off.
+        let reread = run(&reingest);
+        assert_eq!(reread["status"], "complete", "{reread}");
+        gh574_assert_scanned(&reread["indexing"], &[("pi_agent", 2, 4), ("omp", 2, 4)]);
+        assert_eq!(
+            snapshot(&data),
+            initial,
+            "reingest must retain archive identity"
+        );
+        gh574_assert_scanned(&run(&incremental), &[]);
+        assert_eq!(snapshot(&data), initial);
 
         for (provider, slug, expected_messages) in [("pi", "pi_agent", 9), ("omp", "omp", 10)] {
             let file = &originals[&(provider, 0)];
@@ -621,6 +648,13 @@ fn gh574_ssh_mirrors_index_only_changed_sessions_in_both_modes() {
             .map(|hit| hit["conversation_id"].as_i64().unwrap())
             .collect();
         assert_eq!(found.len(), 1, "{search}");
+        gh574_assert_scanned(&run(&incremental), &[]);
+        assert_eq!(snapshot(&data), with_new);
+
+        let reread = run(&reingest);
+        assert_eq!(reread["status"], "complete", "{reread}");
+        gh574_assert_scanned(&reread["indexing"], &[("pi_agent", 3, 7), ("omp", 2, 5)]);
+        assert_eq!(snapshot(&data), with_new);
         gh574_assert_scanned(&run(&incremental), &[]);
         assert_eq!(snapshot(&data), with_new);
 
