@@ -32959,7 +32959,14 @@ mod search_lexical_self_heal_tests {
         let (outcome, _) =
             inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
                 .expect("passive checkpoint validation must not open the canonical database");
-        assert_eq!(outcome.action, "skipped");
+        // c5ad94ce9 binds Current freshness to the observed archive identity.
+        // Rewritten database bytes are not the checkpointed archive, so the
+        // complete published generation is served without maintenance rather
+        // than reported Current, as the strict read in
+        // `gh496_repeated_reads_defer_epoch_verification_without_rebuilding`
+        // also expects.
+        assert_eq!(outcome.action, "no-maintenance-searching-existing-index");
+        assert!(outcome.reason.is_some());
         assert_eq!(before, data_tree_snapshot(data_dir));
     }
 
@@ -93615,6 +93622,16 @@ mod cli_read_db_tests {
         (temp, db_path)
     }
 
+    /// Publish a real (empty) lexical generation. Since c5ad94ce9 a
+    /// scan-ahead watermark never overwrites a stronger `missing` verdict, so
+    /// scan-ahead staleness is observable only over an existing projection.
+    fn publish_empty_lexical_generation(data_dir: &Path) {
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let mut index = crate::search::tantivy::TantivyIndex::open_or_create(&index_path)
+            .expect("create real lexical generation");
+        index.commit().expect("publish lexical generation");
+    }
+
     /// zn1xn: a full index run that leaves the canonical FTS shadow half-built
     /// records a marker that `state_meta_json` (hence `index --json`/`status`)
     /// surfaces additively; a later repair clears it and the field is omitted.
@@ -94047,6 +94064,7 @@ mod cli_read_db_tests {
     #[test]
     fn status_state_marks_scan_ahead_of_projection_stale() {
         let (temp, db_path) = seed_cli_db();
+        publish_empty_lexical_generation(temp.path());
         {
             let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
             storage
@@ -94084,6 +94102,7 @@ mod cli_read_db_tests {
     #[test]
     fn health_and_status_agree_on_scan_ahead_of_projection_stale() {
         let (temp, db_path) = seed_cli_db();
+        publish_empty_lexical_generation(temp.path());
         {
             let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
             storage
@@ -94113,6 +94132,13 @@ mod cli_read_db_tests {
                 index.get("status").and_then(|v| v.as_str()),
                 Some("stale"),
                 "{label} must report status=stale on scan-ahead-of-projection"
+            );
+            assert!(
+                index
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|reason| reason.contains("last_scan_ts is newer")),
+                "{label} must name the scan/projection gap: {index:?}"
             );
         }
 
