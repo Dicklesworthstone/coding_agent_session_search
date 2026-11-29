@@ -111,18 +111,25 @@ fn zero_message_failures_do_not_report_success_or_starve_healthy_sources() -> Re
 
 #[test]
 fn valid_empty_sources_and_historical_jsonl_tolerance_are_preserved() -> Result<()> {
-    for (extension, content) in [
-        ("json", "{\"items\":[]}"),
-        ("json", "\u{feff}{\"items\":[],\"session\":{}}\r\n"),
-        ("jsonl", ""),
-        ("jsonl", " \r\n\n"),
-        ("jsonl", "{\"type\":\"session_meta\",\"payload\":{}}"),
+    // The historical JSONL cases are old, inactive files. c6dfcc5aa rejects a
+    // nonempty *active* rollout without an LF boundary as unfinished, and
+    // keeps inactive EOF recovery; a just-written fixture is active.
+    for (extension, content, historical) in [
+        ("json", "{\"items\":[]}", false),
+        ("json", "\u{feff}{\"items\":[],\"session\":{}}\r\n", false),
+        ("jsonl", "", false),
+        ("jsonl", " \r\n\n", false),
+        ("jsonl", "{\"type\":\"session_meta\",\"payload\":{}}", true),
         (
             "jsonl",
             "\u{feff}{\"type\":\"session_meta\",\"payload\":{}}\r\nnot-json\n",
+            true,
         ),
     ] {
         let (_temp, paths, ctx) = fixture(extension, content.as_bytes())?;
+        if historical {
+            age_source(&paths[1])?;
+        }
         let conversations = CodexConnector::new().scan(&ctx)?;
         // ubs:ignore[rust.panic.assert-macros] -- Empty input must not fabricate a conversation.
         assert_eq!(conversations.len(), 2, "{extension}");

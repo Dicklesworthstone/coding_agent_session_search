@@ -51132,11 +51132,30 @@ mod tests {
     fn raw_mirror_capture_handles_explicit_file_root_before_parse() {
         let temp = TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("cass-data");
-        let source_path = temp.path().join("parse-failure-candidate.jsonl");
+        let active_filter = ActiveSessionSourceFilter::default();
+        let manifest_root = data_dir.join("raw-mirror/v1/manifests");
+
+        // Discovery-time whole-file capture is deferred for plain Codex JSONL
+        // (f9d7a0a80, CODEX_STABLE_PREFIX_INGEST "Raw-mirror and privacy
+        // behavior"): only the admitted prefix is mirrored, after parsing.
+        let jsonl_path = temp.path().join("parse-failure-candidate.jsonl");
+        std::fs::write(&jsonl_path, b"{not valid connector json\n").expect("write jsonl source");
+        capture_scan_root_file_before_parse(
+            &data_dir,
+            "codex",
+            &ScanRoot::local(jsonl_path),
+            &active_filter,
+            &RawSourceExclusions::default(),
+        );
+        assert!(
+            !manifest_root.exists(),
+            "plain Codex JSONL must not be whole-file mirrored before parse"
+        );
+
+        let source_path = temp.path().join("parse-failure-candidate.json");
         std::fs::write(&source_path, b"{not valid connector json\n").expect("write source");
         let root = ScanRoot::local(source_path.clone());
 
-        let active_filter = ActiveSessionSourceFilter::default();
         capture_scan_root_file_before_parse(
             &data_dir,
             "codex",
@@ -51145,7 +51164,6 @@ mod tests {
             &RawSourceExclusions::default(),
         );
 
-        let manifest_root = data_dir.join("raw-mirror/v1/manifests");
         let manifests = std::fs::read_dir(&manifest_root)
             .expect("manifest dir")
             .collect::<std::io::Result<Vec<_>>>()
@@ -51199,12 +51217,14 @@ mod tests {
             .expect("manifest dir")
             .collect::<std::io::Result<Vec<_>>>()
             .expect("manifest entries");
+        // f9d7a0a80 defers discovery-time whole-file capture for plain Codex
+        // JSONL to the admitted prefix, so only the JSON rollout is mirrored.
         assert_eq!(
             manifests.len(),
-            2,
-            "codex directory preparse capture should mirror rollout files only"
+            1,
+            "codex directory preparse capture should mirror non-JSONL rollout files only"
         );
-        let mut manifest_sources = manifests
+        let manifest_sources = manifests
             .iter()
             .map(|entry| {
                 let manifest: serde_json::Value =
@@ -51222,14 +51242,7 @@ mod tests {
                     .to_string()
             })
             .collect::<Vec<_>>();
-        manifest_sources.sort();
-        assert_eq!(
-            manifest_sources,
-            vec![
-                first_path.display().to_string(),
-                second_path.display().to_string()
-            ]
-        );
+        assert_eq!(manifest_sources, vec![second_path.display().to_string()]);
         assert_eq!(
             std::fs::read(&first_path).expect("first bytes"),
             first_bytes
@@ -52126,9 +52139,17 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         let data_dir = temp.path().join("cass-data");
         std::fs::create_dir_all(&data_dir).expect("data dir");
-        let source_path = temp.path().join("parse-failure-candidate.jsonl");
+        // Plain Codex JSONL is no longer whole-file mirrored at discovery time
+        // (f9d7a0a80); a JSON rollout still is. Age it out of the active-writer
+        // window so the capture is not deferred as a live source.
+        let source_path = temp.path().join("parse-failure-candidate.json");
         let source_bytes = b"{not valid connector json\n";
         std::fs::write(&source_path, source_bytes).expect("write source");
+        std::fs::File::open(&source_path)
+            .and_then(|file| {
+                file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            })
+            .expect("age source");
         *FAILING_EXPLICIT_FILE_ROOT
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(source_path.clone());
@@ -53209,6 +53230,9 @@ mod tests {
 
         // Neither eligibility nor a valid complete-EOF JSON record may turn
         // an unterminated active append into a complete-source receipt.
+        // c6dfcc5aa rejects a nonempty active rollout without an admitted LF
+        // boundary: the scan reports a retryable unfinished source and
+        // delivers nothing from it.
         fs::write(&path, &bytes[..bytes.len() - 1])?;
         assert!(should_skip_active_session_source_before_parse(
             &filter,
@@ -53216,14 +53240,22 @@ mod tests {
             &path,
             "codex",
         ));
-        connector.scan_with_callback(&ctx, &mut |_| {
-            assert!(should_skip_active_session_source(
-                &filter,
-                SourceKind::Local,
-                &path
-            ));
-            Ok(())
-        })?;
+        let mut unterminated_deliveries = 0;
+        let error = connector
+            .scan_with_callback(&ctx, &mut |_| {
+                unterminated_deliveries += 1;
+                Ok(())
+            })
+            .expect_err("an unterminated active rollout must be retried, not completed");
+        let diagnostic = format!("{error:#}");
+        assert!(diagnostic.contains("unfinished_source"), "{diagnostic}");
+        assert_eq!(unterminated_deliveries, 0);
+        assert!(should_skip_active_session_source(
+            &filter,
+            SourceKind::Local,
+            &path
+        ));
+        assert_eq!(fs::read(&path)?, &bytes[..bytes.len() - 1]);
         drop(writer);
         Ok(())
     }
@@ -86631,7 +86663,21 @@ c.close()
         assert_eq!(conversation.source_path, upstream.source_path);
         assert_eq!(conversation.started_at, upstream.started_at);
         assert_eq!(conversation.ended_at, upstream.ended_at);
-        assert_eq!(conversation.metadata, upstream.metadata);
+        // f9d7a0a80 admits a verified stable prefix and records its receipt
+        // under CASS's own metadata namespace. Everything else is upstream's.
+        let receipt = crate::connectors::codex::metadata_receipt(&conversation.metadata)
+            .unwrap()
+            .expect("configured Codex scan records its stable-prefix receipt");
+        assert_eq!(receipt.source_path, conversation.source_path);
+        let mut metadata = conversation.metadata.clone();
+        let cass = metadata["cass"]
+            .as_object_mut()
+            .expect("CASS metadata namespace");
+        assert!(cass.remove("codex_stable_prefix").is_some());
+        if cass.is_empty() {
+            metadata.as_object_mut().unwrap().remove("cass");
+        }
+        assert_eq!(metadata, upstream.metadata);
         let stable_message_identity = |conversation: &NormalizedConversation| {
             conversation
                 .messages

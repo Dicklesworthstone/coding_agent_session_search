@@ -391,6 +391,35 @@ fn search_ids(index_path: &Path, term: &str) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
+/// Message bodies only. Every lexical row inherits its conversation title,
+/// which is the first message here, so an unscoped query for a message-0
+/// marker also returns message 1's row (see 98b5c5de1 and
+/// `gh538_body_probe_distinguishes_inherited_title_from_message_content`).
+fn body_ids(index_path: &Path, term: &str) -> Result<BTreeSet<String>> {
+    let reader = crate::search::quill_bridge::open_cass_reader(index_path)?;
+    let fields = crate::search::quill_bridge::QuillCassFields::compiled();
+    let query = frankensearch::quill::query::Query::term(
+        vec![frankensearch::quill::query::QueryField::new(
+            fields.content,
+            1.0,
+        )],
+        term.to_owned(),
+    );
+    let page = crate::search::quill_bridge::search_paginated(&reader, &query, 32, 0, true)?;
+    let ids: BTreeSet<_> = page
+        .hits
+        .iter()
+        .map(|hit| hit.document_id.clone())
+        .collect();
+    assert_eq!(
+        ids.len(),
+        page.hits.len(),
+        "lexical identities must be unique"
+    );
+    assert_eq!(page.total_count, Some(ids.len()));
+    Ok(ids)
+}
+
 fn raw_paths(data_dir: &Path) -> Result<BTreeSet<PathBuf>> {
     let directory = data_dir.join("raw-mirror/v1/manifests");
     if !directory.exists() {
@@ -464,7 +493,7 @@ fn watch_codex_preflight_local_and_remote_bad_first_middle_last_publish_healthy_
                     assert!(raw.contains(&fixture.paths[source]));
                     for message in 0..2 {
                         assert_eq!(
-                            search_ids(
+                            body_ids(
                                 &fixture.index_path,
                                 &format!("preflightmarker{source}message{message}")
                             )?
