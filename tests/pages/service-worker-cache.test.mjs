@@ -640,3 +640,117 @@ test("ordinary offline navigation still serves the entry document and releases i
   assert.equal(response.headers.get("cross-origin-opener-policy"), "same-origin");
   assert.equal(f.resources(), 0);
 });
+
+test("an older successful request cannot overwrite a newer offline response", async t => {
+  const f = fixture(t), olderHeaders = f.hold();
+  f.network(() => olderHeaders.promise);
+  const older = f.request("config.json");
+  f.network(async () => new Response("new archive config"));
+  const newer = f.request("config.json");
+  assert.equal((await body(newer))[1], "new archive config");
+  await newer.settled;
+  olderHeaders.resolve(new Response("old archive config"));
+  assert.equal((await body(older))[1], "old archive config", "network delivery stays unchanged");
+  await older.settled;
+  f.offline();
+  assert.equal((await body(f.request("config.json")))[1], "new archive config");
+  assert.equal(f.resources(), 0);
+});
+
+test("a newer cache write publishes after an older body write already in progress", async t => {
+  const f = fixture(t), olderWrite = f.hold();
+  let writes = 0;
+  f.hooks.put = () => ++writes === 1 ? olderWrite.promise : undefined;
+  f.network(async () => new Response("old encrypted chunk"));
+  const older = f.request("payload/chunk-00000.bin");
+  await body(older); await turn();
+  assert.equal(writes, 1);
+  f.network(async () => new Response("new encrypted chunk"));
+  const newer = f.request("payload/chunk-00000.bin");
+  assert.equal((await body(newer))[1], "new encrypted chunk");
+  await turn();
+  olderWrite.resolve();
+  await older.settled; await newer.settled;
+  f.offline();
+  assert.equal((await body(f.request("payload/chunk-00000.bin")))[1], "new encrypted chunk");
+  assert.equal(f.resources(), 0);
+});
+
+test("overlapping cache updates retain only the newest waiting response", async t => {
+  const f = fixture(t), writing = f.hold();
+  let writes = 0;
+  f.hooks.put = () => ++writes === 1 ? writing.promise : undefined;
+  f.network(async () => new Response("first config"));
+  const first = f.request("config.json"); await body(first); await turn();
+  const updates = [];
+  for (let i = 0; i < 12; i++) {
+    f.network(async () => new Response(`config ${i}`));
+    const update = f.request("config.json");
+    assert.equal((await body(update))[1], `config ${i}`);
+    updates.push(update);
+  }
+  let retired = false;
+  void Promise.all(updates.slice(0, -1).map(update => update.settled)).then(() => { retired = true; });
+  await turn();
+  assert.equal(writes, 1, "only the active body may be writing");
+  assert.equal(retired, true, "superseded waiting jobs must release their worker lifetime");
+  writing.resolve();
+  await first.settled; await Promise.all(updates.map(update => update.settled));
+  assert.equal(writes, 2, "intermediate response bodies must never be published");
+  f.offline();
+  assert.equal((await body(f.request("config.json")))[1], "config 11");
+  assert.equal(f.resources(), 0);
+});
+
+test("one slow cache body does not delay writes for another payload chunk", async t => {
+  const f = fixture(t), writing = f.hold();
+  f.hooks.put = (_name, url) => url.endsWith("chunk-00000.bin") ? writing.promise : undefined;
+  const first = f.request("payload/chunk-00000.bin"); await body(first); await turn();
+  const sibling = f.request("payload/chunk-00001.bin"); await body(sibling);
+  let siblingFinished = false; void sibling.settled.then(() => { siblingFinished = true; });
+  await turn();
+  assert.equal(siblingFinished, true);
+  writing.resolve(); await first.settled; await sibling.settled;
+  f.offline();
+  assert.equal((await body(f.request("payload/chunk-00001.bin")))[1], "network body");
+  assert.equal(f.resources(), 0);
+});
+
+test("a later transient failure does not discard an older successful offline update", async t => {
+  const f = fixture(t), olderHeaders = f.hold();
+  f.network(() => olderHeaders.promise);
+  const older = f.request("config.json");
+  f.network(async () => new Response("retry later", { status: 503 }));
+  const failed = f.request("config.json");
+  assert.equal((await body(failed))[0].status, 503); await failed.settled;
+  olderHeaders.resolve(new Response("useful config"));
+  await body(older); await older.settled;
+  f.offline();
+  assert.equal((await body(f.request("config.json")))[1], "useful config");
+  assert.equal(f.resources(), 0);
+});
+
+test("a failed waiting cache write releases admission and preserves the last stored response", async t => {
+  const f = fixture(t), writing = f.hold();
+  let writes = 0;
+  f.hooks.put = () => {
+    writes++;
+    if (writes === 1) return writing.promise;
+    if (writes === 2) throw new Error("cache quota exhausted");
+  };
+  f.network(async () => new Response("stored config"));
+  const first = f.request("config.json"); await body(first); await turn();
+  f.network(async () => new Response("uncached config"));
+  const second = f.request("config.json");
+  assert.equal((await body(second))[1], "uncached config");
+  writing.resolve(); await first.settled; await second.settled;
+  assert.equal(writes, 2);
+  assert.equal(f.resources(), 0);
+  f.offline();
+  assert.equal((await body(f.request("config.json")))[1], "stored config");
+  f.network(async () => new Response("recovered config"));
+  const recovered = f.request("config.json"); await body(recovered); await recovered.settled;
+  f.offline();
+  assert.equal((await body(f.request("config.json")))[1], "recovered config");
+  assert.equal(f.resources(), 0);
+});

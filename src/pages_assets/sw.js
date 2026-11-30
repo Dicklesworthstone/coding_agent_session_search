@@ -7,7 +7,7 @@
 
 // Bump whenever any shipped archive asset or cache policy changes. A new name
 // keeps install from mutating the active generation entry-by-entry.
-const CACHE_VERSION = "v10";
+const CACHE_VERSION = "v11";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
@@ -78,7 +78,10 @@ function acquireCacheResource(url) {
   }
   let resource = cacheResources.get(url);
   if (!resource) {
-    resource = { url, users: 0, version: {}, blocked: false, mutations: new Set() };
+    resource = {
+      url, users: 0, version: {}, blocked: false, mutations: new Set(),
+      requestOrder: 0, writes: new Map(),
+    };
     cacheResources.set(url, resource);
   }
   resource.users++;
@@ -144,8 +147,8 @@ function revokeCachedResource(resource, epoch) {
 
 function trackCacheMutation(operation) {
   // Register before invoking any asynchronous Cache API work, including open.
-  // Do not serialize body writes: queuing response clones behind a large
-  // download would retain unread stream data for every subsequent request.
+  // Different resources stay independent. Same-URL writes below retain only
+  // the newest waiting response instead of queuing every unread body.
   const task = Promise.resolve().then(operation);
   cacheMutations.add(task);
   const release = () => cacheMutations.delete(task);
@@ -157,6 +160,61 @@ function discardCacheResponse(response) {
   // A clone's tee cancellation may wait for the network consumer. Do not
   // await it or make clearing depend on the client draining that response.
   void response.body?.cancel().catch(() => {});
+}
+
+function cacheNetworkResponse(resource, request, response, order, canPublish) {
+  let queue = resource.writes.get(request.url);
+  if (!queue) {
+    queue = { latestOrder: 0, active: null, pending: null };
+    resource.writes.set(request.url, queue);
+  }
+  // Request order, not response arrival, decides which successful response
+  // may replace the offline copy. Keep the old request's network delivery.
+  if (order < queue.latestOrder) return Promise.resolve();
+  queue.latestOrder = order;
+  let finish;
+  const completion = new Promise((resolve) => { finish = resolve; });
+  const job = { request, response: response.clone(), order, canPublish, finish };
+  const task = trackResourceMutation(resource, () => completion);
+  if (queue.pending) {
+    discardCacheResponse(queue.pending.response);
+    queue.pending.response = null;
+    queue.pending.finish();
+  }
+  queue.pending = job;
+  startNextCacheWrite(queue);
+  return task;
+}
+
+function startNextCacheWrite(queue) {
+  if (queue.active || !queue.pending) return;
+  const job = queue.pending;
+  queue.pending = null;
+  queue.active = job;
+  void runCacheWrite(queue, job);
+}
+
+async function runCacheWrite(queue, job) {
+  const current = () => job.order === queue.latestOrder && job.canPublish();
+  try {
+    if (!current()) return;
+    const cache = await caches.open(getCacheName());
+    if (!current()) return;
+    // A Cache.put already consuming a body cannot be revoked. Settle it before
+    // publishing the newer response, otherwise the older body can finish last
+    // and roll config/payload bytes back. Only this URL waits; network delivery
+    // and unrelated cache writes remain immediate.
+    await cache.put(job.request, job.response);
+    job.response = null;
+  } catch (error) {
+    log(LOG.WARN, "Cache put error:", error);
+  } finally {
+    if (job.response) discardCacheResponse(job.response);
+    job.response = null;
+    queue.active = null;
+    job.finish();
+    startNextCacheWrite(queue);
+  }
 }
 
 function clearArchiveCaches() {
@@ -368,6 +426,7 @@ async function handleFetch(request, trackBackgroundTask = () => {}) {
   const epoch = pendingCacheClears === 0 && !cacheStorageUnsafe ? cacheEpoch : null;
   const resource = cacheEligible && epoch !== null ? acquireCacheResource(url.href) : null;
   const version = resource && !resource.blocked ? resource.version : null;
+  const requestOrder = resource ? ++resource.requestOrder : 0;
   const canUseCache = () => resource !== null && version !== null && !resource.blocked
     && version === resource.version && cacheRequestIsCurrent(epoch);
 
@@ -378,25 +437,9 @@ async function handleFetch(request, trackBackgroundTask = () => {}) {
     if (canUseCache() && responseRevokesCachedCopy(response)) {
       trackBackgroundTask(revokeCachedResource(resource, epoch));
     } else if (canUseCache() && responseAllowsCaching(response)) {
-      // Clone before returning the original response. Once the client
-      // starts consuming its body, a later clone would throw.
-      const responseForCache = response.clone();
-      const cacheWrite = trackResourceMutation(resource, async () => {
-        if (!canUseCache()) {
-          discardCacheResponse(responseForCache);
-          return;
-        }
-        const cache = await caches.open(cacheName);
-        if (!canUseCache()) {
-          discardCacheResponse(responseForCache);
-          return;
-        }
-        await cache.put(request, responseForCache);
-      }).catch((error) => {
-        discardCacheResponse(responseForCache);
-        log(LOG.WARN, "Cache put error:", error);
-      });
-      trackBackgroundTask(cacheWrite);
+      trackBackgroundTask(cacheNetworkResponse(
+        resource, request, response, requestOrder, canUseCache,
+      ));
     }
 
     return addSecurityHeaders(response);
