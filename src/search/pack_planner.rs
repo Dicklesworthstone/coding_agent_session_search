@@ -3,6 +3,8 @@
 //! This module is intentionally independent of the CLI. `cass pack` will wire it
 //! to search, source health, renderers, and robot docs in later beads.
 
+mod source_citations;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -1103,15 +1105,17 @@ pub fn plan_answer_pack(
             // Archive follow-ups are not search matches. Only the anchored
             // decision-reply check below may select them; otherwise unrelated
             // turn content could spend spare evidence slots on freshness alone.
-            if !candidate.is_answer_context() && best.as_ref().is_none_or(|current| {
-                candidate_ordering(
-                    &scored,
-                    &request.candidates[scored.index],
-                    current,
-                    &request.candidates[current.index],
-                )
-                .is_lt()
-            }) {
+            if !candidate.is_answer_context()
+                && best.as_ref().is_none_or(|current| {
+                    candidate_ordering(
+                        &scored,
+                        &request.candidates[scored.index],
+                        current,
+                        &request.candidates[current.index],
+                    )
+                    .is_lt()
+                })
+            {
                 best = Some(scored);
             }
         }
@@ -1247,7 +1251,7 @@ pub fn plan_answer_pack(
     })
 }
 
-/// Verify modern Codex citations using the same record parser as ingestion.
+/// Verify local Codex and Claude Code citations against their ingestion projections.
 /// Unknown formats, remote paths, missing files and ambiguous records keep
 /// their archived excerpts, with no invented source coordinates or verification.
 /// Called inside the CLI's existing bounded planner worker.
@@ -1256,19 +1260,24 @@ pub(crate) fn verify_pack_source_citations(
     deadline: std::time::Instant,
 ) {
     use std::io::Read as _;
+    use std::ops::ControlFlow;
+
+    use source_citations::SourceFormat;
 
     const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
     let mut remaining_bytes = 32 * 1024 * 1024u64;
-    let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_path: BTreeMap<(String, SourceFormat), Vec<usize>> = BTreeMap::new();
     for (index, item) in plan.evidence.iter_mut().enumerate() {
         let candidate = &mut item.candidate;
         candidate.citation_verified = false;
         candidate.line_start = None;
         candidate.line_end = None;
         candidate.source_readiness = PackSourceReadiness::IncompleteMetadata;
+        let Some(format) = SourceFormat::for_agent(&candidate.agent) else {
+            continue;
+        };
         let path = std::path::Path::new(&candidate.source_path);
-        if candidate.agent == "codex"
-            && candidate.source_id == "local"
+        if candidate.source_id == "local"
             && candidate.origin_kind == "local"
             && path.is_absolute()
             && path
@@ -1276,12 +1285,12 @@ pub(crate) fn verify_pack_source_citations(
                 .is_some_and(|extension| extension == "jsonl")
         {
             by_path
-                .entry(candidate.source_path.clone())
+                .entry((candidate.source_path.clone(), format))
                 .or_default()
                 .push(index);
         }
     }
-    'source_files: for (path, indices) in by_path {
+    'source_files: for ((path, format), indices) in by_path {
         if std::time::Instant::now() >= deadline || remaining_bytes == 0 {
             break;
         }
@@ -1300,15 +1309,27 @@ pub(crate) fn verify_pack_source_citations(
             // replacement symlink between the metadata probe and the open.
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let Ok(file) = options.open(&path) else {
             continue;
         };
         let Ok(metadata) = file.metadata() else {
             continue;
         };
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES.min(remaining_bytes) {
+        if !metadata.is_file()
+            || metadata.file_type().is_symlink()
+            || metadata.len() > MAX_FILE_BYTES.min(remaining_bytes)
+        {
             continue;
         }
+        let Ok(identity) = file.try_clone().and_then(same_file::Handle::from_file) else {
+            continue;
+        };
         let read_limit = metadata.len().saturating_add(1).min(remaining_bytes);
         let mut bytes = Vec::new();
         let read_result = (&file).take(read_limit).read_to_end(&mut bytes);
@@ -1322,45 +1343,66 @@ pub(crate) fn verify_pack_source_citations(
             continue;
         }
         let mut matches = vec![(0usize, 0usize, None); indices.len()];
-        for (line_index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        for (line_index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
             if std::time::Instant::now() >= deadline {
                 break 'source_files;
             }
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let Ok(raw) = serde_json::from_slice(line) else {
-                continue;
-            };
-            let Some(message) = crate::connectors::codex::modern_codex_message(&raw) else {
-                continue;
-            };
-            let mut redacted_content = None;
-            for (slot, evidence_index) in matches.iter_mut().zip(&indices) {
-                let candidate = &plan.evidence[*evidence_index].candidate;
-                if candidate
-                    .created_at_ms
-                    .is_some_and(|created| message.created_at != Some(created))
-                {
-                    continue;
+            // Only CR immediately before LF is a line terminator. A final
+            // bare CR remains part of the physical span and its digest.
+            let line = line
+                .strip_suffix(b"\n")
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                .unwrap_or(line);
+            let visited = format.visit_line(line, |message| {
+                if std::time::Instant::now() >= deadline {
+                    return ControlFlow::Break(());
                 }
-                // The modern Codex parser trims message boundaries, while
-                // archived FAD messages can retain that whitespace. Ingestion
-                // can also redact credentials before storing the message.
-                // Compare that exact transform, never the shortened excerpt;
-                // still require a unique record and hash its original bytes.
-                let excerpt = candidate.excerpt.trim();
-                let same_content = if message.content == excerpt {
-                    true
-                } else {
-                    let redacted =
-                        redacted_content.get_or_insert_with(|| redact_text(&message.content));
-                    redacted.as_ref() == excerpt
-                };
-                if same_content {
-                    slot.0 += 1;
-                    slot.1 = line_index + 1;
-                    slot.2 = Some(blake3::hash(line));
+                let mut redacted_content = None;
+                for (slot, evidence_index) in matches.iter_mut().zip(&indices) {
+                    let candidate = &plan.evidence[*evidence_index].candidate;
+                    if !source_citations::role_matches(candidate.role, message.role)
+                        || candidate
+                            .created_at_ms
+                            .is_some_and(|created| message.created_at != Some(created))
+                    {
+                        continue;
+                    }
+                    // Compare the full archived message using only the
+                    // provider's boundary normalization and ingestion redaction.
+                    // Never match the shortened/rendered excerpt. Multiple
+                    // messages on one physical line still make a proof ambiguous.
+                    let excerpt = format.archived_content(&candidate.excerpt);
+                    let same_content = if message.content == excerpt {
+                        true
+                    } else {
+                        let redacted =
+                            redacted_content.get_or_insert_with(|| redact_text(message.content));
+                        redacted.as_ref() == excerpt
+                    };
+                    if same_content {
+                        slot.0 += 1;
+                        slot.1 = line_index + 1;
+                        slot.2 = Some(blake3::hash(line));
+                    }
                 }
+                ControlFlow::Continue(())
+            });
+            if visited.is_break() {
+                break 'source_files;
             }
+        }
+        // Keep the original descriptor alive through projection. The cited
+        // path must still name it, and its bytes must not have changed while
+        // parsing. Reuse the non-following/nonblocking open for this check.
+        if !options
+            .open(&path)
+            .and_then(same_file::Handle::from_file)
+            .is_ok_and(|current| current == identity)
+            || !file.metadata().is_ok_and(|after| {
+                after.len() == metadata.len() && after.modified().ok() == metadata.modified().ok()
+            })
+        {
+            continue;
         }
         for (evidence_index, (count, line, hash)) in indices.into_iter().zip(matches) {
             if count == 1 {
@@ -1679,16 +1721,16 @@ fn preferred_decision_reply(
     let question = question.to_lowercase();
     let words = || question.split(|ch: char| !ch.is_alphanumeric());
     let decision_words = [
-        "choose", "chose", "decide", "decided", "decision", "agree", "agreed",
-        "settle", "settled", "pick", "picked", "select", "selected",
+        "choose", "chose", "decide", "decided", "decision", "agree", "agreed", "settle", "settled",
+        "pick", "picked", "select", "selected",
     ];
     if !words().any(|word| decision_words.contains(&word)) {
         return None;
     }
     let stop_words = [
-        "a", "an", "the", "we", "our", "you", "i", "they", "what", "which", "how",
-        "why", "when", "did", "do", "was", "were", "is", "are", "have", "has", "had",
-        "should", "would", "about", "on", "for", "of", "in", "with", "to", "and", "or",
+        "a", "an", "the", "we", "our", "you", "i", "they", "what", "which", "how", "why", "when",
+        "did", "do", "was", "were", "is", "are", "have", "has", "had", "should", "would", "about",
+        "on", "for", "of", "in", "with", "to", "and", "or",
     ];
     let topics: HashSet<_> = words()
         .filter(|word| {
@@ -1745,7 +1787,10 @@ fn preferred_decision_reply(
         }
         // A repeated question in the same conversation can also have a different answer.
         if own_session
-            && candidates[best.index].message_index.and_then(|n| n.checked_add(1)) == Some(ordinal)
+            && candidates[best.index]
+                .message_index
+                .and_then(|n| n.checked_add(1))
+                == Some(ordinal)
         {
             if ranks_ahead(scored, own_reply) {
                 own_reply = Some(scored);
@@ -1767,10 +1812,19 @@ fn preferred_decision_reply(
 fn states_decision_on(excerpt: &str, topics: &HashSet<&str>) -> bool {
     let text = excerpt.trim().to_lowercase();
     let prefixes = [
-        "we chose ", "we selected ", "we decided ", "we agreed on ", "we settled on ",
-        "we went with ", "the team chose ", "the decision was ", "decision: ",
+        "we chose ",
+        "we selected ",
+        "we decided ",
+        "we agreed on ",
+        "we settled on ",
+        "we went with ",
+        "the team chose ",
+        "the decision was ",
+        "decision: ",
     ];
-    let Some(outcome) = prefixes.iter().find_map(|prefix| text.strip_prefix(*prefix))
+    let Some(outcome) = prefixes
+        .iter()
+        .find_map(|prefix| text.strip_prefix(*prefix))
     else {
         return false;
     };
@@ -1788,12 +1842,30 @@ fn states_decision_on(excerpt: &str, topics: &HashSet<&str>) -> bool {
     // For infinitives accept concrete actions, leaving ambiguous prose to the
     // ordinary evidence ranking.
     if outcome.ends_with('?')
-        || matches!(first, "no" | "not" | "nothing" | "undecided" | "pending" | "tbd")
-        || (first == "to" && !matches!(
-            opening.next(),
-            Some("use" | "adopt" | "keep" | "retain" | "switch" | "replace" | "remove"
-                | "enable" | "disable" | "implement" | "ship" | "store" | "encode" | "write")
-        ))
+        || matches!(
+            first,
+            "no" | "not" | "nothing" | "undecided" | "pending" | "tbd"
+        )
+        || (first == "to"
+            && !matches!(
+                opening.next(),
+                Some(
+                    "use"
+                        | "adopt"
+                        | "keep"
+                        | "retain"
+                        | "switch"
+                        | "replace"
+                        | "remove"
+                        | "enable"
+                        | "disable"
+                        | "implement"
+                        | "ship"
+                        | "store"
+                        | "encode"
+                        | "write"
+                )
+            ))
     {
         return false;
     }
@@ -3561,7 +3633,8 @@ mod tests {
                 assert_eq!(plan.evidence[0].candidate, expected_answer);
                 assert_eq!(plan.evidence[0].id, expected_answer.candidate_id);
                 assert_eq!(
-                    plan.evidence.iter()
+                    plan.evidence
+                        .iter()
                         .filter(|item| question_ids.contains(&item.candidate.candidate_id))
                         .count(),
                     1
@@ -3586,14 +3659,13 @@ mod tests {
     #[test]
     fn decision_reply_requires_an_eligible_adjacent_resolution_in_the_same_session() {
         let question = "Which compression codec did we choose for backups?";
-        let answer = "We selected zstd for the backup compression codec because restore time matters.";
-        let mut prompt = PackCandidate::from_search_hit(
-            &pack_search_hit(question, "/s/store.db", 10), 2, 0,
-        );
+        let answer =
+            "We selected zstd for the backup compression codec because restore time matters.";
+        let mut prompt =
+            PackCandidate::from_search_hit(&pack_search_hit(question, "/s/store.db", 10), 2, 0);
         prompt.role = PackEvidenceRole::UserRequirement;
-        let mut reply = PackCandidate::from_search_hit(
-            &pack_search_hit(answer, "/s/store.db", 11), 2, 0,
-        );
+        let mut reply =
+            PackCandidate::from_search_hit(&pack_search_hit(answer, "/s/store.db", 11), 2, 0);
         reply.message_index = Some(2);
         reply.lexical_score = Some(2.0);
         let first = |item| {
@@ -3601,15 +3673,24 @@ mod tests {
             req.limits.max_evidence = 1;
             plan_answer_pack(req).unwrap().evidence.remove(0)
         };
-        assert_eq!(first(reply.clone()).selection.selected_reason, PackSelectedReason::DecisionReply);
+        assert_eq!(
+            first(reply.clone()).selection.selected_reason,
+            PackSelectedReason::DecisionReply
+        );
         let long_reply = PackCandidate {
-            excerpt: format!("We selected {} zstd for the backup compression codec.", "option ".repeat(450)),
+            excerpt: format!(
+                "We selected {} zstd for the backup compression codec.",
+                "option ".repeat(450)
+            ),
             ..reply.clone()
         };
         let mut tight = request(vec![prompt.clone(), long_reply]);
         tight.limits.max_evidence = 1;
         tight.limits.max_excerpt_chars = 8_000;
-        assert_eq!(plan_answer_pack(tight).unwrap().evidence[0].excerpt, question);
+        assert_eq!(
+            plan_answer_pack(tight).unwrap().evidence[0].excerpt,
+            question
+        );
 
         for changed in [
             PackCandidate { message_index: Some(3), ..reply.clone() },
@@ -3643,7 +3724,9 @@ mod tests {
         let zstd = "We chose zstd for the backup compression codec.";
         let gzip = "We chose gzip for the backup compression codec.";
         let mut hits = vec![
-            primary, second, third,
+            primary,
+            second,
+            third,
             answer("/s/b.jsonl", 4, zstd),
             answer("/s/c.jsonl", 5, gzip),
         ];
@@ -3923,6 +4006,7 @@ mod tests {
         .to_string();
         let source = format!("{{\"type\":\"session_meta\"}}\n\ninvalid json\n{raw}\n");
         let mut item = candidate("verify", "local", path.to_str().unwrap(), 10.0);
+        item.role = PackEvidenceRole::UserRequirement;
         item.created_at_ms = None;
         item.excerpt = "verifiedneedle".to_string();
         item.message_index = Some(1);
@@ -4013,6 +4097,7 @@ mod tests {
             .to_string()
         };
         let mut item = candidate("whitespace", "local", path.to_str().unwrap(), 10.0);
+        item.role = PackEvidenceRole::UserRequirement;
         item.created_at_ms = None;
         item.excerpt = excerpt.to_string();
         let base = plan_answer_pack(request(vec![item])).unwrap();
@@ -4074,6 +4159,7 @@ mod tests {
         ] {
             std::fs::write(&path, &source).unwrap();
             let mut item = candidate("redacted", "local", path.to_str().unwrap(), 10.0);
+            item.role = PackEvidenceRole::UserRequirement;
             item.excerpt = excerpt.to_string();
             item.created_at_ms = timestamp;
             let mut plan = plan_answer_pack(request(vec![item])).unwrap();
@@ -4147,6 +4233,7 @@ mod tests {
         })
         .to_string();
         let mut item = candidate("identity", "local", path.to_str().unwrap(), 10.0);
+        item.role = PackEvidenceRole::UserRequirement;
         item.created_at_ms = None;
         item.excerpt = "identity needle".to_string();
         let base = plan_answer_pack(request(vec![item])).unwrap();
@@ -4231,6 +4318,283 @@ mod tests {
             assert_eq!(plan.evidence[0].candidate.line_start, None);
             assert_eq!(plan.evidence[0].excerpt, "verifiedneedle");
         }
+    }
+
+    #[test]
+    fn claude_source_citations_match_real_connector_emissions() {
+        use crate::connectors::{Connector, ScanContext, ScanRoot};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("claude-citations.jsonl");
+        // Includes multiple messages on one source line, skipped records,
+        // fallback fields, a queued prompt, BOM and torn-prefix recovery.
+        let lines = [
+            r#"{"type":"file-history-snapshot"}"#.to_string(),
+            String::new(),
+            r#"{"type":"user","message":{"role":"user","content":"  Preserve prompt boundaries.\n"},"timestamp":"2026-01-02T03:04:05Z"}"#.to_string(),
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Inspect the input."},{"type":"tool_use","id":"call-1","name":"Read","input":{"path":"/work/input.rs"}}]}}"#.to_string(),
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"  first tool result\n"},{"type":"tool_result","content":[{"text":"second tool result"},"ignored string",{"text":""},{"text":"last part"}]},{"type":"text","text":"Tool follow-up prompt."}]}}"#.to_string(),
+            r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"Top-level content fallback."}]}"#.to_string(),
+            r#"{"type":"attachment","timestamp":"invalid","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":"Queued human request.","timestamp":"2026-01-02T03:04:06Z"}}"#.to_string(),
+            r#"{"type":"queue-operation","content":"Never a second prompt."}"#.to_string(),
+            r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"Relayed content is not a human request."}}"#.to_string(),
+            r#"{"type":"attachment","isMeta":true,"attachment":{"type":"queued_command","commandMode":"prompt","prompt":"Queued metadata is omitted."}}"#.to_string(),
+            r#"{"type":"user","message":{"content":null},"content":"Null nested content blocks this fallback."}"#.to_string(),
+            r#"{"type":"user","content":"Top-level user content."}"#.to_string(),
+            r#"{"type":"assistant","message":{"role":"tool","content":"Nested role takes precedence."}}"#.to_string(),
+            r#"torn-prefix {"type":"user","message":{"role":"user","content":"Recovered complete prompt."}}"#.to_string(),
+            format!("\u{feff}{}", r#"{"type":"assistant","message":{"content":"BOM-prefixed conclusion."}}"#),
+            r#"{"type":"user","isMeta":true,"message":{"content":"Ordinary records retain this metadata flag."}}"#.to_string(),
+            r#"{"type":"message","role":"user","message":{"role":null,"content":"Null nested role falls back."}}"#.to_string(),
+            r#"{"type":"assistant","message":{"timestamp":"2026-01-02T03:04:07Z","content":"Nested-only timestamp stays absent."}}"#.to_string(),
+        ];
+        let source = format!("{}\r\n", lines.join("\r\n"));
+        std::fs::write(&path, &source).unwrap();
+        let context = ScanContext::with_roots(
+            temp.path().join("data"),
+            vec![ScanRoot::local(path.clone())],
+            None,
+        );
+        let conversations =
+            franken_agent_detection::connectors::claude_code::ClaudeCodeConnector::new()
+                .scan(&context)
+                .unwrap();
+        assert_eq!(conversations.len(), 1);
+        let messages = &conversations[0].messages;
+        let expected_lines = [3, 4, 5, 5, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18];
+        assert_eq!(messages.len(), expected_lines.len());
+        assert_eq!(messages[2].role, "tool");
+        assert_eq!(messages[3].content, "second tool result\n\nlast part");
+        assert_eq!(messages[6].created_at, Some(1_767_323_046_000));
+        assert_eq!(messages.last().unwrap().created_at, None);
+
+        // Check both directions: skipped metadata and relayed prompts must not
+        // become projector-only evidence, even when their text is unique.
+        let mut projected = Vec::new();
+        for line in source.lines() {
+            assert!(
+                source_citations::SourceFormat::ClaudeCode
+                    .visit_line(line.as_bytes(), |message| {
+                        projected.push((
+                            message.role.to_string(),
+                            message.created_at,
+                            message.content.to_string(),
+                        ));
+                        std::ops::ControlFlow::Continue(())
+                    })
+                    .is_continue()
+            );
+        }
+        let native: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                (
+                    message.role.clone(),
+                    message.created_at,
+                    message.content.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(projected, native);
+
+        for (message, line) in messages.iter().zip(expected_lines) {
+            let mut item = candidate("claude", "local", path.to_str().unwrap(), 10.0);
+            item.agent = "claude_code".to_string();
+            item.excerpt = message.content.clone();
+            item.created_at_ms = message.created_at;
+            item.message_index = Some(usize::try_from(message.idx).unwrap() + 1);
+            item.role = match message.role.as_str() {
+                "user" => PackEvidenceRole::UserRequirement,
+                "assistant" => PackEvidenceRole::AssistantConclusion,
+                "tool" => PackEvidenceRole::ToolResult,
+                _ => PackEvidenceRole::Unknown,
+            };
+            let mut plan = plan_answer_pack(request(vec![item])).unwrap();
+            let prepared_excerpt = plan.evidence[0].excerpt.clone();
+            verify_pack_source_citations(
+                &mut plan,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            let evidence = &plan.evidence[0];
+            assert!(
+                evidence.candidate.citation_verified,
+                "message {}",
+                message.idx
+            );
+            assert_eq!(evidence.candidate.line_start, Some(line));
+            assert_eq!(evidence.candidate.line_end, Some(line));
+            assert_eq!(
+                evidence.candidate.message_index,
+                Some(message.idx as usize + 1)
+            );
+            assert_eq!(evidence.candidate.excerpt, message.content);
+            assert_eq!(evidence.excerpt, prepared_excerpt);
+            assert_eq!(
+                evidence.candidate.span_hash,
+                blake3::hash(lines[line - 1].as_bytes())
+                    .to_hex()
+                    .to_string()
+            );
+            assert_eq!(evidence.id, evidence_id(&evidence.candidate));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[test]
+    fn claude_source_citations_require_exact_content_time_and_known_role() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("claude-mutated.jsonl");
+        let content = "  Preserve the complete conclusion.\n";
+        let record = |role: &str, text: &str, timestamp: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": timestamp,
+                "message": {"role": role, "content": text}
+            })
+            .to_string()
+        };
+        let timestamp = "2026-01-02T03:04:05Z";
+        let raw = record("assistant", content, timestamp);
+        let user = record("user", content, timestamp);
+        for (source, role, verified) in [
+            (raw.clone(), PackEvidenceRole::AssistantConclusion, true),
+            (
+                record("assistant", content.trim(), timestamp),
+                PackEvidenceRole::AssistantConclusion,
+                false,
+            ),
+            (
+                record("assistant", content, "2026-01-02T03:04:06Z"),
+                PackEvidenceRole::AssistantConclusion,
+                false,
+            ),
+            (user.clone(), PackEvidenceRole::AssistantConclusion, false),
+            (
+                format!("{raw}\n{raw}"),
+                PackEvidenceRole::AssistantConclusion,
+                false,
+            ),
+            (
+                format!("torn-prefix {raw}{raw}"),
+                PackEvidenceRole::AssistantConclusion,
+                false,
+            ),
+            (format!("{raw}\n{user}"), PackEvidenceRole::Unknown, false),
+            (user, PackEvidenceRole::Unknown, true),
+        ] {
+            std::fs::write(&path, &source).unwrap();
+            let mut item = candidate("claude", "local", path.to_str().unwrap(), 10.0);
+            item.agent = "claude_code".to_string();
+            item.excerpt = content.to_string();
+            item.created_at_ms = Some(1_767_323_045_000);
+            item.role = role;
+            let mut plan = plan_answer_pack(request(vec![item])).unwrap();
+            let archived = plan.evidence[0].excerpt.clone();
+            verify_pack_source_citations(
+                &mut plan,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            let evidence = &plan.evidence[0];
+            assert_eq!(evidence.candidate.citation_verified, verified, "{source}");
+            assert_eq!(evidence.candidate.line_start, verified.then_some(1));
+            assert_eq!(evidence.excerpt, archived);
+            assert_eq!(evidence.candidate.role, role);
+            assert_eq!(evidence.id, evidence_id(&evidence.candidate));
+        }
+    }
+
+    #[test]
+    fn claude_source_citations_reject_duplicate_tool_outputs_on_one_line() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("claude-tools.jsonl");
+        for (count, verified) in [(1, true), (2, false)] {
+            let blocks: Vec<_> = (0..count)
+                .map(
+                    |_| serde_json::json!({"type": "tool_result", "content": "Exact tool output."}),
+                )
+                .collect();
+            let raw = serde_json::json!({
+                "type": "user", "message": {"role": "user", "content": blocks}
+            })
+            .to_string();
+            std::fs::write(&path, &raw).unwrap();
+            let mut item = candidate("tool", "local", path.to_str().unwrap(), 10.0);
+            item.agent = "claude_code".to_string();
+            item.excerpt = "Exact tool output.".to_string();
+            item.created_at_ms = None;
+            item.role = PackEvidenceRole::ToolResult;
+            let mut plan = plan_answer_pack(request(vec![item])).unwrap();
+            verify_pack_source_citations(
+                &mut plan,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert_eq!(plan.evidence[0].candidate.citation_verified, verified);
+            assert_eq!(plan.evidence[0].candidate.line_start, verified.then_some(1));
+        }
+    }
+
+    #[test]
+    fn claude_source_citations_keep_redaction_collisions_ambiguous() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("claude-redacted.jsonl");
+        let record = |suffix: &str| {
+            serde_json::json!({
+                "type": "assistant",
+                "message": {"content": format!("Credential sk-{}", suffix.repeat(40))}
+            })
+            .to_string()
+        };
+        let raw = record("A");
+        for (source, verified) in [
+            (raw.clone(), true),
+            (format!("{raw}\n{}", record("B")), false),
+        ] {
+            std::fs::write(&path, source).unwrap();
+            let mut item = candidate("redacted", "local", path.to_str().unwrap(), 10.0);
+            item.agent = "claude_code".to_string();
+            item.excerpt = "Credential [REDACTED]".to_string();
+            item.created_at_ms = None;
+            let mut plan = plan_answer_pack(request(vec![item])).unwrap();
+            verify_pack_source_citations(
+                &mut plan,
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+            );
+            assert_eq!(plan.evidence[0].candidate.citation_verified, verified);
+            assert_eq!(plan.evidence[0].excerpt, "Credential [REDACTED]");
+            if verified {
+                assert_eq!(
+                    plan.evidence[0].candidate.span_hash,
+                    blake3::hash(raw.as_bytes()).to_hex().to_string()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_source_citations_count_invalid_utf8_lines_and_hash_a_final_bare_cr() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("claude-physical-lines.jsonl");
+        let raw = b"{\"type\":\"assistant\",\"message\":{\"content\":\"Physical line proof.\"}}\r";
+        let mut source = b"\xff\n\n".to_vec();
+        source.extend_from_slice(raw);
+        std::fs::write(&path, &source).unwrap();
+        let mut item = candidate("physical", "local", path.to_str().unwrap(), 10.0);
+        item.agent = "claude_code".to_string();
+        item.excerpt = "Physical line proof.".to_string();
+        item.created_at_ms = None;
+        let mut plan = plan_answer_pack(request(vec![item])).unwrap();
+        verify_pack_source_citations(
+            &mut plan,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        let evidence = &plan.evidence[0];
+        assert!(evidence.candidate.citation_verified);
+        assert_eq!(evidence.candidate.line_start, Some(3));
+        assert_eq!(
+            evidence.candidate.span_hash,
+            blake3::hash(raw).to_hex().to_string()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), source);
     }
 
     #[test]
@@ -5818,7 +6182,10 @@ mod tests {
             (PackOmittedReason::SourceUnavailable, "source_unavailable"),
             (PackOmittedReason::RedactedToEmpty, "redacted_to_empty"),
             (PackOmittedReason::FieldMaskExcluded, "field_mask_excluded"),
-            (PackOmittedReason::ContextNotSelected, "context_not_selected"),
+            (
+                PackOmittedReason::ContextNotSelected,
+                "context_not_selected",
+            ),
         ];
 
         for (reason, expected) in reasons {

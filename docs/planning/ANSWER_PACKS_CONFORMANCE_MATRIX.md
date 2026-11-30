@@ -279,8 +279,12 @@ regenerated, no finding waived, and no full-contract or performance claim made.
 - Current contract reconciliation remains in progress under
   `coding_agent_session_search-2l1b0.20`; the focused evidence above does not
   close the original acceptance criteria.
-- Physical source verification currently supports modern local Codex JSONL
-  only, bounded to 8 MiB per file, 32 MiB total and a one-second source deadline.
+- Physical source verification supports modern local Codex JSONL and native
+  local Claude Code JSONL, including tool results and accepted queued human
+  prompts, bounded to 8 MiB per file, 32 MiB total and a one-second source deadline.
+  Claude coverage includes a differential against the pinned connector plus
+  ambiguity, role, timestamp, redaction and physical-line regressions; their
+  native execution remains pending.
   Other providers, remote sources and files beyond these bounds retain archived
   evidence with `verified=false` and null physical lines.
 - Resolve the contract's citation-path invariance requirement against existing
