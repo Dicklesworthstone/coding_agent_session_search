@@ -3,6 +3,8 @@
 //! FAD owns discovery, normalization and the GH511 timestamp policy. Its
 //! collecting scan cannot expose per-file completions, so admit each discovered
 //! transcript through CASS's ledger before delegating its parsing back to FAD.
+//! The native FREEBUFF_CONFIG_DIR relocation is applied here until the pinned
+//! FAD connector includes that root-selection fix.
 
 mod discovery;
 mod scan_failures;
@@ -25,6 +27,24 @@ use super::{
 #[derive(Default)]
 pub struct CodebuffConnector {
     inner: franken_agent_detection::connectors::codebuff::CodebuffConnector,
+}
+
+fn native_projects_root() -> Option<PathBuf> {
+    // An explicit CASS override retains FAD's precedence and tilde handling.
+    if dotenvy::var("CASS_CODEBUFF_DATA_ROOT")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return None;
+    }
+    // Both published CLIs use the native config directory verbatim and
+    // refuse relative values. Preserve spaces and non-Unicode path bytes.
+    let root = match dotenvy::var("FREEBUFF_CONFIG_DIR") {
+        Ok(value) => PathBuf::from(value),
+        Err(dotenvy::Error::EnvVar(std::env::VarError::NotUnicode(value))) => PathBuf::from(value),
+        Err(_) => return None,
+    };
+    root.is_absolute().then(|| root.join("projects"))
 }
 
 fn source_group(source: &DiscoveredSourceFile) -> (String, PathBuf) {
@@ -79,7 +99,14 @@ impl CodebuffConnector {
     ) -> Result<Vec<DiscoveredSourceFile>> {
         exclusions.validate()?;
         let mut scoped = ctx.clone();
-        if !ctx.use_default_detection() {
+        if scoped.use_default_detection()
+            && let Some(root) = native_projects_root()
+        {
+            // A configured but missing store is still the selected store:
+            // never fall back to a different profile's default history.
+            scoped.scan_roots = vec![ScanRoot::local(root)];
+        }
+        if !scoped.use_default_detection() {
             scoped
                 .scan_roots
                 .retain(|root| !exclusions.excludes(&root.path));
@@ -178,6 +205,21 @@ impl CodebuffConnector {
 
 impl Connector for CodebuffConnector {
     fn detect(&self) -> DetectionResult {
+        if let Some(root) = native_projects_root() {
+            let detected = root.is_dir();
+            return DetectionResult {
+                detected,
+                evidence: if detected {
+                    vec![format!(
+                        "Codebuff / Freebuff native projects directory exists: {}",
+                        root.display()
+                    )]
+                } else {
+                    Vec::new()
+                },
+                root_paths: if detected { vec![root] } else { Vec::new() },
+            };
+        }
         self.inner.detect()
     }
 
@@ -379,6 +421,271 @@ mod tests {
             },
         );
         (conversations, completions, result)
+    }
+
+    const NATIVE_PROBE_ROOT: &str = "CASS_FREEBUFF_PROBE_ROOT";
+    const NATIVE_PROBE_EXPECTED: &str = "CASS_FREEBUFF_PROBE_EXPECTED";
+    const NATIVE_PROBE_SCENARIO: &str = "CASS_FREEBUFF_PROBE_SCENARIO";
+
+    fn native_fixture() -> Result<tempfile::TempDir> {
+        let temp = tempfile::tempdir()?;
+        for config in [
+            temp.path().join("home").join(".config").join("manicode"),
+            temp.path().join("relocated Freebuff"),
+            temp.path().join("host-override"),
+            temp.path().join("selected"),
+        ] {
+            fixture(&config.join("projects"), "probe");
+        }
+        Ok(temp)
+    }
+
+    fn run_native_probe(
+        root: &Path,
+        native: Option<&Path>,
+        host: Option<&Path>,
+        expected: Option<&Path>,
+        scenario: &str,
+    ) -> Result<()> {
+        // Isolate native environment resolution from parallel Rust tests.
+        let mut command = std::process::Command::new(std::env::current_exe()?);
+        command.env_clear();
+        for name in ["SystemRoot", "WINDIR"] {
+            if let Ok(value) = dotenvy::var(name) {
+                command.env(name, value);
+            }
+        }
+        command
+            .args([
+                "--exact",
+                "connectors::codebuff::tests::freebuff_native_config_child",
+                "--nocapture",
+            ])
+            .current_dir(root)
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("APPDATA", root.join("home").join("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", root.join("home").join("AppData").join("Local"))
+            .env("RUST_MIN_STACK", "134217728")
+            .env("CASS_EXCLUDE_PATHS", "")
+            .env(NATIVE_PROBE_ROOT, root)
+            .env(NATIVE_PROBE_SCENARIO, scenario);
+        if let Some(native) = native {
+            command.env("FREEBUFF_CONFIG_DIR", native);
+        }
+        if let Some(host) = host {
+            command.env("CASS_CODEBUFF_DATA_ROOT", host);
+        }
+        if let Some(expected) = expected {
+            command.env(NATIVE_PROBE_EXPECTED, expected);
+        }
+        if scenario == "excluded" {
+            command.env("CASS_EXCLUDE_PATHS", root.join("relocated Freebuff"));
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "scenario={scenario} native={native:?} host={host:?}\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "the child must execute the selected regression"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freebuff_native_config_child() -> Result<()> {
+        let Some(root) = std::env::var_os(NATIVE_PROBE_ROOT).map(PathBuf::from) else {
+            return Ok(());
+        };
+        let expected = std::env::var_os(NATIVE_PROBE_EXPECTED).map(PathBuf::from);
+        let scenario = dotenvy::var(NATIVE_PROBE_SCENARIO)?;
+        let connector = super::super::get_connector_factories()
+            .into_iter()
+            .find(|(slug, _)| *slug == "codebuff")
+            .map(|(_, factory)| factory())
+            .ok_or_else(|| anyhow::anyhow!("Codebuff runtime factory is missing"))?;
+        let detected = connector.detect();
+        assert_eq!(detected.detected, expected.is_some(), "{detected:?}");
+        assert_eq!(
+            detected.root_paths,
+            expected.iter().cloned().collect::<Vec<_>>()
+        );
+
+        let mut ctx = ScanContext::local_default(root.join("cass-state"), None);
+        let wanted = match scenario.as_str() {
+            "local" | "remote" => {
+                let selected = root.join("selected").join("projects");
+                let scan_root = if scenario == "remote" {
+                    ScanRoot::remote(
+                        selected.clone(),
+                        super::super::Origin::remote_with_host("freebuff-remote", "fixture-host"),
+                        Some(super::super::Platform::Linux),
+                    )
+                    .with_rewrite("/synthetic", "/mapped")
+                } else {
+                    ScanRoot::local(selected.clone())
+                };
+                ctx.scan_roots.push(scan_root);
+                Some(selected)
+            }
+            "missing-selection" => {
+                ctx.scan_roots
+                    .push(ScanRoot::local(root.join("missing-selection")));
+                None
+            }
+            "excluded" => None,
+            "default" => expected.clone(),
+            _ => anyhow::bail!("unknown native-root probe scenario"),
+        };
+        let sources = connector.discover_source_files(&ctx)?;
+        assert_eq!(sources.len(), if wanted.is_some() { 2 } else { 0 });
+        let origin = ctx
+            .scan_roots
+            .first()
+            .map_or_else(super::super::Origin::local, |root| root.origin.clone());
+        if let Some(wanted) = &wanted {
+            assert!(sources.iter().all(|source| {
+                source.scan_root == *wanted
+                    && source.source_path.starts_with(wanted)
+                    && source.origin == origin
+            }));
+        }
+        let (conversations, completions, result) = collect(connector.as_ref(), &ctx);
+        result?;
+        assert_eq!(conversations.len(), usize::from(wanted.is_some()));
+        assert_eq!(completions.len(), conversations.len());
+        if let Some(wanted) = &wanted {
+            assert!(conversations[0].source_path.starts_with(wanted));
+            assert_eq!(completions[0].source, sources[0]);
+            assert_eq!(completions[0].required_sidecars, vec![sources[1].clone()]);
+            assert_eq!(
+                conversations[0].metadata["origin"],
+                serde_json::to_value(&origin)?
+            );
+        }
+        let expected_conversations = serde_json::to_value(&conversations)?;
+        assert_eq!(
+            serde_json::to_value(connector.scan(&ctx)?)?,
+            expected_conversations
+        );
+        let mut streamed = Vec::new();
+        connector.scan_with_callback(&ctx, &mut |conversation| {
+            streamed.push(conversation);
+            Ok(())
+        })?;
+        assert_eq!(serde_json::to_value(streamed)?, expected_conversations);
+        Ok(())
+    }
+
+    #[test]
+    fn freebuff_native_store_is_used_across_connector_entry_points() -> Result<()> {
+        let temp = native_fixture()?;
+        let native = temp.path().join("relocated Freebuff");
+        run_native_probe(
+            temp.path(),
+            Some(&native),
+            None,
+            Some(&native.join("projects")),
+            "default",
+        )
+    }
+
+    #[test]
+    fn freebuff_missing_native_root_never_falls_back_to_default_history() -> Result<()> {
+        let temp = native_fixture()?;
+        run_native_probe(
+            temp.path(),
+            Some(&temp.path().join("absent")),
+            None,
+            None,
+            "default",
+        )
+    }
+
+    #[test]
+    fn freebuff_host_override_keeps_precedence_including_missing_roots() -> Result<()> {
+        let temp = native_fixture()?;
+        let native = temp.path().join("relocated Freebuff");
+        let host = temp.path().join("host-override").join("projects");
+        run_native_probe(temp.path(), Some(&native), Some(&host), Some(&host), "default")?;
+        run_native_probe(
+            temp.path(),
+            Some(&native),
+            Some(&temp.path().join("absent")),
+            None,
+            "default",
+        )?;
+        run_native_probe(
+            temp.path(),
+            Some(&native),
+            Some(Path::new("  ")),
+            Some(&native.join("projects")),
+            "default",
+        )
+    }
+
+    #[test]
+    fn freebuff_explicit_roots_keep_their_scope_and_provenance() -> Result<()> {
+        let temp = native_fixture()?;
+        let native = temp.path().join("relocated Freebuff");
+        for scenario in ["local", "remote", "missing-selection"] {
+            run_native_probe(
+                temp.path(),
+                Some(&native),
+                None,
+                Some(&native.join("projects")),
+                scenario,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn freebuff_excluded_native_store_never_reads_default_history() -> Result<()> {
+        let temp = native_fixture()?;
+        let native = temp.path().join("relocated Freebuff");
+        run_native_probe(
+            temp.path(),
+            Some(&native),
+            None,
+            Some(&native.join("projects")),
+            "excluded",
+        )
+    }
+
+    // Windows home discovery uses the real Known Folder API, not USERPROFILE.
+    // Keep native/explicit-root coverage above portable without reading that
+    // profile in these fallback cases.
+    #[cfg(unix)]
+    #[test]
+    fn freebuff_invalid_native_values_preserve_upstream_default_discovery() -> Result<()> {
+        let temp = native_fixture()?;
+        let default = temp
+            .path()
+            .join("home")
+            .join(".config")
+            .join("manicode")
+            .join("projects");
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("relocated Freebuff"),
+            Some("~/.config/manicode"),
+        ] {
+            run_native_probe(
+                temp.path(),
+                value.map(Path::new),
+                None,
+                Some(&default),
+                "default",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
