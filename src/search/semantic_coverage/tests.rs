@@ -1,5 +1,48 @@
 use super::*;
 
+#[cfg(unix)]
+type ProofOpenInterleave = Box<dyn FnMut(&Path) -> Result<()>>;
+
+#[cfg(unix)]
+thread_local! {
+    static PROOF_OPEN_INTERLEAVE: std::cell::RefCell<Option<ProofOpenInterleave>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+struct ProofOpenInterleaveGuard;
+
+#[cfg(unix)]
+impl ProofOpenInterleaveGuard {
+    fn new(interleave: impl FnMut(&Path) -> Result<()> + 'static) -> Self {
+        PROOF_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+            assert!(
+                current.is_none(),
+                "proof opening interleave already installed"
+            );
+            *current = Some(Box::new(interleave));
+        });
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProofOpenInterleaveGuard {
+    fn drop(&mut self) {
+        PROOF_OPEN_INTERLEAVE.with_borrow_mut(|current| *current = None);
+    }
+}
+
+/// Replace the real path after production observed a regular file, before its
+/// actual open. A thread-local hook keeps unrelated parallel tests untouched.
+#[cfg(unix)]
+pub(super) fn after_proof_metadata(path: &Path) -> Result<()> {
+    PROOF_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .map_or(Ok(()), |interleave| interleave(path))
+    })
+}
+
 fn identity(id: i64) -> [u8; 32] {
     let mut value = [0_u8; 32];
     for chunk in value.as_chunks_mut::<8>().0 {
@@ -52,6 +95,182 @@ fn semantic_parent_proof_authenticates_and_reads_sparse_messages() -> Result<()>
     let same = write_ids(root.path(), None, &[1, 3, 8, 21])?;
     assert_eq!(artifact, same);
     assert_eq!(reader.identity(21)?, Some(identity(21)));
+    Ok(())
+}
+
+#[test]
+fn semantic_proof_regular_file_reads_preserve_bytes_and_modification_time() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = write_ids(root.path(), None, &[1, 3, 8])?;
+    let path = root.path().join(&artifact.path);
+    let before = std::fs::metadata(&path)?;
+    let bytes = std::fs::read(&path)?;
+    let mut opened = open_semantic_proof_file(root.path(), &artifact.path)?;
+    assert!(opened.metadata()?.is_file());
+    assert_eq!(semantic_file_sha256(&mut opened)?, artifact.sha256);
+    let reader = SemanticParentReader::open(root.path(), &certificate(&artifact, 8))?;
+    assert_eq!(reader.identity(3)?, Some(identity(3)));
+    assert_eq!(std::fs::read(&path)?, bytes);
+    ensure_same_file_metadata(&before, &std::fs::metadata(&path)?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_proof_open_rejects_a_substituted_final_symlink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = write_ids(root.path(), None, &[1, 3])?;
+    let retained = root.path().join("retained-proof.parents");
+    let interleave_retained = retained.clone();
+    let guard = ProofOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        std::os::unix::fs::symlink(&interleave_retained, path)?;
+        Ok(())
+    });
+    let error = SemanticParentReader::open(root.path(), &certificate(&artifact, 3)).unwrap_err();
+    drop(guard);
+    // The actual open must reject the alias, before following its target and
+    // relying on the later length/time/identity checks to notice a change.
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(|error| error.raw_os_error()),
+        Some(libc::ELOOP),
+        "{error:#}"
+    );
+    let mut retained_file = File::open(&retained)?;
+    assert_eq!(semantic_file_sha256(&mut retained_file)?, artifact.sha256);
+    assert!(
+        std::fs::symlink_metadata(root.path().join(&artifact.path))?
+            .file_type()
+            .is_symlink()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_proof_open_still_rejects_a_regular_file_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let artifact = write_ids(root.path(), None, &[1, 3])?;
+    let retained = root.path().join("retained-proof.parents");
+    let interleave_retained = retained.clone();
+    let guard = ProofOpenInterleaveGuard::new(move |path| {
+        let before = std::fs::metadata(path)?;
+        let bytes = std::fs::read(path)?;
+        std::fs::rename(path, &interleave_retained)?;
+        std::fs::write(path, bytes)?;
+        File::open(path)?.set_modified(before.modified()?)?;
+        Ok(())
+    });
+    let error = SemanticParentReader::open(root.path(), &certificate(&artifact, 3)).unwrap_err();
+    drop(guard);
+    assert!(error.to_string().contains("identity changed"), "{error:#}");
+    let mut retained_file = File::open(&retained)?;
+    assert_eq!(semantic_file_sha256(&mut retained_file)?, artifact.sha256);
+    // The replacement has the same valid bytes; only this raced admission is
+    // refused. A fresh observation can still authenticate the regular proof.
+    assert_eq!(
+        SemanticParentReader::open(root.path(), &certificate(&artifact, 3))?.identity(1)?,
+        Some(identity(1))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_proof_open_does_not_wait_for_a_substituted_fifo_writer() -> Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir()?;
+    let (_, module) = module_path!()
+        .split_once("::")
+        .context("semantic proof test has no module prefix")?;
+    let child_test = format!("{module}::semantic_proof_fifo_open_child");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &child_test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CASS_TEST_SEMANTIC_PROOF_FIFO_ROOT", root.path())
+        .stdin(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                match outcome {
+                    Err(error) => return Err(error.into()),
+                    _ => bail!("semantic proof open waited for a substituted FIFO writer"),
+                }
+            }
+        }
+    };
+    assert!(status.success(), "semantic proof FIFO child failed");
+    // An accidentally empty child selection cannot satisfy the regression.
+    assert_eq!(
+        std::fs::read(root.path().join("fifo-open-completed"))?,
+        b"regular-observed,fifo-refused,regular-retry"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper for the bounded semantic proof FIFO-open regression"]
+fn semantic_proof_fifo_open_child() -> Result<()> {
+    let Ok(root) = dotenvy::var("CASS_TEST_SEMANTIC_PROOF_FIFO_ROOT") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let artifact = write_ids(&root, None, &[1, 3])?;
+    let path = root.join(&artifact.path);
+    let retained = root.join("retained-proof.parents");
+    let interleave_retained = retained.clone();
+    let guard = ProofOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()?
+                .success(),
+            "create substituted semantic proof FIFO"
+        );
+        Ok(())
+    });
+    let error = SemanticParentReader::open(&root, &certificate(&artifact, 3)).unwrap_err();
+    drop(guard);
+    assert!(
+        error
+            .to_string()
+            .contains("descriptor must be a regular file"),
+        "{error:#}"
+    );
+    let mut retained_file = File::open(&retained)?;
+    assert_eq!(semantic_file_sha256(&mut retained_file)?, artifact.sha256);
+
+    // Preserve both filesystem objects and prove the same requested pathname
+    // recovers once it names the original regular proof again.
+    std::fs::rename(&path, root.join("retained-substituted-fifo"))?;
+    std::fs::rename(&retained, &path)?;
+    assert_eq!(
+        SemanticParentReader::open(&root, &certificate(&artifact, 3))?.identity(3)?,
+        Some(identity(3))
+    );
+    std::fs::write(
+        root.join("fifo-open-completed"),
+        b"regular-observed,fifo-refused,regular-retry",
+    )?;
     Ok(())
 }
 

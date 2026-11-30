@@ -6,7 +6,7 @@
 //! itself: the manifest certificate binds it to one vector artifact and archive.
 
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -79,8 +79,31 @@ pub(crate) fn open_semantic_proof_file(data_dir: &Path, relative: &str) -> Resul
     }
     let before = std::fs::metadata(&resolved)?;
     ensure!(before.is_file(), "semantic proof must be a regular file");
-    let file = File::open(&resolved)?;
-    ensure_same_file_metadata(&before, &file.metadata()?)?;
+    #[cfg(all(test, unix))]
+    tests::after_proof_metadata(&resolved)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A path checked above may now name a symlink or a FIFO. Refuse the
+        // final symlink at open, and never rendezvous with a FIFO writer.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Inspect a substituted reparse point itself instead of its target.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&resolved)?;
+    let opened = file.metadata()?;
+    ensure!(
+        opened.is_file() && !opened.file_type().is_symlink(),
+        "semantic proof descriptor must be a regular file"
+    );
+    ensure_same_file_metadata(&before, &opened)?;
     Ok(file)
 }
 

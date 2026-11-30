@@ -11,9 +11,180 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type OpeningInterleave = Box<dyn FnMut(&Path, usize) -> Result<()>>;
+type ArchiveOpenInterleave = Box<dyn FnMut(&Path) -> Result<()>>;
 
 thread_local! {
     static OPENING_INTERLEAVE: RefCell<Option<OpeningInterleave>> = const { RefCell::new(None) };
+    static ARCHIVE_OPEN_INTERLEAVE: RefCell<Option<ArchiveOpenInterleave>> = const { RefCell::new(None) };
+}
+
+struct ArchiveOpenInterleaveGuard;
+
+impl ArchiveOpenInterleaveGuard {
+    fn new(interleave: impl FnMut(&Path) -> Result<()> + 'static) -> Self {
+        ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+            assert!(
+                current.is_none(),
+                "archive opening interleave already installed"
+            );
+            *current = Some(Box::new(interleave));
+        });
+        Self
+    }
+}
+
+impl Drop for ArchiveOpenInterleaveGuard {
+    fn drop(&mut self) {
+        ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| *current = None);
+    }
+}
+
+pub(super) fn after_canonical_archive_metadata(path: &Path) -> Result<()> {
+    ARCHIVE_OPEN_INTERLEAVE.with_borrow_mut(|current| {
+        current
+            .as_mut()
+            .map_or(Ok(()), |interleave| interleave(path))
+    })
+}
+
+#[test]
+fn canonical_archive_witness_keeps_same_file_writes_and_rejects_replacement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("archive.db");
+    std::fs::write(&path, b"original database")?;
+    let witness = CanonicalDatabaseWitness {
+        handle: CanonicalDatabaseWitness::open_handle(&path)?,
+        path: path.clone(),
+    };
+    // Ordinary writes and checkpoints may alter contents and size without
+    // changing the file owned by the hydration connection.
+    std::fs::write(&path, b"updated database with additional pages")?;
+    witness.verify()?;
+    std::fs::rename(&path, root.path().join("retained-archive.db"))?;
+    std::fs::write(&path, b"updated database with additional pages")?;
+    assert!(
+        witness
+            .verify()
+            .unwrap_err()
+            .to_string()
+            .contains("file changed since the hydration connection opened")
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_archive_open_rejects_a_substituted_final_symlink() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("archive.db");
+    let retained = root.path().join("retained-archive.db");
+    std::fs::write(&path, b"original database")?;
+    let interleave_retained = retained.clone();
+    let guard = ArchiveOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        std::os::unix::fs::symlink(&interleave_retained, path)?;
+        Ok(())
+    });
+    let error = CanonicalDatabaseWitness::open_handle(&path).unwrap_err();
+    drop(guard);
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(|error| error.raw_os_error()),
+        Some(libc::ELOOP),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read(retained)?, b"original database");
+    Ok(())
+}
+
+#[test]
+fn canonical_archive_open_does_not_wait_for_a_substituted_fifo_writer() -> Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let root = tempfile::tempdir()?;
+    let (_, module) = module_path!()
+        .split_once("::")
+        .context("canonical archive test has no module prefix")?;
+    let child_test = format!("{module}::canonical_archive_fifo_open_child");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            &child_test,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CASS_TEST_CANONICAL_ARCHIVE_FIFO_ROOT", root.path())
+        .stdin(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            outcome => {
+                let _ = child.kill();
+                let _ = child.wait();
+                match outcome {
+                    Err(error) => return Err(error.into()),
+                    _ => bail!("canonical archive open waited for a substituted FIFO writer"),
+                }
+            }
+        }
+    };
+    assert!(status.success(), "canonical archive FIFO child failed");
+    assert_eq!(
+        std::fs::read(root.path().join("fifo-open-completed"))?,
+        b"regular-observed,fifo-refused,regular-retry"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "subprocess helper for the bounded canonical archive FIFO-open regression"]
+fn canonical_archive_fifo_open_child() -> Result<()> {
+    let Ok(root) = dotenvy::var("CASS_TEST_CANONICAL_ARCHIVE_FIFO_ROOT") else {
+        return Ok(());
+    };
+    let root = PathBuf::from(root);
+    let path = root.join("archive.db");
+    let retained = root.join("retained-archive.db");
+    std::fs::write(&path, b"original database")?;
+    let interleave_retained = retained.clone();
+    let guard = ArchiveOpenInterleaveGuard::new(move |path| {
+        std::fs::rename(path, &interleave_retained)?;
+        anyhow::ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()?
+                .success(),
+            "create substituted canonical archive FIFO"
+        );
+        Ok(())
+    });
+    let error = CanonicalDatabaseWitness::open_handle(&path).unwrap_err();
+    drop(guard);
+    assert!(
+        error
+            .to_string()
+            .contains("descriptor must remain a regular non-symlink file"),
+        "{error:#}"
+    );
+    std::fs::rename(&path, root.join("retained-substituted-fifo"))?;
+    std::fs::rename(&retained, &path)?;
+    let witness = CanonicalDatabaseWitness {
+        handle: CanonicalDatabaseWitness::open_handle(&path)?,
+        path,
+    };
+    witness.verify()?;
+    std::fs::write(
+        root.join("fifo-open-completed"),
+        b"regular-observed,fifo-refused,regular-retry",
+    )?;
+    Ok(())
 }
 
 /// Interleave real filesystem mutations after the dedicated worker has opened

@@ -35,18 +35,30 @@ impl CanonicalDatabaseWitness {
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             bail!("semantic canonical archive must remain a regular non-symlink file");
         }
+        #[cfg(all(test, unix))]
+        tests::after_canonical_archive_metadata(path)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
+            // A regular archive can be replaced after the metadata check.
+            // Refuse final symlinks and avoid waiting for a FIFO writer before
+            // the descriptor's type and retained identity can be checked.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = options
             .open(path)
             .context("semantic canonical archive file changed or disappeared")?;
-        if !file.metadata()?.is_file() {
-            bail!("semantic canonical archive must remain a regular file");
+        let opened = file.metadata()?;
+        if !opened.is_file() || opened.file_type().is_symlink() {
+            bail!("semantic canonical archive descriptor must remain a regular non-symlink file");
         }
         Ok(same_file::Handle::from_file(file)?)
     }
