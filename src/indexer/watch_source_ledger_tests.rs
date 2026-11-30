@@ -53,6 +53,133 @@ fn claude_watch_prefix_fixture(temp: &TempDir) -> Result<(PathBuf, ScanContext)>
 #[cfg(unix)]
 #[test]
 #[serial]
+fn prefix_watch_advisory_lock_defers_without_discarding_overlap() -> Result<()> {
+    for kind in [ConnectorKind::Codex, ConnectorKind::Claude] {
+        for replace_object in [false, true] {
+            let temp = TempDir::new()?;
+            let (path, ctx) = if kind == ConnectorKind::Codex {
+                codex_watch_prefix_fixture(&temp)?
+            } else {
+                claude_watch_prefix_fixture(&temp)?
+            };
+            let modified = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            let connector = kind.create_connector(Some(&ctx.data_dir));
+            let mut initial = WatchSourceLedger::default();
+            initial.scan(
+                connector.as_ref(),
+                kind.slug(),
+                &ctx,
+                &HashMap::new(),
+                true,
+                false,
+                &ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
+                None,
+                &mut |_| Ok(true),
+            )?;
+            let entry = &initial.completions[&path].entry;
+            let observation: serde_json::Value = serde_json::from_str(&entry.observation)?;
+            assert!(
+                !crate::connectors::codex::observation_receipt(&observation)?
+                    .unwrap()
+                    .partial
+            );
+            let saved = HashMap::from([(entry.key.clone(), entry.observation.clone())]);
+            let original = fs::read_to_string(&path)?;
+            let delivered = Cell::new(false);
+            let scan = |ledger: &mut WatchSourceLedger, filter: &ActiveSessionSourceFilter| {
+                ledger.scan(
+                    connector.as_ref(),
+                    kind.slug(),
+                    &ctx,
+                    &saved,
+                    true,
+                    true,
+                    filter,
+                    None,
+                    &mut |_| {
+                        delivered.set(true);
+                        Ok(true)
+                    },
+                )
+            };
+
+            // The source is unchanged and previously certified, but its
+            // current advisory lock still withholds proof validation.
+            let lease = OpenOptions::new().read(true).write(true).open(&path)?;
+            lease.try_lock()?;
+            let mut locked = WatchSourceLedger::default();
+            let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+            scan(&mut locked, &filter)?;
+            assert_eq!(locked.active_sources_skipped, 1);
+            assert!(locked.admitted_keys.is_empty());
+            assert!(locked.completions.is_empty());
+            assert!(locked.reused_sources.is_empty());
+            assert_eq!(
+                filter.take_deferred_sources(),
+                BTreeSet::from([path.clone()])
+            );
+            assert!(!delivered.get());
+            assert_eq!(fs::read_to_string(&path)?, original);
+            lease.unlock()?;
+            drop(lease);
+
+            // Neither an in-place edit with restored metadata nor a replaced
+            // inode may become admissible merely because it was deferred
+            // while locked. The exact saved overlap remains authoritative.
+            if replace_object {
+                fs::rename(&path, temp.path().join("retained-original-source"))?;
+                fs::write(&path, &original)?;
+            } else {
+                let changed = original.replace("first", "other");
+                assert_ne!(changed, original);
+                assert_eq!(changed.len(), original.len());
+                fs::write(&path, changed)?;
+            }
+            File::options()
+                .write(true)
+                .open(&path)?
+                .set_modified(modified)?;
+            let lease = OpenOptions::new().read(true).write(true).open(&path)?;
+            lease.try_lock()?;
+            let mut locked = WatchSourceLedger::default();
+            let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+            scan(&mut locked, &filter)?;
+            assert_eq!(locked.active_sources_skipped, 1);
+            assert!(locked.admitted_keys.is_empty());
+            assert!(locked.prefix_invalidations.is_empty());
+            assert!(locked.completions.is_empty());
+            assert!(!delivered.get());
+            lease.unlock()?;
+            drop(lease);
+
+            let mut unlocked = WatchSourceLedger::default();
+            let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+            let error =
+                scan(&mut unlocked, &filter).expect_err("changed prior proof must refuse");
+            assert!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| {
+                        error.kind() == std::io::ErrorKind::Interrupted
+                    }),
+                "{error:#}"
+            );
+            assert!(!delivered.get());
+            assert!(unlocked.admitted_keys.is_empty());
+            assert!(unlocked.completions.is_empty());
+            assert_eq!(filter.take_deferred_sources(), BTreeSet::from([path]));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial]
 fn pi_family_prefix_watch_requires_certified_matching_completion() -> Result<()> {
     use crate::connectors::codex::StablePrefixProvider;
 

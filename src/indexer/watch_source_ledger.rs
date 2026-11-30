@@ -345,6 +345,19 @@ impl WatchSourceLedger {
                 }
                 return false;
             }
+            // A local writer's lock is a retry condition, not evidence that
+            // the saved prefix is corrupt. Leave its durable proof untouched
+            // and let healthy siblings publish; verify the entire previous
+            // object/content proof once this source can be admitted again.
+            if should_skip_active_session_source_before_parse(
+                active_filter,
+                source.origin.kind,
+                &source.source_path,
+                connector_name,
+            ) {
+                ledger.borrow_mut().active_sources_skipped += 1;
+                return false;
+            }
             if let Some(provider) = prefix_provider
                 && let Err(error) = crate::connectors::codex::set_previous_prefix_receipt_for(
                     provider,
@@ -355,15 +368,6 @@ impl WatchSourceLedger {
                 ledger.borrow_mut().unstable_sources = true;
                 active_filter.defer_source(&source.source_path);
                 source_failures.borrow_mut().record(source, error);
-                return false;
-            }
-            if should_skip_active_session_source_before_parse(
-                active_filter,
-                source.origin.kind,
-                &source.source_path,
-                connector_name,
-            ) {
-                ledger.borrow_mut().active_sources_skipped += 1;
                 return false;
             }
             if let Some(key) = key {
