@@ -391,7 +391,47 @@ pub struct SemanticShardRecord {
     pub ready: bool,
 }
 
+/// A configured legacy data directory may itself be a symlink. Only its
+/// descendants are chosen by a shard manifest and must be free of redirects.
+pub(crate) fn checked_semantic_shard_path(
+    data_dir: &Path,
+    recorded: &str,
+) -> Result<PathBuf, String> {
+    if !semantic_shard_artifact_path_is_safe(recorded) {
+        return Err("selected semantic shard has an unsafe artifact path".to_owned());
+    }
+    let path = data_dir.join(recorded);
+    reject_descendant_links(data_dir, Path::new(recorded))
+        .map_err(|error| format!("inspect semantic shard {}: {error}", path.display()))?;
+    Ok(path)
+}
+
 impl SemanticShardRecord {
+    /// Bounded checks shared by the status probe and serving admission. The
+    /// serving reader separately verifies the opened vector header.
+    pub(crate) fn checked_index_path(&self, data_dir: &Path) -> Result<PathBuf, String> {
+        let path = checked_semantic_shard_path(data_dir, &self.index_path)?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                format!(
+                    "selected semantic shard artifact is missing: {}",
+                    path.display()
+                )
+            } else {
+                format!("inspect semantic shard {}: {error}", path.display())
+            }
+        })?;
+        if !metadata.is_file() || metadata.len() != self.size_bytes {
+            return Err(format!(
+                "selected semantic shard {} must be a regular file of {} bytes, observed {} bytes",
+                path.display(),
+                self.size_bytes,
+                metadata.len()
+            ));
+        }
+        Ok(path)
+    }
+
     pub fn to_policy_manifest(&self) -> PolicyManifest {
         PolicyManifest {
             embedder_id: self.embedder_id.clone(),
@@ -605,7 +645,7 @@ impl SemanticShardManifest {
                 generation_consistent = false;
             }
             if !semantic_shard_artifact_path_is_safe(&shard.index_path)
-                || !seen_index_paths.insert(&shard.index_path)
+                || !seen_index_paths.insert(Path::new(&shard.index_path))
             {
                 generation_consistent = false;
             }
@@ -4484,8 +4524,7 @@ fn ensure_directory_chain_without_links(base: &Path, path: &Path) -> std::io::Re
 
 fn reject_existing_path_links(base: &Path, path: &Path) -> std::io::Result<()> {
     let relative = relative_below_base(base, path)?;
-    let mut current = base.to_path_buf();
-    match fs::symlink_metadata(&current) {
+    match fs::symlink_metadata(base) {
         Ok(metadata) if metadata_is_link_or_reparse(&metadata) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -4496,6 +4535,11 @@ fn reject_existing_path_links(base: &Path, path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
+    reject_descendant_links(base, relative)
+}
+
+fn reject_descendant_links(base: &Path, relative: &Path) -> std::io::Result<()> {
+    let mut current = base.to_path_buf();
     for component in relative.components() {
         let std::path::Component::Normal(part) = component else {
             return Err(std::io::Error::new(

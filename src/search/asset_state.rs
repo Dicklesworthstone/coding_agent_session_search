@@ -1448,10 +1448,7 @@ fn complete_shard_records_for_state(
         {
             return None;
         }
-        let artifact_path = resolve_semantic_artifact_path(data_dir, &shard.index_path)?;
-        if !artifact_path.is_file() {
-            return None;
-        }
+        shard.checked_index_path(data_dir).ok()?;
     }
     Some(records)
 }
@@ -4769,7 +4766,7 @@ mod tests {
                 ann_index_path: None,
                 ann_size_bytes: 0,
                 ann_ready: false,
-                size_bytes: 100 + u64::from(shard_index),
+                size_bytes: 4,
                 started_at_ms: 1_733_100_000_000,
                 completed_at_ms: 1_733_100_000_000 + i64::from(shard_index),
                 ready: true,
@@ -4813,6 +4810,20 @@ mod tests {
             state.vector_index_path.as_deref(),
             Some(expected_path.as_path())
         );
+
+        // A formerly complete declaration cannot promote a subsequently
+        // shortened shard, even on status paths that never open the vectors.
+        std::fs::write(&expected_path, b"fs").expect("truncate selected shard");
+        let replaced = semantic_state_from_availability(
+            temp.path(),
+            &SemanticAvailability::IndexMissing {
+                index_path: vector_index_path(temp.path(), &embedder_id),
+            },
+            SemanticPreference::HashFallback,
+            Some("current-db"),
+        );
+        assert!(!replaced.fast_tier.ready);
+        assert!(!replaced.can_search);
     }
 
     #[test]

@@ -36,7 +36,7 @@ use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
 use crate::search::privacy::PrivacySnapshot;
 use crate::search::semantic_manifest::{
     SemanticCurrentPointerV1, SemanticShardManifest, SemanticShardRecord, TierKind,
-    semantic_shard_artifact_path_is_safe,
+    checked_semantic_shard_path, semantic_shard_artifact_path_is_safe,
 };
 use crate::search::vector_index::{
     ROLE_ASSISTANT, ROLE_USER, SemanticFilterMaps, SemanticIndexArtifact,
@@ -422,7 +422,6 @@ fn semantic_artifact_candidate_exists(path: &Path) -> Result<bool, String> {
 }
 
 fn matching_complete_shard_records(
-    data_dir: &Path,
     manifest: &SemanticShardManifest,
     tier: TierKind,
     embedder_id: &str,
@@ -471,18 +470,6 @@ fn matching_complete_shard_records(
                 shard.shard_index
             ));
         }
-        let Some(path) = semantic_sidecar_path(data_dir, &shard.index_path) else {
-            return Err(format!(
-                "selected semantic shard {} has an unsafe artifact path",
-                shard.shard_index
-            ));
-        };
-        if !semantic_artifact_candidate_exists(&path)? {
-            return Err(format!(
-                "selected semantic shard artifact is missing: {}",
-                path.display()
-            ));
-        }
     }
 
     Ok(Some(records))
@@ -497,41 +484,30 @@ fn load_complete_shard_artifacts(
 ) -> Result<Option<Vec<SemanticIndexArtifact>>, String> {
     for tier in [TierKind::Quality, TierKind::Fast] {
         let Some(records) =
-            matching_complete_shard_records(data_dir, manifest, tier, embedder_id, db_fingerprint)?
+            matching_complete_shard_records(manifest, tier, embedder_id, db_fingerprint)?
         else {
             continue;
         };
 
         let mut artifacts = Vec::with_capacity(records.len());
         for shard in records {
-            let Some(path) = semantic_sidecar_path(data_dir, &shard.index_path) else {
-                return Err(format!(
-                    "selected semantic shard {} has an unsafe artifact path",
-                    shard.shard_index
-                ));
-            };
-            let ann_path = if shard.ann_ready {
-                shard
-                    .ann_index_path
-                    .as_deref()
-                    .and_then(|recorded| semantic_sidecar_path(data_dir, recorded))
-                    .and_then(|candidate| {
-                        let selected = select_existing_ann_candidate(candidate.clone());
-                        if selected.is_none() {
-                            tracing::warn!(
-                                path = %candidate.display(),
-                                embedder = embedder_id,
-                                shard = shard.shard_index,
-                                "semantic shard manifest marks ANN ready but its exact sidecar is missing"
-                            );
-                        }
-                        selected
-                    })
-            } else {
-                None
-            };
-            let artifact = SemanticIndexArtifact::open(&path, ann_path)
+            let path = shard.checked_index_path(data_dir)?;
+            let ann_path = shard
+                .ann_index_path
+                .as_deref()
+                .filter(|_| shard.ann_ready)
+                .map(|recorded| checked_semantic_shard_path(data_dir, recorded))
+                .transpose();
+            // Never hand a redirected pathname to native admission. Keep the
+            // exact owner queryable with the same rejection as certified FSVI.
+            let ann_rejected = ann_path.is_err();
+            let artifact = SemanticIndexArtifact::open(&path, ann_path.ok().flatten())
                 .map_err(|err| format!("semantic shard vector index {}: {err}", path.display()))?;
+            let artifact = if ann_rejected {
+                artifact.with_rejected_ann_path()
+            } else {
+                artifact
+            };
             if shard.dimension != expected_dimension {
                 return Err(format!(
                     "semantic shard manifest {} declares dimension {}, expected {expected_dimension}",
@@ -543,6 +519,25 @@ fn load_complete_shard_artifacts(
                 .map_err(|error| {
                     format!("semantic shard vector index {}: {error}", path.display())
                 })?;
+            // These are properties of the retained base shard. A readable
+            // FSVI for the same producer may cover a different set of rows.
+            let index = artifact.index();
+            let quantization = match index.quantization() {
+                frankensearch::index::Quantization::F16 => "f16",
+                frankensearch::index::Quantization::F32 => "f32",
+            };
+            if u64::try_from(index.record_count()).ok() != Some(shard.doc_count)
+                || quantization != shard.quantization
+            {
+                return Err(format!(
+                    "selected semantic shard {} declares {} records in {}, found {} in {}",
+                    path.display(),
+                    shard.doc_count,
+                    shard.quantization,
+                    index.record_count(),
+                    quantization
+                ));
+            }
             artifacts.push(artifact);
         }
         if !artifacts.is_empty() {
@@ -2446,6 +2441,48 @@ mod tests {
         shard_path
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn shard_ann_refuses_redirected_child_of_configured_symlink_root() {
+        use crate::search::vector_index::SemanticAnnUnavailableReason;
+        use std::os::unix::fs::symlink;
+
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let embedder = HashEmbedder::default();
+        publish_hash_shard_generation(root.path(), "current", "shards/base.fsvi");
+        std::fs::write(outside.path().join("graph.chsw"), b"untrusted").unwrap();
+        symlink(outside.path(), root.path().join("redirected")).unwrap();
+        let configured = outside.path().join("cass-data");
+        symlink(root.path(), &configured).unwrap();
+        let mut manifest = SemanticShardManifest::load(&configured).unwrap().unwrap();
+        let shard = &mut manifest.shards[0];
+        shard.ann_ready = true;
+        shard.ann_size_bytes = 9;
+        shard.ann_index_path = Some("redirected/graph.chsw".to_string());
+
+        let artifacts = load_complete_shard_artifacts(
+            &configured,
+            &manifest,
+            embedder.id(),
+            embedder.dimension(),
+            "current",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(
+            artifacts[0].fsvi_path(),
+            configured.join("shards/base.fsvi")
+        );
+        assert_eq!(artifacts[0].index().record_count(), 1);
+        assert!(artifacts[0].ann_path().is_none());
+        assert_eq!(
+            artifacts[0].ann_unavailable_reason(),
+            Some(SemanticAnnUnavailableReason::SidecarOpenFailed)
+        );
+    }
+
     #[test]
     fn shard_candidate_probe_is_false_without_manifest() {
         let tmp = tempdir().unwrap();
@@ -2924,6 +2961,10 @@ mod tests {
             "wrong_dimension",
             "wrong_revision",
             "wrong_embedder",
+            "manifest_doc_count",
+            "manifest_quantization",
+            "manifest_file_size",
+            "alias_path",
             "duplicate_index",
             "inconsistent_count",
             "inconsistent_revision",
@@ -3010,8 +3051,20 @@ mod tests {
                 } else {
                     write_hash_vector_index(&shard_path, 1);
                 }
+                if let Ok(metadata) = std::fs::symlink_metadata(&shard_path) {
+                    record.size_bytes = metadata.len();
+                }
+                if failure == "manifest_quantization" {
+                    record.quantization = "f32".to_string();
+                }
                 if shard_index == 1 {
                     match failure {
+                        "manifest_file_size" => record.size_bytes += 1,
+                        "manifest_doc_count" => record.doc_count += 1,
+                        "alias_path" => {
+                            record.index_path =
+                                format!("vector_index/shards/{}/./shard-0.fsvi", embedder.id())
+                        }
                         "corrupt" => std::fs::write(&shard_path, b"not an FSVI")
                             .expect("corrupt selected shard"),
                         "unsafe_path" => record.index_path = "../outside.fsvi".to_string(),
