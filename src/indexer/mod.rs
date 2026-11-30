@@ -38304,6 +38304,7 @@ fn reindex_paths_with_semantic_delta(
                         && quarantined_conversations == 0
                         && deferred_conversations == 0
                         && !absent_source_recovery.unresolved_source
+                        && !source_ledger.has_canonical_refusals()
                         && (source_scoped || scan_error.is_none())
                         && (!replay_canonical || recovery_scan_complete);
                     let completed_debts: Vec<_> = if remaining_conversations == 0
@@ -38331,14 +38332,6 @@ fn reindex_paths_with_semantic_delta(
                         &storage,
                         &chunk,
                         &completed_debts,
-                        // The canonical census can retain this known unresolved
-                        // source even when every healthy sibling reuses its
-                        // receipt. Do not force a sibling's history through
-                        // publication again merely to keep that debt alive.
-                        remaining_conversations == 0
-                            && !publication_complete
-                            && !absent_source_recovery.unresolved_source
-                            && !source_ledger.has_canonical_refusals(),
                     )?;
                 }
             }
@@ -39164,6 +39157,9 @@ impl WatchRecoverySourceCoverage {
 /// successful sibling. Codex and Claude omit completion for zero-output files,
 /// so those identities retain debt until a later scan supplies the evidence.
 /// A partial evidence cache can withhold clearance, never certify omitted work.
+/// A complete census may also discharge debt when every canonical source was
+/// reused from a verified publication receipt; no absent source or redundant
+/// lexical commit is required to prove that already-published coverage.
 #[allow(clippy::too_many_arguments)]
 fn recover_absent_watch_source_publications(
     opts: &IndexOptions,
@@ -39177,7 +39173,7 @@ fn recover_absent_watch_source_publications(
     index_path: &Path,
 ) -> Result<WatchAbsentSourceRecovery> {
     let selected_path = crate::normalize_path_identity(&root.path);
-    // (input index, effective scope, saw absent source, existing coverage,
+    // (input index, effective scope, saw canonical source, existing coverage,
     //  whole debt is inside this current root and may be discharged)
     let mut scopes: Vec<_> = debts
         .iter()
@@ -39308,11 +39304,10 @@ fn recover_absent_watch_source_publications(
                     "watch source has no complete publication evidence; retaining replay debt"
                 );
             }
-            for (_, scope, saw_absent, existing_covered, _) in &mut scopes {
+            for (_, scope, saw_source, existing_covered, _) in &mut scopes {
                 if path.starts_with(scope) {
-                    if missing {
-                        *saw_absent = true;
-                    } else if !source_is_covered {
+                    *saw_source = true;
+                    if !source_is_covered {
                         *existing_covered = false;
                     }
                 }
@@ -39396,8 +39391,8 @@ fn recover_absent_watch_source_publications(
     }
     recovered.completed_debts = scopes
         .into_iter()
-        .filter_map(|(index, _, saw_absent, existing_covered, can_clear)| {
-            (can_clear && saw_absent && existing_covered).then_some(index)
+        .filter_map(|(index, _, saw_source, existing_covered, can_clear)| {
+            (can_clear && saw_source && existing_covered).then_some(index)
         })
         .collect();
     Ok(recovered)

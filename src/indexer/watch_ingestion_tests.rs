@@ -313,8 +313,12 @@ fn gh538_watch_checkpoint_requires_published_coverage_and_no_replay_debt() -> Re
     // canonical coverage alone must still reject the old lexical writer.
     let conversation_id = canonical_rows(&handles)?[0].0;
     handles.storage.lock().unwrap().raw().execute_compat(
-        "INSERT INTO messages(conversation_id, idx, role, content)
-         VALUES(?1, 1, 'user', 'checkpointappendgh538')",
+        // Both fixture records have the same role, author and timestamp.
+        // Preserve that projection so later recovery exercises missing
+        // lexical coverage, not a conflicting occupied canonical index.
+        "INSERT INTO messages(conversation_id, idx, role, author, created_at, content)
+         SELECT conversation_id, 1, role, author, created_at, 'checkpointappendgh538'
+         FROM messages WHERE conversation_id = ?1 AND idx = 0",
         &[ParamValue::from(conversation_id)],
     )?;
     assert!(!refresh()?);
@@ -856,7 +860,7 @@ fn gh538_watch_discovery_failure_retries_without_inventing_publication_debt() ->
 
 #[test]
 #[serial]
-fn gh538_watch_recovery_reuses_locked_published_sibling_without_stranding_debt() -> Result<()> {
+fn gh538_watch_recovery_defers_locked_published_sibling_without_stranding_debt() -> Result<()> {
     for kind in [ConnectorKind::Codex, ConnectorKind::Claude] {
         let fixture = Fixture::new(kind)?;
         let unchanged = fixture.source("unchanged", "lockedpublishedneedle")?;
@@ -872,9 +876,9 @@ fn gh538_watch_recovery_reuses_locked_published_sibling_without_stranding_debt()
         assert_eq!(changed_ids.len(), 1);
         let published = published_state(&fixture, &handles)?;
 
-        // The active sibling was already published and has not changed. A
-        // failed append to the other source must not turn that valid receipt
-        // into an obligation to replay or republish the locked sibling.
+        // The active sibling was already published and has not changed. Its
+        // current lock withholds source verification, but must not turn a
+        // healthy sibling's recovery into a terminal source-proof failure.
         let lease = OpenOptions::new().read(true).write(true).open(&unchanged)?;
         lease.try_lock()?;
         assert!(source_file_has_active_advisory_lock(&unchanged));
@@ -900,11 +904,16 @@ fn gh538_watch_recovery_reuses_locked_published_sibling_without_stranding_debt()
             "the failed canonical append needs real publication recovery"
         );
 
-        let (recovered, _) = handles.scan(&fixture, false)?;
+        let (recovered, deferred) = handles.scan(&fixture, false)?;
         assert_eq!(recovered.indexed, 1, "only the changed source must replay");
         assert_eq!(recovered.published_conversations, 1);
+        assert_eq!(deferred, BTreeSet::from([unchanged.clone()]));
         assert!(source_file_has_active_advisory_lock(&unchanged));
         assert_publication_receipts(&handles, 2)?;
+        assert!(
+            !load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty(),
+            "the locked source still withholds complete root coverage"
+        );
         assert_eq!(canonical_rows(&handles)?, committed);
         assert_eq!(search_ids(&fixture, "changedrecoveredneedle")?.len(), 1);
         assert_eq!(
@@ -935,6 +944,68 @@ fn gh538_watch_recovery_reuses_locked_published_sibling_without_stranding_debt()
         assert_eq!(search_ids(&fixture, "changedpublishedneedle")?, changed_ids);
         handles.close()?;
     }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn gh538_watch_verified_receipts_clear_replay_debt_without_republication() -> Result<()> {
+    for kind in [ConnectorKind::Codex, ConnectorKind::Claude] {
+        let fixture = Fixture::new(kind)?;
+        fixture.source("first", "allreusedfirstgh538")?;
+        fixture.source("second", "allreusedsecondgh538")?;
+        let handles = Handles::open(&fixture)?;
+        assert_eq!(handles.scan(&fixture, true)?.0.published_conversations, 2);
+        let rows = canonical_rows(&handles)?;
+        let published = published_state(&fixture, &handles)?;
+        let receipts = handles.storage.lock().unwrap().source_ingest_ledger_entries()?;
+        assert_publication_receipts(&handles, 2)?;
+        persist_watch_lexical_replay_debt(
+            &handles.storage.lock().unwrap(),
+            &WatchLexicalReplayDebt::for_root(kind, &fixture.root),
+        )?;
+
+        let (outcome, deferred) = handles.scan(&fixture, false)?;
+        assert_eq!(outcome.indexed, 0, "verified sources must not be parsed again");
+        assert_eq!(outcome.published_conversations, 0);
+        assert!(deferred.is_empty());
+        assert!(outcome.retry_sources.is_empty());
+        assert!(load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
+        assert_eq!(canonical_rows(&handles)?, rows);
+        assert_eq!(published_state(&fixture, &handles)?, published);
+        assert_eq!(
+            handles.storage.lock().unwrap().source_ingest_ledger_entries()?,
+            receipts,
+            "the coverage census must not mint replacement source receipts"
+        );
+        assert_eq!(search_ids(&fixture, "allreusedfirstgh538")?.len(), 1);
+        assert_eq!(search_ids(&fixture, "allreusedsecondgh538")?.len(), 1);
+        handles.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn gh538_watch_empty_census_cannot_certify_publication() -> Result<()> {
+    let fixture = Fixture::new(ConnectorKind::Codex)?;
+    let handles = Handles::open(&fixture)?;
+    handles.index.lock().unwrap().as_mut().unwrap().commit()?;
+    let published = published_state(&fixture, &handles)?;
+    persist_watch_lexical_replay_debt(
+        &handles.storage.lock().unwrap(),
+        &WatchLexicalReplayDebt::for_root(fixture.kind, &fixture.root),
+    )?;
+
+    let (outcome, deferred) = handles.scan(&fixture, false)?;
+    assert_eq!(outcome.indexed, 0);
+    assert_eq!(outcome.published_conversations, 0);
+    assert!(deferred.is_empty());
+    assert!(canonical_rows(&handles)?.is_empty());
+    assert!(handles.storage.lock().unwrap().source_ingest_ledger_entries()?.is_empty());
+    assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
+    assert_eq!(published_state(&fixture, &handles)?, published);
+    handles.close()?;
     Ok(())
 }
 

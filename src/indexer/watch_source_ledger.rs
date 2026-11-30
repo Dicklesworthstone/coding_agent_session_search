@@ -703,7 +703,6 @@ impl WatchSourceLedger {
         storage: &FrankenStorage,
         conversations: &[NormalizedConversation],
         completed_debts: &[&WatchLexicalReplayDebt],
-        retain_recovery_source: bool,
     ) -> Result<()> {
         let mut ready = Vec::new();
         for conversation in conversations {
@@ -719,21 +718,10 @@ impl WatchSourceLedger {
                 }
             }
         }
-        if retain_recovery_source
-            && let Some(index) = ready.iter().rposition(|path| {
-                self.completions
-                    .get(path)
-                    .is_some_and(|completion| !completion.partial)
-            })
-        {
-            // A prior root-wide debt may cover an active or incomplete source
-            // whose original identity is unknown. Keep one admitted source
-            // unacknowledged until that debt can finish, so the next callback
-            // cannot reuse everything and strand recovery without a batch.
-            // A partial prefix already remains ineligible for reuse; its
-            // publication proof must survive even while root debt remains.
-            ready.remove(index);
-        }
+        // A sibling's unresolved discovery cannot revoke this source's
+        // successful publication. The canonical coverage census can discharge
+        // root debt on a later all-reused scan, without forcing an already
+        // committed source through parsing and lexical publication again.
         if ready.is_empty() && completed_debts.is_empty() {
             return Ok(());
         }
@@ -846,7 +834,7 @@ mod canonical_refusal_tests {
         let charged = ledger.canonical_refusal_bytes;
         ledger.defer_canonical_source(&path)?;
         assert_eq!(ledger.canonical_refusal_bytes, charged, "duplicate deferral is idempotent");
-        ledger.publish_batch(&storage, &[packet(&path), packet(&path), packet(&alias)], &[], false)?;
+        ledger.publish_batch(&storage, &[packet(&path), packet(&path), packet(&alias)], &[])?;
         assert_eq!(ledger.completions[&path].remaining, 2);
         assert_eq!(ledger.completions[&alias].remaining, 1);
         assert_eq!(storage.source_ingest_ledger_entries()?.get(key).map(String::as_str), Some(proof));

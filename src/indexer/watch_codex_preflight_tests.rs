@@ -828,7 +828,7 @@ fn watch_codex_preflight_refuses_all_same_source_packets_and_later_chunks() -> R
         "a later refusal must remove an earlier clean packet of that source"
     );
     assert!(!ledger.may_publish_source(&fixture.paths[0]));
-    ledger.publish_batch(&fixture.storage.lock().unwrap(), &original, &[], false)?;
+    ledger.publish_batch(&fixture.storage.lock().unwrap(), &original, &[])?;
     assert_eq!(
         fixture
             .storage

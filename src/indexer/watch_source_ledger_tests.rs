@@ -334,7 +334,7 @@ fn claude_prefix_watch_receipt_survives_publication_while_writer_and_debt_remain
 
     // Invoke the real ledger acknowledgement used after canonical+lexical
     // commit. The active tail retains replay debt without losing its proof.
-    ledger.publish_batch(&storage, &conversations, &[], true)?;
+    ledger.publish_batch(&storage, &conversations, &[])?;
     let published = storage.source_ingest_ledger_entries()?;
     let value: serde_json::Value = serde_json::from_str(&published[&key])?;
     assert_eq!(value["watch_published"], true);
@@ -389,7 +389,7 @@ fn claude_prefix_watch_exact_lookup_preserves_omitted_overlap_and_discovers_appe
     let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
     let debt = WatchLexicalReplayDebt::for_root(ConnectorKind::Claude, &ctx.scan_roots[0]);
     initial.begin_publication(&storage, &debt, None)?;
-    initial.publish_batch(&storage, &first, &[], true)?;
+    initial.publish_batch(&storage, &first, &[])?;
     let original = storage.source_ingest_ledger_entries()?;
     let cache = HashMap::from([(
         super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(),
@@ -643,7 +643,7 @@ fn codex_prefix_watch_receipt_is_durable_without_whole_source_coverage() -> Resu
     assert!(!load_watch_lexical_replay_debt(&storage)?.is_empty());
     // This is the ledger operation invoked after canonical+lexical commit.
     // Keeping root-wide recovery debt must not discard the partial receipt.
-    ledger.publish_batch(&storage, &conversations, &[], true)?;
+    ledger.publish_batch(&storage, &conversations, &[])?;
     let published = storage.source_ingest_ledger_entries()?;
     let value: serde_json::Value = serde_json::from_str(&published[&key])?;
     assert_eq!(value["watch_published"], true);
