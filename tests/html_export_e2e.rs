@@ -1359,6 +1359,7 @@ fn nd6pc_raw_and_indexed_export_privacy_flags_are_independent()
         serde_json::json!({"role":"user", "content":"HOOKBODYPRIVATE", "metadata":{"skillInjection":{"matchedSkills":["review"]}}}),
         serde_json::json!({"role":"user", "content":"Base directory for this skill: C:\\private-user\\mixed-skill\n<system-reminder>MIXEDBODYPRIVATE</system-reminder>"}),
         serde_json::json!({"role":"user", "content":"Ordinary prompt café 界"}),
+        serde_json::json!({"role":"user", "content":"<skill>\n<name>codex-audit</name>\n<path>/private-codex/skills/audit/SKILL.md</path>\nCODEX_PRIVATE_BODY\n</skill>"}),
     ];
     let mut bytes = Vec::new();
     for record in &records {
@@ -1476,6 +1477,9 @@ fn nd6pc_raw_and_indexed_export_privacy_flags_are_independent()
                     "{archive_only} {format}"
                 );
                 assert_eq!(rendered.contains("MIXEDBODYPRIVATE"), skills && reminders);
+                assert_eq!(rendered.contains("CODEX_PRIVATE_BODY"), skills);
+                assert_eq!(rendered.contains("/private-codex/"), skills);
+                assert_eq!(rendered.contains("[Skill loaded: codex-audit]"), !skills);
                 assert_eq!(rendered.contains("[Skill loaded: example-skill]"), !skills);
                 assert_eq!(
                     rendered.contains("[Skill loaded: mixed-skill]"),

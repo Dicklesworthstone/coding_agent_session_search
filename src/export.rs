@@ -78,6 +78,21 @@ const SKILL_DIRECTORY_MARKER: &str = "Base directory for this skill:";
 pub(crate) const SAFE_HTML_EXPORT_FILENAME: &str = "conversation-export.html";
 pub(crate) const SAFE_MARKDOWN_EXPORT_FILENAME: &str = "conversation-export.md";
 
+// Codex selected skill messages carry the name and source path before the
+// file contents. Match the header in both decoded text and serialized source
+// envelopes (including an archived JSONL line inside another JSON string).
+// Requiring both tags keeps ordinary discussions of a <skill> tag visible.
+fn codex_skill_name(content: &str) -> Option<&str> {
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"<skill>(?:[[:space:]]|\\+[nrt])*<name>([^<\r\n]*)</name>(?:[[:space:]]|\\+[nrt])*<path>")
+            .expect("valid Codex skill header regex")
+    });
+    if !content.contains("<skill>") {
+        return None;
+    }
+    HEADER.captures(content)?.get(1).map(|name| name.as_str())
+}
+
 #[derive(Clone, Copy, Debug, Default, clap::Args)]
 pub struct ExportInjections {
     /// Include the full content of injected skills.
@@ -96,7 +111,8 @@ impl ExportInjections {
     };
 
     fn excludes(self, content: &str) -> bool {
-        (!self.include_skills && content.contains(SKILL_DIRECTORY_MARKER))
+        (!self.include_skills
+            && (content.contains(SKILL_DIRECTORY_MARKER) || codex_skill_name(content).is_some()))
             || (!self.include_system_reminders
                 && (content.contains("<system-reminder>")
                     || content.contains(
@@ -295,31 +311,38 @@ fn title_matches_hidden_pi_tools(
         })
 }
 
-// Only use a path basename with the syntax of a skill identifier. Never copy
+// Only copy a validated identifier from the provider header. Never copy
 // prose, the absolute path, or source record metadata into the replacement.
 fn skill_placeholder(message: &Value) -> Option<Value> {
     if crate::extract_role(message) != "user" {
         return None;
     }
     let content = crate::extract_text_content_without_tool_blocks(message);
-    let directory = content
-        .lines()
-        .find_map(|line| line.trim_start().strip_prefix(SKILL_DIRECTORY_MARKER))?
-        .trim()
-        .trim_end_matches(['/', '\\']);
-    let name = directory.rsplit(['/', '\\']).next().filter(|name| {
-        name.len() <= 64
-            && name
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    });
+    let name = codex_skill_name(&content).or_else(|| {
+        content
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix(SKILL_DIRECTORY_MARKER))?
+            .trim()
+            .trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+    })?;
+    let safe_name = if name.len() <= 64
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        name
+    } else {
+        "unknown"
+    };
     Some(serde_json::json!({
         "role": "system",
-        "content": format!("[Skill loaded: {}]", name.unwrap_or("unknown")),
+        "content": format!("[Skill loaded: {safe_name}]"),
     }))
 }
 
@@ -2057,6 +2080,32 @@ mod tests {
     }
 
     #[test]
+    fn codex_skill_policy_handles_rollout_blocks_and_serialized_archive_lines() {
+        let skill = "<skill>\r\n<name>private/unsafe name</name>\r\n<path>/private/SKILL.md</path>\nPRIVATE_BODY\n</skill>";
+        let record = serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type":"input_text","text":skill}]
+        }});
+        let archived = serde_json::json!({"source_line": record.to_string()});
+        let policy = ExportInjections::default();
+        for value in [&record, &archived] {
+            assert!(policy.excludes_raw(value));
+            assert!(
+                !ExportInjections {
+                    include_skills: true,
+                    ..policy
+                }
+                .excludes_raw(value)
+            );
+        }
+        assert_eq!(
+            skill_placeholder(&record),
+            Some(serde_json::json!({
+                "role": "system", "content": "[Skill loaded: unknown]"
+            }))
+        );
+    }
+
+    #[test]
     fn skill_injection_policy_preserves_ordinary_discussion() {
         for marker in [
             "Base directory for this skill:",
@@ -2079,6 +2128,8 @@ mod tests {
             "skillInjection: is a label without matched entries.",
             "Discuss skillInjection and matchedSkills as separate field names.",
             "The skill tool should preserve ordinary discussion.",
+            "A <skill> tag can refer to a <path>.",
+            "<skill><name>ordinary XML example</name><rating>5</rating></skill>",
         ] {
             assert!(!is_skill_injection(ordinary), "{ordinary}");
         }
