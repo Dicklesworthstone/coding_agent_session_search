@@ -2893,7 +2893,23 @@ pub struct SyncIndexJournal {
     path: PathBuf,
     pending: std::collections::BTreeSet<String>,
     completed: std::collections::BTreeMap<String, String>,
+    archive_sequences: std::collections::BTreeMap<String, u64>,
     _lease: std::fs::File,
+}
+
+/// A stable archive incarnation and a separately advancing canonical boundary.
+/// Appends may advance the boundary without invalidating completed source scans;
+/// an observed rollback must never inherit a newer completion receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncIndexArchiveWitness {
+    pub context: String,
+    pub mutation_seq: u64,
+}
+
+impl SyncIndexArchiveWitness {
+    pub(crate) fn can_reuse(&self, previous: &Self) -> bool {
+        self.context == previous.context && self.mutation_seq >= previous.mutation_seq
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2904,6 +2920,9 @@ struct SyncIndexJournalState {
     /// Missing receipts from older state require one conservative index pass.
     #[serde(default)]
     completed: std::collections::BTreeMap<String, String>,
+    /// Older path-only receipts have no canonical boundary and cannot be reused.
+    #[serde(default)]
+    archive_sequences: std::collections::BTreeMap<String, u64>,
 }
 
 const SYNC_INDEX_JOURNAL_MAX_BYTES: u64 = 1024 * 1024;
@@ -2972,7 +2991,7 @@ impl SyncIndexJournal {
                     .map_err(|error| {
                         std::io::Error::new(std::io::ErrorKind::InvalidData, error)
                     })?;
-                if state.version != 1 {
+                if !(1..=2).contains(&state.version) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "unsupported source sync index journal version",
@@ -2984,6 +3003,7 @@ impl SyncIndexJournal {
                 version: 1,
                 pending: std::collections::BTreeSet::new(),
                 completed: std::collections::BTreeMap::new(),
+                archive_sequences: std::collections::BTreeMap::new(),
             },
             Err(error) => return Err(error),
         };
@@ -2991,8 +3011,25 @@ impl SyncIndexJournal {
             path,
             pending: state.pending,
             completed: state.completed,
+            archive_sequences: state.archive_sequences,
             _lease: lease,
         })
+    }
+
+    /// Require both the source contract and an unregressed archive witness.
+    /// Persist debt before transport even when a previous receipt is reusable.
+    pub(crate) fn mark_pending_for_archive(
+        &mut self,
+        source: &SourceDefinition,
+        archive: Option<&SyncIndexArchiveWitness>,
+    ) -> Result<bool, std::io::Error> {
+        let archive_matches = archive.is_some_and(|current| {
+            self.archive_sequences
+                .get(&source.name)
+                .is_some_and(|previous| current.mutation_seq >= *previous)
+        });
+        let needs_index = self.mark_pending(source, archive.map(|value| value.context.as_str()))?;
+        Ok(needs_index || !archive_matches)
     }
 
     /// Persist before transport. Return whether a prior interruption or a
@@ -3043,6 +3080,27 @@ impl SyncIndexJournal {
         sources: impl IntoIterator<Item = &'a SourceDefinition>,
         contract: Option<&str>,
     ) -> Result<(), std::io::Error> {
+        self.clear_sources_with_archive(sources, contract, None)
+    }
+
+    pub(crate) fn clear_sources_for_archive<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a SourceDefinition>,
+        archive: Option<&SyncIndexArchiveWitness>,
+    ) -> Result<(), std::io::Error> {
+        self.clear_sources_with_archive(
+            sources,
+            archive.map(|value| value.context.as_str()),
+            archive.map(|value| value.mutation_seq),
+        )
+    }
+
+    fn clear_sources_with_archive<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a SourceDefinition>,
+        contract: Option<&str>,
+        mutation_seq: Option<u64>,
+    ) -> Result<(), std::io::Error> {
         let mut changed = false;
         for source in sources {
             changed |= self.pending.remove(&source.name);
@@ -3054,6 +3112,12 @@ impl SyncIndexJournal {
                 // A complete handoff can finish current debt without granting
                 // future reuse to an unversioned or unknown ingest contract.
                 changed |= self.completed.remove(&source.name).is_some();
+            }
+            if let Some(sequence) = mutation_seq {
+                changed |= self.archive_sequences.get(&source.name) != Some(&sequence);
+                self.archive_sequences.insert(source.name.clone(), sequence);
+            } else {
+                changed |= self.archive_sequences.remove(&source.name).is_some();
             }
         }
         if changed {
@@ -3071,6 +3135,7 @@ impl SyncIndexJournal {
         let mut changed = false;
         for source in sources {
             changed |= self.completed.remove(source).is_some();
+            changed |= self.archive_sequences.remove(source).is_some();
             changed |= self.pending.insert(source.to_owned());
         }
         if changed {
@@ -3086,9 +3151,10 @@ impl SyncIndexJournal {
 
     fn save(&self) -> Result<(), std::io::Error> {
         let state = SyncIndexJournalState {
-            version: 1,
+            version: 2,
             pending: self.pending.clone(),
             completed: self.completed.clone(),
+            archive_sequences: self.archive_sequences.clone(),
         };
         let encoded = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
         if encoded.len() as u64 > SYNC_INDEX_JOURNAL_MAX_BYTES {
@@ -3487,6 +3553,81 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[test]
+    fn sync_archive_receipts_upgrade_legacy_state_and_invalidate_their_sequence() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("sync_index_pending.json");
+        let source = SourceDefinition::ssh("workstation", "user@workstation");
+        let archive = SyncIndexArchiveWitness {
+            context: "archive-incarnation-and-policy".into(),
+            mutation_seq: 7,
+        };
+        let context = SyncIndexJournal::source_context(&source, &archive.context).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "pending": [], "completed": {"workstation": context},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        assert!(
+            journal
+                .mark_pending_for_archive(&source, Some(&archive))
+                .unwrap(),
+            "a matching legacy context without a canonical floor cannot skip indexing"
+        );
+        journal
+            .clear_sources_for_archive([&source], Some(&archive))
+            .unwrap();
+        drop(journal);
+
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        assert!(
+            !journal
+                .mark_pending_for_archive(&source, Some(&archive))
+                .unwrap()
+        );
+        journal
+            .clear_sources_for_archive([&source], Some(&archive))
+            .unwrap();
+        journal.invalidate_sources(["workstation"]).unwrap();
+        assert!(!journal.archive_sequences.contains_key("workstation"));
+        drop(journal);
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 2);
+        assert_eq!(persisted["archive_sequences"], serde_json::json!({}));
+        assert_eq!(persisted["completed"], serde_json::json!({}));
+        assert_eq!(persisted["pending"], serde_json::json!(["workstation"]));
+    }
+
+    #[test]
+    fn uncertified_completion_clears_current_debt_without_allowing_future_reuse() {
+        let temp = TempDir::new().unwrap();
+        let source = SourceDefinition::ssh("workstation", "user@workstation");
+        let archive = SyncIndexArchiveWitness {
+            context: "archive-incarnation-and-policy".into(),
+            mutation_seq: 7,
+        };
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        journal
+            .clear_sources_for_archive([&source], Some(&archive))
+            .unwrap();
+        assert!(journal.mark_pending_for_archive(&source, None).unwrap());
+        journal.clear_sources_for_archive([&source], None).unwrap();
+        assert!(journal.pending_sources(["workstation"]).is_empty());
+        assert!(!journal.archive_sequences.contains_key("workstation"));
+        assert!(!journal.completed.contains_key("workstation"));
+        assert!(
+            journal
+                .mark_pending_for_archive(&source, Some(&archive))
+                .unwrap()
+        );
+    }
+
 
     #[test]
     fn sync_index_journal_survives_interruption_and_transport_status_saves() {
@@ -3608,7 +3749,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("sync_index_pending.json");
         for encoded in [
-            r#"{"version":2,"pending":["workstation"]}"#,
+            r#"{"version":3,"pending":["workstation"]}"#,
             r#"{"version":1,"pending":["workstation"],"unknown":true}"#,
             r#"{"version":1,"pending":["workstation"]"#,
         ] {

@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod windows;
 
+/// Observe the held Windows file instead of resolving its pathname again.
+#[cfg(windows)]
+pub(crate) fn file_observation_from_handle(file: &std::fs::File) -> Option<Value> {
+    windows::observation_from_handle(file, "")
+}
+
 /// Evidence captured before the connector starts its own discovery and parsing.
 /// Optional sidecars may be selected before `should_scan_source` is called, so
 /// a parent observed only in that hook cannot cover the whole reconstruction.

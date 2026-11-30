@@ -21,6 +21,7 @@ pub mod semantic_progress;
 mod source_ledger_tests;
 mod source_writer_probe;
 pub(crate) mod staging_reclaim;
+mod sync_archive;
 #[cfg(test)]
 mod watch_ingestion_tests;
 #[cfg(all(test, unix))]
@@ -39575,20 +39576,19 @@ pub(crate) fn remote_sync_index_contract() -> Option<String> {
         .and_then(remote_mirror_scan_contract)
 }
 
-/// Bind a sync completion receipt to the archive that actually receives rows.
-pub(crate) fn remote_sync_index_contract_for_archive(db_path: &Path) -> Option<String> {
-    let scan_contract = remote_sync_index_contract()?;
-    remote_sync_archive_contract(db_path, &scan_contract)
+/// Bind a sync completion receipt to an existing canonical archive incarnation.
+pub(crate) fn remote_sync_index_contract_for_archive(
+    db_path: &Path,
+    scan_contract: &str,
+) -> Option<crate::sources::sync::SyncIndexArchiveWitness> {
+    remote_sync_archive_contract(db_path, scan_contract)
 }
 
-fn remote_sync_archive_contract(db_path: &Path, scan_contract: &str) -> Option<String> {
-    let context = serde_json::to_vec(&(
-        "remote-sync-archive-v1",
-        crate::normalize_path_identity(db_path),
-        scan_contract,
-    ))
-    .ok()?;
-    Some(blake3::hash(&context).to_hex().to_string())
+fn remote_sync_archive_contract(
+    db_path: &Path,
+    scan_contract: &str,
+) -> Option<crate::sources::sync::SyncIndexArchiveWitness> {
+    sync_archive::capture(db_path, scan_contract)
 }
 
 fn remote_mirror_scan_contract(policy: &WorkspaceExclusions) -> Option<String> {
@@ -40287,6 +40287,8 @@ mod mirror_scan_skip_tests {
         let temp = TempDir::new()?;
         let first = temp.path().join("first.db");
         let second = temp.path().join("second.db");
+        FrankenStorage::open(&first)?.close()?;
+        FrankenStorage::open(&second)?.close()?;
         let first_contract = remote_sync_archive_contract(&first, "parser-and-policy")
             .context("first archive contract")?;
         let second_contract = remote_sync_archive_contract(&second, "parser-and-policy")
@@ -40294,18 +40296,18 @@ mod mirror_scan_skip_tests {
         let source = SourceDefinition::ssh("workstation", "user@workstation");
         let mut journal = SyncIndexJournal::acquire(temp.path())?;
 
-        assert!(journal.mark_pending(&source, Some(&first_contract))?);
-        journal.clear_sources([&source], Some(&first_contract))?;
-        assert!(!journal.mark_pending(&source, Some(&first_contract))?);
-        journal.clear_sources([&source], Some(&first_contract))?;
+        assert!(journal.mark_pending_for_archive(&source, Some(&first_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&first_contract))?;
+        assert!(!journal.mark_pending_for_archive(&source, Some(&first_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&first_contract))?;
 
         // Both archives share one data directory and one sync journal. A
         // completed handoff to one must not certify the other's missing rows.
-        assert!(journal.mark_pending(&source, Some(&second_contract))?);
-        journal.clear_sources([&source], Some(&second_contract))?;
-        assert!(!journal.mark_pending(&source, Some(&second_contract))?);
-        journal.clear_sources([&source], Some(&second_contract))?;
-        assert!(journal.mark_pending(&source, Some(&first_contract))?);
+        assert!(journal.mark_pending_for_archive(&source, Some(&second_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&second_contract))?;
+        assert!(!journal.mark_pending_for_archive(&source, Some(&second_contract))?);
+        journal.clear_sources_for_archive([&source], Some(&second_contract))?;
+        assert!(journal.mark_pending_for_archive(&source, Some(&first_contract))?);
         Ok(())
     }
 
@@ -40317,6 +40319,7 @@ mod mirror_scan_skip_tests {
         fs::create_dir(&real)?;
         let alias = temp.path().join("archive-alias");
         std::os::unix::fs::symlink(&real, &alias)?;
+        FrankenStorage::open(&real.join("selected.db"))?.close()?;
 
         let direct = remote_sync_archive_contract(&real.join("selected.db"), "parser-and-policy")
             .context("direct archive contract")?;

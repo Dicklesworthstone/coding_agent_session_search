@@ -120,7 +120,7 @@ pub(super) fn file_observation(path: &Path, encoded_path: &str) -> Option<Value>
     observation_from_handle(&file, encoded_path)
 }
 
-fn observation_from_handle(file: &File, encoded_path: &str) -> Option<Value> {
+pub(super) fn observation_from_handle(file: &File, encoded_path: &str) -> Option<Value> {
     let before = basic_info(file).ok()?;
     let identity = id_info(file).ok()?;
     let metadata = file.metadata().ok()?;

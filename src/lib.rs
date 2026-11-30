@@ -129617,6 +129617,21 @@ fn sources_sync_will_reindex(
     !no_index && !dry_run && (total_files > 0 || total_bytes > 0 || pending_index)
 }
 
+/// The outer option permits settling this completed index; the inner option
+/// permits future no-change reuse. An initially unknown archive has no owner
+/// witness from the index run, so finish its debt without certifying a later
+/// pathname read. One subsequent stable sync can establish that receipt.
+fn sources_sync_archive_completion<'a>(
+    before: Option<&crate::sources::sync::SyncIndexArchiveWitness>,
+    after: Option<&'a crate::sources::sync::SyncIndexArchiveWitness>,
+) -> Option<Option<&'a crate::sources::sync::SyncIndexArchiveWitness>> {
+    match (before, after) {
+        (Some(before), Some(after)) if after.can_reuse(before) => Some(Some(after)),
+        (None, _) => Some(None),
+        _ => None,
+    }
+}
+
 /// A successful command can still defer source or lexical work. Missing or
 /// unrecognized diagnostics cannot certify that durable sync debt is finished.
 fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
@@ -129667,9 +129682,86 @@ fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
 #[cfg(test)]
 mod sources_sync_reindex_tests {
     use super::{
-        sources_sync_indexing_complete, sources_sync_retry_pending, sources_sync_will_reindex,
+        sources_sync_archive_completion, sources_sync_indexing_complete,
+        sources_sync_retry_pending, sources_sync_will_reindex,
     };
+    use crate::sources::config::SourceDefinition;
+    use crate::sources::sync::{SyncIndexArchiveWitness, SyncIndexJournal};
     use serde_json::{Value, json};
+
+    #[test]
+    fn first_archive_creation_finishes_debt_then_one_stable_pass_establishes_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = SourceDefinition::ssh("workstation", "user@workstation");
+        let created = SyncIndexArchiveWitness {
+            context: "new-archive-incarnation".into(),
+            mutation_seq: 1,
+        };
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        assert!(journal.mark_pending_for_archive(&source, None).unwrap());
+        let first_completion = sources_sync_archive_completion(None, Some(&created))
+            .expect("completed first indexing must settle current debt");
+        assert!(
+            first_completion.is_none(),
+            "a post-index pathname read alone cannot certify the indexer's owner"
+        );
+        journal
+            .clear_sources_for_archive([&source], first_completion)
+            .unwrap();
+        assert!(journal.pending_sources(["workstation"]).is_empty());
+        drop(journal);
+
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        assert!(
+            journal
+                .mark_pending_for_archive(&source, Some(&created))
+                .unwrap(),
+            "the first stable follow-up must establish its own receipt"
+        );
+        let completed = SyncIndexArchiveWitness {
+            mutation_seq: 2,
+            ..created.clone()
+        };
+        let completion = sources_sync_archive_completion(Some(&created), Some(&completed))
+            .expect("same archive after successful indexing");
+        assert_eq!(completion, Some(&completed));
+        journal
+            .clear_sources_for_archive([&source], completion)
+            .unwrap();
+        drop(journal);
+
+        let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
+        assert!(
+            !journal
+                .mark_pending_for_archive(&source, Some(&completed))
+                .unwrap(),
+            "ordinary zero-transfer syncs resume reusing the durable receipt"
+        );
+    }
+
+    #[test]
+    fn completed_index_does_not_certify_a_lost_replaced_or_rolled_back_owner() {
+        let before = SyncIndexArchiveWitness {
+            context: "original-archive".into(),
+            mutation_seq: 7,
+        };
+        let replacement = SyncIndexArchiveWitness {
+            context: "replacement-at-the-same-path".into(),
+            mutation_seq: 7,
+        };
+        let rollback = SyncIndexArchiveWitness {
+            mutation_seq: 6,
+            ..before.clone()
+        };
+        for after in [None, Some(&replacement), Some(&rollback)] {
+            assert!(sources_sync_archive_completion(Some(&before), after).is_none());
+        }
+        assert_eq!(
+            sources_sync_archive_completion(None, None),
+            Some(None),
+            "successful indexing with unavailable identity may settle debt but never grant reuse"
+        );
+    }
 
     #[test]
     fn transferred_files_or_retry_debt_require_indexing_unless_disabled() {
@@ -129802,7 +129894,10 @@ fn run_sources_sync(
         hint: Some("Run 'cass sources add' to configure a source".into()),
         retryable: false,
     })?;
-    let ingest_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
+    let ingest_contract = crate::indexer::remote_sync_index_contract();
+    let archive_before = ingest_contract.as_deref().and_then(|contract| {
+        crate::indexer::remote_sync_index_contract_for_archive(db_path, contract)
+    });
 
     // Filter to remote sources only
     let remote_sources: Vec<_> = config.remote_sources().collect();
@@ -129965,7 +130060,7 @@ fn run_sources_sync(
         // indexer starts must leave a retry when the next rsync transfers zero.
         let needs_index = if let Some(journal) = index_journal.as_mut() {
             journal
-                .mark_pending(source, ingest_contract.as_deref())
+                .mark_pending_for_archive(source, archive_before.as_ref())
                 .map_err(sources_sync_journal_error)?
         } else {
             false
@@ -130044,11 +130139,23 @@ fn run_sources_sync(
             if !needs_index
                 && report.total_files() == 0
                 && report.total_bytes() == 0
-                && let Some(journal) = index_journal.as_mut()
+                && let Some(before) = archive_before.as_ref()
             {
-                journal
-                    .clear_sources([*source], ingest_contract.as_deref())
-                    .map_err(sources_sync_journal_error)?;
+                // Transport can outlive an archive replacement or restore.
+                // Recheck against the admitted owner before clearing debt.
+                let current_contract = crate::indexer::remote_sync_index_contract();
+                let current_archive = current_contract.as_deref().and_then(|contract| {
+                    crate::indexer::remote_sync_index_contract_for_archive(db_path, contract)
+                });
+                if current_contract == ingest_contract
+                    && let Some(current) = current_archive.as_ref()
+                    && current.can_reuse(before)
+                    && let Some(journal) = index_journal.as_mut()
+                {
+                    journal
+                        .clear_sources_for_archive([*source], Some(current))
+                        .map_err(sources_sync_journal_error)?;
+                }
             }
         }
 
@@ -130243,8 +130350,15 @@ fn run_sources_sync(
     {
         // A complete scan cannot certify a failed transfer or policy/source
         // changes made while it ran. Unknown contracts cannot grant reuse.
-        let current_contract = crate::indexer::remote_sync_index_contract_for_archive(db_path);
+        let current_contract = crate::indexer::remote_sync_index_contract();
+        let current_archive = current_contract.as_deref().and_then(|contract| {
+            crate::indexer::remote_sync_index_contract_for_archive(db_path, contract)
+        });
         if current_contract == ingest_contract
+            && let Some(reusable_archive) = sources_sync_archive_completion(
+                archive_before.as_ref(),
+                current_archive.as_ref(),
+            )
             && let Ok(current_config) = SourcesConfig::load()
         {
             let unchanged_sources = successful_sources.iter().copied().filter(|source| {
@@ -130256,7 +130370,7 @@ fn run_sources_sync(
                 })
             });
             journal
-                .clear_sources(unchanged_sources, ingest_contract.as_deref())
+                .clear_sources_for_archive(unchanged_sources, reusable_archive)
                 .map_err(sources_sync_journal_error)?;
         }
     }
