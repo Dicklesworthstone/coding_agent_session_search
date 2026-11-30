@@ -28,6 +28,7 @@ mod watch_codex_preflight_tests;
 mod watch_source_cache;
 mod watch_source_ledger;
 mod watch_source_stability;
+mod watch_stop;
 
 use self::quarantine::{QuarantineKey, QuarantineState};
 use self::raw_source_exclusions::RawSourceExclusions;
@@ -1212,6 +1213,9 @@ pub struct IndexingProgress {
     /// engine's operation context. Its owner still drains the query and
     /// rollback before releasing storage or the index-run lock.
     storage_cancellation: crate::franken_sync::CancellationHandle,
+    /// Identifies this run's thread-local finish-current-batch scope. The
+    /// shared stop latch remains visible to signals and the shutdown watchdog.
+    stop_deferral_identity: Arc<()>,
     pub total: AtomicUsize,
     pub current: AtomicUsize,
     /// #332: monotonic work-liveness tick. Producer threads bump it once per
@@ -1380,7 +1384,7 @@ impl IndexingProgress {
     }
 
     fn check_stop(&self) -> Result<()> {
-        if self.stop_requested() {
+        if self.stop_requested() && !watch_stop::is_deferred(self) {
             return Err(anyhow::Error::new(IndexInterrupted));
         }
         Ok(())
@@ -37943,7 +37947,7 @@ fn reindex_paths_with_semantic_delta(
         }
 
         let conv_count = convs.len();
-        if explicit_watch_once {
+        if explicit_watch_once && conv_count == 0 {
             tracing::warn!(
                 ?kind,
                 scan_root = %root.path.display(),
@@ -37951,7 +37955,7 @@ fn reindex_paths_with_semantic_delta(
                 since_ts,
                 "watch_once_scan"
             );
-        } else {
+        } else if !explicit_watch_once {
             tracing::info!(?kind, conversations = conv_count, since_ts, "watch_scan");
         }
 
@@ -38086,6 +38090,24 @@ fn reindex_paths_with_semantic_delta(
             if chunk.is_empty() {
                 break;
             }
+            // A stop before admission must not start another chunk. Once a
+            // bounded chunk is admitted, finish its canonical and lexical
+            // writes before observing a later stop. The shared latch remains
+            // set for the shutdown watchdog and other threads throughout.
+            let mut admitted_batch = watch_stop::AdmittedBatch::enter(
+                opts.progress.as_deref(),
+                explicit_watch_once,
+            )?;
+            if explicit_watch_once && remaining_conversations == conv_count {
+                tracing::warn!(
+                    ?kind,
+                    scan_root = %root.path.display(),
+                    conversations = conv_count,
+                    admitted_conversations = chunk.len(),
+                    since_ts,
+                    "watch_once_scan"
+                );
+            }
             remaining_conversations = remaining_conversations.saturating_sub(chunk.len());
             if connector_name.is_none() {
                 connector_name = chunk.first().map(|conv| conv.agent_slug.clone());
@@ -38164,6 +38186,13 @@ fn reindex_paths_with_semantic_delta(
                 // A previous metadata transaction may already have landed.
                 // Its repeated packet then has zero mutations; the durable
                 // debt, rather than this packet's counts, requires repair.
+                // This is archive-wide repair, outside the bounded batch's
+                // stop deferral. Leave the durable debt for a later run if
+                // cancellation arrived after admission.
+                drop(admitted_batch.take());
+                if let Some(progress) = &opts.progress {
+                    progress.check_stop()?;
+                }
                 *t_index_guard = None;
                 rebuild_tantivy_from_db_deferred_startup_with_options(
                     &opts.db_path,
@@ -38171,6 +38200,10 @@ fn reindex_paths_with_semantic_delta(
                     count_total_conversations_exact(&storage)?,
                     opts.progress.clone(),
                     None,
+                )?;
+                admitted_batch = watch_stop::AdmittedBatch::enter(
+                    opts.progress.as_deref(),
+                    explicit_watch_once,
                 )?;
             }
             if t_index_guard.is_none() {
@@ -38260,6 +38293,10 @@ fn reindex_paths_with_semantic_delta(
                 // Do not leave a live watcher serving old workspace filters
                 // or an incomplete native-message repair checkpoint.
                 // The pre-mutation checkpoint remains pending if this fails.
+                drop(admitted_batch.take());
+                if let Some(progress) = &opts.progress {
+                    progress.check_stop()?;
+                }
                 *t_index_guard = None;
                 rebuild_tantivy_from_db_deferred_startup_with_options(
                     &opts.db_path,
@@ -38272,6 +38309,10 @@ fn reindex_paths_with_semantic_delta(
                     index_path,
                     opts.progress.as_ref(),
                 )?);
+                admitted_batch = watch_stop::AdmittedBatch::enter(
+                    opts.progress.as_deref(),
+                    explicit_watch_once,
+                )?;
                 lexical_update_deferred = false;
             }
             if lexical_update_deferred {
@@ -38367,6 +38408,7 @@ fn reindex_paths_with_semantic_delta(
                     "preserving partial watch watermark because a source failed or was excluded"
                 );
             }
+            drop(admitted_batch);
             if let Some(progress) = &opts.progress {
                 progress.tick_activity();
                 progress.check_stop()?;
@@ -77332,47 +77374,48 @@ c.close()
         assert_eq!(message_count, 2);
     }
 
+    struct StopOnWatchScan {
+        progress: Arc<IndexingProgress>,
+        observed: Arc<AtomicBool>,
+    }
+
+    #[derive(Default)]
+    struct WatchScanVisitor(bool);
+
+    impl tracing::field::Visit for WatchScanVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" && value == "watch_once_scan" {
+                self.0 = true;
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, format!("{value:?}").trim_matches('"'));
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::layer::Layer<S> for StopOnWatchScan {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = WatchScanVisitor::default();
+            event.record(&mut visitor);
+            if visitor.0 && !self.observed.swap(true, Ordering::SeqCst) {
+                // This event follows the real connector scan and admission of
+                // its first bounded chunk, before canonical/lexical writes.
+                self.progress.request_stop();
+            }
+        }
+    }
+
     #[test]
     #[serial]
     fn gh515_targeted_watch_once_finishes_admitted_batch_after_stop() -> Result<()> {
         use std::io::Write;
-        use tracing::field::{Field, Visit};
-        use tracing::{Event, Subscriber};
         use tracing_subscriber::Registry;
-        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-        struct StopOnWatchScan {
-            progress: Arc<IndexingProgress>,
-            observed: Arc<AtomicBool>,
-        }
-
-        #[derive(Default)]
-        struct WatchScanVisitor(bool);
-
-        impl Visit for WatchScanVisitor {
-            fn record_str(&mut self, field: &Field, value: &str) {
-                if field.name() == "message" && value == "watch_once_scan" {
-                    self.0 = true;
-                }
-            }
-
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.record_str(field, format!("{value:?}").trim_matches('"'));
-            }
-        }
-
-        impl<S: Subscriber> Layer<S> for StopOnWatchScan {
-            fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
-                let mut visitor = WatchScanVisitor::default();
-                event.record(&mut visitor);
-                if visitor.0 && !self.observed.swap(true, Ordering::SeqCst) {
-                    // This event follows the real connector scan. Stop is
-                    // requested after work admission, before that selected
-                    // batch's canonical and lexical writes finish.
-                    self.progress.request_stop();
-                }
-            }
-        }
+        use tracing_subscriber::layer::SubscriberExt;
 
         for watch in [false, true] {
             let tmp = tempfile::tempdir()?;
@@ -77473,6 +77516,116 @@ c.close()
             );
             recovered.close()?;
             assert_eq!(watch_lexical_search_ids(&index_path, marker), published);
+            assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh515_targeted_watch_once_stops_between_bounded_chunks_and_resumes() -> Result<()> {
+        use std::io::Write;
+        use tracing_subscriber::Registry;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _chunk_size = set_env_var("CASS_WATCH_INGEST_CHUNK_SIZE", "1");
+        for watch in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let data_dir = tmp.path().join("cass-data");
+            let sessions_root = tmp.path().join(".codex/sessions");
+            let sessions: Vec<_> = (0..3)
+                .map(|index| sessions_root.join(format!("rollout-gh515-bounded-{index}.jsonl")))
+                .collect();
+            for (index, session) in sessions.iter().enumerate() {
+                write_semantic_watch_once_codex_session(
+                    session,
+                    &format!("gh515-bounded-{index}"),
+                    "initial",
+                )?;
+            }
+            let mut opts = semantic_watch_once_opts(
+                &data_dir,
+                &sessions_root,
+                Arc::new(IndexingProgress::default()),
+            );
+            opts.semantic = false;
+            opts.watch = watch;
+            run_index(opts.clone(), None)?;
+
+            let marker = "gh515boundedbatchturn";
+            for (index, session) in sessions.iter().enumerate() {
+                fs::OpenOptions::new().append(true).open(session)?.write_all(
+                    format!(
+                        r#"{{"timestamp":"2026-05-28T09:00:03.000Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{marker} user {index}"}}]}}}}
+{{"timestamp":"2026-05-28T09:00:04.000Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"{marker} assistant {index}"}}]}}}}
+"#
+                    )
+                    .as_bytes(),
+                )?;
+                fs::File::options().write(true).open(session)?.set_times(
+                    fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)),
+                )?;
+            }
+            let progress = Arc::new(IndexingProgress::default());
+            opts.progress = Some(Arc::clone(&progress));
+            let observed = Arc::new(AtomicBool::new(false));
+            let subscriber = Registry::default().with(StopOnWatchScan {
+                progress: Arc::clone(&progress),
+                observed: Arc::clone(&observed),
+            });
+            let result =
+                tracing::subscriber::with_default(subscriber, || run_index(opts.clone(), None));
+            assert!(observed.load(Ordering::SeqCst), "no batch was admitted");
+            let error = result.expect_err("stop must remain an interrupted result");
+            assert!(error.downcast_ref::<IndexInterrupted>().is_some(), "{error:#}");
+            assert!(progress.stop_requested(), "the shared stop must remain latched");
+
+            let storage = FrankenStorage::open(&opts.db_path)?;
+            let committed = watch_lexical_canonical_rows(&storage);
+            assert_eq!(committed.len(), 8, "finish one chunk, not the whole root");
+            let added: Vec<_> = committed
+                .iter()
+                .filter(|row| row.3.contains(marker))
+                .collect();
+            assert_eq!(added.len(), 2, "the admitted turn must be committed whole");
+            assert_eq!(added[0].0, added[1].0, "only one source should advance");
+            assert!(
+                storage.raw().query_row_map(
+                    "SELECT COUNT(*) FROM meta WHERE key LIKE 'watch_lexical_replay_v1:%'",
+                    &[],
+                    |row| row.get_typed::<i64>(0),
+                )? > 0,
+                "unfinished chunks must retain replay debt"
+            );
+            storage.close()?;
+            let index_path = index_dir(&data_dir)?;
+            assert_eq!(watch_lexical_search_ids(&index_path, marker).len(), 2);
+            assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
+
+            opts.progress = Some(Arc::new(IndexingProgress::default()));
+            run_index(opts.clone(), None)?;
+            let recovered = FrankenStorage::open(&opts.db_path)?;
+            let final_rows = watch_lexical_canonical_rows(&recovered);
+            assert_eq!(final_rows.len(), 12, "resume must finish without duplicate rows");
+            assert!(committed.iter().all(|row| final_rows.contains(row)));
+            assert_eq!(
+                recovered.raw().query_row_map(
+                    "SELECT COUNT(*) FROM meta WHERE key LIKE 'watch_lexical_replay_v1:%'",
+                    &[],
+                    |row| row.get_typed::<i64>(0),
+                )?,
+                0,
+                "complete retry must discharge the original replay debt"
+            );
+            assert_eq!(
+                recovered.raw().query_row_map("PRAGMA integrity_check", &[], |row| {
+                    row.get_typed::<String>(0)
+                })?,
+                "ok"
+            );
+            assert!(recovered.raw().query("PRAGMA foreign_key_check")?.is_empty());
+            recovered.close()?;
+            assert_eq!(watch_lexical_search_ids(&index_path, marker).len(), 6);
             assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
         }
         Ok(())
