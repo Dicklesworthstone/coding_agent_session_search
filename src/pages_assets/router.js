@@ -363,6 +363,10 @@ export function buildSearchPath(query = "", filters = {}) {
     params.set("q", query);
   }
 
+  if (hasExplicitFilterValue(filters.searchMode) && filters.searchMode !== "auto") {
+    params.set("mode", filters.searchMode);
+  }
+
   if (hasExplicitFilterValue(filters.agent)) {
     params.set("agent", filters.agent);
   }
@@ -381,6 +385,12 @@ export function buildSearchPath(query = "", filters = {}) {
     if (hasExplicitFilterValue(filters.until)) {
       params.set("until", filters.until);
     }
+    if (filters.timePreset === "custom" &&
+        !hasExplicitFilterValue(filters.since) && !hasExplicitFilterValue(filters.until)) {
+      // Keep an invalid custom range invalid across navigation. Omitting the
+      // marker would silently broaden it to all time.
+      params.set("time", "custom");
+    }
   }
 
   const queryString = params.toString();
@@ -395,6 +405,7 @@ export function buildSearchPath(query = "", filters = {}) {
 export function parseSearchParams(route) {
   return {
     query: route.query.q || "",
+    searchMode: route.query.mode || "auto",
     agent: route.query.agent || null,
     workspace: route.query.workspace || null,
     timePreset: route.query.time || null,

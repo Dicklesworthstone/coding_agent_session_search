@@ -50,8 +50,10 @@ const state = {
   conversationId: null,
   messageId: null,
   searchQuery: "",
+  searchMode: "auto",
   searchFilters: {
     agent: null,
+    workspace: null,
     since: null,
     until: null,
     timePreset: null,
@@ -427,17 +429,52 @@ function refreshAfterDatabaseReady() {
       break;
   }
 
+  rememberSearchNavigation();
   handleSearchRoute({
     query: {
       q: state.searchQuery,
+      mode: state.searchMode,
       agent: state.searchFilters.agent,
+      workspace: state.searchFilters.workspace,
       since: state.searchFilters.since,
       until: state.searchFilters.until,
-      time:
-        state.searchFilters.timePreset && state.searchFilters.timePreset !== "custom"
-          ? state.searchFilters.timePreset
-          : null,
+      time: state.searchFilters.timePreset,
     },
+  });
+}
+
+// Keep only the parameters needed to rerun the search. Results and snippets
+// still belong to search.js and are discarded whenever its view is left.
+function rememberSearchNavigation() {
+  const search = getSearchState();
+  state.searchQuery = search.query;
+  state.searchMode = search.searchMode || "auto";
+  const filters = search.filters;
+  if (!search.filterError) {
+    const since = filters.since ?? null;
+    const until = filters.until ?? null;
+    state.searchFilters = {
+      agent: filters.agent ?? null,
+      workspace: filters.workspace ?? null,
+      since,
+      until,
+      // Returning to a search must reuse the executed window, not move a
+      // relative "past week" window forward while a conversation is open.
+      timePreset: since !== null || until !== null
+        ? "custom" : filters.timePreset ?? null,
+    };
+  } else {
+    // Preserve rejected route bounds so navigation cannot turn an error
+    // into an unrestricted search. Independent UI selections may still change.
+    state.searchFilters.agent = filters.agent ?? null;
+    state.searchFilters.workspace = filters.workspace ?? null;
+  }
+}
+
+function previousSearchPath() {
+  return buildSearchPath(state.searchQuery, {
+    ...state.searchFilters,
+    searchMode: state.searchMode,
   });
 }
 
@@ -538,6 +575,7 @@ function handleRouteChange(route) {
     clearViewer();
   }
   if (leavingSearch) {
+    rememberSearchNavigation();
     clearSearch({ reloadRecent: false });
   }
   if (leavingStats) {
@@ -578,8 +616,10 @@ function handleSearchRoute(route = { query: {} }) {
   state.conversationId = null;
   state.messageId = null;
   state.searchQuery = searchParams.query;
+  state.searchMode = searchParams.searchMode ?? "auto";
   state.searchFilters = {
     agent: searchParams.agent,
+    workspace: searchParams.workspace,
     since: searchParams.since,
     until: searchParams.until,
     timePreset: searchParams.timePreset,
@@ -596,7 +636,9 @@ function handleSearchRoute(route = { query: {} }) {
 
   if (
     state.searchQuery ||
+    state.searchMode !== "auto" ||
     state.searchFilters.agent ||
+    state.searchFilters.workspace ||
     state.searchFilters.since ||
     state.searchFilters.until ||
     state.searchFilters.timePreset
@@ -605,6 +647,10 @@ function handleSearchRoute(route = { query: {} }) {
     setSearchRoute(searchParams).catch((error) => {
       console.warn("[Viewer] Failed to run search route from URL:", error);
     });
+    // Route validation and filter resolution are synchronous, before the
+    // search yields to paint. Capture without a late promise restoring state
+    // after navigation or session lock.
+    rememberSearchNavigation();
     return;
   }
 
@@ -912,6 +958,16 @@ function renderSettingsErrorPanel(message) {
 function handleResultSelect(conversationId, messageId = null) {
   // Navigate using router
   if (router) {
+    if (state.view === "search") {
+      rememberSearchNavigation();
+      // Search controls do not rewrite the URL on every keystroke. Replace
+      // this entry before pushing a result so browser Back restores them too.
+      if (window.history?.replaceState && window.location?.href) {
+        const url = new URL(window.location.href);
+        url.hash = previousSearchPath();
+        window.history.replaceState(null, "", url.toString());
+      }
+    }
     router.goToConversation(conversationId, messageId);
   }
 }
@@ -924,23 +980,27 @@ function handleBackToSearch() {
 
   // Navigate using router
   if (router) {
-    const searchState = getSearchState();
-    router.navigate(buildSearchPath(searchState.query, searchState.filters));
+    router.navigate(previousSearchPath());
   }
 }
 
-function syncLockedViewerState() {
+function resetNavigationState() {
   state.view = "search";
   state.conversationId = null;
   state.messageId = null;
   state.searchQuery = "";
+  state.searchMode = "auto";
   state.searchFilters = {
     agent: null,
+    workspace: null,
     since: null,
     until: null,
     timePreset: null,
   };
+}
 
+function syncLockedViewerState() {
+  resetNavigationState();
   if (window?.location?.href) {
     const url = new URL(window.location.href);
     url.hash = "/";
@@ -975,9 +1035,7 @@ function handleGlobalLock(event) {
  * Navigate to a conversation (public API)
  */
 export function navigateToConversation(conversationId, messageId = null) {
-  if (router) {
-    router.goToConversation(conversationId, messageId);
-  }
+  handleResultSelect(conversationId, messageId);
 }
 
 /**
@@ -1112,6 +1170,7 @@ export function cleanup() {
   storageReady = null;
   settingsReady = false;
   state.initialized = false;
+  resetNavigationState();
 
   cleanupSettings();
   closeDatabase();
@@ -1125,7 +1184,7 @@ export function cleanup() {
  * Get current application state
  */
 export function getState() {
-  return { ...state };
+  return { ...state, searchFilters: { ...state.searchFilters } };
 }
 
 /**

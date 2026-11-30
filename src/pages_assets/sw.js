@@ -7,7 +7,7 @@
 
 // Bump whenever any shipped archive asset or cache policy changes. A new name
 // keeps install from mutating the active generation entry-by-entry.
-const CACHE_VERSION = "v11";
+const CACHE_VERSION = "v12";
 const STATIC_ASSETS = [
   "./",
   "./index.html",

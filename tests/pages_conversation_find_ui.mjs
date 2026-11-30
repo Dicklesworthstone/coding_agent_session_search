@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import vm from "node:vm";
 
 const sourceText = await readFile(new URL("../src/pages_assets/viewer.js", import.meta.url), "utf8");
+const SPECIAL_WORKSPACE = '/work/a?x=1&title="<img src=x onerror=alert(1)>"/#100%';
 
 class Events {
   listeners = new Map();
@@ -41,6 +42,9 @@ class Element extends Events {
     this.textContent = "";
     this.attrs = new Map();
     this.dataset = {};
+    this.children = [];
+    this.style = {};
+    this.scrollTop = 0;
     this.classes = new Set();
     this.classList = {
       add: (...names) => names.forEach((name) => this.classes.add(name)),
@@ -54,24 +58,45 @@ class Element extends Events {
   }
   set innerHTML(value) {
     this.html = value;
+    this.children = [];
     // Establish IDs/classes only; there is deliberately no layout simulation.
-    for (const match of value.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) {
-      const element = new Element(this.document, match[1]);
+    for (const match of value.matchAll(/<([a-z][\w-]*)\b([^>]*)>/gi)) {
+      const id = match[0].match(/\bid="([^"]+)"/)?.[1] ?? "";
+      const element = new Element(this.document, id);
+      element.tagName = match[1];
       const classes = match[0].match(/class="([^"]*)"/)?.[1] ?? "";
       element.classList.add(...classes.split(/\s+/).filter(Boolean));
-      this.document.nodes.set(element.id, element);
+      for (const attr of match[0].matchAll(/data-([\w-]+)="([^"]*)"/g)) {
+        element.dataset[attr[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = attr[2];
+      }
+      if (id) this.document.nodes.set(id, element);
+      this.appendChild(element);
     }
   }
-  get innerHTML() { return this.html ?? this.textContent.replaceAll("&", "&amp;").replaceAll("<", "&lt;"); }
+  get innerHTML() { return this.html ?? this.textContent.replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"); }
   setAttribute(name, value) { this.attrs.set(name, String(value)); }
   removeAttribute(name) { this.attrs.delete(name); }
   getAttribute(name) { return this.attrs.get(name) ?? null; }
-  querySelectorAll() { return []; }
+  matches(selector) {
+    return selector.startsWith(".") ? this.classList.contains(selector.slice(1))
+      : selector.startsWith("#") && this.id === selector.slice(1);
+  }
+  querySelectorAll(selector) {
+    return this.children.flatMap((child) => [
+      ...(child.matches(selector) ? [child] : []), ...child.querySelectorAll(selector),
+    ]);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  get options() { return this.children.filter((child) => child.tagName === "option"); }
   focus() { this.document.activeElement = this; }
   select() { this.selected = true; }
-  closest(selector) { return selector === "[data-find-action]" && this.dataset.findAction ? this : null; }
-  appendChild() {}
-  remove() {}
+  closest(selector) {
+    return (selector === "[data-find-action]" && this.dataset.findAction) || this.matches(selector)
+      ? this : this.parent?.closest(selector) ?? null;
+  }
+  appendChild(child) { child.parent = this; this.children.push(child); }
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); }
 }
 
 function deferred() {
@@ -80,17 +105,19 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function fixture(realRows = null) {
+async function fixture(realRows = null, navigation = false) {
   const document = { nodes: new Map(), activeElement: null,
     getElementById(id) { return this.nodes.get(id) ?? null; },
-    createElement() { return new Element(this); },
+    createElement(tag = "div") { const element = new Element(this); element.tagName = tag; return element; },
   };
   for (const id of ["app-content", "root", "body"]) document.nodes.set(id, new Element(document, id));
   document.documentElement = document.nodes.get("root");
   document.body = document.nodes.get("body");
   const window = new Events();
   window.location = { hash: "#/", href: "https://example.invalid/archive/#/" };
+  const replacedHistory = [];
   window.history = { replaceState(_state, _unused, href) {
+    replacedHistory.push(href);
     window.location.href = href;
     window.location.hash = new URL(href).hash;
   } };
@@ -103,6 +130,8 @@ async function fixture(realRows = null) {
   const sources = [];
   const rendered = [];
   let currentConversation = null;
+  let onBack;
+  let now = 1_800_000_000_000;
   const logs = [];
   const stubRouter = {
     navigate(path, options) {
@@ -133,7 +162,7 @@ async function fixture(realRows = null) {
   const imports = {
     "./conversation.js": { cleanupConversationViewer: () => { currentConversation = null; },
       clearViewer: () => { currentConversation = null; }, getCurrentConversation: () => currentConversation,
-      initConversationViewer: noOp, loadConversation: (id, message) => {
+      initConversationViewer: (_container, back) => { onBack = back; }, loadConversation: (id, message) => {
         currentConversation = { id };
         rendered.push({ id, message });
         document.getElementById("conversation-view").innerHTML = "<article>rendered message</article>";
@@ -154,18 +183,43 @@ async function fixture(realRows = null) {
     "./stats.js": { clearStatsCache: noOp, initStats: noOp, renderStatsDashboard: noOp },
     "./storage.js": { initStorage: async () => {}, StorageKeys: { THEME: "theme" } },
   };
-  const context = vm.createContext({ document, window, AbortController, URL, setTimeout,
+  const context = vm.createContext({ document, window, AbortController, URL, URLSearchParams, setTimeout, clearTimeout,
+    Date: class extends Date { static now() { return now; } },
     console: Object.fromEntries(["log", "debug", "warn", "error"].map((key) => [key, (...args) => logs.push(args)])),
     localStorage: { getItem: () => null }, CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
   });
   const sqlReads = [];
-  if (realRows) {
+  const realModules = new Map();
+  if (realRows || navigation) {
     const native = new DatabaseSync(":memory:");
-    native.exec(`CREATE TABLE messages (
-      id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER, content TEXT);
-      CREATE INDEX message_order ON messages(conversation_id, idx);`);
-    const insert = native.prepare("INSERT INTO messages VALUES(?, ?, ?, ?)");
-    for (const row of realRows) insert.run(row.id, row.conversation, row.idx, row.content);
+    native.exec(`CREATE TABLE conversations (
+      id INTEGER PRIMARY KEY, agent TEXT, workspace TEXT, title TEXT, source_path TEXT,
+      started_at INTEGER, ended_at INTEGER, message_count INTEGER, metadata_json TEXT);
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER, content TEXT, role TEXT);
+      CREATE INDEX message_order ON messages(conversation_id, idx);
+      CREATE VIRTUAL TABLE messages_fts USING fts5(content, tokenize = 'porter unicode61');
+      CREATE VIRTUAL TABLE messages_code_fts USING fts5(content, tokenize = 'unicode61');`);
+    const insert = native.prepare("INSERT INTO messages(id,conversation_id,idx,content) VALUES(?, ?, ?, ?)");
+    for (const row of realRows ?? []) insert.run(row.id, row.conversation, row.idx, row.content);
+    if (navigation) {
+      const rows = [
+        [1, "/project/one", "run selected answer", 3000],
+        [2, "/project/one", "running related answer", 3000],
+        [3, "/project/two", "run other project", 3000],
+        [4, "/project/one", "run older answer", 1000],
+        [5, SPECIAL_WORKSPACE, "run special workspace", 3000],
+      ];
+      for (const [id, workspace, content, started] of rows) {
+        native.prepare("INSERT INTO conversations VALUES(?, 'codex', ?, ?, '/source', ?, ?, 1, '{}')")
+          .run(id, workspace, `Conversation ${id}`, started, started);
+        insert.run(id * 10, id, 0, content);
+        for (const table of ["messages_fts", "messages_code_fts"]) {
+          native.prepare(`INSERT INTO ${table}(rowid,content) VALUES(?, ?)`).run(id * 10, content);
+        }
+      }
+      native.exec("PRAGMA query_only=ON");
+    }
     const handle = {
       prepare(sql) {
         const statement = native.prepare(sql);
@@ -196,11 +250,26 @@ async function fixture(realRows = null) {
     for (const name of ["ConversationMessageSource", "closeDatabase", "isDatabaseReady"]) {
       imports["./database.js"][name] = dbModule.namespace[name];
     }
+    if (navigation) realModules.set("./database.js", dbModule);
+  }
+  if (navigation) {
+    for (const path of ["router.js", "virtual-list.js", "search.js"]) {
+      const text = await readFile(new URL(`../src/pages_assets/${path}`, import.meta.url), "utf8");
+      const real = new vm.SourceTextModule(text, { context });
+      await real.link((specifier) => {
+        const dependency = realModules.get(specifier);
+        assert(dependency, `unexpected ${path} import ${specifier}`);
+        return dependency;
+      });
+      await real.evaluate();
+      realModules.set(`./${path}`, real);
+    }
   }
   const module = new vm.SourceTextModule(sourceText + `
     export const findTest = { runTranscriptFind, openTranscriptFind, closeTranscriptFind };
   `, { context });
   await module.link(async (specifier) => {
+    if (realModules.has(specifier)) return realModules.get(specifier);
     const values = imports[specifier];
     assert(values, `unexpected dependency ${specifier}`);
     return new vm.SyntheticModule(Object.keys(values), function () {
@@ -211,8 +280,14 @@ async function fixture(realRows = null) {
   const api = module.namespace;
   api.init();
   await Promise.resolve();
+  if (navigation) await new Promise((resolve) => setTimeout(resolve, 0));
   const node = (id) => document.getElementById(`transcript-find${id ? `-${id}` : ""}`);
-  return { api, window, document, calls, sources, routes, rendered, logs, navigate, node, sqlReads,
+  return { api, window, document, calls, sources, routes, rendered, logs, navigate, node, sqlReads, replacedHistory,
+    search: realModules.get("./search.js")?.namespace,
+    route(path) { window.location.hash = `#${path}`; window.fire("hashchange"); },
+    backToSearch() { onBack(); window.fire("hashchange"); },
+    flushNavigation() { window.fire("hashchange"); },
+    setNow(value) { now = value; },
     input(text) { node("input").value = text; node("input").fire("input"); },
     click(action) { const button = new Element(document); button.dataset.findAction = action;
       return node("").fire("click", { target: button }); },
@@ -523,3 +598,268 @@ test("loading or missing conversation metadata is not mistaken for a successfull
     assert.equal(f.node("form").getAttribute("aria-busy"), "false");
   } finally { f.close(); }
 });
+
+// These navigation cases run the real viewer, router, search controller and
+// database SQL together. Only peripheral panels, transcript rendering and the
+// DOM event surface are controlled; SQLite/FTS5 executes each actual query.
+async function navigationSettled() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.resolve();
+}
+
+function displayedConversations(f) {
+  return [...f.document.getElementById("results-list").innerHTML.matchAll(/data-conversation-id="(\d+)"/g)]
+    .map((match) => Number(match[1]));
+}
+
+function chooseSearchMode(f, mode) {
+  const button = f.document.getElementById("search-view").querySelectorAll(".search-mode-btn")
+    .find((candidate) => candidate.dataset.mode === mode);
+  assert(button, `missing rendered ${mode} mode button`);
+  f.document.getElementById("search-mode-toggle").fire("click", { target: button });
+}
+
+test("viewer applies workspace-only deep links and intersects workspace with full-text queries", async () => {
+  const f = await fixture(null, true);
+  try {
+    f.route("/search?workspace=%2Fproject%2Fone");
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), [2, 1, 4]);
+    assert.equal(f.search.getSearchState().filters.workspace, "/project/one");
+    assert.equal(f.api.getState().searchFilters.workspace, "/project/one");
+    f.route("/search?q=selected&workspace=%2Fproject%2Fone");
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), [1]);
+    f.route("/search?q=selected&workspace=%2Fproject%2Ftwo");
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), []);
+    assert.equal(f.search.getSearchState().resultCount, 0);
+  } finally { f.close(); }
+});
+
+test("unknown or hostile workspace routes stay exact and cannot widen or become markup", async () => {
+  const f = await fixture(null, true);
+  try {
+    for (const workspace of ["/absent", "' OR 1=1 --", SPECIAL_WORKSPACE]) {
+      f.route(`/search?workspace=${encodeURIComponent(workspace)}`);
+      await navigationSettled();
+      assert.deepEqual(displayedConversations(f), workspace === SPECIAL_WORKSPACE ? [5] : []);
+      const query = f.sqlReads.at(-1);
+      assert(query.params.includes(workspace));
+      assert(!query.sql.includes(workspace));
+      const control = f.document.getElementById("workspace-filter");
+      assert.equal(control.value, workspace);
+      const option = control.options.find((option) => option.value === workspace);
+      assert.equal(option.textContent, workspace);
+      assert(!option.innerHTML.includes("<img"));
+    }
+  } finally { f.close(); }
+});
+
+test("opening a result clears plaintext results but Back restores the executed query, filters and mode", async () => {
+  const f = await fixture(null, true);
+  try {
+    // Change the controls without updating the initial #/ URL, as real typing
+    // and filter events do. Code mode excludes the stemmed 'running' sibling.
+    await f.search.setSearchRoute({ query: "run", workspace: "/project/one", agent: "codex",
+      since: 2000, until: 4000, searchMode: "code" });
+    assert.deepEqual(displayedConversations(f), [1]);
+    const card = f.document.getElementById("results-list").querySelector(".result-card");
+    f.document.getElementById("results-list").fire("click", { target: card });
+    f.flushNavigation();
+    assert.equal(f.api.getState().view, "conversation");
+    assert.equal(f.search.getSearchState().query, "");
+    assert.equal(f.search.getSearchState().resultCount, 0);
+    assert.equal(f.document.getElementById("results-list").innerHTML, "");
+    assert(!JSON.stringify(f.api.getState()).includes("selected answer"));
+
+    const saved = new URL(f.replacedHistory.at(-1));
+    const params = new URLSearchParams(saved.hash.split("?")[1]);
+    assert.equal(params.get("q"), "run");
+    assert.equal(params.get("workspace"), "/project/one");
+    assert.equal(params.get("mode"), "code");
+    assert.equal(params.get("since"), "2000");
+    assert.equal(params.get("until"), "4000");
+
+    f.backToSearch();
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), [1]);
+    assert.equal(f.search.getSearchState().searchMode, "code");
+    assert.equal(f.search.getSearchState().filters.agent, "codex");
+    // Browser Back follows the replaced search entry through the same router.
+    f.api.navigateToConversation(1, 10);
+    f.flushNavigation();
+    f.route(saved.hash.slice(1));
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), [1]);
+  } finally { f.close(); }
+});
+
+test("relative search windows retain exact bounds on return and database refresh", async () => {
+  const f = await fixture(null, true);
+  try {
+    f.route("/search?workspace=%2Fproject%2Fone&time=week&mode=code");
+    await navigationSettled();
+    const original = f.search.getSearchState().filters;
+    assert.equal(original.until - original.since, 7 * 24 * 60 * 60 * 1000);
+    f.api.navigateToConversation(1, 10);
+    f.flushNavigation();
+    f.setNow(original.until + 2 * 24 * 60 * 60 * 1000);
+    f.backToSearch();
+    await navigationSettled();
+    assert.equal(f.search.getSearchState().filters.since, original.since);
+    assert.equal(f.search.getSearchState().filters.until, original.until);
+    assert.equal(f.search.getSearchState().filters.workspace, "/project/one");
+
+    // A normal reopen/ready refresh must use live controls, not the original
+    // URL or the last route's stale metadata.
+    await f.search.setSearchRoute({ query: "run", workspace: "/project/two", searchMode: "code",
+      since: 2000, until: 4000 });
+    f.api.init();
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f), [3]);
+    const restored = f.search.getSearchState();
+    assert.equal(restored.filters.workspace, "/project/two");
+    assert.equal(restored.filters.since, 2000);
+    assert.equal(restored.filters.until, 4000);
+    assert.equal(restored.searchMode, "code");
+  } finally { f.close(); }
+});
+
+test("invalid modes and date ranges remain refused through navigation and refresh", async () => {
+  const f = await fixture(null, true);
+  try {
+    for (const invalid of ["mode=wrong", "since=bad", "time=custom"]) {
+      f.route(`/search?q=run&workspace=%2Fproject%2Fone&${invalid}`);
+      await navigationSettled();
+      assert.equal(f.search.getSearchState().resultCount, 0);
+      assert(f.search.getSearchState().filterError || f.search.getSearchState().modeError);
+      f.api.navigateToConversation(1, 10);
+      f.flushNavigation();
+      f.backToSearch();
+      await navigationSettled();
+      assert.equal(f.search.getSearchState().resultCount, 0);
+      assert(f.search.getSearchState().filterError || f.search.getSearchState().modeError);
+      f.api.init();
+      await navigationSettled();
+      assert.equal(f.search.getSearchState().resultCount, 0);
+      assert(f.search.getSearchState().filterError || f.search.getSearchState().modeError);
+    }
+  } finally { f.close(); }
+});
+
+test("selecting a valid mode recovers a rejected mode without losing routed bounds or filters", async () => {
+  const f = await fixture(null, true);
+  try {
+    f.route("/search?q=run&workspace=%2Fproject%2Fone&agent=codex&mode=wrong&since=2000&until=4000");
+    await navigationSettled();
+    let state = f.search.getSearchState();
+    assert(state.modeError);
+    assert.equal(state.filterError, null);
+    assert.equal(state.resultCount, 0);
+    assert.equal(state.filters.since, 2000);
+    assert.equal(state.filters.until, 4000);
+
+    chooseSearchMode(f, "code");
+    await navigationSettled();
+    state = f.search.getSearchState();
+    assert.equal(state.modeError, null);
+    assert.equal(state.filterError, null);
+    assert.equal(state.query, "run");
+    assert.equal(state.filters.workspace, "/project/one");
+    assert.equal(state.filters.agent, "codex");
+    assert.equal(state.filters.since, 2000);
+    assert.equal(state.filters.until, 4000);
+    assert.deepEqual(displayedConversations(f), [1]);
+
+    f.api.navigateToConversation(1, 10);
+    f.flushNavigation();
+    f.backToSearch();
+    await navigationSettled();
+    assert.equal(f.search.getSearchState().searchMode, "code");
+    assert.deepEqual(displayedConversations(f), [1]);
+    chooseSearchMode(f, "prose");
+    await navigationSettled();
+    assert.deepEqual(displayedConversations(f).sort(), [1, 2]);
+  } finally { f.close(); }
+});
+
+test("mode and date corrections cannot clear each other's unresolved route errors", async () => {
+  const f = await fixture(null, true);
+  try {
+    for (const badDate of ["since=bad&until=4000", "time=custom"]) {
+      for (const firstCorrection of ["mode", "date"]) {
+        f.route(`/search?q=run&workspace=%2Fproject%2Fone&agent=codex&mode=wrong&${badDate}`);
+        await navigationSettled();
+        assert(f.search.getSearchState().modeError);
+        assert(f.search.getSearchState().filterError);
+        if (firstCorrection === "mode") {
+          chooseSearchMode(f, "code");
+        } else {
+          const time = f.document.getElementById("time-filter");
+          time.value = "";
+          time.fire("change");
+        }
+        await navigationSettled();
+        let state = f.search.getSearchState();
+        assert.equal(state.resultCount, 0);
+        assert.equal(Boolean(state.modeError), firstCorrection === "date");
+        assert.equal(Boolean(state.filterError), firstCorrection === "mode");
+
+        // Both the correction and the still-invalid raw input must survive
+        // leaving search. Neither navigation nor refresh may clear the error.
+        f.api.navigateToConversation(1, 10);
+        f.flushNavigation();
+        f.backToSearch();
+        await navigationSettled();
+        f.api.init();
+        await navigationSettled();
+        state = f.search.getSearchState();
+        assert.equal(state.resultCount, 0);
+        assert.equal(state.searchMode, firstCorrection === "mode" ? "code" : "wrong");
+        assert.equal(Boolean(state.modeError), firstCorrection === "date");
+        assert.equal(Boolean(state.filterError), firstCorrection === "mode");
+        if (firstCorrection === "mode") {
+          const params = new URLSearchParams(f.window.location.hash.split("?")[1]);
+          const original = new URLSearchParams(badDate);
+          for (const [key, value] of original) assert.equal(params.get(key), value);
+          const time = f.document.getElementById("time-filter");
+          time.value = "";
+          time.fire("change");
+        } else {
+          chooseSearchMode(f, "code");
+        }
+        await navigationSettled();
+        state = f.search.getSearchState();
+        assert.equal(state.modeError, null);
+        assert.equal(state.filterError, null);
+        assert.equal(state.query, "run");
+        assert.equal(state.filters.workspace, "/project/one");
+        assert.equal(state.filters.agent, "codex");
+        assert.deepEqual(displayedConversations(f).sort(), [1, 4]);
+      }
+    }
+  } finally { f.close(); }
+});
+
+for (const action of ["lock", "cleanup"]) {
+  test(`${action} clears remembered search parameters as well as pending plaintext results`, async () => {
+    const f = await fixture(null, true);
+    try {
+      await f.search.setSearchRoute({ query: "private needle", workspace: SPECIAL_WORKSPACE,
+        agent: "codex", searchMode: "code", since: 0, until: 4000 });
+      f.api.navigateToConversation(1, 10);
+      f.flushNavigation();
+      if (action === "lock") f.window.fire("cass:lock", { detail: {} });
+      else f.api.cleanup();
+      const state = f.api.getState();
+      assert.equal(state.initialized, false);
+      assert.equal(state.searchQuery, "");
+      assert.equal(state.searchMode, "auto");
+      assert(Object.values(state.searchFilters).every((value) => value === null));
+      assert.equal(f.search.getSearchState().query, "");
+      assert.equal(f.search.getSearchState().resultCount, 0);
+      if (action === "lock") assert.equal(f.window.location.hash, "#/");
+    } finally { f.close(); }
+  });
+}

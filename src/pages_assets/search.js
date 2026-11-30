@@ -41,6 +41,7 @@ function createEmptySearchFilters() {
 let currentQuery = "";
 let currentFilters = createEmptySearchFilters();
 let currentFilterError = null;
+let currentModeError = null;
 let currentSearchMode = "auto"; // 'auto', 'prose', or 'code'
 let currentResults = [];
 let currentPage = 0;
@@ -595,6 +596,9 @@ async function populateFilters() {
  */
 function setSearchMode(mode) {
   currentSearchMode = mode;
+  currentModeError = ["auto", "prose", "code"].includes(mode)
+    ? null
+    : "Unknown search mode; use auto, prose or code";
 
   // Update button states
   if (elements.searchModeToggle) {
@@ -610,7 +614,7 @@ function setSearchMode(mode) {
  * @param {string} query - Current search query
  */
 function updateSearchModeIndicator(query) {
-  if (!elements.searchModeIndicator || !query) {
+  if (!elements.searchModeIndicator || !query || currentModeError) {
     if (elements.searchModeIndicator) {
       elements.searchModeIndicator.classList.add("hidden");
     }
@@ -693,10 +697,10 @@ async function handleSearch(query) {
  * Filtering and ordering stay in SQL. Only the current page is retained.
  */
 function readSearchPage(page) {
-  // Query/agent/mode edits must not turn a rejected route into an
-  // unrestricted search. Only a corrected route/time selection can clear it.
-  if (currentFilterError) {
-    throw new RangeError(currentFilterError);
+  // Correcting one control must not clear another control's rejected input.
+  // Query/agent/workspace edits cannot clear either validation error.
+  if (currentFilterError || currentModeError) {
+    throw new RangeError(currentFilterError || currentModeError);
   }
   const options = {
     limit: SEARCH_CONFIG.PAGE_SIZE + 1,
@@ -1193,6 +1197,9 @@ export async function setSearchRoute(routeSearch = {}, options = {}) {
   const normalizedQuery = (routeSearch.query ?? routeSearch.q ?? "").toString();
   elements.searchInput.value = normalizedQuery;
   currentQuery = normalizedQuery.trim();
+  // Validate mode separately so a bad mode does not discard otherwise valid
+  // date bounds, and either control can be corrected independently.
+  setSearchMode(routeSearch.searchMode ?? routeSearch.mode ?? "auto");
   try {
     currentFilters = normalizeRouteFilters(routeSearch);
     currentFilterError = null;
@@ -1212,12 +1219,13 @@ export async function setSearchRoute(routeSearch = {}, options = {}) {
         : String(routeSearch.workspace),
       timePreset: SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE,
     };
-    syncFilterControls();
-    updateSearchModeIndicator(currentQuery);
-    showError(currentFilterError);
-    return;
   }
   syncFilterControls();
+  if (currentFilterError || currentModeError) {
+    updateSearchModeIndicator(currentQuery);
+    showError(currentFilterError || currentModeError);
+    return;
+  }
 
   if (runSearch) {
     await handleSearch(normalizedQuery);
@@ -1276,6 +1284,7 @@ export function getSearchState() {
     query: currentQuery,
     filters: { ...currentFilters },
     filterError: currentFilterError,
+    modeError: currentModeError,
     searchMode: currentSearchMode,
     resultCount: currentResults.length,
     page: currentPage + 1,

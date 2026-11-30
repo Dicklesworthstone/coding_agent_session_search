@@ -1019,28 +1019,31 @@ mod tests {
     }
 
     #[test]
-    fn test_search_route_state_restores_filters_and_back_navigation() {
-        let viewer_js = include_str!("../src/pages_assets/viewer.js");
-        assert!(
-            viewer_js.contains("const searchParams = parseSearchParams(route);")
-                && viewer_js.contains("setSearchRoute(searchParams).catch")
-                && viewer_js.contains(
-                    "router.navigate(buildSearchPath(searchState.query, searchState.filters));"
-                ),
-            "viewer should restore routed search filters into the live search UI and preserve the current query/filter state when navigating back from a conversation"
-        );
-
-        let search_js = include_str!("../src/pages_assets/search.js");
-        assert!(
-            search_js
-                .contains("export async function setSearchRoute(routeSearch = {}, options = {}) {")
-                && search_js.contains("currentFilters = normalizeRouteFilters(routeSearch);")
-                && search_js.contains("const hasBounds = since !== null || until !== null;")
-                && search_js.contains(
-                    "timePreset: hasBounds ? SEARCH_CONFIG.TIME_FILTER_CUSTOM_VALUE : null,"
-                ),
-            "search should expose a route-state application path that restores routed filters instead of keeping stale in-memory filters alive"
-        );
+    fn test_search_routes_keep_mode_and_rejected_custom_range() -> Result<()> {
+        // The viewer's actual result/back/refresh lifecycle runs in
+        // pages_conversation_find_ui.mjs via pages_node_behavior_suites_pass.
+        // A source-substring check previously required the broken back handler.
+        run_node_module_assertions(
+            r#"
+                import assert from 'node:assert/strict';
+                import { Router, buildSearchPath, parseSearchParams } from './src/pages_assets/router.js';
+                const router = new Router({ autoInit: false });
+                const path = buildSearchPath('run', {
+                    agent: 'codex', workspace: '/project/one?x=1&y=2',
+                    searchMode: 'code', since: 0, until: 4000, timePreset: 'custom',
+                });
+                assert.deepEqual(parseSearchParams(router._parseHash(path)), {
+                    query: 'run', searchMode: 'code', agent: 'codex',
+                    workspace: '/project/one?x=1&y=2', timePreset: null,
+                    since: '0', until: '4000',
+                });
+                const invalid = buildSearchPath('run', { timePreset: 'custom', searchMode: 'wrong' });
+                const parsed = parseSearchParams(router._parseHash(invalid));
+                assert.equal(parsed.timePreset, 'custom');
+                assert.equal(parsed.searchMode, 'wrong');
+            "#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -1855,7 +1858,7 @@ mod tests {
             !install_body.contains("self.skipWaiting()")
                 && sw_js.contains("event.waitUntil(skipWaitingTask);")
                 && sw_js.contains("event.waitUntil(clearCacheTask);")
-                && sw_js.contains("const CACHE_VERSION = \"v11\";"),
+                && sw_js.contains("const CACHE_VERSION = \"v12\";"),
             "updates must wait for explicit user activation and every async message operation must extend its event lifetime"
         );
         assert!(
