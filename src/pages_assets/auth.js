@@ -14,7 +14,7 @@ import {
 import { closeDatabase } from "./database.js";
 import { createStrengthMeter } from "./password-strength.js";
 import { SESSION_CONFIG } from "./session.js";
-import { getArchiveScopeId, getStorageMode, getStoredMode, StorageMode } from "./storage.js";
+import { getArchiveScopeId, getStorageMode, getStoredMode, initStorage, StorageMode } from "./storage.js";
 import { registerServiceWorker } from "./sw-register.js";
 
 // State
@@ -36,6 +36,12 @@ let qrLibraryLoadPromise = null;
 let qrScannerTeardownPromise = null;
 let activeSessionExpiryTs = 0;
 let activeSessionExpiryTimerId = null;
+// Retain only key names, never their values. An observed or attempted write
+// stays owned by this tab until a read verifies that the key is absent.
+const unclearedSessionKeys = new Map([
+  [StorageMode.SESSION, new Set()],
+  [StorageMode.LOCAL, new Set()],
+]);
 const MAX_SESSION_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_BROWSER_DATABASE_SIZE = 512 * 1024 * 1024;
 const ARCHIVE_SCOPE_URL = new URL("./", import.meta.url);
@@ -46,6 +52,9 @@ const LEGACY_SESSION_KEYS = {
   EXPIRY: "cass_session_expiry",
   UNLOCKED: "cass_unlocked",
 };
+const SESSION_STORAGE_CLEANUP_MESSAGE =
+  "This tab is locked, but the browser could not clear every saved session key. " +
+  "Clear this site's browser data before reopening the archive.";
 
 // DOM Elements
 const elements = {
@@ -81,6 +90,17 @@ async function init() {
 
   // Set up event listeners
   setupEventListeners();
+
+  // The storage module starts in memory mode. Load its saved preference before
+  // authentication tries to restore a session; viewer initialization is later.
+  try {
+    await initStorage();
+  } catch (error) {
+    showError("Could not load your archive settings. Reload this page to try again.");
+    console.error("Storage settings initialization failed:", error);
+    disableForm();
+    return;
+  }
 
   // Load configuration
   try {
@@ -186,7 +206,12 @@ function setupEventListeners() {
   window.addEventListener("cass:session-mode-change", (event) => {
     const mode = event?.detail?.mode;
     if (mode === StorageMode.MEMORY) {
-      clearStoredSession();
+      if (!clearStoredSession().cleared) {
+        void recoverFromAppInitFailure(
+          SESSION_STORAGE_CLEANUP_MESSAGE,
+          new Error("Session storage cleanup failed"),
+        );
+      }
       return;
     }
 
@@ -954,7 +979,7 @@ async function handleWorkerError(error) {
   activeUnlockRequestId = null;
   activeDecryptRequestId = null;
   clearActiveSessionExpiry();
-  clearStoredSession();
+  const sessionStorageCleared = clearStoredSession().cleared;
   window.cassSession = null;
   if (elements.passwordInput) {
     elements.passwordInput.value = "";
@@ -970,7 +995,9 @@ async function handleWorkerError(error) {
   if (hadActiveSession) {
     broadcastAuthLock("lock");
   }
-  showError("The decryption worker stopped unexpectedly. Reload this page to try again.");
+  showError(sessionStorageCleared
+    ? "The decryption worker stopped unexpectedly. Reload this page to try again."
+    : SESSION_STORAGE_CLEANUP_MESSAGE);
   void closeQrScanner();
 }
 
@@ -1423,7 +1450,7 @@ async function lockArchive(options = {}) {
 
   // Clear session
   window.cassSession = null;
-  clearStoredSession();
+  const sessionStorageCleared = clearStoredSession().cleared;
   elements.passwordInput.value = "";
   if (elements.recoveryKeyInput) {
     elements.recoveryKeyInput.value = "";
@@ -1435,7 +1462,11 @@ async function lockArchive(options = {}) {
   elements.authScreen.classList.remove("hidden");
   disableForm();
   hideProgress();
-  if (errorMessage) {
+  if (!sessionStorageCleared) {
+    showError(errorMessage && errorMessage !== SESSION_STORAGE_CLEANUP_MESSAGE
+      ? `${errorMessage} ${SESSION_STORAGE_CLEANUP_MESSAGE}`
+      : SESSION_STORAGE_CLEANUP_MESSAGE);
+  } else if (errorMessage) {
     showError(errorMessage);
   } else {
     hideError();
@@ -1460,7 +1491,9 @@ async function lockArchive(options = {}) {
     enableForm();
   } else {
     disableForm();
-    showError("The decryption worker could not be restarted. Reload this page to try again.");
+    showError(sessionStorageCleared
+      ? "The decryption worker could not be restarted. Reload this page to try again."
+      : SESSION_STORAGE_CLEANUP_MESSAGE);
   }
 }
 
@@ -1579,20 +1612,49 @@ function persistSession(dekBase64, expiryTs = activeSessionExpiryTs) {
 
   const mode = getPreferredSessionMode();
   // Remove stale copies from previously selected backends before persisting.
-  clearStoredSession();
+  const cleanup = clearStoredSession();
+  // A fresh memory-only session needs no browser storage. Disabled storage is
+  // still unverified, not empty; it must block admission if this tab observed
+  // or attempted to retain a credential there, or if persistence was selected.
+  if (!cleanup.cleared && (mode !== StorageMode.MEMORY || cleanup.knownResidue)) {
+    void recoverFromAppInitFailure(
+      SESSION_STORAGE_CLEANUP_MESSAGE,
+      new Error("Session storage cleanup failed"),
+    );
+    return false;
+  }
 
   const storage = getSessionStorage(mode);
   if (!storage) {
-    return true;
+    if (mode === StorageMode.MEMORY) return true;
+    void recoverFromAppInitFailure(
+      "The browser could not save the archive session. Allow browser storage and unlock again.",
+      new Error("Selected session storage is unavailable"),
+    );
+    return false;
   }
 
   const sessionKeys = getSessionKeys();
   try {
-    storage.setItem(sessionKeys.DEK, dekBase64);
-    storage.setItem(sessionKeys.EXPIRY, expiry.toString());
-    storage.setItem(sessionKeys.UNLOCKED, "true");
-  } catch (e) {
-    // Ignore write failures
+    // The unlock marker is the commit point. Do not leave a reusable key
+    // behind an old deadline or report persistence if a backend ignores writes.
+    for (const [key, value] of [
+      [sessionKeys.EXPIRY, expiry.toString()],
+      [sessionKeys.DEK, dekBase64],
+      [sessionKeys.UNLOCKED, "true"],
+    ]) {
+      unclearedSessionKeys.get(mode).add(key);
+      storage.setItem(key, value);
+      if (storage.getItem(key) !== value) {
+        throw new Error("Session storage write could not be verified");
+      }
+    }
+  } catch (error) {
+    void recoverFromAppInitFailure(
+      "The browser could not save the archive session. Free browser storage and unlock again.",
+      error,
+    );
+    return false;
   }
   return true;
 }
@@ -1607,9 +1669,9 @@ function restoreSession() {
 
   try {
     const sessionKeys = getSessionKeys();
-    const unlocked = storage.getItem(sessionKeys.UNLOCKED);
-    const dekStored = storage.getItem(sessionKeys.DEK);
-    const storedExpiry = storage.getItem(sessionKeys.EXPIRY);
+    const unlocked = readStoredSessionValue(storage, mode, sessionKeys.UNLOCKED);
+    const dekStored = readStoredSessionValue(storage, mode, sessionKeys.DEK);
+    const storedExpiry = readStoredSessionValue(storage, mode, sessionKeys.EXPIRY);
     const expiry =
       typeof storedExpiry === "string" && /^[1-9][0-9]*$/.test(storedExpiry)
         ? Number(storedExpiry)
@@ -1634,30 +1696,67 @@ function restoreSession() {
   }
 }
 
+function readStoredSessionValue(storage, mode, key) {
+  const value = storage.getItem(key);
+  const pendingKeys = unclearedSessionKeys.get(mode);
+  if (value === null) {
+    pendingKeys.delete(key);
+  } else {
+    pendingKeys.add(key);
+  }
+  return value;
+}
+
 function clearStoredSession() {
   const sessionKeys = getSessionKeys();
-  for (const storage of [
-    getSessionStorage(StorageMode.SESSION),
-    getSessionStorage(StorageMode.LOCAL),
-  ]) {
-    if (!storage) {
+  let cleared = true;
+  for (const mode of [StorageMode.SESSION, StorageMode.LOCAL]) {
+    let storage;
+    try {
+      // Unlike optional persistence, cleanup cannot call an inaccessible
+      // backend empty: it may still contain a key saved by an earlier visit.
+      storage = mode === StorageMode.SESSION ? globalThis.sessionStorage : globalThis.localStorage;
+    } catch {
+      cleared = false;
       continue;
     }
-    try {
-      for (const key of [
-        sessionKeys.DEK,
-        sessionKeys.EXPIRY,
-        sessionKeys.UNLOCKED,
-        LEGACY_SESSION_KEYS.DEK,
-        LEGACY_SESSION_KEYS.EXPIRY,
-        LEGACY_SESSION_KEYS.UNLOCKED,
-      ]) {
-        storage.removeItem(key);
+    if (!storage) {
+      if (unclearedSessionKeys.get(mode).size > 0) cleared = false;
+      continue;
+    }
+    // Revoke the unlock marker first. A failure on one key must not skip
+    // any of the remaining keys or the other persistent backend.
+    for (const key of [
+      sessionKeys.UNLOCKED,
+      sessionKeys.DEK,
+      sessionKeys.EXPIRY,
+      LEGACY_SESSION_KEYS.UNLOCKED,
+      LEGACY_SESSION_KEYS.DEK,
+      LEGACY_SESSION_KEYS.EXPIRY,
+    ]) {
+      try {
+        // Read-only or disabled storage need not accept removeItem for a key
+        // whose absence can already be verified.
+        if (readStoredSessionValue(storage, mode, key) === null) continue;
+      } catch {
+        // Still attempt removal when inspection is unavailable.
       }
-    } catch (e) {
-      // Ignore
+      try {
+        storage.removeItem(key);
+      } catch {
+        // Verify after a throwing removal too: it may have taken effect.
+      }
+      try {
+        if (readStoredSessionValue(storage, mode, key) !== null) cleared = false;
+      } catch {
+        cleared = false;
+      }
     }
   }
+  return {
+    cleared,
+    knownResidue: [...unclearedSessionKeys.values()].some(keys => keys.size > 0),
+  };
 }
 
 /**

@@ -70,6 +70,7 @@ const MEMORY_TOMBSTONE = Symbol("cass-storage-deleted");
 
 // Current storage mode
 let currentMode = StorageMode.MEMORY;
+let storageInitialized = false;
 
 function tryGetSessionStorage() {
   try {
@@ -196,9 +197,13 @@ function isCassOpfsDbFile(name) {
  * Loads saved storage mode preference
  */
 export async function initStorage() {
+  // Auth and the viewer initialize this module independently. Once loaded or
+  // explicitly selected, the live mode wins over a stale saved preference.
+  if (storageInitialized) return currentMode;
   console.log("[Storage] Initializing...");
 
   currentMode = getStoredMode();
+  storageInitialized = true;
   clearLegacyOpfsPreferences();
   console.log("[Storage] Restored mode:", currentMode);
 
@@ -245,6 +250,7 @@ export async function setStorageMode(mode, migrate = false) {
   }
 
   currentMode = mode;
+  storageInitialized = true;
 
   // Save mode preference (in localStorage so it persists)
   try {
