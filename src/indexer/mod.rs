@@ -1,6 +1,7 @@
 mod archive_lease;
 pub mod background_refresh;
 mod checkpoint_deadline;
+mod editor_mirrors;
 pub(crate) mod lexical_generation;
 mod lexical_publish;
 pub mod lexical_reconcile;
@@ -16618,9 +16619,14 @@ where
                     "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                 );
             }
+            let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+                continue;
+            };
+            let mut parser_root = root.clone();
+            parser_root.path = parser_path.clone();
             let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                root.path.clone(),
-                vec![root.clone()],
+                parser_path,
+                vec![parser_root],
                 root_since_ts,
             ));
             let mut batch_sender =
@@ -18340,9 +18346,14 @@ where
                                 "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                             );
                         }
+                        let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+                            continue;
+                        };
+                        let mut parser_root = root.clone();
+                        parser_root.path = parser_path.clone();
                         let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                            root.path.clone(),
-                            vec![root.clone()],
+                            parser_path,
+                            vec![parser_root],
                             root_since_ts,
                         ));
                         let (mut ingest_diagnostics, preparse_active_source_skipped) =
@@ -41042,6 +41053,16 @@ fn classify_paths(
                     explicit_watch_once_scan_path(kind, &requested, p)
                 } else {
                     match_root_path.clone()
+                };
+                // Keep watching the transport bucket. Its native editor store may
+                // arrive after startup or be replaced between notifications.
+                let scan_path = if root.origin.kind.is_remote() && scan_path == *match_root_path {
+                    let Some(path) = editor_mirrors::scan_path(kind.slug(), root, &scan_path) else {
+                        continue;
+                    };
+                    path
+                } else {
+                    scan_path
                 };
                 let mut scan_root = root.clone();
                 scan_root.path = scan_path.clone();
