@@ -174,12 +174,7 @@ impl FileStamp {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink(),
-            "semantic service requires regular, non-symlink asset files: {}",
-            path.display()
-        );
-        let file = File::open(path)?;
+        let file = open_witness_file(path, &metadata)?;
         let opened = file.metadata()?;
         ensure!(
             same_metadata(&metadata, &opened),
@@ -196,6 +191,44 @@ impl FileStamp {
             },
         }))
     }
+}
+
+/// Open without waiting on a replacement FIFO or following a replacement
+/// symlink. The pathname can change after the caller's metadata observation,
+/// so both that observation and the opened descriptor must be regular files.
+fn open_witness_file(path: &Path, metadata: &Metadata) -> Result<File> {
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "semantic service requires regular, non-symlink asset files: {}",
+        path.display()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    ensure!(
+        opened.is_file() && !opened.file_type().is_symlink(),
+        "semantic service witness descriptor must be a regular, non-symlink file: {}",
+        path.display()
+    );
+    Ok(file)
+}
+
+fn archive_identity(path: &Path) -> Result<same_file::Handle> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    let file = open_witness_file(path, &metadata)?;
+    Ok(same_file::Handle::from_file(file)?)
 }
 
 fn same_metadata(left: &Metadata, right: &Metadata) -> bool {
@@ -246,12 +279,7 @@ impl AssetGuard {
         if let Some((record, certificate)) =
             covered_semantic_record(data_dir, embedder_id).map_err(anyhow::Error::msg)?
         {
-            let metadata = std::fs::symlink_metadata(db)?;
-            ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
-                "certified semantic archive must be a regular file"
-            );
-            guard.1 = Some((db.to_path_buf(), same_file::Handle::from_path(db)?));
+            guard.1 = Some((db.to_path_buf(), archive_identity(db)?));
             guard.add(SemanticCurrentPointerV1::path(data_dir))?;
             guard.vector(data_dir.join(record.index_path))?;
             guard.add(data_dir.join(certificate.parent_path))?;
@@ -302,7 +330,7 @@ impl AssetGuard {
 
     fn check(&self) -> Result<()> {
         if let Some((path, expected)) = &self.1
-            && same_file::Handle::from_path(path).ok().as_ref() != Some(expected)
+            && archive_identity(path).ok().as_ref() != Some(expected)
         {
             return Err(Refusal::Changed.into());
         }
@@ -878,6 +906,125 @@ impl Session {
 #[cfg(test)]
 #[path = "semantic_admission_tests.rs"]
 mod admission_tests;
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+
+    #[test]
+    fn absent_witness_stays_absent_without_creating_a_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("missing.fsvi");
+        assert!(FileStamp::read(&path)?.is_none());
+        assert!(archive_identity(&path).is_err());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_witness_tracks_identity_while_asset_witness_tracks_writes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("archive.db");
+        std::fs::write(&path, b"original")?;
+        let identity = archive_identity(&path)?;
+        let stamp = FileStamp::read(&path)?.context("initial asset witness")?;
+        assert_eq!(FileStamp::read(&path)?.as_ref(), Some(&stamp));
+
+        // A checkpoint can change the database bytes without replacing its
+        // identity. Immutable vector/parent assets have the stricter contract.
+        std::fs::write(&path, b"checkpointed archive contents")?;
+        assert_eq!(archive_identity(&path)?, identity);
+        assert_ne!(FileStamp::read(&path)?.as_ref(), Some(&stamp));
+
+        std::fs::rename(&path, root.path().join("retained.db"))?;
+        std::fs::write(&path, b"replacement archive contents")?;
+        assert_ne!(archive_identity(&path)?, identity);
+        Ok(())
+    }
+
+    #[test]
+    fn witness_rejects_a_directory_replacing_a_regular_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("asset");
+        std::fs::write(&path, b"original")?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        std::fs::rename(&path, root.path().join("retained"))?;
+        std::fs::create_dir(&path)?;
+        assert!(open_witness_file(&path, &metadata).is_err());
+        assert!(FileStamp::read(&path).is_err());
+        assert!(archive_identity(&path).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn witness_rejects_a_symlink_to_the_retained_file_after_metadata() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("asset");
+        let retained = root.path().join("retained");
+        std::fs::write(&path, b"original")?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        std::fs::rename(&path, &retained)?;
+        std::os::unix::fs::symlink(&retained, &path)?;
+        // Following this link would recover the same inode and make an
+        // identity-only database guard accept a now-forbidden pathname.
+        assert!(open_witness_file(&path, &metadata).is_err());
+        assert!(FileStamp::read(&path).is_err());
+        assert!(archive_identity(&path).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn witness_rejects_a_fifo_after_metadata_without_waiting_for_a_writer() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("asset");
+        std::fs::write(&path, b"original")?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        std::fs::rename(&path, root.path().join("retained"))?;
+        ensure!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()?
+                .success(),
+            "create real FIFO fixture"
+        );
+
+        let worker_path = path.clone();
+        let (sender, receiver) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result = open_witness_file(&worker_path, &metadata).map(|_| ());
+            let _ = sender.send(result);
+        });
+        let response = receiver.recv_timeout(Duration::from_secs(2));
+        // A regression must fail without hanging the test process. Release a
+        // blocking open only AFTER its no-writer deadline has already failed.
+        let rescue = if matches!(&response, Err(RecvTimeoutError::Timeout)) {
+            Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&path)?,
+            )
+        } else {
+            None
+        };
+        worker.join().expect("witness reader panicked");
+        drop(rescue);
+        let result = response.context("semantic witness waited for a FIFO writer")?;
+        assert!(
+            result.is_err(),
+            "FIFO descriptor was admitted as a regular asset"
+        );
+        assert!(FileStamp::read(&path).is_err());
+        assert!(archive_identity(&path).is_err());
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod external_selection_tests {
