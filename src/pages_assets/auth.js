@@ -19,6 +19,7 @@ import { registerServiceWorker } from "./sw-register.js";
 
 // State
 let config = null;
+let plaintextIntegrity = null;
 let worker = null;
 let qrScanner = null;
 let strengthMeter = null;
@@ -105,10 +106,16 @@ async function init() {
 
   // Load configuration
   try {
-    config = await loadConfig();
-    tofuStatus = await displayFingerprint();
+    const metadata = await loadArchiveMetadata();
+    config = metadata.config;
+    plaintextIntegrity = metadata.plaintextIntegrity;
+    tofuStatus = await displayFingerprint(metadata.fingerprintInput);
   } catch (error) {
-    showError("Failed to load archive configuration. The archive may be corrupted.");
+    config = null;
+    plaintextIntegrity = null;
+    clearStoredSession();
+    disableForm();
+    showError("Archive verification failed. Reload the page or obtain a fresh copy of the archive.");
     console.error("Config load error:", error);
     return;
   }
@@ -396,15 +403,76 @@ function isCurrentWorkerMessage(type, requestId) {
   }
 }
 
-/**
- * Load config.json from the archive
- */
-async function loadConfig() {
-  const response = await fetch(new URL("config.json", ARCHIVE_SCOPE_URL));
-  if (!response.ok) {
-    throw new Error(`Failed to load config: ${response.status}`);
+// Bound decoded JSON before parsing, including responses without Content-Length.
+async function readMetadata(response, limit, filename) {
+  if (response.status !== 200 || !response.body?.getReader) {
+    throw new Error(`Could not read ${filename} (HTTP ${response.status})`);
   }
-  return response.json();
+  const reader = response.body.getReader();
+  let bytes = new Uint8Array(0);
+  let used = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const required = used + value.byteLength;
+      if (required > limit) throw new Error(`${filename} exceeds the browser metadata limit`);
+      if (required > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(required, 4096, bytes.length * 2)));
+        grown.set(bytes.subarray(0, used));
+        bytes = grown;
+      }
+      bytes.set(value, used);
+      used = required;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+  const content = bytes.subarray(0, used);
+  return { content, value: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)) };
+}
+
+function integrityEntry(manifest, path) {
+  const entry = manifest?.files?.[path];
+  if (manifest?.version !== 1 || !Object.hasOwn(manifest.files ?? {}, path) ||
+      !Number.isSafeInteger(entry?.size) || entry.size < 0 ||
+      typeof entry.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(entry.sha256)) {
+    throw new Error(`Missing or invalid integrity record for ${path}`);
+  }
+  return entry;
+}
+
+async function verifyArchiveBytes(bytes, entry, path) {
+  if (bytes.byteLength !== entry.size) throw new Error(`Size mismatch for ${path}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  if (Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("") !== entry.sha256) {
+    throw new Error(`SHA-256 mismatch for ${path}`);
+  }
+}
+
+async function loadArchiveMetadata() {
+  const raw = await readMetadata(await fetch(new URL("config.json", ARCHIVE_SCOPE_URL)),
+    8 * 1024 * 1024, "config.json");
+  const response = await fetch(new URL("integrity.json", ARCHIVE_SCOPE_URL));
+  // Older standalone archives can lack a manifest. Only an explicit absence
+  // selects their existing config-based fingerprint.
+  if (response.status === 404) {
+    return { config: raw.value, plaintextIntegrity: null, fingerprintInput: raw.value };
+  }
+  const { value: manifest } = await readMetadata(response, 32 * 1024 * 1024, "integrity.json");
+  await verifyArchiveBytes(raw.content, integrityEntry(manifest, "config.json"), "config.json");
+  let plaintextIntegrity = null;
+  if (raw.value?.encrypted === false) {
+    const relative = unencryptedPayloadPath(raw.value).slice(2);
+    plaintextIntegrity = integrityEntry(manifest, relative);
+    if (plaintextIntegrity.size !== raw.value.payload?.size_bytes) {
+      throw new Error(`Conflicting payload size for ${relative}`);
+    }
+  }
+  return { config: raw.value, plaintextIntegrity, fingerprintInput: manifest };
 }
 
 function getSessionKeys() {
@@ -425,40 +493,12 @@ function getTofuKey() {
 /**
  * Display integrity fingerprint with TOFU verification
  */
-async function displayFingerprint() {
-  try {
-    // Try to load integrity.json if it exists
-    const response = await fetch(new URL("integrity.json", ARCHIVE_SCOPE_URL));
-    if (response.ok) {
-      const integrity = await response.json();
-      const fingerprint = await computeFingerprint(JSON.stringify(integrity));
-      elements.fingerprintValue.textContent = fingerprint;
-
-      // TOFU verification
-      const result = await verifyTofu(fingerprint, getTofuKey());
-      displayTofuStatus(result);
-      return result;
-    } else {
-      // Fall back to config fingerprint
-      const fingerprint = await computeFingerprint(JSON.stringify(config));
-      elements.fingerprintValue.textContent = fingerprint;
-
-      const result = await verifyTofu(fingerprint, getTofuKey());
-      displayTofuStatus(result);
-      return result;
-    }
-  } catch (error) {
-    // Use export_id as fallback fingerprint
-    if (config?.export_id) {
-      const bytes = base64ToBytes(config.export_id);
-      const fingerprint = formatFingerprint(bytes.slice(0, 8));
-      elements.fingerprintValue.textContent = fingerprint;
-    } else {
-      elements.fingerprintValue.textContent = "unavailable";
-    }
-
-    return { valid: true, isFirstVisit: true };
-  }
+async function displayFingerprint(identity) {
+  const fingerprint = await computeFingerprint(JSON.stringify(identity));
+  elements.fingerprintValue.textContent = fingerprint;
+  const result = await verifyTofu(fingerprint, getTofuKey());
+  displayTofuStatus(result);
+  return result;
 }
 
 function setupUnencryptedMode() {
@@ -543,9 +583,9 @@ async function verifyTofu(currentFingerprint, storageKey) {
       currentFingerprint: currentFingerprint,
     };
   } catch (e) {
-    // LocalStorage may be disabled
+    // Manual unlock remains available when persistent identity cannot be checked.
     console.warn("TOFU check unavailable:", e);
-    return { valid: true, isFirstVisit: true };
+    return { valid: false, reason: "TOFU_UNAVAILABLE" };
   }
 }
 
@@ -568,6 +608,8 @@ function displayTofuStatus(result) {
 
     // Also show a visible warning
     showTofuWarning(result);
+  } else if (!result.valid) {
+    helpElement.title = "Fingerprint history is unavailable in this browser";
   } else if (result.isFirstVisit) {
     helpElement.title = "First visit - fingerprint stored for future verification";
   } else {
@@ -618,8 +660,7 @@ function showTofuWarning(result) {
 
     // Add event listeners
     document.getElementById("tofu-accept-btn")?.addEventListener("click", () => {
-      acceptNewFingerprint(result.currentFingerprint);
-      warning.remove();
+      if (acceptNewFingerprint(result.currentFingerprint)) warning.remove();
     });
 
     document.getElementById("tofu-dismiss-btn")?.addEventListener("click", () => {
@@ -632,9 +673,13 @@ function showTofuWarning(result) {
  * Accept new fingerprint (user acknowledges the change)
  */
 function acceptNewFingerprint(newFingerprint) {
+  if (tofuStatus?.currentFingerprint !== newFingerprint) return false;
   const tofuKey = getTofuKey();
   try {
     localStorage.setItem(tofuKey, newFingerprint);
+    if (localStorage.getItem(tofuKey) !== newFingerprint) throw new Error("Fingerprint was not saved");
+    tofuStatus = { valid: true, isFirstVisit: false };
+    hideError();
 
     // Update UI
     const helpElement = elements.fingerprintHelp;
@@ -643,9 +688,22 @@ function acceptNewFingerprint(newFingerprint) {
       helpElement.classList.add("tofu-verified");
       helpElement.title = "Fingerprint updated - new fingerprint stored";
     }
+    return true;
   } catch (e) {
     console.warn("Failed to store new fingerprint:", e);
+    showError("Could not save the accepted fingerprint.");
+    return false;
   }
+}
+
+function canOpenArchive() {
+  if (!config) return false;
+  if (tofuStatus?.reason === "TOFU_VIOLATION") {
+    showTofuWarning(tofuStatus);
+    showError("The archive fingerprint changed. Verify it and accept the change before opening.");
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -676,7 +734,7 @@ async function handleUnlockClick(event) {
     event.preventDefault();
   }
 
-  if (lockInFlight || unlockInFlight || decryptInFlight) {
+  if (!canOpenArchive() || lockInFlight || unlockInFlight || decryptInFlight) {
     return;
   }
 
@@ -740,7 +798,7 @@ function toggleFingerprintTooltip() {
  * Open QR code scanner
  */
 async function openQrScanner() {
-  if (lockInFlight) {
+  if (!canOpenArchive() || lockInFlight) {
     return;
   }
   const initToken = activeAppInitToken;
@@ -836,7 +894,7 @@ function handleQrSuccess(decodedText) {
  * prints. Both reach the worker's UNLOCK_RECOVERY path unchanged.
  */
 function unlockWithRecoveryText(text, progressText) {
-  if (lockInFlight) {
+  if (!worker || !canOpenArchive() || lockInFlight || unlockInFlight || decryptInFlight) {
     return;
   }
   hideError();
@@ -1204,7 +1262,7 @@ async function transitionToAppUnencrypted() {
 async function loadUnencryptedDatabase(initToken = activeAppInitToken) {
   const payloadPath = getUnencryptedPayloadPath();
   const expectedSize = getUnencryptedPayloadSize();
-  const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL));
+  const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL), { cache: "no-store" });
   if (response.status !== 200) {
     throw new Error(`Failed to load database: ${response.status}`);
   }
@@ -1216,6 +1274,8 @@ async function loadUnencryptedDatabase(initToken = activeAppInitToken) {
   }
   let dbModule;
   try {
+    if (plaintextIntegrity) await verifyArchiveBytes(dbBytes, plaintextIntegrity, payloadPath);
+    if (!isCurrentAppInitToken(initToken)) return false;
     dbModule = await import("./database.js");
     if (!isCurrentAppInitToken(initToken)) {
       return false;
@@ -1330,7 +1390,11 @@ async function readResponseBytesExact(response, expectedSize, label) {
 }
 
 function getUnencryptedPayloadPath() {
-  const rawPath = config?.payload?.path;
+  return unencryptedPayloadPath(config);
+}
+
+function unencryptedPayloadPath(archive) {
+  const rawPath = archive?.payload?.path;
   if (typeof rawPath === "string" && rawPath.trim().length > 0) {
     return normalizeUnencryptedPayloadPath(rawPath);
   }
@@ -1566,7 +1630,7 @@ async function finalizeQrScannerClose(scanner) {
  * Check for existing session on page load
  */
 function checkExistingSession() {
-  if (tofuStatus?.valid === false) {
+  if (!tofuStatus?.valid || tofuStatus.isFirstVisit) {
     clearStoredSession();
     return;
   }

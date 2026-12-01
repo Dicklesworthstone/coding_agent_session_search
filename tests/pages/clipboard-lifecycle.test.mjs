@@ -3,6 +3,7 @@
  * This exercises lock/expiry cancellation, not browser permissions, cameras or SQLite-WASM.
  */
 import assert from "node:assert/strict";
+import { createHash, webcrypto } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
@@ -184,7 +185,7 @@ async function authFixture(options = {}) {
           contains(name) { return classes.has(name); },
         },
         querySelector(selector) { return node(`${id}:${selector}`); },
-        replaceChildren() {}, addEventListener() {}, focus() {},
+        closest() { return null; }, replaceChildren() {}, appendChild() {}, addEventListener() {}, focus() {},
       });
     }
     return nodes.get(id);
@@ -213,9 +214,10 @@ async function authFixture(options = {}) {
     },
   };
   const document = { readyState: "loading", hidden: false,
-    getElementById: node, addEventListener() {} };
+    getElementById: node, addEventListener() {}, querySelector() { return null; },
+    createElement: () => ({ className: "", appendChild() {} }) };
   const context = vm.createContext({ window, document, localStorage, sessionStorage,
-    URL, Uint8Array, ArrayBuffer, atob, btoa,
+    URL, Uint8Array, ArrayBuffer, atob, btoa, TextEncoder, TextDecoder, crypto: webcrypto,
     navigator: options.navigator || {}, confirm: () => true,
     Date: class extends Date { static now() { return now; } },
     clearTimeout(id) { timers.delete(id); },
@@ -300,7 +302,7 @@ async function authFixture(options = {}) {
       handleDecryptSuccess, loadUnencryptedDatabase, closeLiveDatabase,
       beginAppInitAttempt, handleSessionVisibilityChange, getSessionKeys,
       handleUnlockClick, unlockWithRecoveryText, openQrScanner, closeQrScanner,
-      setupEventListeners };
+      setupEventListeners, getTofuKey, loadArchiveMetadata, acceptNewFingerprint };
     export function prepareFixture(scanner, key, fixtureConfig, startup) {
       cacheElements();
       config = fixtureConfig || { encrypted: true, export_id: "fixture" };
@@ -551,9 +553,12 @@ for (const storageMode of ["session", "local"]) {
     const config = { encrypted: true, export_id: "Zmlyc3QtdmlzaXQ=" };
     const f = await authFixture({
       productionStorage: true, startup: true, storageMode, config,
-      fetch: async url => ({ ok: url.pathname.endsWith("config.json"), async json() { return config; } }),
+      fetch: async url => url.pathname.endsWith("config.json")
+        ? Response.json(config) : new Response(null, { status: 404 }),
     });
     f.localStorage.setItem(f.storage.StorageKeys.MODE, storageMode);
+    const digest = createHash("sha256").update(JSON.stringify(config)).digest("hex");
+    f.localStorage.setItem(f.api.getTofuKey(), digest.slice(0, 16).match(/../g).join(":"));
     f.seedSession(String(f.now() + 60_000));
     assert.equal(f.storage.getStorageMode(), "memory", "the module starts with the secure default");
     await f.api.init();
@@ -570,7 +575,8 @@ test("fresh startup and password unlock stay memory-only when the browser blocks
   const config = { encrypted: true, export_id: "Zmlyc3QtdmlzaXQ=" };
   const f = await authFixture({
     productionStorage: true, startup: true, config,
-    fetch: async url => ({ ok: url.pathname.endsWith("config.json"), async json() { return config; } }),
+    fetch: async url => url.pathname.endsWith("config.json")
+        ? Response.json(config) : new Response(null, { status: 404 }),
   });
   f.api.blockBrowserStorage("sessionStorage");
   f.api.blockBrowserStorage("localStorage");
@@ -951,4 +957,96 @@ test("a scanner-open request queued before lock cannot reopen the camera afterwa
   stopped.resolve();
   await Promise.all([closing, opening]);
   assert.equal(opened, 0);
+});
+
+function publishedMetadata(config, payload = null) {
+  const rawConfig = JSON.stringify(config, null, 2);
+  const entry = bytes => ({
+    size: Buffer.byteLength(bytes),
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+  const files = { "config.json": entry(rawConfig) };
+  if (payload) files["payload/data.db"] = entry(payload);
+  return { rawConfig, manifest: { version: 1, files } };
+}
+
+test("a stale published manifest cannot admit changed config bytes or restore a saved key", async () => {
+  const config = { encrypted: true, export_id: "old" };
+  const { rawConfig, manifest } = publishedMetadata(config);
+  const f = await authFixture({ startup: true, config, fetch: async url =>
+    url.pathname.endsWith("/config.json") ? new Response(rawConfig.replace("old", "new"))
+      : Response.json(manifest),
+  });
+  f.seedSession(String(f.now() + 60_000));
+  await f.api.init();
+  assert.match(f.node("auth-error:.error-message").textContent, /verification failed/i);
+  assert.equal(f.activeStorage.getItem(f.keys.DEK), null);
+  assert.equal(f.workers.length, 0);
+});
+
+test("unreadable, malformed and incomplete integrity manifests never select the legacy fallback", async () => {
+  const config = { encrypted: true };
+  const { rawConfig } = publishedMetadata(config);
+  for (const reply of [() => new Response(null, { status: 503 }), () => new Response("truncated"),
+    () => Response.json({ version: 1, files: {} }), () => { throw Error("network unavailable"); }]) {
+    const f = await authFixture({ startup: true, config, fetch: async url =>
+      url.pathname.endsWith("/config.json") ? new Response(rawConfig) : reply(),
+    });
+    await assert.rejects(f.api.loadArchiveMetadata());
+  }
+});
+
+test("plaintext database bytes must match the published digest before SQLite receives them", async () => {
+  const original = Uint8Array.of(11, 22, 33);
+  const config = { encrypted: false, payload: { path: "./payload/data.db", size_bytes: 3 } };
+  const { rawConfig, manifest } = publishedMetadata(config, original);
+  let altered = true, cacheMode;
+  const f = await authFixture({ startup: true, config, fetch: async (url, options) => {
+    if (url.pathname.endsWith("/config.json")) return new Response(rawConfig);
+    if (url.pathname.endsWith("/integrity.json")) return Response.json(manifest);
+    cacheMode = options?.cache;
+    return new Response(altered ? Uint8Array.of(11, 22, 34) : original);
+  } });
+  await f.api.init();
+  await assert.rejects(f.api.loadUnencryptedDatabase(), /SHA-256 mismatch/);
+  assert.equal(f.imports.length, 0);
+  altered = false;
+  assert.equal(await f.api.loadUnencryptedDatabase(), true);
+  assert.deepEqual(f.dbCalls, [["init", [...original]]]);
+  assert.equal(cacheMode, "no-store");
+});
+
+test("a changed fingerprint blocks password and recovery until the displayed change is accepted", async () => {
+  const config = { encrypted: true, export_id: "published" };
+  const { rawConfig, manifest } = publishedMetadata(config);
+  const current = createHash("sha256").update(JSON.stringify(manifest)).digest("hex")
+    .slice(0, 16).match(/../g).join(":");
+  const f = await authFixture({ startup: true, config, fetch: async url =>
+    url.pathname.endsWith("/config.json") ? new Response(rawConfig) : Response.json(manifest),
+  });
+  f.localStorage.setItem(f.api.getTofuKey(), "previous");
+  f.seedSession(String(f.now() + 60_000));
+  await f.api.init();
+  await f.api.handleUnlockClick();
+  f.api.unlockWithRecoveryText("fixture recovery", "unlocking");
+  assert.equal(f.workers[0].messages.length, 0);
+  assert.equal(f.activeStorage.getItem(f.keys.DEK), null);
+  assert.equal(f.api.acceptNewFingerprint("unrelated"), false);
+  assert.equal(f.api.acceptNewFingerprint(current), true);
+  await f.api.handleUnlockClick();
+  assert.equal(f.workers[0].messages[0].type, "UNLOCK_PASSWORD");
+});
+
+test("a stored session cannot restore on a first visit without a matching prior fingerprint", async () => {
+  const config = { encrypted: true };
+  const { rawConfig, manifest } = publishedMetadata(config);
+  const f = await authFixture({ startup: true, config, fetch: async url =>
+    url.pathname.endsWith("/config.json") ? new Response(rawConfig) : Response.json(manifest),
+  });
+  f.seedSession(String(f.now() + 60_000));
+  await f.api.init();
+  assert.equal(f.activeStorage.getItem(f.keys.DEK), null);
+  assert.equal(f.workers[0].messages.length, 0);
+  await f.api.handleUnlockClick();
+  assert.equal(f.workers[0].messages[0].type, "UNLOCK_PASSWORD");
 });
