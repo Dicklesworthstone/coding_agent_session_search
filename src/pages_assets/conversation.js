@@ -110,8 +110,8 @@ const elements = {
 export function initConversationViewer(container, backCallback) {
   elements.container = container;
   onBack = backCallback;
-  window.removeEventListener("cass:lock", handleArchiveLock);
-  window.addEventListener("cass:lock", handleArchiveLock);
+  window.removeEventListener("cass:lock", cleanupConversationViewer);
+  window.addEventListener("cass:lock", cleanupConversationViewer);
 }
 
 /**
@@ -232,16 +232,16 @@ async function ensureAttachmentsReady(loadId = activeConversationLoadId) {
   }
 
   try {
-    const dek = base64ToBytes(dekBase64);
-    const exportId = base64ToBytes(exportIdBase64);
-    const manifest = await initAttachments(dek, exportId);
+    // Keep the decoded key under the viewer lifecycle even while the manifest
+    // is loading, so teardown can wipe the same bytes used by pending work.
+    state.dek ??= base64ToBytes(dekBase64);
+    state.exportId ??= base64ToBytes(exportIdBase64);
+    const manifest = await initAttachments(state.dek, state.exportId);
 
     if (state !== attachmentState || loadId !== activeConversationLoadId) {
       return false;
     }
 
-    state.dek = dek;
-    state.exportId = exportId;
     state.available = Boolean(manifest?.entries?.length);
     state.ready = true;
     return state.available;
@@ -543,25 +543,6 @@ function appendAttachmentsToMessage(messageElement, message) {
   });
 
   contentElement.appendChild(attachmentsContainer);
-}
-
-function handleArchiveLock() {
-  cancelConversationCopy();
-  activeConversationLoadId += 1;
-  currentMessages.dispose?.();
-  for (const cached of loadedConversations.values()) {
-    cached.messages.dispose();
-  }
-  currentConversation = null;
-  currentMessages = [];
-  teardownDocumentListeners();
-  destroyVirtualList();
-  clearAllCache();
-  attachmentState = createAttachmentState();
-  resetAttachments();
-  if (elements.container) {
-    elements.container.innerHTML = "";
-  }
 }
 
 /**
@@ -1306,12 +1287,28 @@ export function clearViewer() {
 
   currentConversation = null;
   currentMessages = [];
-  elements.container.innerHTML = "";
+  if (elements.container) elements.container.innerHTML = "";
+  elements.header = null;
+  elements.messagesList = null;
 }
 
+// Both the auth lock event and settings-initiated teardown end the archive
+// lifetime. Settings removes listeners before its lock event is dispatched.
 export function cleanupConversationViewer() {
-  window.removeEventListener("cass:lock", handleArchiveLock);
+  window.removeEventListener("cass:lock", cleanupConversationViewer);
+  currentMessages.dispose?.();
+  for (const cached of loadedConversations.values()) {
+    cached.messages.dispose();
+  }
+  loadedConversations.clear();
+  hideMemoryWarning();
+  stopMemoryMonitoring();
   clearViewer();
+  resetAttachments();
+  attachmentState.dek?.fill(0);
+  attachmentState = createAttachmentState();
+  onBack = null;
+  elements.container = null;
 }
 
 /**
