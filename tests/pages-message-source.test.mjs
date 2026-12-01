@@ -121,6 +121,34 @@ test("ID windows and immutable message bodies use bounded LRU caches", async (t)
   );
 });
 
+test("scrolling from either end seeks adjacent windows across NULLs and tied indices", async (t) => {
+  const { messages, queries, sqlite } = await fixture(t, 1003);
+  // Exercise non-monotonic IDs and a NULL partition spanning several windows.
+  sqlite.exec(`PRAGMA query_only=OFF;
+    UPDATE messages SET idx = CASE WHEN id % 4 = 0 THEN NULL ELSE id % 9 END
+      WHERE conversation_id = 1;
+    PRAGMA query_only=ON`);
+  const ids = sqlite.prepare(
+    "SELECT id FROM messages WHERE conversation_id = 1 ORDER BY idx, id",
+  ).all().map((row) => row.id);
+  for (const order of [ids.keys(), Array.from(ids.keys()).reverse()]) {
+    messages.clearCache();
+    const start = queries.length;
+    for (const i of order) assert.equal(messages.get(i).id, ids[i]);
+    const windows = queries.slice(start).filter(({ sql }) => /SELECT id, idx\s+FROM/.test(sql));
+    assert.ok(windows.length >= Math.ceil(ids.length / 50));
+    assert.ok(windows.every(({ sql, params }) => !sql.includes("OFFSET") || params.at(-1) === 0),
+      "walking a transcript must never rescan previous pages by ordinal offset");
+    assert.ok(windows.every(({ rows }) => rows <= 50));
+  }
+  messages.clearCache();
+  const start = queries.length;
+  assert.equal(messages.get(913).id, ids[913]);
+  const jump = queries[start];
+  assert.match(jump.sql, /ORDER BY idx DESC, id DESC/);
+  assert.equal(jump.params.at(-1), 53, "skip from the nearer end on an uncached jump");
+});
+
 test("deep links resolve sparse/tied/NULL indices without hydrating earlier bodies", async (t) => {
   const { messages, queries } = await fixture(t);
   for (const ordinal of [0, 1, 2, 3, 50, 999, 2002]) {

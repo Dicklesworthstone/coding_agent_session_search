@@ -32,6 +32,7 @@ const MAX_WASM32_ALLOCATION_SIZE = 0xffffffff;
 // Bound row hydration independently of callers. In SQLite a negative LIMIT
 // means unlimited, so invalid input must never reach a prepared statement.
 const MAX_QUERY_PAGE_SIZE = 1000;
+const TRANSCRIPT_PAGE_SIZE = 50;
 
 function validatePagination(limit, offset) {
   if (!Number.isSafeInteger(limit) || limit < 0 || limit > MAX_QUERY_PAGE_SIZE) {
@@ -391,28 +392,19 @@ export class ConversationMessageSource {
     if (!Number.isSafeInteger(index) || index < 0 || index >= this.#length) {
       return undefined;
     }
-    const page = Math.floor(index / 50);
-    let ids = this.#idPages.get(page);
-    if (ids) {
+    const page = Math.floor(index / TRANSCRIPT_PAGE_SIZE);
+    let rows = this.#idPages.get(page);
+    if (rows) {
       this.#idPages.delete(page);
     } else {
-      ids = queryAll(
-        `
-                SELECT id FROM messages WHERE conversation_id = ?
-                ORDER BY idx ASC, id ASC LIMIT ? OFFSET ?
-            `,
-        [this.#conversationId, 50, page * 50],
-      ).map((row) => row.id);
-      if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-        throw new Error("Invalid message ID in archive");
-      }
+      rows = this.#readIdPage(page);
     }
-    this.#idPages.set(page, ids);
+    this.#idPages.set(page, rows);
     if (this.#idPages.size > 4) {
       this.#idPages.delete(this.#idPages.keys().next().value);
     }
 
-    const id = ids[index % 50];
+    const id = rows[index % TRANSCRIPT_PAGE_SIZE]?.id;
     if (id === undefined) {
       throw new Error("Conversation changed while reading messages");
     }
@@ -449,6 +441,36 @@ export class ConversationMessageSource {
       this.#textUnits += units;
     }
     return row;
+  }
+
+  #readIdPage(page) {
+    const first = page * TRANSCRIPT_PAGE_SIZE;
+    const count = Math.min(TRANSCRIPT_PAGE_SIZE, this.#length - first);
+    const previous = this.#idPages.get(page - 1);
+    const next = this.#idPages.get(page + 1);
+    let rows;
+    if (previous && first + count < this.#length) {
+      rows = this.#readOrderedPage(previous.at(-1), 1, count);
+    } else if (next && first > 0) {
+      rows = this.#readOrderedPage(next[0], -1, count).reverse();
+    } else {
+      // A distant scrollbar jump has no adjacent cursor. Skip from whichever
+      // end is nearer, then resume indexed seeks from this window.
+      const fromEnd = this.#length - first - count;
+      const descending = fromEnd < first;
+      const order = descending ? "DESC" : "ASC";
+      rows = queryAll(
+        `SELECT id, idx FROM messages WHERE conversation_id = ?
+         ORDER BY idx ${order}, id ${order} LIMIT ? OFFSET ?`,
+        [this.#conversationId, count, descending ? fromEnd : first],
+      );
+      if (descending) rows.reverse();
+    }
+    if (rows.length !== count) {
+      throw new Error("Conversation changed while reading messages");
+    }
+    for (const row of rows) this.#validateOrderKey(row);
+    return rows;
   }
 
   /** Locate a deep-linked message without reading any message bodies. */
@@ -528,7 +550,7 @@ export class ConversationMessageSource {
       if (!cursor) {
         throw new Error("Find anchor is not in this conversation");
       }
-      this.#validateFindRow(cursor);
+      this.#validateOrderKey(cursor);
       const anchorIndex = this.indexOfId(afterMessageId);
       if (!Number.isSafeInteger(anchorIndex) || anchorIndex < 0 || anchorIndex >= total) {
         throw new Error("Conversation changed while locating find anchor");
@@ -547,12 +569,12 @@ export class ConversationMessageSource {
       }
       const toBoundary = direction === 1 ? total - position : position + 1;
       const limit = Math.min(128, total - checked, toBoundary);
-      const rows = this.#findTextPage(text, cursor, direction, limit);
+      const rows = this.#readOrderedPage(cursor, direction, limit, text);
       if (rows.length !== limit) {
         throw new Error("Conversation changed while finding text");
       }
       for (const row of rows) {
-        this.#validateFindRow(row);
+        this.#validateOrderKey(row);
         checked += 1;
         if (row.matched === 1) {
           checkActive();
@@ -572,14 +594,16 @@ export class ConversationMessageSource {
     return { messageId: null, index: -1, wrapped, checked, total };
   }
 
-  #validateFindRow(row) {
+  #validateOrderKey(row) {
     if (!Number.isSafeInteger(row.id) || row.id <= 0 ||
         (row.idx !== null && !Number.isSafeInteger(row.idx))) {
       throw new Error("Invalid message identity or order key in archive");
     }
   }
 
-  #findTextPage(text, cursor, direction, limit) {
+  #readOrderedPage(cursor, direction, limit, text = null) {
+    const matchColumn = text === null ? "" : ", instr(content, ?) > 0 AS matched";
+    const bindings = text === null ? [this.#conversationId] : [text, this.#conversationId];
     const order = direction === 1 ? "ASC" : "DESC";
     const compare = direction === 1 ? ">" : "<";
     // Separate the NULL partition from tuple comparisons. SQL row comparisons
@@ -606,10 +630,10 @@ export class ConversationMessageSource {
         break;
       }
       rows.push(...queryAll(
-        `SELECT id, idx, instr(content, ?) > 0 AS matched
+        `SELECT id, idx${matchColumn}
          FROM messages WHERE conversation_id = ?${condition}
          ORDER BY ${sort} LIMIT ?`,
-        [text, this.#conversationId, ...params, limit - rows.length],
+        [...bindings, ...params, limit - rows.length],
       ));
     }
     return rows;
