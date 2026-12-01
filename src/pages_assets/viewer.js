@@ -1001,7 +1001,7 @@ function resetNavigationState() {
 
 function syncLockedViewerState() {
   resetNavigationState();
-  if (window?.location?.href) {
+  try {
     const url = new URL(window.location.href);
     url.hash = "/";
     if (window.history?.replaceState) {
@@ -1009,17 +1009,24 @@ function syncLockedViewerState() {
     } else {
       window.location.replace(url.toString());
     }
+  } catch {
+    // Sandboxed or inactive documents can reject history updates. The
+    // address bar is best effort; key revocation and teardown are mandatory.
+    console.warn("[Viewer] Could not clear the address bar while locking");
   }
 }
 
-function handleSessionReset(action) {
-  syncLockedViewerState();
-  cleanup();
-  window.dispatchEvent(
-    new CustomEvent("cass:lock", {
-      detail: { action, source: "viewer" },
-    }),
-  );
+function handleSessionReset(action, storageCleanup) {
+  try {
+    syncLockedViewerState();
+    cleanup();
+  } finally {
+    window.dispatchEvent(
+      new CustomEvent("cass:lock", {
+        detail: { action, source: "viewer", storageCleanup },
+      }),
+    );
+  }
 }
 
 function handleGlobalLock(event) {

@@ -191,7 +191,8 @@ async function authFixture(options = {}) {
   };
   const makeStorage = () => {
     const values = new Map();
-    return { values, getItem(key) { return values.get(key) ?? null; },
+    return { values, get length() { return values.size; }, key(index) { return [...values.keys()][index] ?? null; },
+      getItem(key) { return values.get(key) ?? null; },
       setItem(key, value) { values.set(key, String(value)); },
       removeItem(key) { values.delete(key); } };
   };
@@ -215,6 +216,7 @@ async function authFixture(options = {}) {
     getElementById: node, addEventListener() {} };
   const context = vm.createContext({ window, document, localStorage, sessionStorage,
     URL, Uint8Array, ArrayBuffer, atob, btoa,
+    navigator: options.navigator || {}, confirm: () => true,
     Date: class extends Date { static now() { return now; } },
     clearTimeout(id) { timers.delete(id); },
     console: { error() {}, warn() {}, debug() {}, log() {} },
@@ -343,11 +345,56 @@ async function authFixture(options = {}) {
     activeStorage.setItem(keys.UNLOCKED, "true");
     if (expiry !== null) activeStorage.setItem(keys.EXPIRY, expiry);
   };
-  return { api, node, window, events, workers, timers, dbCalls, imports,
+  async function loadSettings() {
+    const source = readFileSync(new URL("../../src/pages_assets/settings.js", import.meta.url), "utf8");
+    const module = new vm.SourceTextModule(source + "\nexport { handleClearAll, handleResetSession };", { context });
+    await module.link(name => { assert.equal(name, "./storage.js"); return storage; });
+    await module.evaluate();
+    await module.namespace.initSettings(null, { onSessionReset(action, storageCleanup) {
+      window.dispatchEvent({ type: "cass:lock", detail: { action, source: "viewer", storageCleanup } });
+    } });
+    return module.namespace;
+  }
+  return { api, node, window, events, workers, timers, dbCalls, imports, loadSettings,
     storage: storage.namespace,
     database: database.namespace,
     sessionStorage, localStorage, activeStorage, keys, seedSession,
     now: () => now, advance(ms) { now += ms; } };
+}
+
+for (const action of ["handleClearAll", "handleResetSession"]) {
+  for (const fails of [true, false]) {
+    test(`settings ${action} locks before OPFS and keeps retries fenced through ${fails ? "failure" : "success"}`, async () => {
+      const opfs = deferred(), entered = deferred(), notifications = [];
+      const f = await authFixture({ productionStorage: true, navigator: { storage: {
+        getDirectory() { entered.resolve(); return opfs.promise; },
+      } } });
+      let reloads = 0;
+      f.window.location = { href: "https://example.invalid/archive/", reload() { reloads++; } };
+      f.window.showNotification = (message, type) => notifications.push({ message, type });
+      f.api.setupEventListeners();
+      f.seedSession(String(f.now() + 60_000));
+      const settings = await f.loadSettings();
+      const pending = settings[action]();
+      assert.equal(f.window.cassSession, null);
+      assert.equal(f.activeStorage.getItem(f.keys.DEK), null);
+      assert.ok(f.node("app-screen").classList.contains("hidden"));
+      assert.ok(f.dbCalls.some(call => call[0] === "close"));
+      await entered.promise;
+      // A second lock must not reopen the form during the first cleanup.
+      const repeated = f.api.lockArchive();
+      f.node("password").value = "fixture retry";
+      f.api.handleUnlockClick({ preventDefault() {} });
+      assert.equal(f.node("unlock-btn").disabled, true);
+      assert.equal(f.workers.at(-1).messages.length, 0);
+      if (fails) opfs.reject(new Error("OPFS unavailable"));
+      else opfs.resolve({ async *keys() {} });
+      await Promise.all([pending, repeated]);
+      assert.equal(f.node("unlock-btn").disabled, false);
+      assert.equal(notifications.at(-1).type, fails ? "error" : "success");
+      assert.equal(reloads, Number(action === "handleResetSession" && !fails));
+    });
+  }
 }
 
 for (const expiry of [null, "", "garbage", "NaN", "Infinity", "1700000060000suffix",

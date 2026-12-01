@@ -27,6 +27,7 @@ let tofuStatus = { valid: true, isFirstVisit: true };
 let unlockInFlight = false;
 let decryptInFlight = false;
 let lockInFlight = false;
+let pendingStorageCleanup = null;
 let activeQrScannerSession = 0;
 let activeUnlockRequestId = null;
 let activeDecryptRequestId = null;
@@ -1413,6 +1414,9 @@ function handleExternalLockEvent(event) {
   if (event?.detail?.source === "auth") {
     return;
   }
+  if (event?.detail?.source === "viewer" && event.detail.storageCleanup) {
+    pendingStorageCleanup = event.detail.storageCleanup;
+  }
   void lockArchive({
     broadcast: false,
     action: event?.detail?.action || "lock",
@@ -1481,9 +1485,18 @@ async function lockArchive(options = {}) {
 
   // A stuck camera cannot prevent the database fence or the visible lock state.
   void closeQrScanner();
+  if (pendingStorageCleanup) {
+    // Keys and plaintext have already been dropped. Keep the form locked
+    // until this archive's settings operation finishes touching storage.
+    const pending = pendingStorageCleanup;
+    showProgress("Clearing stored archive data...");
+    await pending;
+    if (pending === pendingStorageCleanup) pendingStorageCleanup = null;
+  }
   if (!isCurrentAppInitToken(lockToken)) {
     return;
   }
+  hideProgress();
   lockInFlight = false;
 
   // Reset form

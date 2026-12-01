@@ -266,7 +266,7 @@ async function fixture(realRows = null, navigation = false) {
     }
   }
   const module = new vm.SourceTextModule(sourceText + `
-    export const findTest = { runTranscriptFind, openTranscriptFind, closeTranscriptFind };
+    export const findTest = { runTranscriptFind, openTranscriptFind, closeTranscriptFind, handleSessionReset };
   `, { context });
   await module.link(async (specifier) => {
     if (realModules.has(specifier)) return realModules.get(specifier);
@@ -308,6 +308,27 @@ async function fixture(realRows = null, navigation = false) {
 
 const found = (messageId = 812, index = 900, wrapped = false) => ({ messageId, index, total: 1000, checked: 128, wrapped });
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
+
+test("settings lock still revokes the session when the browser rejects a history rewrite", async () => {
+  const f = await fixture();
+  try {
+    f.navigate("conversation", 7); f.click("open"); f.input("private");
+    const request = f.api.findTest.runTranscriptFind(1);
+    const pending = Promise.resolve();
+    const events = [];
+    f.window.addEventListener("cass:lock", event => events.push(event.detail));
+    f.window.history.replaceState = () => { throw new Error("history unavailable"); };
+    f.api.findTest.handleSessionReset("clear-all", pending);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].storageCleanup, pending);
+    assert.equal(f.api.getState().initialized, false);
+    assert(f.calls[0].options.signal.aborted);
+    assert(f.sources[0].disposed);
+    f.calls[0].resolve(found());
+    await request;
+    assert.equal(f.routes.length, 0);
+  } finally { f.close(); }
+});
 
 test("find bar is mounted on real viewer initialization and keyboard-scoped to conversations", async () => {
   const f = await fixture();

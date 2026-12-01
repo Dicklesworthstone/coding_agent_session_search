@@ -388,9 +388,14 @@ async function handleStorageModeChange(e) {
   }
 }
 
-/**
- * Handle clear current storage
- */
+// Request the lock synchronously, before any persistent storage operation can
+// stall or reject. Auth observes completion; this caller reports the outcome.
+function clearAfterLock(action, clear) {
+  const work = Promise.resolve().then(clear);
+  onSessionReset?.(action, work.catch(() => {}));
+  return work;
+}
+
 async function handleClearCurrentStorage() {
   const mode = getStorageMode();
   const confirmed = confirm(`Clear all data in ${mode} storage?`);
@@ -398,20 +403,16 @@ async function handleClearCurrentStorage() {
   if (!confirmed) return;
 
   try {
-    const storageCleared = await clearCurrentStorage();
     if (mode === StorageMode.MEMORY && onSessionReset) {
-      onSessionReset("clear-current-storage");
-      if (storageCleared) {
-        showNotification("Current memory storage cleared and session locked", "success");
-      } else {
-        showNotification(
-          "Memory cleared and session locked, but some browser storage could not be fully cleared",
-          "error",
-        );
-      }
+      const cleared = await clearAfterLock("clear-current-storage", clearCurrentStorage);
+      showNotification(cleared
+        ? "Current memory storage cleared and session locked"
+        : "Session locked, but some browser storage could not be fully cleared",
+      cleared ? "success" : "error");
       return;
     }
 
+    const storageCleared = await clearCurrentStorage();
     if (!storageCleared) {
       showNotification("Failed to fully clear current storage", "error");
       return;
@@ -475,9 +476,21 @@ async function handleClearSWCache() {
   }
 }
 
-/**
- * Handle clear all data
- */
+async function clearArchiveStorage(reset) {
+  const storageCleared = await clearAllStorage();
+  await setStorageMode(StorageMode.MEMORY);
+  window.dispatchEvent(
+    new CustomEvent("cass:session-mode-change", { detail: { mode: StorageMode.MEMORY } }),
+  );
+  const cacheCleared = await clearServiceWorkerCache();
+  const swUnregistered = !reset || await unregisterServiceWorker();
+  const failed = [];
+  if (!storageCleared) failed.push("stored data");
+  if (!cacheCleared) failed.push("Service Worker cache");
+  if (!swUnregistered) failed.push("Service Worker registration");
+  return failed;
+}
+
 async function handleClearAll() {
   const confirmed = confirm(
     "Clear all data for this archive?\n\n" +
@@ -490,25 +503,8 @@ async function handleClearAll() {
   if (!confirmed) return;
 
   try {
-    const storageCleared = await clearAllStorage();
-    await setStorageMode(StorageMode.MEMORY);
-    window.dispatchEvent(
-      new CustomEvent("cass:session-mode-change", { detail: { mode: StorageMode.MEMORY } }),
-    );
-    if (onSessionReset) {
-      onSessionReset("clear-all");
-    }
-
-    const cacheCleared = await clearServiceWorkerCache();
-    if (!storageCleared || !cacheCleared) {
-      const failedSteps = [];
-      if (!storageCleared) {
-        failedSteps.push("stored data");
-      }
-      if (!cacheCleared) {
-        failedSteps.push("Service Worker cache");
-      }
-
+    const failedSteps = await clearAfterLock("clear-all", () => clearArchiveStorage(false));
+    if (failedSteps.length) {
       showNotification(
         `Session locked, but ${failedSteps.join(" and ")} could not be fully cleared`,
         "error",
@@ -557,29 +553,8 @@ async function handleResetSession() {
   if (!confirmed) return;
 
   try {
-    const storageCleared = await clearAllStorage();
-    await setStorageMode(StorageMode.MEMORY);
-    window.dispatchEvent(
-      new CustomEvent("cass:session-mode-change", { detail: { mode: StorageMode.MEMORY } }),
-    );
-    if (onSessionReset) {
-      onSessionReset("reset");
-    }
-
-    const cacheCleared = await clearServiceWorkerCache();
-    const swUnregistered = await unregisterServiceWorker();
-    if (!storageCleared || !cacheCleared || !swUnregistered) {
-      const failedSteps = [];
-      if (!storageCleared) {
-        failedSteps.push("stored data");
-      }
-      if (!cacheCleared) {
-        failedSteps.push("Service Worker cache");
-      }
-      if (!swUnregistered) {
-        failedSteps.push("Service Worker registration");
-      }
-
+    const failedSteps = await clearAfterLock("reset", () => clearArchiveStorage(true));
+    if (failedSteps.length) {
       showNotification(
         `Session locked, but ${failedSteps.join(" and ")} could not be fully reset`,
         "error",
@@ -589,10 +564,7 @@ async function handleResetSession() {
 
     showNotification("Resetting...", "success");
 
-    // Reload after a brief delay
-    setTimeout(() => {
-      window.location.reload();
-    }, 500);
+    window.location.reload();
   } catch (err) {
     console.error("[Settings] Failed to reset:", err);
     showNotification("Failed to reset", "error");
