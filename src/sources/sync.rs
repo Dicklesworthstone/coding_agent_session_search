@@ -495,15 +495,19 @@ fn sync_transcript_layout(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return failure(error.to_string()),
     }
-    match std::fs::read_dir(&bucket) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return transfer(mirror),
+    // Even when the current hash is absent, readers may still be using an
+    // older tilde-expanded mirror key. An empty new bucket would mask it.
+    let existing_bucket = match bucket.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => {
+            return failure(format!(
+                "Expected a mirror directory at {}",
+                bucket.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return failure(error.to_string()),
-        Ok(mut entries) => match entries.next() {
-            None => return transfer(mirror),
-            Some(Err(error)) => return failure(error.to_string()),
-            Some(Ok(_)) => {}
-        },
-    }
+    };
 
     // Keep staging beside the hashed bucket even when mirror/ itself is a
     // separate mount. Its random name cannot select a configured source key.
@@ -519,7 +523,8 @@ fn sync_transcript_layout(
     if !result.success {
         return result;
     }
-    let staged = stage.path().join(key).join(store);
+    let staged_bucket = stage.path().join(key);
+    let staged = staged_bucket.join(store);
     if let Err(error) = reject_local_symlink_below_root(stage.path(), &staged) {
         return failure(error);
     }
@@ -548,21 +553,31 @@ fn sync_transcript_layout(
         }
     }
     if !has_transcript {
-        return failure(format!(
-            "Sync returned no transcript data for {source}. Preserved the existing mirror at {}",
-            bucket.display()
-        ));
+        // Empty successful transfers publish nothing. This leaves both an
+        // older mirror and a genuinely empty first-time source in place,
+        // without reporting staged sidecars as changes requiring indexing.
+        result.files_transferred = 0;
+        result.bytes_transferred = 0;
+        return result;
     }
-    let parent = native.parent().expect("native store has a parent");
+    // If readers still consult a legacy key, publish the entire modern bucket
+    // atomically. Existing buckets retain every additive payload outside the
+    // selected native child.
+    let (from, to) = if existing_bucket {
+        (&staged, &native)
+    } else {
+        (&staged_bucket, &bucket)
+    };
+    let parent = to.parent().expect("mirror path has a parent");
     if let Err(error) = prepare_local_sync_container(mirror, parent)
-        .and_then(|()| reject_local_symlink_below_root(mirror, &native))
+        .and_then(|()| reject_local_symlink_below_root(mirror, to))
     {
         return failure(error);
     }
-    if let Err(error) = std::fs::rename(&staged, &native) {
+    if let Err(error) = std::fs::rename(from, to) {
         return failure(format!(
             "Could not publish transcript store {}: {error}",
-            native.display()
+            to.display()
         ));
     }
     result
@@ -3964,7 +3979,7 @@ mod tests {
                     ..Default::default()
                 }
             });
-            assert_eq!(result.success, expected);
+            assert_eq!(result.success, success);
             assert_eq!(result.local_path, bucket);
             assert_eq!(native.exists(), expected);
             assert_eq!(std::fs::read(&old).unwrap(), b"offline");
@@ -3974,6 +3989,52 @@ mod tests {
             PathSyncResult::default()
         });
         assert_eq!(std::fs::read(native.join("wire.jsonl")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn first_native_sync_only_claims_its_hash_after_success_with_transcripts() {
+        let source = "~/.kiro/sessions/cli";
+        let key = path_to_safe_dirname(source);
+        // build_scan_roots's legacy lookup matches the suffix after "~/".
+        let legacy_key = format!("old_{}", path_to_safe_dirname(".kiro/sessions/cli"));
+        for with_legacy in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mirror = tmp.path().join("mirror");
+            std::fs::create_dir(&mirror).unwrap();
+            let legacy = mirror.join(&legacy_key).join("sessions/cli/old.jsonl");
+            if with_legacy {
+                std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+                std::fs::write(&legacy, b"old").unwrap();
+            }
+            let bucket = mirror.join(&key);
+            for (success, write_log) in [(false, true), (true, false), (true, true)] {
+                let result = sync_transcript_layout(&mirror, source, |stage| {
+                    let store = stage.join(&key).join(".kiro/sessions/cli");
+                    std::fs::create_dir_all(&store).unwrap();
+                    std::fs::write(store.join("session.json"), b"{}").unwrap();
+                    if write_log {
+                        std::fs::write(store.join("session.jsonl"), b"history").unwrap();
+                    }
+                    PathSyncResult {
+                        success,
+                        files_transferred: 1,
+                        bytes_transferred: 7,
+                        ..Default::default()
+                    }
+                });
+                assert_eq!(result.success, success);
+                assert_eq!(result.local_path, bucket);
+                assert_eq!(bucket.exists(), success && write_log);
+                assert_eq!(legacy.exists(), with_legacy);
+                if success && !write_log {
+                    assert_eq!((result.files_transferred, result.bytes_transferred), (0, 0));
+                }
+            }
+            assert!(bucket.join(".kiro/sessions/cli/session.jsonl").is_file());
+            if with_legacy {
+                assert_eq!(std::fs::read(legacy).unwrap(), b"old");
+            }
+        }
     }
 
     #[cfg(unix)]
