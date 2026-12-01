@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use frankensearch::core::EmbeddingIdentityBundleV1;
+use frankensearch::core::{EmbeddingIdentityBundleV1, IdentityBoundEmbedding};
 pub use frankensearch::{
     DaemonClient, DaemonConnectionIdentityV1, DaemonError, DaemonFallbackEmbedder,
     DaemonFallbackReranker, DaemonRetryConfig, NoopDaemonClient, PinnedDaemonVerifierV1,
@@ -82,13 +82,38 @@ impl IdentityCheckedLocalEmbedder {
         Ok(())
     }
 
+    fn admit_embedding(&self, embedding: IdentityBoundEmbedding) -> SearchResult<Vec<f32>> {
+        if embedding.identity != self.expected {
+            return Err(Self::identity_mismatch());
+        }
+        self.validate_vector(&embedding.values)?;
+        Ok(embedding.values)
+    }
+
+    fn check_outcome<T>(&self, outcome: SearchResult<T>) -> SearchResult<T> {
+        if matches!(&outcome, Err(SearchError::Cancelled { .. })) {
+            return outcome;
+        }
+        self.validate_loaded_inner()?;
+        // Preserve the fallback's bounded output-refusal contract when the
+        // default bound implementation catches malformed vectors first.
+        outcome.map_err(|error| match error {
+            SearchError::InvalidConfig { ref field, .. }
+                if field == "identity_bound_embedding.values" || field == "embedder.batch_length" =>
+            {
+                Self::invalid_output()
+            }
+            other => other,
+        })
+    }
+
     fn validate_loaded_inner(&self) -> SearchResult<()> {
         let actual = self
             .inner
             .identity()
             .map_err(|_| Self::identity_mismatch())?;
         actual.validate().map_err(|_| Self::identity_mismatch())?;
-        if actual != &self.expected {
+        if actual != &self.expected || self.inner.dimension() != self.dimension {
             return Err(Self::identity_mismatch());
         }
         Ok(())
@@ -97,10 +122,9 @@ impl IdentityCheckedLocalEmbedder {
 
 impl SyncEmbed for IdentityCheckedLocalEmbedder {
     fn embed_sync(&self, text: &str) -> SearchResult<Vec<f32>> {
-        let vector = self.inner.embed_sync(text)?;
         self.validate_loaded_inner()?;
-        self.validate_vector(&vector)?;
-        Ok(vector)
+        let embedding = self.check_outcome(self.inner.embed_bound_sync(text))?;
+        self.admit_embedding(embedding)
     }
 
     fn embed_batch_sync(&self, texts: &[&str]) -> SearchResult<Vec<Vec<f32>>> {
@@ -108,15 +132,20 @@ impl SyncEmbed for IdentityCheckedLocalEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let vectors = self.inner.embed_batch_sync(texts)?;
+        if !self.inner.bound_batch_is_native() {
+            // A producer may override only its bound-single operation. Its
+            // default bound batch would bypass that operation via raw inference.
+            return texts.iter().map(|text| self.embed_sync(text)).collect();
+        }
         self.validate_loaded_inner()?;
-        if vectors.len() != texts.len() {
+        let embeddings = self.check_outcome(self.inner.embed_batch_bound_sync(texts))?;
+        if embeddings.len() != texts.len() {
             return Err(Self::invalid_output());
         }
-        for vector in &vectors {
-            self.validate_vector(vector)?;
-        }
-        Ok(vectors)
+        embeddings
+            .into_iter()
+            .map(|embedding| self.admit_embedding(embedding))
+            .collect()
     }
 
     fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
@@ -319,6 +348,8 @@ mod tests {
         batch: Vec<Vec<f32>>,
         calls: AtomicUsize,
         fail: bool,
+        return_foreign_identity: bool,
+        native_batch: bool,
     }
 
     impl SyncEmbed for ResponseEmbedder {
@@ -337,6 +368,36 @@ mod tests {
         fn embed_batch_sync(&self, _texts: &[&str]) -> SearchResult<Vec<Vec<f32>>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.batch.clone())
+        }
+
+        fn embed_bound_sync(&self, text: &str) -> SearchResult<IdentityBoundEmbedding> {
+            let values = self.embed_sync(text)?;
+            let mut identity = self.identity.clone();
+            if self.return_foreign_identity {
+                identity.producer.implementation_revision = "foreign-producer".into();
+            }
+            Ok(IdentityBoundEmbedding { values, identity })
+        }
+
+        fn embed_batch_bound_sync(&self, texts: &[&str]) -> SearchResult<Vec<IdentityBoundEmbedding>> {
+            let vectors = self.embed_batch_sync(texts)?;
+            let mut batch: Vec<_> = vectors
+                .into_iter()
+                .map(|values| IdentityBoundEmbedding {
+                    values,
+                    identity: self.identity.clone(),
+                })
+                .collect();
+            if self.return_foreign_identity
+                && let Some(last) = batch.last_mut()
+            {
+                last.identity.producer.implementation_revision = "foreign-producer".into();
+            }
+            Ok(batch)
+        }
+
+        fn bound_batch_is_native(&self) -> bool {
+            self.native_batch
         }
 
         fn identity(&self) -> SearchResult<&EmbeddingIdentityBundleV1> {
@@ -367,6 +428,8 @@ mod tests {
             batch,
             calls: AtomicUsize::new(0),
             fail: false,
+            return_foreign_identity: false,
+            native_batch: true,
         })
     }
 
@@ -426,6 +489,27 @@ mod tests {
                 fallback.embed_batch_sync(&["private-a", "private-b"]),
                 Err(SearchError::UnverifiableRemoteSpace { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn fallback_binds_each_returned_vector_to_the_admitted_producer() {
+        let vector = vec![1.0, 0.0, 0.0, 0.0];
+        for native_batch in [true, false] {
+            let mut inner = response(vector.clone(), vec![vector.clone(), vector.clone()]);
+            let producer = Arc::get_mut(&mut inner).unwrap();
+            producer.native_batch = native_batch;
+            producer.return_foreign_identity = true;
+            let fallback = checked(Arc::clone(&inner));
+            for result in [
+                fallback.embed_sync("private query").map(drop),
+                fallback.embed_batch_sync(&["one", "two"]).map(drop),
+            ] {
+                assert!(matches!(result, Err(SearchError::UnverifiableRemoteSpace { .. })));
+            }
+            // Fail at the first foreign single, or discard the full native
+            // batch when only its final response carries a foreign identity.
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
         }
     }
 

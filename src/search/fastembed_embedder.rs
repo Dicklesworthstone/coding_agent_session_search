@@ -174,6 +174,11 @@ impl Embedder for LazyFastEmbedder {
         self.loaded()?.embed_batch_sync(texts)
     }
 
+    fn bound_batch_is_native(&self) -> bool {
+        // Both bound paths validate the same native producer and outputs.
+        true
+    }
+
     fn dimension(&self) -> usize {
         self.config.dimension
     }
@@ -504,6 +509,11 @@ impl Embedder for FastEmbedder {
         let vectors = self.inner.embed_batch_sync(texts)?;
         self.validate_output(&vectors, texts.len())?;
         Ok(vectors)
+    }
+
+    fn bound_batch_is_native(&self) -> bool {
+        // Both bound paths validate the same native producer and outputs.
+        true
     }
 
     fn dimension(&self) -> usize {
