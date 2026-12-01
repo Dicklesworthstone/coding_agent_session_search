@@ -283,20 +283,13 @@ impl GitHubDeployer {
         progress("repo", "Creating repository...");
         let repo_url = self.ensure_repository(username)?;
 
-        // Step 4: Clone to temp directory
-        progress("clone", "Cloning repository...");
-        let temp_dir = create_temp_dir()?;
-        clone_repo(&repo_url, temp_dir.path())?;
+        // Build the publication from the site alone. An existing Pages site
+        // may itself be the remote's default branch.
+        progress("copy", "Staging bundle files...");
+        let staging = prepare_deploy_repo(&bundle_dir, &repo_url, username)?;
 
-        // Step 5: Copy bundle contents
-        progress("copy", "Copying bundle files...");
-        let work_dir = temp_dir.path().join(&self.repo_name);
-        copy_bundle_to_repo(&bundle_dir, &work_dir)?;
-        configure_git_identity(&work_dir, username)?;
-
-        // Step 6: Create orphan branch and push
         progress("push", "Pushing to gh-pages branch...");
-        let commit_sha = push_gh_pages(&work_dir)?;
+        let commit_sha = push_gh_pages(staging.path())?;
 
         // Step 7: Enable GitHub Pages
         progress("pages", "Enabling GitHub Pages...");
@@ -548,25 +541,60 @@ where
     }))
 }
 
-/// Clone repository to directory with retry logic
-fn clone_repo(repo_url: &str, dest: &Path) -> Result<()> {
-    retry_with_backoff("git clone", || {
-        let output = Command::new("git")
-            .args(["clone", repo_url])
-            .current_dir(dest)
-            .output()
-            .context("Failed to run git clone")?;
+/// Keep Git's repository, index, object writes and hooks in deployment staging.
+fn staging_git(repo_dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(repo_dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_NAMESPACE")
+        .args(["-c", "core.hooksPath=.git/cass-disabled-hooks"]);
+    git
+}
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Allow empty repo warning
-            if !stderr.contains("empty repository") {
-                bail!("Failed to clone repository: {}", stderr);
-            }
-        }
+fn prepare_deploy_repo(bundle_dir: &Path, remote: &str, username: &str) -> Result<TempDeployDir> {
+    let staging = create_temp_dir()?;
+    let dir = staging.path();
+    copy_bundle_to_repo(bundle_dir, dir)?;
+    if dir.join(".git").try_exists()? {
+        bail!("Unexpected Git metadata in deployment site");
+    }
 
-        Ok(())
-    })
+    let init = staging_git(dir)
+        .args(["init", "--template="])
+        .output()
+        .context("Failed to initialize GitHub deploy staging")?;
+    if !init.status.success() {
+        bail!(
+            "Failed to initialize deployment repository: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+    }
+
+    // The deployed blob must retain the verified bytes even with Git LFS,
+    // line-ending conversion or clean filters configured on this machine.
+    let info = dir.join(".git/info");
+    std::fs::create_dir_all(&info)?;
+    std::fs::write(
+        info.join("attributes"),
+        "* -text -eol -ident -filter -working-tree-encoding\n",
+    )?;
+
+    let origin = staging_git(dir)
+        .args(["remote", "add", "origin", remote])
+        .output()
+        .context("Failed to configure deployment remote")?;
+    if !origin.status.success() {
+        bail!(
+            "Failed to configure deployment remote: {}",
+            String::from_utf8_lossy(&origin.stderr)
+        );
+    }
+    configure_git_identity(dir, username)?;
+    Ok(staging)
 }
 
 /// Copy bundle contents to repository directory
@@ -613,7 +641,7 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, canonical_base: &Path) -> Re
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let file_name = entry.file_name();
-        if file_name == std::ffi::OsStr::new(".git") {
+        if file_name.eq_ignore_ascii_case(".git") {
             continue;
         }
         let src_path = entry.path();
@@ -622,31 +650,7 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, canonical_base: &Path) -> Re
         let file_type = metadata.file_type();
 
         if file_type.is_symlink() {
-            let canonical_target = src_path.canonicalize().with_context(|| {
-                format!(
-                    "Failed to resolve symlinked deploy entry {}",
-                    src_path.display()
-                )
-            })?;
-            if !canonical_target.starts_with(canonical_base) {
-                bail!(
-                    "Refusing to deploy symlinked site entry outside deployment root: {}",
-                    src_path.display()
-                );
-            }
-
-            let target_meta = std::fs::metadata(&src_path).with_context(|| {
-                format!(
-                    "Failed to inspect symlink target for deploy entry {}",
-                    src_path.display()
-                )
-            })?;
-            if !target_meta.is_file() {
-                bail!(
-                    "Refusing to deploy symlinked site entry that does not point to a regular file: {}",
-                    src_path.display()
-                );
-            }
+            let (canonical_target, _) = deploy_symlink_target(&src_path, canonical_base)?;
 
             ensure_deploy_file_destination(&dst_path)?;
             std::fs::copy(&canonical_target, &dst_path).with_context(|| {
@@ -668,6 +672,38 @@ fn copy_dir_recursive_inner(src: &Path, dst: &Path, canonical_base: &Path) -> Re
     }
 
     Ok(())
+}
+
+fn deploy_symlink_target(path: &Path, root: &Path) -> Result<(PathBuf, std::fs::Metadata)> {
+    let target = path.canonicalize().with_context(|| {
+        format!(
+            "Failed to resolve symlinked deploy entry {}",
+            path.display()
+        )
+    })?;
+    let Ok(relative) = target.strip_prefix(root) else {
+        bail!(
+            "Refusing to deploy symlinked site entry outside deployment root: {}",
+            path.display()
+        );
+    };
+    if relative
+        .components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    {
+        bail!(
+            "Refusing symlink into Git metadata in deployment site: {}",
+            path.display()
+        );
+    }
+    let metadata = std::fs::metadata(&target)?;
+    if !metadata.is_file() {
+        bail!(
+            "Refusing to deploy symlinked site entry that does not point to a regular file: {}",
+            path.display()
+        );
+    }
+    Ok((target, metadata))
 }
 
 fn ensure_deploy_staging_dir(path: &Path) -> Result<()> {
@@ -770,14 +806,13 @@ fn remove_repo_deploy_entry(path: &Path) -> Result<()> {
     }
 }
 
-/// Configure a local git identity for commits in the temporary deployment clone.
+/// Configure a local git identity for commits in the temporary deployment repository.
 fn configure_git_identity(repo_dir: &Path, username: &str) -> Result<()> {
     let email = format!("{username}@users.noreply.github.com");
 
     for (key, value) in [("user.name", username), ("user.email", email.as_str())] {
-        let output = Command::new("git")
+        let output = staging_git(repo_dir)
             .args(["config", key, value])
-            .current_dir(repo_dir)
             .output()
             .with_context(|| format!("Failed to set git {key}"))?;
 
@@ -792,22 +827,10 @@ fn configure_git_identity(repo_dir: &Path, username: &str) -> Result<()> {
 
 /// Push to gh-pages branch as orphan
 fn push_gh_pages(repo_dir: &Path) -> Result<String> {
-    // Create orphan branch
-    let output = Command::new("git")
-        .args(["checkout", "--orphan", "gh-pages"])
-        .current_dir(repo_dir)
-        .output()
-        .context("Failed to create orphan branch")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("Failed to create gh-pages branch: {}", stderr);
-    }
-
-    // Add all files
-    let output = Command::new("git")
-        .args(["add", "-A"])
-        .current_dir(repo_dir)
+    // All source files admitted by staging belong in the published tree,
+    // including payloads matched by bundle or global ignore rules.
+    let output = staging_git(repo_dir)
+        .args(["add", "--force", "--all", "--", "."])
         .output()
         .context("Failed to git add")?;
 
@@ -817,9 +840,8 @@ fn push_gh_pages(repo_dir: &Path) -> Result<String> {
     }
 
     // Commit
-    let output = Command::new("git")
+    let output = staging_git(repo_dir)
         .args(["commit", "-m", "Deploy cass archive"])
-        .current_dir(repo_dir)
         .output()
         .context("Failed to git commit")?;
 
@@ -829,22 +851,25 @@ fn push_gh_pages(repo_dir: &Path) -> Result<String> {
     }
 
     // Get commit SHA
-    let sha_output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(repo_dir)
+    let sha_output = staging_git(repo_dir)
+        .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .context("Failed to get commit SHA")?;
 
+    if !sha_output.status.success() {
+        bail!(
+            "Failed to resolve deployment commit: {}",
+            String::from_utf8_lossy(&sha_output.stderr)
+        );
+    }
     let commit_sha = String::from_utf8_lossy(&sha_output.stdout)
         .trim()
         .to_string();
 
     // Force push to origin with retry for network errors
-    let repo_dir_owned = repo_dir.to_owned();
-    retry_with_backoff("git push", move || {
-        let output = Command::new("git")
-            .args(["push", "-f", "origin", "gh-pages"])
-            .current_dir(&repo_dir_owned)
+    retry_with_backoff("git push", || {
+        let output = staging_git(repo_dir)
+            .args(["push", "-f", "origin", "HEAD:refs/heads/gh-pages"])
             .output()
             .context("Failed to git push")?;
 
@@ -913,36 +938,15 @@ fn visit_files_inner(
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case(".git") {
+            continue;
+        }
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)?;
         let file_type = metadata.file_type();
 
         if file_type.is_symlink() {
-            let canonical_target = path.canonicalize().with_context(|| {
-                format!(
-                    "Failed to resolve symlinked deploy entry {}",
-                    path.display()
-                )
-            })?;
-            if !canonical_target.starts_with(canonical_base) {
-                bail!(
-                    "Refusing to deploy symlinked site entry outside deployment root: {}",
-                    path.display()
-                );
-            }
-
-            let target_meta = std::fs::metadata(&path).with_context(|| {
-                format!(
-                    "Failed to inspect symlink target for deploy entry {}",
-                    path.display()
-                )
-            })?;
-            if !target_meta.is_file() {
-                bail!(
-                    "Refusing to deploy symlinked site entry that does not point to a regular file: {}",
-                    path.display()
-                );
-            }
+            let (_, target_meta) = deploy_symlink_target(&path, canonical_base)?;
 
             f(&path, target_meta.len());
             continue;
@@ -1421,6 +1425,86 @@ mod tests {
                 .contains("Refusing to deploy symlinked site entry outside deployment root"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn repeat_publish_replaces_default_pages_branch_with_exact_site_tree() -> Result<()> {
+        fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+            let output = staging_git(dir).args(args).output()?;
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
+        }
+
+        let remote = tempfile::tempdir()?;
+        git(remote.path(), &["init", "--bare", "--template="])?;
+        git(
+            remote.path(),
+            &["symbolic-ref", "HEAD", "refs/heads/gh-pages"],
+        )?;
+        let remote_url = remote.path().to_str().context("temporary remote path")?;
+
+        let first = tempfile::tempdir()?;
+        std::fs::write(first.path().join("index.html"), "first")?;
+        std::fs::write(first.path().join("old.bin"), "retired payload")?;
+        let staging = prepare_deploy_repo(first.path(), remote_url, "cass-test")?;
+        let old = push_gh_pages(staging.path())?;
+        git(remote.path(), &["update-ref", "refs/heads/keep", &old])?;
+
+        let next = tempfile::tempdir()?;
+        let site = next.path().join("site");
+        std::fs::create_dir_all(site.join("assets/.git/hooks"))?;
+        std::fs::write(next.path().join("private.txt"), "outside the public site")?;
+        std::fs::write(site.join("assets/.git/hooks/pre-commit"), "fixture")?;
+        std::fs::write(site.join("index.html"), "second")?;
+        std::fs::write(site.join(".gitignore"), "*.bin\n")?;
+        std::fs::write(site.join(".gitattributes"), "*.bin text eol=lf\n")?;
+        let payload = b"preserve\r\nverified\r\nbytes\r\n";
+        std::fs::write(site.join("assets/payload.bin"), payload)?;
+
+        let staging = prepare_deploy_repo(next.path(), remote_url, "cass-test")?;
+        let published = push_gh_pages(staging.path())?;
+        assert_ne!(old, published);
+        assert_eq!(
+            git(remote.path(), &["ls-tree", "-r", "--name-only", "HEAD"])?,
+            b".gitattributes\n.gitignore\n.nojekyll\nassets/payload.bin\nindex.html\n"
+        );
+        assert_eq!(
+            git(remote.path(), &["show", "HEAD:assets/payload.bin"])?,
+            payload
+        );
+        assert_eq!(
+            git(remote.path(), &["show", "keep:old.bin"])?,
+            b"retired payload"
+        );
+        assert_eq!(
+            git(remote.path(), &["rev-list", "--parents", "-1", "gh-pages"])?,
+            format!("{published}\n").as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn size_and_copy_reject_symlink_into_skipped_git_metadata() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let metadata = source.path().join(".git");
+        std::fs::create_dir(&metadata)?;
+        std::fs::write(metadata.join("config"), "private fixture")?;
+        std::os::unix::fs::symlink(metadata.join("config"), source.path().join("public.txt"))?;
+        let size_error = GitHubDeployer::default()
+            .check_size(source.path())
+            .unwrap_err();
+        let copy_error = copy_bundle_to_repo(source.path(), target.path()).unwrap_err();
+        for err in [size_error, copy_error] {
+            assert!(err.to_string().contains("symlink into Git metadata"));
+        }
+        assert!(!target.path().join("public.txt").exists());
+        Ok(())
     }
 
     #[test]
