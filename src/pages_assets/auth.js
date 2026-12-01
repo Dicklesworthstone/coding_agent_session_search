@@ -110,7 +110,7 @@ async function init() {
     const metadata = await loadArchiveMetadata();
     config = metadata.config;
     plaintextIntegrity = metadata.plaintextIntegrity;
-    tofuStatus = await displayFingerprint(metadata.fingerprintInput);
+    tofuStatus = await displayFingerprint(metadata.manifest, config);
   } catch (error) {
     config = null;
     plaintextIntegrity = null;
@@ -469,7 +469,7 @@ async function loadArchiveMetadata() {
   // Older standalone archives can lack a manifest. Only an explicit absence
   // selects their existing config-based fingerprint.
   if (response.status === 404) {
-    return { config: raw.value, plaintextIntegrity: null, fingerprintInput: raw.value };
+    return { config: raw.value, plaintextIntegrity: null, manifest: null };
   }
   const { value: manifest } = await readMetadata(response, 32 * 1024 * 1024, "integrity.json");
   await verifyArchiveBytes(raw.content, integrityEntry(manifest, "config.json"), "config.json");
@@ -481,7 +481,7 @@ async function loadArchiveMetadata() {
       throw new Error(`Conflicting payload size for ${relative}`);
     }
   }
-  return { config: raw.value, plaintextIntegrity, fingerprintInput: manifest };
+  return { config: raw.value, plaintextIntegrity, manifest };
 }
 
 function getSessionKeys() {
@@ -502,12 +502,46 @@ function getTofuKey() {
 /**
  * Display integrity fingerprint with TOFU verification
  */
-async function displayFingerprint(identity) {
-  const fingerprint = await computeFingerprint(JSON.stringify(identity));
+async function displayFingerprint(manifest, config) {
+  // Older viewers pinned JSON.stringify(manifest) and displayed colon-separated
+  // bytes. Honor a matching stored pin once when upgrading the same bundle.
+  const legacyFingerprint = await computeFingerprint(JSON.stringify(manifest ?? config));
+  const fingerprint = manifest ? await ownerFingerprint(manifest) : legacyFingerprint;
   elements.fingerprintValue.textContent = fingerprint;
-  const result = await verifyTofu(fingerprint, getTofuKey());
+  const result = await verifyTofu(fingerprint, getTofuKey(), legacyFingerprint);
   displayTofuStatus(result);
   return result;
+}
+
+// Match the CLI's compute_fingerprint exactly: UTF-8 path order, path bytes
+// followed by the ASCII hex digest, and the first eight digest bytes in hex.
+// UTF-16 sorting would disagree with Rust for some non-ASCII filenames.
+async function ownerFingerprint(manifest) {
+  const encoder = new TextEncoder();
+  let length = 0;
+  const entries = Object.keys(manifest.files).map(path => {
+    const { sha256 } = integrityEntry(manifest, path);
+    const name = encoder.encode(path);
+    length += name.length + sha256.length;
+    return { name, sha256 };
+  });
+  entries.sort((a, b) => {
+    const end = Math.min(a.name.length, b.name.length);
+    for (let i = 0; i < end; i++) {
+      if (a.name[i] !== b.name[i]) return a.name[i] - b.name[i];
+    }
+    return a.name.length - b.name.length;
+  });
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const { name, sha256 } of entries) {
+    bytes.set(name, offset);
+    offset += name.length;
+    encoder.encodeInto(sha256, bytes.subarray(offset));
+    offset += sha256.length;
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest.subarray(0, 8), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function setupUnencryptedMode() {
@@ -569,7 +603,7 @@ function setupUnencryptedMode() {
  * Verify fingerprint using TOFU (Trust On First Use)
  * Returns: { valid: true, isFirstVisit: boolean } or { valid: false, reason: string, previousFingerprint: string }
  */
-async function verifyTofu(currentFingerprint, storageKey) {
+async function verifyTofu(currentFingerprint, storageKey, legacyFingerprint = null) {
   try {
     const storedFingerprint = localStorage.getItem(storageKey);
 
@@ -577,6 +611,14 @@ async function verifyTofu(currentFingerprint, storageKey) {
       // First visit - store fingerprint
       localStorage.setItem(storageKey, currentFingerprint);
       return { valid: true, isFirstVisit: true };
+    }
+
+    if (storedFingerprint !== currentFingerprint && storedFingerprint === legacyFingerprint) {
+      localStorage.setItem(storageKey, currentFingerprint);
+      if (localStorage.getItem(storageKey) !== currentFingerprint) {
+        return { valid: false, reason: "TOFU_UNAVAILABLE" };
+      }
+      return { valid: true, isFirstVisit: false };
     }
 
     if (storedFingerprint === currentFingerprint) {

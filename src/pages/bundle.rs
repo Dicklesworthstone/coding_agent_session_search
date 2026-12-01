@@ -3169,14 +3169,20 @@ mod tests {
 
     #[test]
     fn test_compute_fingerprint() {
-        let mut files = BTreeMap::new();
-        files.insert(
-            "test.txt".to_string(),
-            IntegrityEntry {
-                sha256: "abc123".to_string(),
-                size: 100,
-            },
-        );
+        // Shared with the browser reporter. UTF-16 sorting swaps the last
+        // two filenames relative to Rust's UTF-8 path ordering.
+        let files = [("z.txt", "1"), ("\u{10000}.txt", "2"), ("\u{e000}.txt", "3")]
+            .into_iter()
+            .map(|(path, digit)| {
+                (
+                    path.to_owned(),
+                    IntegrityEntry {
+                        sha256: digit.repeat(64),
+                        size: 1,
+                    },
+                )
+            })
+            .collect();
 
         let manifest = IntegrityManifest {
             version: 1,
@@ -3185,7 +3191,7 @@ mod tests {
         };
 
         let fingerprint = compute_fingerprint(&manifest);
-        assert_eq!(fingerprint.len(), 16);
+        assert_eq!(fingerprint, "c4ed6704631dc12c");
 
         // Same manifest should produce same fingerprint
         let fingerprint2 = compute_fingerprint(&manifest);

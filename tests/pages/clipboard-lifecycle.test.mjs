@@ -302,7 +302,7 @@ async function authFixture(options = {}) {
       handleDecryptSuccess, loadUnencryptedDatabase, closeLiveDatabase,
       beginAppInitAttempt, handleSessionVisibilityChange, getSessionKeys,
       handleUnlockClick, unlockWithRecoveryText, openQrScanner, closeQrScanner,
-      setupEventListeners, getTofuKey, loadArchiveMetadata, acceptNewFingerprint };
+      setupEventListeners, getTofuKey, loadArchiveMetadata, acceptNewFingerprint, ownerFingerprint };
     export function prepareFixture(scanner, key, fixtureConfig, startup) {
       cacheElements();
       config = fixtureConfig || { encrypted: true, export_id: "fixture" };
@@ -1019,8 +1019,8 @@ test("plaintext database bytes must match the published digest before SQLite rec
 test("a changed fingerprint blocks password and recovery until the displayed change is accepted", async () => {
   const config = { encrypted: true, export_id: "published" };
   const { rawConfig, manifest } = publishedMetadata(config);
-  const current = createHash("sha256").update(JSON.stringify(manifest)).digest("hex")
-    .slice(0, 16).match(/../g).join(":");
+  const current = createHash("sha256").update("config.json" + manifest.files["config.json"].sha256)
+    .digest("hex").slice(0, 16);
   const f = await authFixture({ startup: true, config, fetch: async url =>
     url.pathname.endsWith("/config.json") ? new Response(rawConfig) : Response.json(manifest),
   });
@@ -1084,4 +1084,32 @@ test("locking a plaintext archive aborts a stalled response and permits a fresh 
   assert.deepEqual([...late], [0]);
   assert.deepEqual(f.dbCalls, [["close"], ["init", [1, 2, 3]]]);
   never.resolve();
+});
+
+test("viewer fingerprints match the publisher for UTF-8 paths independent of JSON order", async () => {
+  const { api } = await authFixture();
+  const record = digit => ({ sha256: digit.repeat(64), size: 1 });
+  const manifest = { version: 1, files: {
+    "\u{10000}.txt": record("2"), "z.txt": record("1"), "\uE000.txt": record("3"),
+  } };
+  // Shared known vector with the Rust bundle writer's test_compute_fingerprint.
+  assert.equal(await api.ownerFingerprint(manifest), "c4ed6704631dc12c");
+  manifest.generated_at = "later";
+  assert.equal(await api.ownerFingerprint(manifest), "c4ed6704631dc12c");
+});
+
+test("an existing pin migrates only when the exact previously observed manifest matches", async () => {
+  const config = { encrypted: true };
+  const { rawConfig, manifest } = publishedMetadata(config);
+  const oldPin = createHash("sha256").update(JSON.stringify(manifest)).digest("hex")
+    .slice(0, 16).match(/../g).join(":");
+  const f = await authFixture({ startup: true, config, fetch: async url =>
+    url.pathname.endsWith("/config.json") ? new Response(rawConfig) : Response.json(manifest),
+  });
+  f.localStorage.setItem(f.api.getTofuKey(), oldPin);
+  await f.api.init();
+  const expected = await f.api.ownerFingerprint(manifest);
+  assert.equal(f.node("fingerprint-value").textContent, expected);
+  assert.equal(f.localStorage.getItem(f.api.getTofuKey()), expected);
+  assert.match(f.node("fingerprint-help").title, /matches previous visit/);
 });

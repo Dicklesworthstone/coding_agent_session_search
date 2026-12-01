@@ -5,35 +5,14 @@
 // This spec exercises it via a page.evaluate() bridge, simulating localStorage
 // state for each scenario.
 
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
-// Inline the verifyTofu function under test. This MUST stay in sync with
-// src/pages_assets/auth.js::verifyTofu — when that file changes, regenerate
-// this constant. Embedding the source rather than fetching avoids requiring
-// a built export to test.
-const VERIFY_TOFU_SOURCE = `
-async function verifyTofu(currentFingerprint, storageKey) {
-    try {
-        const storedFingerprint = localStorage.getItem(storageKey);
-        if (!storedFingerprint) {
-            localStorage.setItem(storageKey, currentFingerprint);
-            return { valid: true, isFirstVisit: true };
-        }
-        if (storedFingerprint === currentFingerprint) {
-            return { valid: true, isFirstVisit: false };
-        }
-        return {
-            valid: false,
-            reason: 'TOFU_VIOLATION',
-            previousFingerprint: storedFingerprint,
-            currentFingerprint: currentFingerprint
-        };
-    } catch (e) {
-        console.warn('TOFU check unavailable:', e);
-        return { valid: true, isFirstVisit: true };
-    }
-}
-`;
+// Exercise the shipped helper inside browser storage, including denied access.
+const authSource = readFileSync(new URL("../../../src/pages_assets/auth.js", import.meta.url), "utf8");
+const implementation = authSource.match(/^async function verifyTofu\([\s\S]*?^}/m);
+if (!implementation) throw new Error("Missing Pages fingerprint verifier");
+const VERIFY_TOFU_SOURCE = implementation[0];
 
 async function setupPageWithTofu(page: import("@playwright/test").Page) {
   await page.route("http://cass-tofu.test/**", async (route) => {
@@ -172,8 +151,8 @@ test.describe("Integrity TOFU verification (vz9t8.7)", () => {
       }
     });
 
-    // Per the contract: function does NOT throw; returns a permissive result.
-    expect(result).toMatchObject({ valid: true, isFirstVisit: true });
+    // A manual unlock remains possible. An unavailable pin cannot authorize session restoration.
+    expect(result).toMatchObject({ valid: false, reason: "TOFU_UNAVAILABLE" });
   });
 
   test("integrity_distinct_keys_isolate_archives", async ({ page }) => {
