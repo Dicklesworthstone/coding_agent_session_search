@@ -1016,6 +1016,18 @@ fn semantic_state_from_availability_inner(
         semantic_manifest_progress(data_dir, current_db_fingerprint);
     let preference_surface = semantic_preference_surface(data_dir, preference);
     let base_embedder_id = semantic_embedder_id(availability, preference);
+    // A ledger's ready bit records publication. The producer probe just
+    // observed that its monolith is gone. A complete current shard cohort
+    // can still supply the tier, including when the ledger itself is current.
+    if matches!(availability, SemanticAvailability::IndexMissing { .. })
+        && let Some(missing) = base_embedder_id.as_deref()
+    {
+        for tier in [&mut fast_tier, &mut quality_tier] {
+            if tier.embedder_id.as_deref() == Some(missing) {
+                tier.ready = false;
+            }
+        }
+    }
     if include_complete_shards
         && let (Some(db_fingerprint), Some(embedder_id)) =
             (current_db_fingerprint, base_embedder_id.as_deref())
@@ -1286,7 +1298,8 @@ fn semantic_runtime_surface(inputs: SemanticRuntimeInputs<'_>) -> SemanticRuntim
         };
     }
 
-    if manifest_assets_present {
+    if manifest_assets_present && !matches!(availability, SemanticAvailability::IndexMissing { .. })
+    {
         return SemanticRuntimeSurface {
             status: "stale",
             availability: "update_available",
@@ -4738,9 +4751,65 @@ mod tests {
     }
 
     #[test]
+    fn missing_published_hash_monolith_is_not_queryable() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("cass.db");
+        let storage = FrankenStorage::open(&db).unwrap();
+        let current = crate::indexer::lexical_storage_fingerprint_for_storage(&storage).unwrap();
+        drop(storage);
+        let embedder = HashEmbedder::default();
+        let mut manifest = SemanticManifest::default();
+        assert!(manifest.adopt_legacy_artifact(
+            TierKind::Fast,
+            embedder.id(),
+            "hash",
+            embedder.dimension(),
+            1,
+            1,
+            &current,
+            "vector_index/index-fnv1a-384.fsvi",
+            1024,
+        ));
+        manifest.save(root.path()).unwrap();
+
+        let state = inspect_semantic_assets(
+            root.path(),
+            &db,
+            SemanticPreference::HashFallback,
+            Some(&current),
+            true,
+        );
+        assert_eq!(state.availability, "index_missing");
+        assert!(state.fast_tier.present);
+        assert!(!state.fast_tier.ready);
+        assert!(!state.can_search);
+        assert!(!state.semantic_only_search_available);
+        assert_eq!(state.fallback_mode, Some("lexical"));
+        let setup = crate::search::model_manager::load_hash_semantic_context(root.path(), &db);
+        assert!(matches!(
+            setup.availability,
+            SemanticAvailability::IndexMissing { .. }
+        ));
+        assert!(setup.context.is_none());
+    }
+
+    #[test]
     fn semantic_state_promotes_complete_current_shard_generation() {
         let temp = tempfile::tempdir().expect("tempdir");
         let embedder_id = HashEmbedder::default().id().to_string();
+        let mut ledger = SemanticManifest::default();
+        ledger.adopt_legacy_artifact(
+            TierKind::Fast,
+            &embedder_id,
+            "hash",
+            HashEmbedder::default().dimension(),
+            1,
+            1,
+            "current-db",
+            "vector_index/index-fnv1a-384.fsvi",
+            1024,
+        );
+        ledger.save(temp.path()).unwrap();
         let mut records = Vec::new();
         for shard_index in 0..2_u32 {
             let relative_path = format!("vector_index/shards/fast-hash/shard-{shard_index}.fsvi");
