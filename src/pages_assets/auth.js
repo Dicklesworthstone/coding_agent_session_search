@@ -20,6 +20,7 @@ import { registerServiceWorker } from "./sw-register.js";
 // State
 let config = null;
 let plaintextIntegrity = null;
+let plaintextTransfer = null;
 let worker = null;
 let qrScanner = null;
 let strengthMeter = null;
@@ -282,7 +283,14 @@ function resetCryptoWorker() {
   }
 }
 
+function cancelPlaintextTransfer() {
+  const transfer = plaintextTransfer;
+  plaintextTransfer = null;
+  transfer?.abort();
+}
+
 function beginAppInitAttempt() {
+  cancelPlaintextTransfer();
   activeAppInitToken += 1;
   return activeAppInitToken;
 }
@@ -292,6 +300,7 @@ function isCurrentAppInitToken(token) {
 }
 
 function invalidateAppInitAttempt() {
+  cancelPlaintextTransfer();
   activeAppInitToken += 1;
 }
 
@@ -1262,29 +1271,33 @@ async function transitionToAppUnencrypted() {
 async function loadUnencryptedDatabase(initToken = activeAppInitToken) {
   const payloadPath = getUnencryptedPayloadPath();
   const expectedSize = getUnencryptedPayloadSize();
-  const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL), { cache: "no-store" });
-  if (response.status !== 200) {
-    throw new Error(`Failed to load database: ${response.status}`);
-  }
-
-  const dbBytes = await readResponseBytesExact(response, expectedSize, "Unencrypted database");
-  if (!isCurrentAppInitToken(initToken)) {
-    dbBytes.fill(0);
-    return false;
-  }
+  if (!isCurrentAppInitToken(initToken)) return false;
+  cancelPlaintextTransfer();
+  const transfer = new AbortController();
+  plaintextTransfer = transfer;
+  const { signal } = transfer;
+  let dbBytes;
   let dbModule;
+  const wipe = () => dbBytes?.fill(0);
+  signal.addEventListener("abort", wipe, { once: true });
   try {
+    const response = await fetch(new URL(payloadPath, ARCHIVE_SCOPE_URL), { cache: "no-store", signal });
+    if (response.status !== 200) throw new Error(`Failed to load database: ${response.status}`);
+    dbBytes = await readResponseBytesExact(response, expectedSize, "Unencrypted database", signal);
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
     if (plaintextIntegrity) await verifyArchiveBytes(dbBytes, plaintextIntegrity, payloadPath);
-    if (!isCurrentAppInitToken(initToken)) return false;
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
     dbModule = await import("./database.js");
-    if (!isCurrentAppInitToken(initToken)) {
-      return false;
-    }
+    if (signal.aborted || !isCurrentAppInitToken(initToken)) return false;
     await dbModule.initDatabase(dbBytes);
+    if (signal.aborted) return false;
+  } catch (error) {
+    if (signal.aborted) return false;
+    throw error;
   } finally {
-    // database.js consumes and wipes this view. Wipe again if import failed
-    // before it could take ownership.
-    dbBytes.fill(0);
+    signal.removeEventListener("abort", wipe);
+    wipe();
+    if (plaintextTransfer === transfer) plaintextTransfer = null;
   }
   if (!isCurrentAppInitToken(initToken)) {
     return false;
@@ -1315,7 +1328,8 @@ function getUnencryptedPayloadSize() {
   return sizeBytes;
 }
 
-async function readResponseBytesExact(response, expectedSize, label) {
+async function readResponseBytesExact(response, expectedSize, label, signal) {
+  signal?.throwIfAborted();
   if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0) {
     throw new Error(`${label} has an invalid expected size`);
   }
@@ -1349,10 +1363,20 @@ async function readResponseBytesExact(response, expectedSize, label) {
   const reader = response.body.getReader();
   let bytes = null;
   let totalLength = 0;
+  const cancel = () => {
+    bytes?.fill(0);
+    // Cancellation of a stuck transport must not delay revocation.
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
     bytes = new Uint8Array(expectedSize);
     while (true) {
       const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        if (value instanceof Uint8Array) value.fill(0);
+        signal.throwIfAborted();
+      }
       if (done) break;
       if (!(value instanceof Uint8Array)) {
         throw new Error(`${label} returned an invalid response chunk`);
@@ -1380,12 +1404,11 @@ async function readResponseBytesExact(response, expectedSize, label) {
     return bytes;
   } catch (error) {
     bytes?.fill(0);
-    try {
-      await reader.cancel(error?.message || String(error));
-    } catch {
-      // The response stream may already be closed or errored.
-    }
+    if (!signal?.aborted) void reader.cancel(error?.message || String(error)).catch(() => {});
     throw error;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
+    reader.releaseLock?.();
   }
 }
 

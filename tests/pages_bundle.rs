@@ -1860,7 +1860,7 @@ mod tests {
             !install_body.contains("self.skipWaiting()")
                 && sw_js.contains("event.waitUntil(skipWaitingTask);")
                 && sw_js.contains("event.waitUntil(clearCacheTask);")
-                && sw_js.contains("const CACHE_VERSION = \"v14\";"),
+                && sw_js.contains("const CACHE_VERSION = \"v15\";"),
             "updates must wait for explicit user activation and every async message operation must extend its event lifetime"
         );
         assert!(
@@ -2984,12 +2984,15 @@ mod tests {
                 const code = `
                     const activeAppInitToken = 1;
                     const ARCHIVE_SCOPE_URL = new URL('https://example.test/archive/');
+                    let plaintextTransfer = null;
+                    function cancelPlaintextTransfer() { plaintextTransfer?.abort(); }
+                    function isCurrentAppInitToken(token) { return token === activeAppInitToken; }
                     function getUnencryptedPayloadPath() { return './payload/data.db'; }
                     function getUnencryptedPayloadSize() { return 4; }
                     ${source.slice(start, end)}
                 `;
                 const context = {
-                    URL,
+                    URL, AbortController,
                     fetch: async () => ({ ok: true, status: 206 }),
                 };
                 vm.createContext(context);

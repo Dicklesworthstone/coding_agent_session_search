@@ -217,7 +217,7 @@ async function authFixture(options = {}) {
     getElementById: node, addEventListener() {}, querySelector() { return null; },
     createElement: () => ({ className: "", appendChild() {} }) };
   const context = vm.createContext({ window, document, localStorage, sessionStorage,
-    URL, Uint8Array, ArrayBuffer, atob, btoa, TextEncoder, TextDecoder, crypto: webcrypto,
+    URL, Uint8Array, ArrayBuffer, atob, btoa, AbortController, TextEncoder, TextDecoder, crypto: webcrypto,
     navigator: options.navigator || {}, confirm: () => true,
     Date: class extends Date { static now() { return now; } },
     clearTimeout(id) { timers.delete(id); },
@@ -1049,4 +1049,39 @@ test("a stored session cannot restore on a first visit without a matching prior 
   assert.equal(f.workers[0].messages.length, 0);
   await f.api.handleUnlockClick();
   assert.equal(f.workers[0].messages[0].type, "UNLOCK_PASSWORD");
+});
+
+test("locking a plaintext archive aborts a stalled response and permits a fresh open immediately", async () => {
+  const waiting = deferred(), firstRead = deferred(), never = deferred();
+  const firstPart = Uint8Array.of(41, 42);
+  let signal, reads = 0, cancels = 0, calls = 0;
+  const f = await authFixture({
+    config: { encrypted: false, payload: { size_bytes: 3 } },
+    fetch: async (_url, options) => {
+      if (calls++ > 0) return new Response(Uint8Array.of(1, 2, 3));
+      signal = options.signal;
+      return { status: 200, body: { getReader() { return {
+        async read() {
+          if (reads++ === 0) return { done: false, value: firstPart };
+          firstRead.resolve();
+          return waiting.promise;
+        },
+        cancel() { cancels++; return never.promise; },
+        releaseLock() {},
+      }; } } };
+    },
+  });
+  const old = f.api.loadUnencryptedDatabase();
+  await firstRead.promise;
+  assert.deepEqual([...firstPart], [0, 0]);
+  await f.api.lockArchive({ broadcast: true });
+  assert.equal(signal.aborted, true);
+  assert.equal(cancels, 1);
+  assert.equal(await f.api.loadUnencryptedDatabase(), true);
+  const late = Uint8Array.of(43);
+  waiting.resolve({ done: false, value: late });
+  assert.equal(await old, false);
+  assert.deepEqual([...late], [0]);
+  assert.deepEqual(f.dbCalls, [["close"], ["init", [1, 2, 3]]]);
+  never.resolve();
 });
