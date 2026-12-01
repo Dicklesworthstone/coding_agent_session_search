@@ -840,7 +840,7 @@ pub(crate) fn inspect_semantic_assets(
             data_dir,
             db_path,
             embedder_id,
-            dimension,
+            Some(dimension),
         )?;
         Ok(covered.is_some())
     };
@@ -860,15 +860,7 @@ pub(crate) fn inspect_semantic_assets(
         } else {
             // Preserve late observation for external and legacy availability.
             // A certificate can appear after the initial probe found none.
-            FrankenStorage::open_readonly(db_path)
-                .map_err(|error| format!("checking semantic identity invalidation marker: {error}"))
-                .and_then(|storage| {
-                    crate::search::model_manager::observe_covered_semantic_artifact(
-                        data_dir,
-                        &storage,
-                        &embedder_id,
-                    )
-                })
+            observe_covered_semantic_artifact_for_readiness(data_dir, db_path, &embedder_id, None)
         };
         match observation {
             Ok(Some(observation)) => {
@@ -927,49 +919,84 @@ pub(crate) fn inspect_semantic_assets(
             }
         }
     }
-    let availability = apply_semantic_identity_invalidation(db_path, availability, preference);
-    semantic_state_from_availability(data_dir, &availability, preference, current_db_fingerprint)
+    semantic_state_from_availability_inner(
+        data_dir,
+        &availability,
+        preference,
+        current_db_fingerprint,
+        true,
+        Some(db_path),
+    )
 }
 
-fn apply_semantic_identity_invalidation(
+// The native model probe may have failed while a hash tier or shard cohort
+// can still serve. Check the actual candidates after promotion; a preference
+// alone does not identify which canonical filter metadata will be used.
+fn check_legacy_identity(
     db_path: &Path,
-    availability: SemanticAvailability,
-    preference: SemanticPreference,
-) -> SemanticAvailability {
-    if !availability.can_search() {
-        return availability;
+    availability: &SemanticAvailability,
+    base_id: Option<&str>,
+    fast: &mut SemanticTierAssetState,
+    quality: &mut SemanticTierAssetState,
+) -> Result<Option<SemanticAvailability>> {
+    let base = base_id.filter(|_| availability.can_search());
+    let ids = [
+        base,
+        fast.embedder_id
+            .as_deref()
+            .filter(|_| semantic_tier_queryable(availability, fast)),
+        quality
+            .embedder_id
+            .as_deref()
+            .filter(|_| semantic_tier_queryable(availability, quality)),
+    ];
+    if ids.iter().all(Option::is_none) {
+        return Ok(None);
     }
-    let identity_tier = match preference {
-        SemanticPreference::HashFallback => SemanticIdentityTier::Fast,
-        SemanticPreference::DefaultModel => SemanticIdentityTier::Quality,
+    let storage = crate::search::model_manager::open_semantic_readiness_db(db_path)?;
+    let needs_check = |hash| {
+        ids.iter()
+            .flatten()
+            .any(|id| semantic_embedder_is_hash(id) == hash)
     };
-    let storage = match FrankenStorage::open_readonly(db_path) {
-        Ok(storage) => storage,
-        Err(err) => {
-            // `db_available` is a point-in-time observation, not proof that
-            // this later marker read succeeded. If the marker cannot be
-            // checked, using the semantic index could expose stale
-            // agent/source identity metadata after a Pi/OMP reclassification.
-            // Mark semantic loading unavailable so hybrid search truthfully
-            // falls back to lexical; explicit semantic search must not return
-            // results from an index whose identity safety is unknown.
-            return SemanticAvailability::LoadFailed {
-                context: format!("checking semantic identity invalidation marker: {err}"),
-            };
+    let hash_invalid = needs_check(true)
+        && storage.semantic_identity_rebuild_required(SemanticIdentityTier::Fast)?;
+    let model_invalid = needs_check(false)
+        && storage.semantic_identity_rebuild_required(SemanticIdentityTier::Quality)?;
+    let invalid = |id: &str| {
+        if semantic_embedder_is_hash(id) {
+            hash_invalid
+        } else {
+            model_invalid
         }
     };
-    match storage.semantic_identity_rebuild_required(identity_tier) {
-        Ok(true) => SemanticAvailability::IndexStale {
-            embedder_id: semantic_embedder_id(&availability, preference)
-                .unwrap_or_else(|| "semantic".to_string()),
-            reason: "canonical agent/source identity changed; run 'cass index --semantic' to rebuild semantic filter metadata"
-                .to_string(),
-        },
-        Ok(false) => availability,
-        Err(err) => SemanticAvailability::LoadFailed {
-            context: format!("checking semantic identity invalidation marker: {err}"),
-        },
+    let Some(stale) = ids
+        .into_iter()
+        .flatten()
+        .find(|id| invalid(id))
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    for tier in [&mut *fast, &mut *quality] {
+        if tier.embedder_id.as_deref().is_some_and(invalid) {
+            tier.ready = false;
+        }
     }
+    // A current base or another usable published tier still has an independent
+    // route. Preserve the base availability unless its own marker rejects it.
+    if base.is_some_and(|id| !invalid(id))
+        || (base.is_none()
+            && (semantic_tier_queryable(availability, fast)
+                || semantic_tier_queryable(availability, quality)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(SemanticAvailability::IndexStale {
+        embedder_id: stale,
+        reason: "canonical agent/source identity changed; run 'cass index --semantic' to rebuild semantic filter metadata"
+            .to_string(),
+    }))
 }
 
 pub(crate) fn semantic_state_from_availability(
@@ -984,6 +1011,7 @@ pub(crate) fn semantic_state_from_availability(
         preference,
         current_db_fingerprint,
         true,
+        None,
     )
 }
 
@@ -1002,6 +1030,7 @@ pub(crate) fn semantic_state_for_monolithic_serving(
         preference,
         current_db_fingerprint,
         false,
+        None,
     )
 }
 
@@ -1011,6 +1040,7 @@ fn semantic_state_from_availability_inner(
     preference: SemanticPreference,
     current_db_fingerprint: Option<&str>,
     include_complete_shards: bool,
+    identity_db: Option<&Path>,
 ) -> SemanticAssetState {
     let (mut fast_tier, mut quality_tier, backlog, checkpoint) =
         semantic_manifest_progress(data_dir, current_db_fingerprint);
@@ -1047,6 +1077,26 @@ fn semantic_state_from_availability_inner(
             &mut quality_tier,
         );
     }
+    let refusal = identity_db.and_then(|db| {
+        check_legacy_identity(
+            db,
+            availability,
+            base_embedder_id.as_deref(),
+            &mut fast_tier,
+            &mut quality_tier,
+        )
+        .unwrap_or_else(|error| {
+            fast_tier.ready = false;
+            quality_tier.ready = false;
+            Some(SemanticAvailability::LoadFailed {
+                context: format!("checking semantic identity invalidation marker: {error}"),
+            })
+        })
+    });
+    let base_embedder_id = refusal.as_ref().map_or(base_embedder_id, |refusal| {
+        semantic_embedder_id(refusal, preference)
+    });
+    let availability = refusal.as_ref().unwrap_or(availability);
     let base_vector_index_path = semantic_vector_index_path(data_dir, availability, preference);
     let base_model_dir = match availability {
         SemanticAvailability::ModelMissing { model_dir, .. } => Some(model_dir.clone()),
@@ -1298,7 +1348,11 @@ fn semantic_runtime_surface(inputs: SemanticRuntimeInputs<'_>) -> SemanticRuntim
         };
     }
 
-    if manifest_assets_present && !matches!(availability, SemanticAvailability::IndexMissing { .. })
+    if manifest_assets_present
+        && !matches!(
+            availability,
+            SemanticAvailability::IndexMissing { .. } | SemanticAvailability::IndexStale { .. }
+        )
     {
         return SemanticRuntimeSurface {
             status: "stale",
@@ -2668,27 +2722,82 @@ mod tests {
             .expect("mark fast semantic identity stale");
         drop(storage);
 
-        let stale = apply_semantic_identity_invalidation(
-            &db_path,
-            SemanticAvailability::HashFallback,
+        let embedder = HashEmbedder::default();
+        let mut manifest = SemanticManifest::default();
+        assert!(manifest.adopt_legacy_artifact(
+            TierKind::Fast,
+            embedder.id(),
+            "hash",
+            embedder.dimension(),
+            1,
+            1,
+            "current-db",
+            "vector_index/index-fnv1a-384.fsvi",
+            100,
+        ));
+        manifest.save(temp.path()).unwrap();
+        let project = |availability: &SemanticAvailability, preference| {
+            semantic_state_from_availability_inner(
+                temp.path(),
+                availability,
+                preference,
+                Some("current-db"),
+                true,
+                Some(&db_path),
+            )
+        };
+        // The model is unavailable, but the ledger offers a hash fallback.
+        // This must check Fast even though the requested preference is Quality.
+        let stale = project(
+            &SemanticAvailability::NeedsConsent,
+            SemanticPreference::DefaultModel,
+        );
+        assert!(!stale.can_search);
+        assert!(!stale.fast_tier.ready);
+        assert_eq!(stale.embedder_id.as_deref(), Some(embedder.id()));
+        assert!(!stale.semantic_only_search_available);
+        assert_eq!(stale.fallback_mode, Some("lexical"));
+        assert!(
+            stale
+                .summary
+                .contains("canonical agent/source identity changed")
+        );
+        let direct = project(
+            &SemanticAvailability::HashFallback,
             SemanticPreference::HashFallback,
         );
-        assert!(
-            stale.is_index_stale(),
-            "status must not advertise a Pi-era fast-tier artifact as ready: {stale:?}"
-        );
+        assert!(!direct.can_search);
 
         let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
         storage
             .complete_semantic_identity_rebuild(SemanticIdentityTier::Fast)
             .expect("complete fast semantic identity rebuild");
+        storage
+            .mark_semantic_identity_rebuild_required(SemanticIdentityTier::Quality)
+            .expect("invalidate only the unused quality tier");
         drop(storage);
-        let ready = apply_semantic_identity_invalidation(
-            &db_path,
-            SemanticAvailability::HashFallback,
-            SemanticPreference::HashFallback,
+        let ready = project(
+            &SemanticAvailability::NeedsConsent,
+            SemanticPreference::DefaultModel,
         );
-        assert!(ready.is_hash_fallback());
+        assert!(ready.can_search);
+        assert!(ready.fast_tier.ready);
+        assert_eq!(ready.embedder_id.as_deref(), Some(embedder.id()));
+
+        // Even an eligible alternate tier must fail closed if its marker
+        // cannot be read. Status must neither create nor repair the archive.
+        let missing = temp.path().join("missing.db");
+        let failed = semantic_state_from_availability_inner(
+            temp.path(),
+            &SemanticAvailability::NeedsConsent,
+            SemanticPreference::DefaultModel,
+            Some("current-db"),
+            true,
+            Some(&missing),
+        );
+        assert_eq!(failed.availability, "load_failed");
+        assert!(!failed.can_search && !failed.fast_tier.ready && !failed.quality_tier.ready);
+        assert!(!missing.exists());
     }
 
     #[cfg(windows)]
@@ -4122,7 +4231,7 @@ mod tests {
                 root.path(),
                 &db_path,
                 embedder.id(),
-                embedder.dimension(),
+                Some(embedder.dimension()),
             )
             .map_err(anyhow::Error::msg)?
             .is_none()
@@ -4217,8 +4326,7 @@ mod tests {
     #[test]
     fn certified_readiness_admits_once_and_keeps_append_coverage() -> Result<()> {
         use crate::search::model_manager::{
-            observe_covered_semantic_artifact, probe_hash_semantic_availability,
-            semantic_artifact_admission_count,
+            probe_hash_semantic_availability, semantic_artifact_admission_count,
         };
 
         let (root, storage, agent) = certified_readiness_fixture()?;
@@ -4240,9 +4348,14 @@ mod tests {
         // full authentications on the very same populated publication.
         let before = semantic_artifact_admission_count();
         assert!(probe_hash_semantic_availability(root.path()).can_search());
-        let incumbent = observe_covered_semantic_artifact(root.path(), &storage, embedder.id())
-            .map_err(anyhow::Error::msg)?
-            .context("incumbent coverage")?;
+        let incumbent = observe_covered_semantic_artifact_for_readiness(
+            root.path(),
+            &root.path().join("agent_search.db"),
+            embedder.id(),
+            Some(embedder.dimension()),
+        )
+        .map_err(anyhow::Error::msg)?
+        .context("incumbent coverage")?;
         assert_eq!(semantic_artifact_admission_count() - before, 2);
 
         let inspect = || {
@@ -4878,6 +4991,29 @@ mod tests {
         assert_eq!(
             state.vector_index_path.as_deref(),
             Some(expected_path.as_path())
+        );
+
+        let db = temp.path().join("cass.db");
+        let storage = FrankenStorage::open(&db).unwrap();
+        storage
+            .mark_semantic_identity_rebuild_required(SemanticIdentityTier::Fast)
+            .unwrap();
+        drop(storage);
+        let invalidated = semantic_state_from_availability_inner(
+            temp.path(),
+            &SemanticAvailability::IndexMissing {
+                index_path: vector_index_path(temp.path(), &embedder_id),
+            },
+            SemanticPreference::HashFallback,
+            Some("current-db"),
+            true,
+            Some(&db),
+        );
+        assert!(!invalidated.can_search && !invalidated.fast_tier.ready);
+        assert!(
+            invalidated
+                .summary
+                .contains("canonical agent/source identity changed")
         );
 
         // A formerly complete declaration cannot promote a subsequently

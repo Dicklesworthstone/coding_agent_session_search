@@ -14,7 +14,6 @@ mod external;
 mod legacy;
 
 pub use coverage::covered_semantic_record;
-pub(crate) use coverage::observe_covered_semantic_artifact;
 pub(super) use coverage::observe_covered_semantic_artifact_for_readiness;
 #[cfg(all(test, unix))]
 pub(super) use coverage::semantic_artifact_admission_count;
@@ -353,6 +352,16 @@ fn with_semantic_privacy(db_path: &Path, load: impl FnOnce() -> SemanticSetup) -
         },
         context: None,
     })
+}
+
+/// Readiness shares the status DB-open allowance and cannot run schema repair
+/// or WAL recovery while it checks a canonical marker or coverage certificate.
+pub(super) fn open_semantic_readiness_db(db_path: &Path) -> anyhow::Result<FrankenStorage> {
+    let budget = std::time::Duration::from_millis(crate::status_budget_ms());
+    FrankenStorage::open_strict_readonly_with_timeout(
+        db_path,
+        crate::STATE_DB_OPEN_TIMEOUT.min(budget),
+    )
 }
 
 const SEMANTIC_POINTER_PROBE_FAILED_REASON: &str = "semantic_pointer_probe_failed";

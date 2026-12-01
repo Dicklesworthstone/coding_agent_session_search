@@ -292,34 +292,23 @@ pub(crate) struct CoveredSemanticObservation {
     pub(crate) ann_path: Option<PathBuf>,
 }
 
-pub(crate) fn observe_covered_semantic_artifact(
-    data_dir: &Path,
-    storage: &FrankenStorage,
-    embedder_id: &str,
-) -> Result<Option<CoveredSemanticObservation>, String> {
-    let Some(selected) = select_covered_semantic_record(data_dir, embedder_id)? else {
-        return Ok(None);
-    };
-    let dimension = selected.record.dimension;
-    observe_selected_artifact(data_dir, storage, selected, dimension).map(Some)
-}
-
 /// Combine canonical coverage and exact file admission in one readiness probe.
 /// A missing certificate leaves legacy admission and identity-marker checks to
 /// the caller. Once selected, a malformed proof is an error, never a fallback.
-/// The expected dimension comes from the requested embedder, not the manifest.
+/// An initial local model probe supplies its expected dimension. A late
+/// observation of an independently available producer uses its published width.
 pub(crate) fn observe_covered_semantic_artifact_for_readiness(
     data_dir: &Path,
     db_path: &Path,
     embedder_id: &str,
-    dimension: usize,
+    expected_dimension: Option<usize>,
 ) -> Result<Option<CoveredSemanticObservation>, String> {
     let Some(selected) = select_covered_semantic_record(data_dir, embedder_id)? else {
         return Ok(None);
     };
-    let storage = FrankenStorage::open_readonly(db_path).map_err(|error| {
-        format!("checking semantic identity invalidation marker: {error}")
-    })?;
+    let dimension = expected_dimension.unwrap_or(selected.record.dimension);
+    let storage = open_semantic_readiness_db(db_path)
+        .map_err(|error| format!("checking semantic identity invalidation marker: {error}"))?;
     observe_selected_artifact(data_dir, &storage, selected, dimension).map(Some)
 }
 
