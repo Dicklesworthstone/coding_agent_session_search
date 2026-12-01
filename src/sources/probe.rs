@@ -33,6 +33,10 @@
 //! });
 //! ```
 
+mod session_paths;
+
+use self::session_paths::collect_probe_dirs;
+pub(crate) use self::session_paths::remote_probe_source_allowed;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -225,44 +229,6 @@ impl ResourceInfo {
 
 fn shell_single_quote_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', r#"'\''"#))
-}
-
-/// Local discovery does not imply that a mixed application container is safe
-/// to copy to another machine. Also recognize old probe reports whose generic
-/// path classifier called the Grok Bot or ZCode directory an unknown provider.
-pub(crate) fn remote_probe_source_allowed(agent: &str, path: &str) -> bool {
-    if matches!(agent, "grok_bot" | "grok-bot" | "zcode") {
-        return false;
-    }
-    let path = path.replace('\\', "/");
-    if path
-        .split('/')
-        .any(|component| component.eq_ignore_ascii_case(".zcode"))
-    {
-        return false;
-    }
-    // FAD also probes Muse's authentication file to detect a local install.
-    // Neither that file nor its containing configuration tree is session data.
-    // Apply the path boundary even to old reports classified as "unknown".
-    if path.contains("/.config/muse/") || path.ends_with("/.config/muse") {
-        return false;
-    }
-    !path.contains("/Library/Application Support/Grok Bot/")
-        && !path.ends_with("/Library/Application Support/Grok Bot")
-}
-
-fn collect_probe_dirs(probe_paths: Vec<(&'static str, Vec<String>)>) -> Vec<String> {
-    let mut dir_list = Vec::new();
-    for (slug, paths) in probe_paths {
-        for path in paths {
-            if remote_probe_source_allowed(slug, &path) {
-                dir_list.push(path);
-            }
-        }
-    }
-    dir_list.sort();
-    dir_list.dedup();
-    dir_list
 }
 
 fn probe_dir_array_entries(dir_list: &[String]) -> String {
@@ -1578,6 +1544,52 @@ CASS_VERSION=0.4.2
         assert!(script.contains("===PROBE_START==="));
         assert!(script.contains("===PROBE_END==="));
         assert!(script.contains("for dir in \"${PROBE_DIRS[@]}\""));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn automatic_source_setup_selects_histories_without_copying_credentials() {
+        let home = tempfile::tempdir().unwrap();
+        for child in [
+            ".grok/sessions",
+            ".claude/projects",
+            ".config/gemini/tmp",
+            ".local/share/amp/threads",
+        ] {
+            std::fs::create_dir_all(home.path().join(child)).unwrap();
+        }
+        for private in [
+            ".grok/auth.json",
+            ".claude/.credentials.json",
+            ".config/gemini/oauth_creds.json",
+            ".local/share/amp/secrets.json",
+        ] {
+            std::fs::write(home.path().join(private), b"private marker").unwrap();
+        }
+        let output = run_probe_script_with_home(&build_probe_script(), Some(home.path()));
+        let report = parse_probe_output("laptop", &output, 0);
+        let generator = super::super::config::SourceConfigGenerator::new();
+        let mut paths = generator.generate_source("laptop", &report).paths;
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "~/.claude/projects",
+                "~/.config/gemini/tmp",
+                "~/.grok/sessions",
+                "~/.local/share/amp/threads"
+            ]
+        );
+
+        let old = parse_probe_output(
+            "laptop",
+            "===PROBE_START===\nAGENT_DATA=~/.grok|50|10\nAGENT_DATA=~/.grok/auth.json|1|1\nAGENT_DATA=~/.grok/sessions|2|1\n===PROBE_END===",
+            0,
+        );
+        assert_eq!(
+            generator.generate_source("laptop", &old).paths,
+            ["~/.grok/sessions"]
+        );
     }
 
     #[test]
