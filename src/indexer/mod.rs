@@ -18755,6 +18755,9 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             ".claude" => Some(&["claude"][..]),
             ".codex" => Some(&["codex"][..]),
             ".openclaw" => Some(&["openclaw"][..]),
+            ".clawdbot" => Some(&["clawdbot"][..]),
+            ".kimi" | ".kimi-code" => Some(&["kimi"][..]),
+            ".kiro" => Some(&["kiro"][..]),
             ".pi" => Some(&["pi_agent", "pi_durable"][..]),
             ".prime" => Some(&["prime_agent"][..]),
             ".omp" | "omp" => Some(&["omp"][..]),
@@ -41056,8 +41059,22 @@ fn classify_paths(
                 };
                 // Keep watching the transport bucket. Its native editor store may
                 // arrive after startup or be replaced between notifications.
-                let scan_path = if root.origin.kind.is_remote() && scan_path == *match_root_path {
-                    let Some(path) = editor_mirrors::scan_path(kind.slug(), root, &scan_path) else {
+                let native_transcript = root
+                    .mirrored_source_path
+                    .as_deref()
+                    .and_then(crate::sources::sync::native_transcript_store)
+                    .is_some();
+                let scan_path = if root.origin.kind.is_remote()
+                    && (scan_path == *match_root_path || native_transcript)
+                {
+                    // Explicit watch input can be canonicalized (e.g. /private/var on
+                    // macOS). Retain the configured spelling for stored source identity.
+                    let configured = native_transcript
+                        .then(|| scan_path.strip_prefix(match_root_path).ok())
+                        .flatten()
+                        .map(|relative| root.path.join(relative));
+                    let input = configured.as_deref().unwrap_or(&scan_path);
+                    let Some(path) = editor_mirrors::scan_path(kind.slug(), root, input) else {
                         continue;
                     };
                     path
@@ -83106,7 +83123,11 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 20] = [
+        let cases: [(&str, &[&str]); 24] = [
+            ("~/.clawdbot/sessions", &["clawdbot"]),
+            ("~/.kimi/sessions", &["kimi"]),
+            ("~/.kimi-code/sessions", &["kimi"]),
+            ("~/.kiro/sessions/cli", &["kiro"]),
             ("~/.claude/projects", &["claude"]),
             ("~/.codex/sessions", &["codex"]),
             ("~/.openclaw", &["openclaw"]),

@@ -1,4 +1,4 @@
-//! Resolve editor parser inputs inside opaque SSH transport buckets.
+//! Resolve native parser inputs inside opaque SSH transport buckets.
 //! The original bucket stays authoritative for mirror fingerprints, recursive
 //! watches and provenance. In particular, a Cursor WAL change still invalidates
 //! the bucket fingerprint when the database file itself has not changed.
@@ -11,7 +11,38 @@ pub(super) fn scan_path(provider: &str, root: &ScanRoot, fallback: &Path) -> Opt
     let Some(source) = root.mirrored_source_path.as_deref() else {
         return Some(fallback.to_owned());
     };
-    if !root.origin.kind.is_remote() || !matches!(provider, "cline" | "cursor") {
+    if !root.origin.kind.is_remote() {
+        return Some(fallback.to_owned());
+    }
+    if let Some((owner, store)) = crate::sources::sync::native_transcript_store(source) {
+        if provider != owner {
+            return None;
+        }
+        let mut native = root.path.clone();
+        if !plain_directory(&native) || native.components().any(|part| part == Component::ParentDir)
+        {
+            return None;
+        }
+        for component in store.split('/') {
+            native.push(component);
+            match native.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                // Keep the pinned parser's existing explicit-root handling for
+                // legacy mirrors until a sync has created its native subtree.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(fallback.to_owned());
+                }
+                _ => return None,
+            }
+        }
+        if fallback == root.path.as_path() {
+            return Some(native);
+        }
+        // Events in an old additive copy must not reintroduce it as a
+        // second source after the native subtree is available.
+        return fallback.starts_with(&native).then(|| fallback.to_owned());
+    }
+    if !matches!(provider, "cline" | "cursor") {
         return Some(fallback.to_owned());
     }
     let parts: Vec<_> = source
@@ -122,6 +153,24 @@ mod tests {
         assert_eq!(scan_path("cursor", &local, &bucket), Some(bucket.clone()));
     }
 
+    #[test]
+    fn native_transcript_inputs_preserve_offline_fallback_until_synced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = tmp.path().join("opaque");
+        fs::create_dir_all(bucket.join("sessions")).unwrap();
+        let root = ScanRoot::remote(bucket.clone(), Origin::remote("laptop"), None)
+            .with_mirrored_source_path("~/.kimi-code/sessions");
+        assert_eq!(scan_path("kimi", &root, &bucket), Some(bucket.clone()));
+        let native = bucket.join(".kimi-code/sessions");
+        fs::create_dir_all(&native).unwrap();
+        assert_eq!(scan_path("kimi", &root, &bucket), Some(native.clone()));
+        let wire = native.join("project/id/wire.jsonl");
+        assert_eq!(scan_path("kimi", &root, &wire), Some(wire.clone()));
+        assert!(scan_path("kimi", &root, &bucket.join("sessions/old/wire.jsonl")).is_none());
+        assert!(scan_path("clawdbot", &root, &bucket).is_none());
+        assert!(bucket.join("sessions").is_dir());
+    }
+
     #[cfg(unix)]
     #[test]
     fn inferred_editor_inputs_reject_symlink_substitution() {
@@ -134,8 +183,10 @@ mod tests {
         fs::create_dir_all(other.join("tasks")).unwrap();
         fs::write(other.join("state.vscdb"), b"outside").unwrap();
         symlink(&other, bucket.join("rooveterinaryinc.roo-cline")).unwrap();
+        symlink(&other, bucket.join(".kiro")).unwrap();
         symlink(other.join("state.vscdb"), bucket.join("state.vscdb")).unwrap();
         for (provider, source) in [
+            ("kiro", "~/.kiro/sessions/cli"),
             (
                 "cline",
                 "~/Code/User/globalStorage/rooveterinaryinc.roo-cline",

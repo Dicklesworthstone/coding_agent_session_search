@@ -419,6 +419,155 @@ fn reject_local_symlink_below_root(root: &Path, path: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Some native parsers require the application directory in their input path.
+/// Only map an explicitly configured transcript store. Application homes,
+/// project subtrees, files, and other rsync operands retain their usual layout.
+pub(crate) fn native_transcript_store(source: &str) -> Option<(&'static str, &'static str)> {
+    if !(source.starts_with("~/") || source.starts_with('/'))
+        || source.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        return None;
+    }
+    let source = source.trim_end_matches('/');
+    [
+        ("clawdbot", ".clawdbot/sessions"),
+        ("kimi", ".kimi/sessions"),
+        ("kimi", ".kimi-code/sessions"),
+        ("kiro", ".kiro/sessions/cli"),
+    ]
+    .into_iter()
+    .find(|(_, store)| {
+        source
+            .strip_suffix(*store)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+    })
+}
+
+/// The caller reports and fingerprints the stable bucket. The transport
+/// destination determines where its retained basename (or contents) lands.
+fn transfer_destination(bucket: &Path, source: &str, method: SyncMethod) -> PathBuf {
+    let Some((_, store)) = native_transcript_store(source) else {
+        return bucket.to_owned();
+    };
+    let native = bucket.join(store);
+    if source.ends_with('/') && matches!(method, SyncMethod::Rsync | SyncMethod::WslRsync) {
+        native
+    } else {
+        native
+            .parent()
+            .expect("native store has a parent")
+            .to_owned()
+    }
+}
+
+/// Publish the first native copy beside a legacy payload only after a successful
+/// transfer with transcript data. A failed retry must leave the offline parser
+/// looking at the same bucket it could use before the sync.
+fn sync_transcript_layout(
+    mirror: &Path,
+    source: &str,
+    transfer: impl FnOnce(&Path) -> PathSyncResult,
+) -> PathSyncResult {
+    let Some((owner, store)) = native_transcript_store(source) else {
+        return transfer(mirror);
+    };
+    let key = path_to_safe_dirname(source);
+    let bucket = mirror.join(&key);
+    let native = bucket.join(store);
+    let failure = |error: String| PathSyncResult {
+        remote_path: source.to_owned(),
+        local_path: bucket.clone(),
+        error: Some(error),
+        ..Default::default()
+    };
+    // Even a basename-preserving rsync writes one level below its destination.
+    if let Err(error) = reject_local_symlink_below_root(mirror, &native) {
+        return failure(error);
+    }
+    match native.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => return transfer(mirror),
+        Ok(_) => {
+            return failure(format!(
+                "Expected a transcript directory at {}",
+                native.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return failure(error.to_string()),
+    }
+    match std::fs::read_dir(&bucket) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return transfer(mirror),
+        Err(error) => return failure(error.to_string()),
+        Ok(mut entries) => match entries.next() {
+            None => return transfer(mirror),
+            Some(Err(error)) => return failure(error.to_string()),
+            Some(Ok(_)) => {}
+        },
+    }
+
+    // Keep staging beside the hashed bucket even when mirror/ itself is a
+    // separate mount. Its random name cannot select a configured source key.
+    let stage = match tempfile::Builder::new()
+        .prefix(".transcript-sync-")
+        .tempdir_in(mirror)
+    {
+        Ok(stage) => stage,
+        Err(error) => return failure(error.to_string()),
+    };
+    let mut result = transfer(stage.path());
+    result.local_path = bucket.clone();
+    if !result.success {
+        return result;
+    }
+    let staged = stage.path().join(key).join(store);
+    if let Err(error) = reject_local_symlink_below_root(stage.path(), &staged) {
+        return failure(error);
+    }
+    let mut has_transcript = false;
+    if staged.is_dir() {
+        for entry in walkdir::WalkDir::new(&staged).follow_root_links(false) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return failure(error.to_string()),
+            };
+            let is_log = if owner == "kimi" {
+                entry.file_name() == "wire.jsonl"
+            } else {
+                entry.path().extension().is_some_and(|ext| ext == "jsonl")
+            };
+            if entry.file_type().is_file() && is_log {
+                match entry.metadata() {
+                    Ok(meta) if meta.len() > 0 => {
+                        has_transcript = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) => return failure(error.to_string()),
+                }
+            }
+        }
+    }
+    if !has_transcript {
+        return failure(format!(
+            "Sync returned no transcript data for {source}. Preserved the existing mirror at {}",
+            bucket.display()
+        ));
+    }
+    let parent = native.parent().expect("native store has a parent");
+    if let Err(error) = prepare_local_sync_container(mirror, parent)
+        .and_then(|()| reject_local_symlink_below_root(mirror, &native))
+    {
+        return failure(error);
+    }
+    if let Err(error) = std::fs::rename(&staged, &native) {
+        return failure(format!(
+            "Could not publish transcript store {}: {error}",
+            native.display()
+        ));
+    }
+    result
+}
+
 fn prepare_local_sync_container(sync_root: &Path, local_path: &Path) -> Result<(), String> {
     reject_local_symlink_below_root(sync_root, local_path)?;
     std::fs::create_dir_all(local_path)
@@ -1113,24 +1262,24 @@ impl SyncEngine {
                 continue;
             }
 
-            let result = match method {
+            let result = sync_transcript_layout(&mirror_dir, remote_path, |destination| match method {
                 SyncMethod::Rsync => self.sync_path_rsync(
                     host,
                     remote_path,
-                    &mirror_dir,
+                    destination,
                     remote_home.as_deref(),
                     remote_is_openrsync,
                 ),
                 SyncMethod::WslRsync => {
-                    self.sync_path_wsl_rsync(host, remote_path, &mirror_dir, remote_home.as_deref())
+                    self.sync_path_wsl_rsync(host, remote_path, destination, remote_home.as_deref())
                 }
                 SyncMethod::Scp => {
-                    self.sync_path_scp(host, remote_path, &mirror_dir, remote_home.as_deref())
+                    self.sync_path_scp(host, remote_path, destination, remote_home.as_deref())
                 }
                 SyncMethod::Sftp => {
-                    self.sync_path_sftp(host, remote_path, &mirror_dir, remote_home.as_deref())
+                    self.sync_path_sftp(host, remote_path, destination, remote_home.as_deref())
                 }
-            };
+            });
             report.add_path_result(result);
         }
 
@@ -1205,7 +1354,8 @@ impl SyncEngine {
         let local_path = dest_dir.join(&safe_name);
 
         // Create local directory without following any pre-existing mirror symlink.
-        if let Err(e) = prepare_local_sync_container(dest_dir, &local_path) {
+        let destination = transfer_destination(&local_path, remote_path, SyncMethod::Rsync);
+        if let Err(e) = prepare_local_sync_container(dest_dir, &destination) {
             return PathSyncResult {
                 remote_path: remote_path.to_string(),
                 local_path: local_path.clone(),
@@ -1232,7 +1382,7 @@ impl SyncEngine {
         let remote_spec = remote_spec_for_rsync(host, &expanded_path);
         let ssh_opts = strict_ssh_command_for_rsync(self.connection_timeout);
 
-        let local_path_str = match local_path.to_str() {
+        let local_path_str = match destination.to_str() {
             Some(s) => s,
             None => {
                 return PathSyncResult {
@@ -1408,7 +1558,8 @@ impl SyncEngine {
         let safe_name = path_to_safe_dirname(remote_path);
         let local_path = dest_dir.join(&safe_name);
 
-        if let Err(e) = prepare_local_sync_container(dest_dir, &local_path) {
+        let destination = transfer_destination(&local_path, remote_path, SyncMethod::WslRsync);
+        if let Err(e) = prepare_local_sync_container(dest_dir, &destination) {
             return PathSyncResult {
                 remote_path: remote_path.to_string(),
                 local_path,
@@ -1419,7 +1570,7 @@ impl SyncEngine {
             };
         }
 
-        let local_path_str = match local_path.to_str() {
+        let local_path_str = match destination.to_str() {
             Some(s) => s,
             None => {
                 return PathSyncResult {
@@ -1580,7 +1731,8 @@ impl SyncEngine {
         let safe_name = path_to_safe_dirname(remote_path);
         let local_path = dest_dir.join(&safe_name);
 
-        if let Err(e) = prepare_local_sync_container(dest_dir, &local_path) {
+        let destination = transfer_destination(&local_path, remote_path, SyncMethod::Scp);
+        if let Err(e) = prepare_local_sync_container(dest_dir, &destination) {
             return PathSyncResult {
                 remote_path: remote_path.to_string(),
                 local_path,
@@ -1688,7 +1840,7 @@ impl SyncEngine {
             let Some(local_file) = remote_file_to_safe_local_path(
                 remote_root,
                 remote_file_path,
-                &local_path,
+                &destination,
                 leaf_name,
             ) else {
                 tracing::warn!(
@@ -1916,7 +2068,8 @@ impl SyncEngine {
         let local_path = dest_dir.join(path_to_safe_dirname(remote_path));
 
         // Create local directory without following any pre-existing mirror symlink.
-        if let Err(e) = prepare_local_sync_container(dest_dir, &local_path) {
+        let destination = transfer_destination(&local_path, remote_path, SyncMethod::Sftp);
+        if let Err(e) = prepare_local_sync_container(dest_dir, &destination) {
             return PathSyncResult {
                 remote_path: remote_path.to_string(),
                 local_path,
@@ -2114,7 +2267,7 @@ impl SyncEngine {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("remote");
-        let target_local_path = local_path.join(leaf_name);
+        let target_local_path = destination.join(leaf_name);
 
         if let Err(e) = self.sftp_download_recursive(
             &sftp,
@@ -3780,6 +3933,118 @@ mod tests {
             .unwrap();
         assert!(SyncIndexJournal::acquire(temp.path()).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), encoded);
+    }
+
+    #[test]
+    fn native_transcript_first_sync_preserves_the_offline_bucket_until_publication() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let source = "~/.kimi-code/sessions";
+        let key = path_to_safe_dirname(source);
+        let bucket = mirror.join(&key);
+        std::fs::create_dir_all(bucket.join("sessions")).unwrap();
+        let old = bucket.join("sessions/offline-wire.jsonl");
+        std::fs::write(&old, b"offline").unwrap();
+        let native = bucket.join(".kimi-code/sessions");
+        for (success, log, expected) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let result = sync_transcript_layout(&mirror, source, |stage| {
+                assert_ne!(stage, mirror.as_path());
+                let sessions = stage.join(&key).join(".kimi-code/sessions");
+                std::fs::create_dir_all(&sessions).unwrap();
+                std::fs::write(sessions.join("state.json"), b"{}").unwrap();
+                if log {
+                    std::fs::write(sessions.join("wire.jsonl"), b"new").unwrap();
+                }
+                PathSyncResult {
+                    success,
+                    ..Default::default()
+                }
+            });
+            assert_eq!(result.success, expected);
+            assert_eq!(result.local_path, bucket);
+            assert_eq!(native.exists(), expected);
+            assert_eq!(std::fs::read(&old).unwrap(), b"offline");
+        }
+        sync_transcript_layout(&mirror, source, |destination| {
+            assert_eq!(destination, mirror.as_path());
+            PathSyncResult::default()
+        });
+        assert_eq!(std::fs::read(native.join("wire.jsonl")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_transfer_refuses_a_link_at_the_retained_basename() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let source = "~/.kiro/sessions/cli";
+        let parent = mirror
+            .join(path_to_safe_dirname(source))
+            .join(".kiro/sessions");
+        let other = tmp.path().join("outside");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        symlink(&other, parent.join("cli")).unwrap();
+        let result =
+            sync_transcript_layout(&mirror, source, |_| panic!("transfer followed a link"));
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("symlink"));
+        assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn native_transcript_destinations_preserve_layout_in_each_transfer_mode() {
+        let bucket = Path::new("opaque-hash");
+        for store in [
+            ".kimi/sessions",
+            ".kimi-code/sessions",
+            ".clawdbot/sessions",
+            ".kiro/sessions/cli",
+        ] {
+            let native = bucket.join(store);
+            let leaf = native.file_name().unwrap();
+            for prefix in ["~/", "/home/user/"] {
+                for slash in ["", "/"] {
+                    let remote = format!("{prefix}{store}{slash}");
+                    for method in [
+                        SyncMethod::Rsync,
+                        SyncMethod::WslRsync,
+                        SyncMethod::Scp,
+                        SyncMethod::Sftp,
+                    ] {
+                        let destination = transfer_destination(bucket, &remote, method);
+                        let written = if slash == "/"
+                            && matches!(method, SyncMethod::Rsync | SyncMethod::WslRsync)
+                        {
+                            destination
+                        } else {
+                            destination.join(leaf)
+                        };
+                        assert_eq!(written, native, "{method:?} {remote}");
+                    }
+                }
+            }
+        }
+        for source in [
+            "~/.kiro",
+            "~/.kimi/sessions/team",
+            "~/.clawdbot/sessions-old",
+            "rsync://host/module/.kimi/sessions",
+            "host::module/.kiro/sessions/cli",
+            "~/.kimi/../.kimi/sessions",
+            "~/.factory/sessions",
+        ] {
+            assert_eq!(
+                transfer_destination(bucket, source, SyncMethod::Rsync),
+                bucket
+            );
+        }
     }
 
     #[test]

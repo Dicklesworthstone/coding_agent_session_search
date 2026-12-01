@@ -97,8 +97,16 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
     }
     for (index, (role, content)) in messages.into_iter().enumerate() {
         let time = 1_700_000_000_000_i64 + i64::try_from(index).unwrap() * 1000;
-        rows.push(if agent == "vibe" {
+        rows.push(if matches!(agent, "vibe" | "clawdbot") {
             json!({"role": role, "content": content, "timestamp": time})
+        } else if agent == "kiro" {
+            json!({"version": "v1", "kind": if role == "user" { "Prompt" } else { "AssistantMessage" },
+                   "data": {"message_id": format!("m{index}"), "content": [{"kind": "text", "data": content}]}})
+        } else if agent == "kimi" && id == "legacy" {
+            json!({"timestamp": time, "message": {"type": if role == "user" { "TurnBegin" } else { "ContentPart" },
+                   "payload": {"role": role, "content": content}}})
+        } else if agent == "kimi" {
+            json!({"type": "context.append_message", "message": {"role": role, "content": content}})
         } else {
             json!({"type": "message", "timestamp": time,
                    "message": {"role": role, "content": content}})
@@ -149,6 +157,15 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
     fs::write(home.join(".env"), "").unwrap();
     let mirror = data.join("remotes").join(SOURCE_ID).join("mirror");
     let cases = [
+        ("clawdbot", "~/.clawdbot/sessions", "bot.jsonl", "bot"),
+        ("kiro", "~/.kiro/sessions/cli", "kiro-cli.jsonl", "kiro-cli"),
+        ("kimi", "~/.kimi/sessions", "project/legacy/wire.jsonl", "legacy"),
+        (
+            "kimi",
+            "~/.kimi-code/sessions",
+            "project/modern/agents/main/wire.jsonl",
+            "modern",
+        ),
         (
             "factory",
             "~/.factory/sessions/project-a",
@@ -205,7 +222,25 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
     for (agent, source, relative, id) in cases {
         let configured = format!("{source}{}", if trailing_slash { "/" } else { "" });
         let container = mirror.join(path_to_safe_dirname(&configured));
-        let payload = if retain_basename {
+        if matches!(agent, "clawdbot" | "kimi" | "kiro") {
+            // An additive sync leaves its old basename/contents copy on disk.
+            // Only the selected native copy may contribute conversations.
+            let legacy = if retain_basename {
+                container.join(Path::new(source).file_name().unwrap())
+            } else {
+                container.clone()
+            };
+            let old = legacy.join(relative);
+            fs::create_dir_all(old.parent().unwrap()).unwrap();
+            let old_bytes = transcript(agent, "previous-copy");
+            fs::write(&old, &old_bytes).unwrap();
+            before.insert(old, old_bytes);
+        }
+        let payload = if matches!(agent, "clawdbot" | "kimi" | "kiro") {
+            // The transport preserves the parser's native ancestor chain
+            // beneath the same source-specific bucket in every copy mode.
+            container.join(source.strip_prefix("~/").unwrap())
+        } else if retain_basename {
             container.join(Path::new(source).file_name().unwrap())
         } else {
             container
@@ -283,6 +318,9 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         assert_eq!(row.source, SOURCE_ID);
         assert_eq!(row.host.as_deref(), Some(HOST));
         assert!(!row.external_id.is_empty());
+        if matches!(agent, "clawdbot" | "kimi" | "kiro") {
+            assert_eq!(row.external_id, fixture_id);
+        }
         assert!(identities.insert((&row.agent, &row.external_id)));
         let actual_messages: Vec<_> = initial
             .1
@@ -306,6 +344,9 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         assert_eq!(actual_messages[1].3, format!("{agent} {fixture_id} answer"));
     }
     for (agent, count) in [
+        ("clawdbot", 1),
+        ("kiro", 1),
+        ("kimi", 2),
         ("factory", 1),
         ("prime_agent", 1),
         ("vibe", 2),

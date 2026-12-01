@@ -709,6 +709,13 @@ fn infer_agent_type(path: &str) -> String {
         "zcode".to_string()
     } else if path.contains("sourcegraph.amp") || path.contains("/amp/") || path.ends_with("/amp") {
         "amp".to_string()
+    } else if path
+        .split(['/', '\\'])
+        .any(|p| matches!(p, ".kimi" | ".kimi-code"))
+    {
+        "kimi".to_string()
+    } else if path.split(['/', '\\']).any(|p| p == ".kiro") {
+        "kiro".to_string()
     } else if path.contains(".clawdbot") {
         "clawdbot".to_string()
     } else if path.contains(".factory") {
@@ -1560,6 +1567,10 @@ CASS_VERSION=0.4.2
             ".vibe/logs/session",
             ".factory-droid",
             ".config/factory-droid",
+            ".clawdbot/sessions",
+            ".kimi/sessions",
+            ".kimi-code/sessions",
+            ".kiro/sessions/cli",
         ] {
             std::fs::create_dir_all(home.path().join(child)).unwrap();
         }
@@ -1573,6 +1584,10 @@ CASS_VERSION=0.4.2
             ".vibe/logs/debug.log",
             ".factory-droid/auth.json",
             ".config/factory-droid/auth.json",
+            ".clawdbot/credentials.json",
+            ".kimi/config.toml",
+            ".kimi-code/config.toml",
+            ".kiro/sessions/ide.json",
         ] {
             std::fs::write(home.path().join(private), b"private marker").unwrap();
         }
@@ -1585,10 +1600,14 @@ CASS_VERSION=0.4.2
             paths,
             [
                 "~/.claude/projects",
+                "~/.clawdbot/sessions",
                 "~/.config/gemini/tmp",
                 "~/.continue/sessions",
                 "~/.factory/sessions",
                 "~/.grok/sessions",
+                "~/.kimi-code/sessions",
+                "~/.kimi/sessions",
+                "~/.kiro/sessions/cli",
                 "~/.local/share/amp/threads",
                 "~/.vibe/logs/session",
             ]
@@ -1682,6 +1701,9 @@ CASS_VERSION=0.4.2
             "unknown"
         );
         assert_eq!(infer_agent_type("~/.clawdbot/sessions"), "clawdbot");
+        assert_eq!(infer_agent_type("~/.kimi/sessions"), "kimi");
+        assert_eq!(infer_agent_type("~/.kimi-code/sessions"), "kimi");
+        assert_eq!(infer_agent_type("~/.kiro/sessions/cli"), "kiro");
         assert_eq!(infer_agent_type("~/.factory/sessions"), "factory");
         assert_eq!(infer_agent_type("~/.vibe/logs/session"), "vibe");
         assert_eq!(infer_agent_type("~/.windsurf"), "windsurf");
