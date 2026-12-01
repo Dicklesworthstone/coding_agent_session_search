@@ -601,6 +601,7 @@ struct SemanticRuntimeSurface {
 }
 
 struct SemanticRuntimeInputs<'a> {
+    manifest: &'a SemanticManifest,
     data_dir: &'a Path,
     availability: &'a SemanticAvailability,
     preference: SemanticPreference,
@@ -771,8 +772,9 @@ fn semantic_state_not_inspected(
     preference: SemanticPreference,
     current_db_fingerprint: Option<&str>,
 ) -> SemanticAssetState {
+    let manifest = SemanticManifest::load_or_default(data_dir).unwrap_or_default();
     let (fast_tier, quality_tier, backlog, checkpoint) =
-        semantic_manifest_progress(data_dir, current_db_fingerprint);
+        semantic_manifest_progress(&manifest, current_db_fingerprint);
     let preference_surface = semantic_preference_surface(data_dir, preference);
 
     SemanticAssetState {
@@ -926,6 +928,7 @@ pub(crate) fn inspect_semantic_assets(
         current_db_fingerprint,
         true,
         Some(db_path),
+        None,
     )
 }
 
@@ -1012,6 +1015,7 @@ pub(crate) fn semantic_state_from_availability(
         current_db_fingerprint,
         true,
         None,
+        None,
     )
 }
 
@@ -1023,6 +1027,7 @@ pub(crate) fn semantic_state_for_monolithic_serving(
     availability: &SemanticAvailability,
     preference: SemanticPreference,
     current_db_fingerprint: Option<&str>,
+    selected_manifest: Option<&SemanticManifest>,
 ) -> SemanticAssetState {
     semantic_state_from_availability_inner(
         data_dir,
@@ -1031,6 +1036,7 @@ pub(crate) fn semantic_state_for_monolithic_serving(
         current_db_fingerprint,
         false,
         None,
+        selected_manifest,
     )
 }
 
@@ -1041,9 +1047,18 @@ fn semantic_state_from_availability_inner(
     current_db_fingerprint: Option<&str>,
     include_complete_shards: bool,
     identity_db: Option<&Path>,
+    selected_manifest: Option<&SemanticManifest>,
 ) -> SemanticAssetState {
+    let observed_manifest;
+    let manifest = match selected_manifest {
+        Some(manifest) => manifest,
+        None => {
+            observed_manifest = SemanticManifest::load_or_default(data_dir).unwrap_or_default();
+            &observed_manifest
+        }
+    };
     let (mut fast_tier, mut quality_tier, backlog, checkpoint) =
-        semantic_manifest_progress(data_dir, current_db_fingerprint);
+        semantic_manifest_progress(manifest, current_db_fingerprint);
     let preference_surface = semantic_preference_surface(data_dir, preference);
     let base_embedder_id = semantic_embedder_id(availability, preference);
     // A ledger's ready bit records publication. The producer probe just
@@ -1097,15 +1112,23 @@ fn semantic_state_from_availability_inner(
         semantic_embedder_id(refusal, preference)
     });
     let availability = refusal.as_ref().unwrap_or(availability);
-    let base_vector_index_path = semantic_vector_index_path(data_dir, availability, preference);
+    let base_record = base_embedder_id
+        .as_deref()
+        .and_then(|id| crate::search::model_manager::monolithic_record(manifest, id));
+    let base_vector_index_path = match base_record {
+        Some(record) => resolve_semantic_artifact_path(data_dir, &record.index_path),
+        None => semantic_vector_index_path(data_dir, availability, preference),
+    };
     let base_model_dir = match availability {
         SemanticAvailability::ModelMissing { model_dir, .. } => Some(model_dir.clone()),
         _ => preference_surface.model_dir,
     };
-    let base_hnsw_path = base_embedder_id
-        .as_deref()
-        .map(|embedder_id| hnsw_index_path(data_dir, embedder_id));
+    let base_hnsw_path = match base_record {
+        Some(record) => crate::search::model_manager::declared_ann_path(manifest, record, data_dir),
+        None => base_embedder_id.as_deref().map(|id| hnsw_index_path(data_dir, id)),
+    };
     let mut runtime = semantic_runtime_surface(SemanticRuntimeInputs {
+        manifest,
         data_dir,
         availability,
         preference,
@@ -1218,6 +1241,7 @@ fn semantic_preference_surface(
 
 fn semantic_runtime_surface(inputs: SemanticRuntimeInputs<'_>) -> SemanticRuntimeSurface {
     let SemanticRuntimeInputs {
+        manifest,
         data_dir,
         availability,
         preference,
@@ -1270,26 +1294,34 @@ fn semantic_runtime_surface(inputs: SemanticRuntimeInputs<'_>) -> SemanticRuntim
     } else {
         None
     };
-    let effective_vector_index_path = if quality_queryable {
+    let selected_shard_path = if quality_queryable {
         quality_tier.index_path.clone()
     } else if fast_queryable {
         fast_tier.index_path.clone()
     } else {
         None
-    }
-    .or_else(|| {
-        effective_embedder_id
+    };
+    let record = effective_embedder_id
+        .as_deref()
+        .and_then(|id| crate::search::model_manager::monolithic_record(manifest, id));
+    let effective_vector_index_path = selected_shard_path.clone().or_else(|| match record {
+        Some(record) => resolve_semantic_artifact_path(data_dir, &record.index_path),
+        None => effective_embedder_id
             .as_deref()
-            .map(|embedder_id| vector_index_path(data_dir, embedder_id))
+            .map(|id| vector_index_path(data_dir, id)),
     });
     let effective_model_dir = effective_embedder_id.as_deref().and_then(|embedder_id| {
         (!semantic_embedder_is_hash(embedder_id))
             .then(|| model_dir_for_embedder_id(data_dir, embedder_id))
             .flatten()
     });
-    let effective_hnsw_path = effective_embedder_id
-        .as_deref()
-        .map(|embedder_id| hnsw_index_path(data_dir, embedder_id));
+    let effective_hnsw_path = if selected_shard_path.is_none()
+        && let Some(record) = record
+    {
+        crate::search::model_manager::declared_ann_path(manifest, record, data_dir)
+    } else {
+        effective_embedder_id.as_deref().map(|id| hnsw_index_path(data_dir, id))
+    };
 
     if quality_queryable || fast_queryable {
         let fully_ready = (quality_queryable || fast_queryable) && !backfill_active;
@@ -1420,13 +1452,16 @@ fn semantic_tier_queryable(
                 | SemanticAvailability::LoadFailed { .. }
         )
     } else {
-        matches!(
-            availability,
+        match availability {
+            // A stale or withdrawn legacy slot does not revoke an independently
+            // selected complete shard cohort for the same model.
+            SemanticAvailability::IndexStale { .. } => tier.index_path.is_some(),
             SemanticAvailability::Ready { .. }
-                | SemanticAvailability::UpdateAvailable { .. }
-                | SemanticAvailability::IndexBuilding { .. }
-                | SemanticAvailability::IndexMissing { .. }
-        )
+            | SemanticAvailability::UpdateAvailable { .. }
+            | SemanticAvailability::IndexBuilding { .. }
+            | SemanticAvailability::IndexMissing { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -1435,7 +1470,7 @@ fn semantic_embedder_is_hash(embedder_id: &str) -> bool {
 }
 
 fn semantic_manifest_progress(
-    data_dir: &Path,
+    manifest: &SemanticManifest,
     current_db_fingerprint: Option<&str>,
 ) -> (
     SemanticTierAssetState,
@@ -1443,11 +1478,10 @@ fn semantic_manifest_progress(
     SemanticBacklogProgressState,
     SemanticCheckpointProgressState,
 ) {
-    let manifest = SemanticManifest::load_or_default(data_dir).unwrap_or_default();
     let fast_tier = semantic_tier_asset_state(manifest.fast_tier.as_ref(), current_db_fingerprint);
     let quality_tier =
         semantic_tier_asset_state(manifest.quality_tier.as_ref(), current_db_fingerprint);
-    let backlog = semantic_backlog_progress_state(&manifest, current_db_fingerprint);
+    let backlog = semantic_backlog_progress_state(manifest, current_db_fingerprint);
     let checkpoint =
         semantic_checkpoint_progress_state(manifest.checkpoint.as_ref(), current_db_fingerprint);
     (fast_tier, quality_tier, backlog, checkpoint)
@@ -2744,6 +2778,7 @@ mod tests {
                 Some("current-db"),
                 true,
                 Some(&db_path),
+                None,
             )
         };
         // The model is unavailable, but the ledger offers a hash fallback.
@@ -2794,6 +2829,7 @@ mod tests {
             Some("current-db"),
             true,
             Some(&missing),
+            None,
         );
         assert_eq!(failed.availability, "load_failed");
         assert!(!failed.can_search && !failed.fast_tier.ready && !failed.quality_tier.ready);
@@ -4791,7 +4827,7 @@ mod tests {
             ..Default::default()
         };
         manifest.save(temp.path()).expect("save semantic manifest");
-        let vector_path = vector_index_path(temp.path(), HashEmbedder::default().id());
+        let vector_path = temp.path().join("vector_index/vector.fast.idx");
         std::fs::create_dir_all(vector_path.parent().expect("vector parent"))
             .expect("create vector dir");
         std::fs::write(&vector_path, b"fast").expect("write fast vector index");
@@ -5008,6 +5044,7 @@ mod tests {
             Some("current-db"),
             true,
             Some(&db),
+            None,
         );
         assert!(!invalidated.can_search && !invalidated.fast_tier.ready);
         assert!(

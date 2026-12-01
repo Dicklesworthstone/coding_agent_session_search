@@ -189,6 +189,22 @@ fn portable_path_key(path: &Path, cwd: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
+/// These stores have independent owners and admission contracts.
+pub(crate) fn in_protected_publication_namespace(path: &Path) -> bool {
+    let mut components = path.components();
+    components.next().is_some_and(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("vector_index")
+    }) && components.next().is_some_and(|component| {
+        let component = component.as_os_str().to_string_lossy();
+        ["titles", "served", "generations"]
+            .iter()
+            .any(|namespace| component.eq_ignore_ascii_case(namespace))
+    })
+}
+
 /// Maintain the accelerator selected by the same ledger as its vector source.
 /// Revocation changes readiness, not ownership of the declared path. Only an
 /// absent or differently bound declaration permits the conventional location.
@@ -223,20 +239,8 @@ pub(crate) fn hnsw_maintenance_path(
     let path = data_dir.join(&relative_path);
     // Independent title and immutable semantic publications have their own
     // writers. Historical, unselected artifacts remain protected as well.
-    let mut components = Path::new(&relative_path).components();
-    let is_publication_namespace = components.next().is_some_and(|component| {
-        component
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("vector_index")
-    }) && components.next().is_some_and(|component| {
-        let component = component.as_os_str().to_string_lossy();
-        ["titles", "served", "generations"]
-            .iter()
-            .any(|namespace| component.eq_ignore_ascii_case(namespace))
-    });
     anyhow::ensure!(
-        !is_publication_namespace,
+        !in_protected_publication_namespace(Path::new(&relative_path)),
         "HNSW accelerator path collides with a reserved semantic publication namespace: {}",
         path.display()
     );
