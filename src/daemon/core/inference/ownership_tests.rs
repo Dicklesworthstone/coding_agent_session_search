@@ -48,6 +48,7 @@ struct Producer {
     hook: Hook,
     fault: Fault,
     fail_at: usize,
+    native_batch: bool,
 }
 
 impl Producer {
@@ -67,6 +68,7 @@ impl Producer {
             hook: Mutex::new(None),
             fault: Fault::None,
             fail_at: 0,
+            native_batch: true,
         }
     }
 
@@ -105,9 +107,14 @@ impl Embedder for Producer {
 
     fn embed_bound_sync(&self, text: &str) -> EmbedderResult<IdentityBoundEmbedding> {
         self.calls.single.fetch_add(1, Ordering::SeqCst);
+        let identity = if matches!(self.fault, Fault::ForeignResponse) {
+            &self.foreign
+        } else {
+            &self.identity
+        };
         Ok(IdentityBoundEmbedding {
             values: self.infer(&[text], true)?.remove(0),
-            identity: self.identity.clone(),
+            identity: identity.clone(),
         })
     }
 
@@ -137,6 +144,10 @@ impl Embedder for Producer {
                 identity: identity.clone(),
             })
             .collect())
+    }
+
+    fn bound_batch_is_native(&self) -> bool {
+        self.native_batch
     }
 
     fn identity(&self) -> EmbedderResult<&EmbeddingIdentityBundleV1> {
@@ -333,6 +344,33 @@ fn attested_request_survives_eviction_and_verifies_the_owner_that_produced_its_v
         }
     }
     Ok(())
+}
+
+#[test]
+fn attested_batches_preserve_bound_single_dispatch_and_stop_on_foreign_identity() {
+    for fault in [Fault::None, Fault::ForeignResponse] {
+        let (dir, daemon) = daemon();
+        let input = vec!["first input".to_string(), "second input".to_string()];
+        let mut producer = Producer::new(HashAlgorithm::FnvModular);
+        producer.native_batch = false;
+        producer.fault = fault;
+        let expected: Vec<_> = input.iter().map(|text| producer.hash.embed_sync(text)).collect();
+        let calls = Arc::clone(&producer.calls);
+        daemon.models.install_test_embedder(Arc::new(producer));
+        let request = attested_request(&daemon, dir.path(), input);
+        let response = dispatch(&daemon, request);
+        if matches!(fault, Fault::None) {
+            let Response::AttestedEmbedding(output) = response else {
+                panic!("valid bound-single responses should be signed");
+            };
+            assert_eq!(output.vectors, expected);
+            assert_eq!(calls.single.load(Ordering::SeqCst), 2);
+        } else {
+            assert!(matches!(response, Response::Error(error) if error.code == ErrorCode::ModelLoadFailed));
+            assert_eq!(calls.single.load(Ordering::SeqCst), 1);
+        }
+        assert_eq!(calls.raw.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

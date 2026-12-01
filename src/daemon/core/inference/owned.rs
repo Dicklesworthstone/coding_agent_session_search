@@ -14,38 +14,7 @@ pub(super) fn attested_batch(
     verify_live_identity(producer, state)?;
     // Honor producer overrides. Never infer raw vectors and then attach the
     // connection's expected identity to them at this boundary.
-    let outcome = match operation {
-        DaemonOperationV1::Embed if texts.len() == 1 => producer
-            .embed_bound_sync(texts[0])
-            .map(|embedding| vec![embedding]),
-        DaemonOperationV1::EmbedBatch => producer.embed_batch_bound_sync(texts),
-        _ => {
-            return Err(error(
-                ErrorCode::InvalidInput,
-                "invalid attested embedding operation",
-                false,
-            ));
-        }
-    };
-    let embeddings = outcome.map_err(|source| {
-        tracing::warn!(error = %source, "Daemon bound embedding inference failed");
-        error(
-            ErrorCode::Internal,
-            "native embedding inference failed",
-            false,
-        )
-    })?;
-    budget.check()?;
-    verify_live_identity(producer, state)?;
-    if embeddings.len() != texts.len() {
-        return Err(error(
-            ErrorCode::Internal,
-            "native embedder returned the wrong batch length",
-            false,
-        ));
-    }
-    let mut vectors = Vec::with_capacity(embeddings.len());
-    for embedding in embeddings {
+    let admit = |embedding: frankensearch::core::IdentityBoundEmbedding| {
         budget.check()?;
         embedding.validate().map_err(|_| {
             error(
@@ -61,7 +30,48 @@ pub(super) fn attested_batch(
                 false,
             ));
         }
-        vectors.push(embedding.values);
+        Ok(embedding.values)
+    };
+    let inference_failed = |_| {
+        error(
+            ErrorCode::Internal,
+            "native embedding inference failed",
+            false,
+        )
+    };
+    let infer_one = |text: &str| {
+        budget.check()?;
+        verify_live_identity(producer, state)?;
+        let outcome = producer.embed_bound_sync(text);
+        budget.check()?;
+        verify_live_identity(producer, state)?;
+        admit(outcome.map_err(inference_failed)?)
+    };
+    match operation {
+        DaemonOperationV1::Embed if texts.len() == 1 => Ok(vec![infer_one(texts[0])?]),
+        // A bound-single override may differ from the default batch, which
+        // calls raw inference. Admit each result before starting the next.
+        DaemonOperationV1::EmbedBatch if !producer.bound_batch_is_native() => {
+            texts.iter().map(|text| infer_one(text)).collect()
+        }
+        DaemonOperationV1::EmbedBatch => {
+            let outcome = producer.embed_batch_bound_sync(texts);
+            budget.check()?;
+            verify_live_identity(producer, state)?;
+            let embeddings = outcome.map_err(inference_failed)?;
+            if embeddings.len() != texts.len() {
+                return Err(error(
+                    ErrorCode::Internal,
+                    "native embedder returned the wrong batch length",
+                    false,
+                ));
+            }
+            embeddings.into_iter().map(admit).collect()
+        }
+        _ => Err(error(
+            ErrorCode::InvalidInput,
+            "invalid attested embedding operation",
+            false,
+        )),
     }
-    Ok(vectors)
 }
