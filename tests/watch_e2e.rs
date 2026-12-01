@@ -187,6 +187,63 @@ mod deferred_watch_sources {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn live_opencode_watch_publishes_historical_commits_from_an_open_wal() -> anyhow::Result<()> {
+        use coding_agent_search::franken_sync::{Connection, params};
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let store = home.path().join(".local/share/opencode");
+        fs::create_dir_all(&store)?;
+        let database = store.join("opencode.db");
+        let writer = Connection::open(database.to_string_lossy().as_ref())?;
+        writer.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, slug TEXT, directory TEXT,
+                                   title TEXT, version TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+                                   time_updated INTEGER, data TEXT);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+                                time_created INTEGER, time_updated INTEGER, data TEXT);
+             PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;",
+        )?;
+        let (mut child, log) = start_watch(home.path(), &data, true);
+        let main_before = (fs::read(&database)?, fs::metadata(&database)?.modified()?);
+        // Wait for each publication before issuing the next transaction.
+        // A startup census alone cannot account for the second marker.
+        for marker in ["firstliveopencodewal", "secondliveopencodewal"] {
+            writer.execute_batch("BEGIN;")?;
+            writer.execute_compat(
+                "INSERT INTO session VALUES (?1, 'prj', 'slug', '/work', 'history', 'v1', 1234, 1234)",
+                params![marker],
+            )?;
+            writer.execute_compat(
+                r#"INSERT INTO message VALUES (?1, ?1, 1234, 1234, '{"role":"user"}')"#,
+                params![marker],
+            )?;
+            let part = serde_json::json!({"type": "text", "text": marker}).to_string();
+            writer.execute_compat(
+                "INSERT INTO part VALUES (?1, ?1, ?1, 1234, 1234, ?2)",
+                params![marker, part],
+            )?;
+            writer.execute_batch("COMMIT;")?;
+            assert!(fs::metadata(store.join("opencode.db-wal"))?.len() > 32);
+            assert_eq!(
+                (fs::read(&database)?, fs::metadata(&database)?.modified()?),
+                main_before
+            );
+            wait_for_hit(&mut child, home.path(), &data, &log, marker);
+        }
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "firstliveopencodewal"),
+                "firstliveopencodewal"
+            ),
+            1
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn append_user(path: &Path, needle: &str) {
         use std::io::Write;
 
