@@ -2610,10 +2610,13 @@ mod tests {
         let crypto_worker_js = include_str!("../src/pages_assets/crypto_worker.js");
         assert!(
             crypto_worker_js.contains("dbBytes = new Uint8Array(payload.total_plaintext_size);")
-                && crypto_worker_js.contains("const plaintext = await decompressDeflate(")
+                && crypto_worker_js
+                    .contains("await inflateInto(compressedChunk, destination, controller.signal)")
                 && crypto_worker_js.contains("payload.chunk_size")
-                && crypto_worker_js.contains("dbBytes.set(plaintext, totalDecrypted);")
-                && crypto_worker_js.contains("plaintext.fill(0);")
+                && crypto_worker_js
+                    .contains("dbBytes.subarray(totalDecrypted, totalDecrypted + payload.chunk_size)")
+                && crypto_worker_js.contains("destination.set(block, written);")
+                && crypto_worker_js.contains("block.fill(0);")
                 && !crypto_worker_js.contains("const plaintextChunks = [];")
                 && !crypto_worker_js
                     .contains("const compressed = concatenateChunks(decryptedChunks);"),
@@ -2833,12 +2836,12 @@ mod tests {
                 vm.createContext(context);
                 vm.runInContext(code, context);
 
-                const inflated = await context.decompressDeflate(
+                const inflated = await context.inflateInto(
                     new Uint8Array(40_000),
-                    100_000
+                    new Uint8Array(100_000)
                 );
-                if (inflated.byteLength !== 3) {
-                    throw new Error(`expected one output byte per input slice, got ${inflated.byteLength}`);
+                if (inflated !== 3) {
+                    throw new Error(`expected one output byte per input slice, got ${inflated}`);
                 }
                 const expectedLengths = [16_384, 16_384, 7_232];
                 if (JSON.stringify(pushes.map(push => push.length)) !== JSON.stringify(expectedLengths)) {
@@ -2858,7 +2861,7 @@ mod tests {
                 };
                 let rejected = false;
                 try {
-                    await context.decompressDeflate(new Uint8Array(40), 5);
+                    await context.inflateInto(new Uint8Array(40), new Uint8Array(5));
                 } catch (error) {
                     if (!String(error.message).includes('5-byte archive limit')) {
                         throw new Error(`unexpected decompression-bound error: ${error.message}`);

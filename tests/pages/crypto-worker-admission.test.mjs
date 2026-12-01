@@ -463,6 +463,30 @@ for (const field of ["total_plaintext_size", "total_compressed_size"]) {
   });
 }
 
+test("native inflation writes into the final database without a second chunk-sized plaintext buffer", async (t) => {
+  const fixture = await archive(9, 600_003, 300_000);
+  const f = harness(t, fixture);
+  await completed(f.decrypt("stream"));
+  succeeded(f, "stream", fixture);
+  assert.equal(f.arrays.filter((bytes) => bytes.byteLength === fixture.config.payload.chunk_size).length, 0);
+});
+
+test("bundled fflate preserves its dictionary across input slices while streaming into the database", async (t) => {
+  const fixture = await archive(5, 150_000, 150_000);
+  const seed = webcrypto.getRandomValues(new Uint8Array(30_000));
+  for (let offset = 0; offset < fixture.plain.length; offset += seed.length) {
+    fixture.plain.set(seed, offset);
+  }
+  fixture.chunks[0] = await fixture.seal(fixture.plain, 0);
+  fixture.config.payload.total_compressed_size = fixture.chunks[0].length;
+  assert.ok(fixture.chunks[0].length > 16_384);
+  const f = harness(t, fixture);
+  f.sandbox.DecompressionStream = undefined;
+  f.evaluate(readFileSync(new URL("../../src/pages_assets/vendor/fflate.js", import.meta.url), "utf8"));
+  await completed(f.decrypt("fallback"));
+  succeeded(f, "fallback", fixture);
+});
+
 test("an authenticated decompression bomb still fails the per-chunk output bound", async (t) => {
   const fixture = await archive(1, 128, 128);
   fixture.chunks[0] = await fixture.seal(new Uint8Array(1024).fill(65), 0);

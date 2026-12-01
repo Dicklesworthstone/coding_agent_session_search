@@ -636,18 +636,11 @@ async function decryptDatabase(job) {
         const compressedChunk = new Uint8Array(decrypted);
         try {
           checkDatabaseJob(job);
-          const plaintext = await decompressDeflate(compressedChunk, payload.chunk_size);
-          try {
-            checkDatabaseJob(job);
-            const nextTotal = totalDecrypted + plaintext.byteLength;
-            if (!Number.isSafeInteger(nextTotal) || nextTotal > payload.total_plaintext_size) {
-              throw new Error("Decrypted payload exceeds its declared total size");
-            }
-            dbBytes.set(plaintext, totalDecrypted);
-            totalDecrypted = nextTotal;
-          } finally {
-            plaintext.fill(0);
-          }
+          // Both inflaters copy each output block straight into its final
+          // destination. The view enforces both the chunk and archive bounds.
+          const destination = dbBytes.subarray(totalDecrypted, totalDecrypted + payload.chunk_size);
+          totalDecrypted += await inflateInto(compressedChunk, destination, controller.signal);
+          checkDatabaseJob(job);
         } finally {
           compressedChunk.fill(0);
         }
@@ -1071,11 +1064,22 @@ function concatenateAndZeroChunks(chunks) {
 }
 
 /**
- * Decompress deflate data
+ * Inflate one authenticated stream into the caller's unpublished database
+ * buffer. The job owns cleanup of the destination on failure or cancellation.
  */
-async function decompressDeflate(compressed, maximumOutputBytes) {
-  if (!Number.isSafeInteger(maximumOutputBytes) || maximumOutputBytes <= 0) {
-    throw new Error("Archive chunk has an invalid decompression limit");
+async function inflateInto(compressed, destination, signal) {
+  let written = 0;
+  function append(block) {
+    try {
+      throwIfAborted(signal);
+      if (block.byteLength > destination.byteLength - written) {
+        throw new Error(`Decompressed chunk exceeds ${destination.byteLength}-byte archive limit`);
+      }
+      destination.set(block, written);
+      written += block.byteLength;
+    } finally {
+      block.fill(0);
+    }
   }
   // Prefer native streaming decompression when available so expansion can be
   // stopped before an archive-controlled stream allocates unbounded memory.
@@ -1093,41 +1097,25 @@ async function decompressDeflate(compressed, maximumOutputBytes) {
     const ds = nativeStream;
     const writer = ds.writable.getWriter();
     const reader = ds.readable.getReader();
-    const chunks = [];
-    let totalLength = 0;
     const writePromise = writer.write(compressed).then(() => writer.close());
-
+    // A malformed stream can reject the producer before the pending read
+    // settles. Observe it immediately; the await below still propagates it.
+    void writePromise.catch(() => {});
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        totalLength += value.byteLength;
-        if (totalLength > maximumOutputBytes) {
-          value.fill(0);
-          await reader.cancel("archive chunk exceeds declared plaintext bound");
-          throw new Error(`Decompressed chunk exceeds ${maximumOutputBytes}-byte archive limit`);
-        }
-        chunks.push(value);
+        append(value);
       }
       await writePromise;
+      return written;
     } catch (error) {
-      try {
-        await writer.abort(error);
-      } catch {
-        // The stream may already be closed or errored.
-      }
-      try {
-        await writePromise;
-      } catch {
-        // Preserve the original bounded-decompression error.
-      }
-      for (const chunk of chunks) {
-        chunk.fill(0);
-      }
-      chunks.length = 0;
+      await Promise.allSettled([reader.cancel(error), writer.abort(error), writePromise]);
       throw error;
+    } finally {
+      reader.releaseLock();
+      writer.releaseLock();
     }
-    return concatenateAndZeroChunks(chunks);
   }
 
   if (!self.fflate?.Inflate) {
@@ -1137,48 +1125,25 @@ async function decompressDeflate(compressed, maximumOutputBytes) {
     throw new Error("Streaming decompression library is unavailable");
   }
 
-  const chunks = [];
-  let totalLength = 0;
   let finalChunkSeen = false;
-  const limitError = new Error(
-    `Decompressed chunk exceeds ${maximumOutputBytes}-byte archive limit`,
-  );
-  const inflater = new self.fflate.Inflate((chunk, final) => {
-    totalLength += chunk.byteLength;
-    if (totalLength > maximumOutputBytes) {
-      chunk.fill(0);
-      throw limitError;
-    }
-    chunks.push(chunk);
+  const inflater = new self.fflate.Inflate((block, final) => {
+    append(block);
     finalChunkSeen ||= final;
   });
-  try {
-    if (compressed.byteLength === 0) {
-      inflater.push(compressed, true);
-    } else {
-      const sliceSize = Math.min(FFLATE_INPUT_SLICE_SIZE, Math.max(1, maximumOutputBytes));
-      for (let offset = 0; offset < compressed.byteLength; offset += sliceSize) {
-        const end = Math.min(offset + sliceSize, compressed.byteLength);
-        inflater.push(compressed.subarray(offset, end), end === compressed.byteLength);
-      }
+  throwIfAborted(signal);
+  if (compressed.byteLength === 0) {
+    inflater.push(compressed, true);
+  } else {
+    const sliceSize = Math.min(FFLATE_INPUT_SLICE_SIZE, Math.max(1, destination.byteLength));
+    for (let offset = 0; offset < compressed.byteLength; offset += sliceSize) {
+      const end = Math.min(offset + sliceSize, compressed.byteLength);
+      inflater.push(compressed.subarray(offset, end), end === compressed.byteLength);
     }
-  } catch (error) {
-    for (const chunk of chunks) {
-      chunk.fill(0);
-    }
-    chunks.length = 0;
-    if (error === limitError) {
-      throw limitError;
-    }
-    throw new Error(`Compressed chunk is invalid: ${error?.message || String(error)}`);
   }
   if (!finalChunkSeen) {
-    for (const chunk of chunks) {
-      chunk.fill(0);
-    }
     throw new Error("Compressed chunk ended before the final DEFLATE block");
   }
-  return concatenateAndZeroChunks(chunks);
+  return written;
 }
 
 // Cancel best-effort without awaiting an arbitrary underlying-source promise.
