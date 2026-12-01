@@ -507,7 +507,8 @@ impl BundleBuilder {
             progress("integrity", "Generating integrity manifest...");
 
             // Generate integrity.json for all files in site/
-            let integrity_manifest = generate_integrity_manifest(&site_dir)?;
+            let mut integrity_manifest = generate_integrity_manifest(&site_dir)?;
+            bind_worker_to_publication(&site_dir, &mut integrity_manifest)?;
             let integrity_path = site_dir.join("integrity.json");
             let integrity_json = serde_json::to_vec_pretty(&integrity_manifest)
                 .context("Failed to serialize Pages integrity manifest")?;
@@ -2536,22 +2537,49 @@ fn build_integrity_entry(path: &Path) -> Result<IntegrityEntry> {
     })
 }
 
-/// Compute a short fingerprint from the integrity manifest
-pub(crate) fn compute_fingerprint(manifest: &IntegrityManifest) -> String {
-    // Compute a fingerprint by hashing the sorted list of file hashes
+// Hash the ordered filename/digest pairs. This is also the wire format
+// used by the browser for the publisher's human-readable fingerprint.
+fn file_list_digest(manifest: &IntegrityManifest) -> String {
     let mut hasher = Sha256::new();
-
     for (path, entry) in &manifest.files {
         hasher.update(path.as_bytes());
         hasher.update(entry.sha256.as_bytes());
     }
+    hex::encode(hasher.finalize())
+}
 
-    let hash = hasher.finalize();
+/// Compute a short fingerprint from the integrity manifest.
+pub(crate) fn compute_fingerprint(manifest: &IntegrityManifest) -> String {
+    file_list_digest(manifest)[..16].to_string()
+}
 
-    // Return first 16 hex chars as fingerprint. `hex::encode` replaces the
-    // pre-sha2-0.11 `format!("{:x}", hash)` path (Output no longer
-    // implements `LowerHex`).
-    hex::encode(hash)[..16].to_string()
+/// Each publication gets its own offline cache, even when the application
+/// version is unchanged. Hash the template as input, then record the final
+/// worker's bytes in the integrity manifest, avoiding a self-reference.
+fn bind_worker_to_publication(site: &Path, manifest: &mut IntegrityManifest) -> Result<()> {
+    const TEMPLATE: &str = include_str!("../pages_assets/sw.js");
+    const MARKER: &str = "__CASS_BUNDLE_CACHE_GENERATION__";
+    let entry = manifest
+        .files
+        .get("sw.js")
+        .context("Missing service worker in Pages publication")?;
+    if entry.sha256 != hex::encode(Sha256::digest(TEMPLATE.as_bytes())) {
+        bail!("Pages service worker was replaced before publication");
+    }
+    let (prefix, suffix) = TEMPLATE
+        .split_once(MARKER)
+        .context("Missing service worker cache generation marker")?;
+    let generation = file_list_digest(manifest);
+    let worker = format!("{prefix}{generation}{suffix}");
+    crate::pages::write_file_durably(&site.join("sw.js"), worker.as_bytes())?;
+    manifest.files.insert(
+        "sw.js".to_owned(),
+        IntegrityEntry {
+            sha256: hex::encode(Sha256::digest(worker.as_bytes())),
+            size: u64::try_from(worker.len()).context("Service worker size overflow")?,
+        },
+    );
+    Ok(())
 }
 
 /// Write private artifacts that should never be deployed
@@ -3165,6 +3193,29 @@ mod tests {
         assert_eq!(builder.config.description, "Test description");
         assert!(builder.config.hide_metadata);
         assert!(builder.config.generate_qr);
+    }
+
+    #[test]
+    fn offline_worker_is_bound_to_the_publication_and_covered_by_integrity() -> Result<()> {
+        let site = TempDir::new()?;
+        let worker = site.path().join("sw.js");
+        let payload = site.path().join("archive");
+        let materialize = |body: &[u8]| -> Result<String> {
+            fs::write(&worker, include_bytes!("../pages_assets/sw.js"))?;
+            fs::write(&payload, body)?;
+            let mut manifest = generate_integrity_manifest(site.path())?;
+            bind_worker_to_publication(site.path(), &mut manifest)?;
+            let generated = fs::read_to_string(&worker)?;
+            assert!(!generated.contains("__CASS_BUNDLE_CACHE_GENERATION__"));
+            let actual = build_integrity_entry(&worker)?;
+            assert_eq!(manifest.files["sw.js"].sha256, actual.sha256);
+            assert_eq!(manifest.files["sw.js"].size, actual.size);
+            Ok(generated)
+        };
+        let first = materialize(b"private archive A")?;
+        assert_eq!(first, materialize(b"private archive A")?);
+        assert_ne!(first, materialize(b"private archive B")?);
+        Ok(())
     }
 
     #[test]

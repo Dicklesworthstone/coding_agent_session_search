@@ -201,6 +201,10 @@ mod tests {
             );
         }
 
+        // Browser update detection compares worker script bytes.
+        let worker = fs::read_to_string(site_dir.join("sw.js"))?;
+        assert!(!worker.contains("__CASS_BUNDLE_CACHE_GENERATION__"));
+
         // Static files
         assert!(
             site_dir.join("robots.txt").exists(),

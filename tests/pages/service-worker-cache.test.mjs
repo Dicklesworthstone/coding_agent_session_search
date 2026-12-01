@@ -19,8 +19,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-function fixture(t) {
-  const handlers = new Map(), stores = new Map(), hooks = {}, calls = [], pending = [], gates = [];
+function fixture(t, workerSource = source, stores = new Map()) {
+  const handlers = new Map(), hooks = {}, calls = [], pending = [], gates = [];
   const urlOf = input => typeof input === "string" ? new URL(input, scope).href : input.url;
   const caches = {
     async open(name) {
@@ -88,7 +88,7 @@ function fixture(t) {
   let network = async () => new Response("network body");
   const context = vm.createContext({ self, caches, URL, Headers, Response,
     fetch: request => network(request), console: { log() {} } });
-  vm.runInContext(source, context, { filename: "sw.js" });
+  vm.runInContext(workerSource, context, { filename: "sw.js" });
   function message(type = "CLEAR_CACHE") {
     const replies = [], waits = [];
     handlers.get("message")({ data: { type }, ports: [{ postMessage(reply) { replies.push(reply); } }],
@@ -111,15 +111,16 @@ function fixture(t) {
     pending.push(settled);
     return { response, settled };
   }
-  function install() {
+  function lifecycle(type) {
     const waits = [];
-    handlers.get("install")({ waitUntil(task) { waits.push(task); } });
+    handlers.get(type)({ waitUntil(task) { waits.push(task); } });
     const settled = Promise.all(waits);
     void settled.catch(() => {});
     pending.push(settled);
     return settled;
   }
-  const f = { name, prefix, stores, calls, hooks, message, request, install,
+  const f = { name, prefix, stores, calls, hooks, message, request,
+    install: () => lifecycle("install"), activate: () => lifecycle("activate"),
     resources: () => vm.runInContext("typeof cacheResources === 'undefined' ? 0 : cacheResources.size", context),
     network(fn) { network = fn; },
     offline() { network = async () => { throw new Error("offline"); }; },
@@ -753,4 +754,21 @@ test("a failed waiting cache write releases admission and preserves the last sto
   f.offline();
   assert.equal((await body(f.request("config.json")))[1], "recovered config");
   assert.equal(f.resources(), 0);
+});
+
+
+test("a republished archive cannot read its predecessor's offline payload at the same URL", async t => {
+  const shared = new Map();
+  const older = fixture(t, source.replace("__CASS_BUNDLE_CACHE_GENERATION__", "a".repeat(64)), shared);
+  const newer = fixture(t, source.replace("__CASS_BUNDLE_CACHE_GENERATION__", "b".repeat(64)), shared);
+  assert.notEqual(older.name, newer.name);
+  older.seed("payload/chunk-00000.bin", "old private ciphertext");
+  await newer.install();
+  newer.offline();
+  assert.equal((await body(newer.request("payload/chunk-00000.bin")))[0].status, 503);
+  older.offline();
+  assert.equal((await body(older.request("payload/chunk-00000.bin")))[1], "old private ciphertext");
+  await newer.activate();
+  assert.equal(shared.has(older.name), false);
+  assert.equal(shared.has(newer.name), true);
 });

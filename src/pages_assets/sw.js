@@ -5,9 +5,10 @@
  * offline caching, and proper resource management.
  */
 
-// Bump whenever any shipped archive asset or cache policy changes. A new name
-// keeps install from mutating the active generation entry-by-entry.
+// The publisher fills in the digest of this specific site's files. Separate
+// generations keep an installing worker from modifying the active cache.
 const CACHE_VERSION = "v16";
+const CACHE_GENERATION = "__CASS_BUNDLE_CACHE_GENERATION__";
 const STATIC_ASSETS = [
   "./",
   "./index.html",
@@ -263,7 +264,7 @@ function getCacheScopeUrl() {
 }
 
 function getCacheName() {
-  return `cass-archive-${hashScopeId(getCacheScopeUrl())}-${CACHE_VERSION}`;
+  return `cass-archive-${hashScopeId(getCacheScopeUrl())}-${CACHE_VERSION}.${CACHE_GENERATION}`;
 }
 
 function getCachePrefix() {
@@ -333,7 +334,7 @@ self.addEventListener("install", (event) => {
       const results = await Promise.allSettled(STATIC_ASSETS.map(async (asset) => {
         if (!cacheRequestIsCurrent(epoch)) throw new Error("Archive installation invalidated");
         const url = new URL(asset, getCacheScopeUrl()).href;
-        const response = await fetch(url);
+        const response = await fetch(url, { cache: "reload" });
         if (!cacheRequestIsCurrent(epoch) || !responseAllowsCaching(response)) {
           discardCacheResponse(response);
           throw new Error(`Archive offline asset is unavailable or not cacheable: ${asset}`);
