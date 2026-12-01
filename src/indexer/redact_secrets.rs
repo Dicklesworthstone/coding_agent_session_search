@@ -114,16 +114,19 @@ pub(crate) fn is_sensitive_json_field(key: &str) -> bool {
         || normalized.ends_with("credentials")
 }
 
-fn redact_sensitive_json_value(
-    key: &str,
-    value: &serde_json::Value,
-    otherwise: impl FnOnce() -> serde_json::Value,
-) -> serde_json::Value {
-    if is_sensitive_json_field(key) && !value.is_null() {
-        serde_json::Value::String(REDACTED.to_owned())
-    } else {
-        otherwise()
-    }
+// HTTP archives, Postman exports and environment lists can put a field's
+// semantic name beside its value. A HAR cookie's name is arbitrary: its
+// value is sensitive by virtue of membership in the cookies collection.
+fn sensitive_record_value(
+    record: &serde_json::Map<String, serde_json::Value>,
+    cookie_entry: bool,
+) -> bool {
+    ["name", "key"].iter().any(|field| {
+        record
+            .get(*field)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|label| cookie_entry || is_sensitive_json_field(label))
+    })
 }
 
 /// A compiled secret-detection pattern.
@@ -622,6 +625,7 @@ pub(crate) fn redact_json_with_text_redactor(
         0,
         None,
         false,
+        false,
     )
 }
 
@@ -632,6 +636,7 @@ fn redact_json_with(
     embedded_layers: usize,
     source_span: Option<JsonSourceSpan>,
     inspect_sensitive_values: bool,
+    cookie_entry: bool,
 ) -> serde_json::Value {
     match value {
         serde_json::Value::String(input) => {
@@ -658,6 +663,7 @@ fn redact_json_with(
                         embedded_layers,
                         source_span,
                         inspect_sensitive_values,
+                        cookie_entry,
                     )
                 })
                 .collect(),
@@ -672,7 +678,10 @@ fn redact_json_with(
                     source_span,
                 });
                 let redacted_key = redact_plain_text(key);
-                if is_sensitive_json_field(key) && !value.is_null() {
+                let sensitive = is_sensitive_json_field(key)
+                    || (key == "value" && sensitive_record_value(obj, cookie_entry));
+                let nested_cookies = key.eq_ignore_ascii_case("cookies") && value.is_array();
+                let redacted_value = if sensitive && !value.is_null() {
                     observe(JsonPrivacyEvent::SensitiveField {
                         value,
                         layer: embedded_layers,
@@ -700,12 +709,13 @@ fn redact_json_with(
                                 embedded_layers,
                                 source_span,
                                 true,
+                                nested_cookies,
                             );
                         }
                     }
                     observe(JsonPrivacyEvent::SensitiveFieldEnd);
-                }
-                let redacted_value = redact_sensitive_json_value(key, value, || {
+                    serde_json::Value::String(REDACTED.to_owned())
+                } else {
                     redact_json_with(
                         value,
                         redact_plain_text,
@@ -713,8 +723,9 @@ fn redact_json_with(
                         embedded_layers,
                         source_span,
                         inspect_sensitive_values,
+                        nested_cookies,
                     )
-                });
+                };
                 insert_redacted_json_entry(
                     &mut new_obj,
                     &mut next_suffixes,
@@ -809,6 +820,7 @@ fn redact_complete_json(
         embedded_layers + 1,
         Some(source_span),
         inspect_sensitive_values,
+        false,
     );
     if redacted != embedded {
         return redacted.to_string();
@@ -1127,10 +1139,10 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v4:<blake3-hex>` where the hash covers
+/// The fingerprint is `redact-v5:<blake3-hex>` where the hash covers
 /// every pattern source string concatenated with NUL separators and the
-/// replacement marker. The `v4` epoch covers mixed-text JSON fragments and
-/// original whole-text policy reconciliation at every decoded layer.
+/// replacement marker. The `v5` epoch also covers credential labels paired
+/// with a sibling value and cookies stored as name/value records.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> = Lazy::new(|| {
@@ -1140,7 +1152,7 @@ pub fn redaction_algorithm_fingerprint() -> String {
             hasher.update(&[0]);
         }
         hasher.update(REDACTED.as_bytes());
-        format!("redact-v4:{}", hasher.finalize().to_hex())
+        format!("redact-v5:{}", hasher.finalize().to_hex())
     });
     FINGERPRINT.clone()
 }
@@ -1879,6 +1891,54 @@ mod tests {
                 return Err("truncated CGI cookie retained private suffix bytes".into());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn redact_browser_capture_name_value_records_without_losing_header_or_cookie_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let input = serde_json::json!({
+            "headers": [
+                {"name": "Authorization", "value": "Basic opaque-fixture"},
+                {"key": "X-Api-Key", "value": "opaque-api-key"},
+                {"name": "Content-Type", "value": "application/json"}
+            ],
+            "cookies": [
+                {"name": "sid", "value": "opaque-cookie", "domain": "example.invalid", "httpOnly": true},
+                {"name": "expired", "value": null}
+            ],
+            "env": [{"name": "DB_PASSWORD", "value": "opaque-password"}],
+            "ordinary": {"name": "sid", "value": "keep"},
+            "metadata": {"name": "token_count", "value": 12}
+        });
+        let mut expected = input.clone();
+        for pointer in [
+            "/headers/0/value",
+            "/headers/1/value",
+            "/cookies/0/value",
+            "/env/0/value",
+        ] {
+            *expected.pointer_mut(pointer).ok_or("missing fixture field")? =
+                serde_json::json!("[REDACTED]");
+        }
+        assert_eq!(redact_json(&input), expected);
+        assert_eq!(redact_json(&expected), expected);
+        assert_eq!(MemoizingRedactor::default().redact_json(&input), expected);
+
+        let encoded = serde_json::to_string(&input)?;
+        let protected = redact_content(&encoded);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&protected)?,
+            expected
+        );
+        let mut fields = Vec::new();
+        inspect_json_content(&encoded, &mut |event| {
+            if let JsonPrivacyEvent::SensitiveField { value, .. } = event {
+                fields.push(value.clone());
+            }
+        });
+        assert_eq!(fields.len(), 4);
+        assert!(fields.contains(&serde_json::json!("opaque-cookie")));
         Ok(())
     }
 
@@ -3077,17 +3137,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v4:<hex>`) guards against an
+    /// fingerprint structure (`redact-v5:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v4:"),
+            fingerprint.starts_with("redact-v5:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v4:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v5:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -3259,7 +3319,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v4:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v5:"));
         }
     }
 

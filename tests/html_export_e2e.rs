@@ -629,6 +629,68 @@ fn gh551_export_redaction_covers_json_titles() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
+fn browser_capture_credentials_require_explicit_export_opt_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let session = root.path().join("capture.jsonl");
+    let capture = serde_json::json!({"log": {"entries": [{
+        "request": {
+            "headers": [
+                {"name":"Authorization","value":"Basic fixture-auth-material"},
+                {"name":"X-Trace","value":"public-trace"}
+            ],
+            "cookies": [{"name":"sid","value":"fixture-cookie-material","path":"/public"}]
+        },
+        "response": {"headers": [{"name":"Set-Cookie","value":"sid=fixture-cookie-material"}]}
+    }]}}).to_string();
+    let records = [
+        serde_json::json!({"type":"user","message":{"role":"user","content":"Inspect capture"}}),
+        serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{
+            "type":"tool_use","id":"read-capture","name":"Read","input":{"path":"fixture.har"}
+        }]}}),
+        serde_json::json!({"type":"user","message":{"role":"user","content":[{
+            "type":"tool_result","tool_use_id":"read-capture","content":capture
+        }]}}),
+    ];
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, &record)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&session, &bytes)?;
+
+    for raw in [false, true] {
+        let (receipt, html) = export_privacy_html(root.path(), &session, None, raw, false)?;
+        assert_eq!(receipt["privacy"]["redaction_applied"], !raw);
+        assert_eq!(receipt["privacy"]["sensitive_output"], raw);
+        let mut outputs = vec![html];
+        for format in ["markdown", "text", "json", "html"] {
+            let mut cmd = export_privacy_command(root.path());
+            cmd.arg("export")
+                .arg(&session)
+                .args(["--include-tools", "--format", format]);
+            if raw {
+                cmd.arg("--include-secrets");
+            }
+            let output = cmd.output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            outputs.push(String::from_utf8(output.stdout)?);
+        }
+        for output in outputs {
+            assert_eq!(output.contains("fixture-auth-material"), raw);
+            assert_eq!(output.contains("fixture-cookie-material"), raw);
+            assert!(output.contains("public-trace"));
+        }
+    }
+    assert_eq!(fs::read(session)?, bytes);
+    Ok(())
+}
+
+#[test]
 fn gh551_export_redaction_covers_embedded_json_tool_results()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::Builder::new()
