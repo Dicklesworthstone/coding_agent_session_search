@@ -1555,6 +1555,11 @@ CASS_VERSION=0.4.2
             ".claude/projects",
             ".config/gemini/tmp",
             ".local/share/amp/threads",
+            ".continue/sessions",
+            ".factory/sessions",
+            ".vibe/logs/session",
+            ".factory-droid",
+            ".config/factory-droid",
         ] {
             std::fs::create_dir_all(home.path().join(child)).unwrap();
         }
@@ -1563,6 +1568,11 @@ CASS_VERSION=0.4.2
             ".claude/.credentials.json",
             ".config/gemini/oauth_creds.json",
             ".local/share/amp/secrets.json",
+            ".continue/config.yaml",
+            ".factory/auth.json",
+            ".vibe/logs/debug.log",
+            ".factory-droid/auth.json",
+            ".config/factory-droid/auth.json",
         ] {
             std::fs::write(home.path().join(private), b"private marker").unwrap();
         }
@@ -1576,8 +1586,11 @@ CASS_VERSION=0.4.2
             [
                 "~/.claude/projects",
                 "~/.config/gemini/tmp",
+                "~/.continue/sessions",
+                "~/.factory/sessions",
                 "~/.grok/sessions",
-                "~/.local/share/amp/threads"
+                "~/.local/share/amp/threads",
+                "~/.vibe/logs/session",
             ]
         );
 

@@ -714,6 +714,8 @@ The setup wizard automatically discovers SSH hosts from your configuration:
 
 Each setup run probes every selected host afresh; probe results are not cached between runs.
 
+For Continue, Factory, and Vibe, the wizard checks the transcript directories `~/.continue/sessions`, `~/.factory/sessions`, and `~/.vibe/logs/session` before suggesting them for sync. Settings and authentication files elsewhere in those homes stay outside the suggested paths.
+
 #### Manual Setup
 
 For manual configuration without the wizard:

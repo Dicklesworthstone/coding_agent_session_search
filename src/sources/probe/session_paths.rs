@@ -20,18 +20,26 @@ fn classify(agent: &str, path: &str) -> Selection {
     if parts.contains(&"..")
         || parts.contains(&".zcode")
         || parts.windows(2).any(|p| p == [".config", "muse"])
-        || parts.windows(3).any(|p| p == ["library", "application support", "grok bot"])
+        || parts
+            .windows(3)
+            .any(|p| p == ["library", "application support", "grok bot"])
     {
         return Selection::Skip;
     }
     for len in 1..=parts.len() {
         let histories: &'static [&'static str] = match &parts[..len] {
-            [.., ".grok"] => &["sessions"],
+            [.., ".grok" | ".continue" | ".factory"] => &["sessions"],
+            [.., ".vibe"] => &["logs/session"],
+            // Installation hints with no session layout in the Factory connector.
+            [.., ".factory-droid"] | [.., ".config", "factory-droid"] => return Selection::Skip,
             [.., ".codex"] => &["sessions", "archived_sessions"],
             [.., ".claude"] | [.., ".config", "claude" | "claude-code"] => &["projects"],
             // Antigravity's explicit probes have their own provider and layout.
             [.., ".gemini"]
-                if matches!(parts.get(len).copied(), Some("antigravity" | "antigravity-cli")) =>
+                if matches!(
+                    parts.get(len).copied(),
+                    Some("antigravity" | "antigravity-cli")
+                ) =>
             {
                 return Selection::Exact;
             }
@@ -42,13 +50,25 @@ fn classify(agent: &str, path: &str) -> Selection {
             | [.., "appdata", "roaming", "amp"] => &["threads"],
             _ => continue,
         };
-        match parts.get(len) {
-            None => return Selection::ProbeChildren(histories),
-            Some(next) if !histories.contains(next) => return Selection::Skip,
-            // A nested project called ".claude" is still part of the already
-            // selected transcript store.
-            Some(_) => return Selection::Exact,
+        let suffix = &parts[len..];
+        if suffix.is_empty() {
+            return Selection::ProbeChildren(histories);
         }
+        // Compare complete path components: Vibe's logs/session and the
+        // unrelated logs/session-debug must never have the same authority.
+        let admitted = histories.iter().any(|history| {
+            let mut actual = suffix.iter().copied();
+            history
+                .split('/')
+                .all(|component| actual.next() == Some(component))
+        });
+        // Once the outer store is selected, nested project names do not
+        // reinterpret its provider. This also preserves explicit file scopes.
+        return if admitted {
+            Selection::Exact
+        } else {
+            Selection::Skip
+        };
     }
     Selection::Exact
 }
@@ -176,7 +196,10 @@ mod tests {
             ["~/.codex/archived_sessions", "~/.codex/sessions"]
         );
         assert!(!remote_probe_source_allowed("codex", "~/.codex"));
-        assert!(!remote_probe_source_allowed("unknown", "~/.codex/auth.json"));
+        assert!(!remote_probe_source_allowed(
+            "unknown",
+            "~/.codex/auth.json"
+        ));
         for path in [
             "~/.codex/archived_sessions",
             "~/.codex/sessions",
@@ -184,5 +207,50 @@ mod tests {
         ] {
             assert!(remote_probe_source_allowed("codex", path));
         }
+    }
+
+    #[test]
+    fn directory_backed_mirrors_keep_precise_discovery_and_cached_report_scope() {
+        for (root, child, private) in [
+            ("~/.continue", "sessions", "config.yaml"),
+            ("~/.factory", "sessions", "auth.json"),
+            ("~/.vibe", "logs/session", "logs/debug"),
+        ] {
+            let selected = format!("{root}/{child}");
+            assert_eq!(
+                collect_probe_dirs(vec![(
+                    "unknown",
+                    vec![root.into(), selected.clone(), format!("{root}/{private}")]
+                )]),
+                [selected.clone()]
+            );
+            assert!(!remote_probe_source_allowed("unknown", root));
+            assert!(!remote_probe_source_allowed(
+                "unknown",
+                &format!("{root}/{private}")
+            ));
+            assert!(!remote_probe_source_allowed(
+                "unknown",
+                &format!("{selected}-backup")
+            ));
+            assert!(remote_probe_source_allowed("unknown", &selected));
+            assert!(remote_probe_source_allowed(
+                "unknown",
+                &format!("{selected}/project/session.json")
+            ));
+        }
+        for path in ["~/.factory-droid", "~/.config/factory-droid"] {
+            assert!(collect_probe_dirs(vec![("factory", vec![path.into()])]).is_empty());
+            assert!(!remote_probe_source_allowed("unknown", path));
+            assert!(!remote_probe_source_allowed(
+                "unknown",
+                &format!("{path}/auth.json")
+            ));
+        }
+        assert!(!remote_probe_source_allowed("vibe", "~/.vibe/logs"));
+        assert!(remote_probe_source_allowed(
+            "vibe",
+            r"C:\Users\dev\.Vibe\logs\session"
+        ));
     }
 }
