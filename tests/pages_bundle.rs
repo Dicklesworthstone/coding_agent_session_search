@@ -463,7 +463,9 @@ mod tests {
         assert!(!result.site_dir.join("qr-code.svg").exists());
         assert!(!result.site_dir.join("integrity-fingerprint.txt").exists());
         assert!(!result.site_dir.join("master-key.json").exists());
-        let analytics_status = fs::read_to_string(result.site_dir.join("analytics_status.json"))?;
+        assert!(!result.site_dir.join("analytics_status.json").exists());
+        let analytics_status =
+            fs::read_to_string(result.private_dir.join("analytics_status.json"))?;
         assert!(analytics_status.contains("rebuild_track_b"));
 
         // Verify config.json doesn't contain DEK or secrets

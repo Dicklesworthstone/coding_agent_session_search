@@ -241,7 +241,8 @@ pub struct BundleConfig {
     /// Additional generated documentation files to include
     pub generated_docs: Vec<GeneratedDoc>,
     /// Exact `cass analytics status --json` data projection for the source
-    /// archive. Pages consumes this instead of inventing separate readiness.
+    /// archive. Keep this owner diagnostic in private/ even for plaintext exports,
+    /// since it includes counts and freshness outside the selected conversations.
     pub analytics_status: Option<serde_json::Value>,
 }
 
@@ -414,11 +415,8 @@ impl BundleBuilder {
             if let Some(status) = &self.config.analytics_status {
                 let status_json = serde_json::to_vec_pretty(status)
                     .context("Failed to serialize analytics_status.json")?;
-                crate::pages::write_file_durably(
-                    &site_dir.join("analytics_status.json"),
-                    &status_json,
-                )
-                .context("Failed to write analytics_status.json")?;
+                write_private_artifact_file(&private_dir, "analytics_status.json", &status_json)
+                    .context("Failed to write private analytics status")?;
             }
 
             // Copy payload into site/payload/

@@ -55,6 +55,8 @@ const REQUIRED_FILES: &[&str] = &[
 
 /// Files that indicate secret leakage
 const SECRET_FILES: &[&str] = &[
+    // Pre-fix bundles placed source-wide analytics outside the encrypted payload.
+    "analytics_status.json",
     "recovery-secret.txt",
     "qr-code.png",
     "qr-code.svg",
@@ -2548,6 +2550,24 @@ mod tests {
 
         let result = verify_bundle(&site_dir, false).unwrap();
         assert!(!result.checks.no_secrets_in_site.passed);
+    }
+
+    #[test]
+    fn deployment_refuses_legacy_public_source_analytics() {
+        let temp = TempDir::new().unwrap();
+        let site_dir = temp.path().join("site");
+        copy_fixture("valid", &site_dir).unwrap();
+        fs::write(
+            site_dir.join("analytics_status.json"),
+            r#"{"coverage":{"total_messages":912345}}"#,
+        )
+        .unwrap();
+
+        let error = with_verified_bundle_for_deployment(&site_dir, false, |_| -> Result<()> {
+            panic!("source archive diagnostics reached deployment")
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("analytics_status.json"));
     }
 
     #[test]
