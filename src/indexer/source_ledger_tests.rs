@@ -529,6 +529,122 @@ fn codex_prefix_full_receipt_checks_content_even_when_metadata_claim_matches() -
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn ledger_thread_read_chars() -> Result<u64> {
+    // The verifier is synchronous. Per-thread kernel accounting excludes
+    // concurrent tests without replacing the real source reader or validator.
+    fs::read_to_string("/proc/thread-self/io")?
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar: "))
+        .context("per-thread read accounting lacks rchar")?
+        .trim()
+        .parse()
+        .context("invalid per-thread read count")
+}
+
+#[cfg(target_os = "linux")]
+fn measured_prefix_ledger_match(
+    observation: &str,
+    source: &DiscoveredSourceFile,
+) -> Result<(bool, u64)> {
+    let before = ledger_thread_read_chars()?;
+    let matched = source_ledger_matches(observation, source);
+    let after = ledger_thread_read_chars()?;
+    Ok((matched, after.saturating_sub(before)))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn gh557_changed_prefix_source_skips_reuse_content_read() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    let text = serde_json::json!({
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": "x".repeat(1024 * 1024)},
+    })
+    .to_string()
+        + "\n";
+    fs::write(&path, text.as_bytes())?;
+    let modified = SystemTime::now() - Duration::from_secs(7200);
+    File::open(&path)?.set_modified(modified)?;
+    let (conversations, mut entries) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
+    )?;
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].messages.len(), 1);
+    let entry = entries.pop().context("settled large prefix receipt")?;
+    let mut saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    let prefix = crate::connectors::codex::observation_receipt(&saved)?
+        .context("real parser did not publish a prefix receipt")?;
+    assert!(!prefix.partial);
+    let source = discovered(&path, "codex");
+    let (unchanged, unchanged_reads) = measured_prefix_ledger_match(&entry.observation, &source)?;
+    assert!(unchanged);
+    assert!(
+        unchanged_reads >= prefix.committed_bytes,
+        "successful reuse must still verify the full historical prefix"
+    );
+
+    OpenOptions::new().append(true).open(&path)?.write_all(
+        b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"new turn\"}}\n",
+    )?;
+    // Live control for the former ordering: this old prefix is still valid,
+    // so verifying it first consumes all of its bytes before metadata refuses
+    // reuse. The production matcher must reject the append without that read.
+    let before = ledger_thread_read_chars()?;
+    prefix.validate_source()?;
+    let eager_reads = ledger_thread_read_chars()?.saturating_sub(before);
+    let (appended, append_reads) = measured_prefix_ledger_match(&entry.observation, &source)?;
+    assert!(!appended);
+    assert!(eager_reads >= prefix.committed_bytes);
+    assert!(
+        append_reads < 4096,
+        "metadata-invalid reuse read {append_reads} bytes from a {}-byte prefix",
+        prefix.committed_bytes
+    );
+
+    // A dependency change also rules out reuse before content is read. Give
+    // this receipt the actual appended file metadata so the sidecar is the
+    // sole metadata mismatch; keep the old prefix as the byte authority.
+    let sidecar = temp.path().join("session-sidecar.json");
+    fs::write(&sidecar, b"before")?;
+    saved["primary"] = source_file_observation(&path).context("appended source observation")?;
+    saved["dependencies"] = serde_json::json!([source_file_observation(&sidecar)]);
+    fs::write(&sidecar, b"after with changed length")?;
+    let (changed_dependency, dependency_reads) =
+        measured_prefix_ledger_match(&saved.to_string(), &source)?;
+    assert!(!changed_dependency);
+    assert!(dependency_reads < 4096);
+
+    // Preserve size and mtime across a real pathname replacement. The inode
+    // observation must refuse reuse without opening the replacement's body.
+    let retained = temp.path().join("retained-original.jsonl");
+    fs::rename(&path, &retained)?;
+    fs::write(&path, text.as_bytes())?;
+    File::open(&path)?.set_modified(modified)?;
+    let (replaced, replacement_reads) = measured_prefix_ledger_match(&entry.observation, &source)?;
+    assert!(!replaced);
+    assert!(replacement_reads < 4096);
+
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "test": "gh557_changed_prefix_source_skips_reuse_content_read",
+            "prefix_bytes": prefix.committed_bytes,
+            "unchanged_read_chars": unchanged_reads,
+            "eager_append_read_chars": eager_reads,
+            "append_read_chars": append_reads,
+            "dependency_read_chars": dependency_reads,
+            "replacement_read_chars": replacement_reads,
+        })
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 fn consume_codex_prefix_for_test(
     storage: &FrankenStorage,

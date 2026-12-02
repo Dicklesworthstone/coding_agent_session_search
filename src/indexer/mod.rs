@@ -15618,18 +15618,32 @@ fn source_ledger_matches_with_contract(
             || prefix.partial
             || prefix.source_path != source.source_path
             || prefix.committed_bytes != prefix.admitted_bytes
-            || prefix.validate_source().is_err()
         {
             return false;
         }
         // The shared matcher deliberately refuses prefix certificates on its
-        // own. Remove the marker only in this content-validated host path.
+        // own. Remove the marker only inside this host path, which still must
+        // verify the content before it can authorize reuse.
         saved
             .as_object_mut()
             .expect("receipt is an object")
             .remove(prefix.provider.observation_key());
         verified_observation = serde_json::to_string(&saved).ok();
-        if verified_observation.is_none() {
+        let Some(observation) = verified_observation.as_deref() else {
+            return false;
+        };
+        // GH #557: an append, replacement or changed dependency already rules
+        // out reuse. Do that cheap check before reading the entire old prefix;
+        // the actual parser will separately verify the retained overlap proof.
+        // This is only a preflight: keep the final metadata check below so an
+        // append during content verification cannot certify stale EOF.
+        if !crate::connectors::source_dependencies::observation::ledger_matches(
+            observation,
+            &source.source_path,
+            source_folder_is_dependency(source),
+            producer_contract,
+        ) || prefix.validate_source().is_err()
+        {
             return false;
         }
     }
