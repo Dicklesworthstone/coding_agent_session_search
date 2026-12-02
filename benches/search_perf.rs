@@ -586,6 +586,7 @@ fn bench_vector_index_search_50k_filtered(c: &mut Criterion) {
         agents: Some(agent_filter),
         workspaces: None,
         sources: None,
+        exclude_sources: false,
         roles: None,
         created_from: None,
         created_to: None,

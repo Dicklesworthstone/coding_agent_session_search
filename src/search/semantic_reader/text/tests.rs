@@ -549,6 +549,7 @@ fn text_filters_and_ann_fallback_use_retained_owners_after_rename() -> TestResul
         agents: None,
         workspaces: None,
         sources: Some(HashSet::from([3])),
+        exclude_sources: false,
         roles: None,
         created_from: None,
         created_to: None,

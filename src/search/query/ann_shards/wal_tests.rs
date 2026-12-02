@@ -526,6 +526,7 @@ fn a_later_shards_wal_keeps_the_complete_source_scoped_cohort() {
             agents: Some(HashSet::from([1])),
             workspaces: Some(HashSet::from([2])),
             sources: Some(sources),
+            exclude_sources: false,
             roles: Some(HashSet::from([1])),
             created_from: Some(100),
             created_to: Some(100),

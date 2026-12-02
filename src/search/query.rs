@@ -12975,6 +12975,14 @@ mod tests {
         sharded: bool,
         ann_mode: SemanticAnnFixtureMode,
     ) -> Result<SemanticTestFixture> {
+        build_semantic_test_fixture_with_source_setup(sharded, ann_mode, |_| Ok(()))
+    }
+
+    fn build_semantic_test_fixture_with_source_setup(
+        sharded: bool,
+        ann_mode: SemanticAnnFixtureMode,
+        setup: impl FnOnce(&FrankenStorage) -> Result<()>,
+    ) -> Result<SemanticTestFixture> {
         if sharded && ann_mode != SemanticAnnFixtureMode::Missing {
             bail!("the sharded semantic fixture does not synthesize an ANN topology");
         }
@@ -13038,9 +13046,10 @@ mod tests {
 
             storage.insert_conversation_tree(agent_id, Some(workspace_id), &conversation)?;
         }
+        setup(&storage)?;
 
-        let message_rows: Vec<(u64, i64)> = storage.raw().query_map_collect(
-            "SELECT m.id, COALESCE(m.created_at, c.started_at, 0)
+        let message_rows: Vec<(u64, i64, String)> = storage.raw().query_map_collect(
+            "SELECT m.id, COALESCE(m.created_at, c.started_at, 0), c.source_id, c.origin_host
              FROM messages m
              JOIN conversations c ON m.conversation_id = c.id
              ORDER BY c.id",
@@ -13048,7 +13057,17 @@ mod tests {
             |row: &crate::franken_sync::Row| {
                 let message_id: i64 = row.get_typed(0)?;
                 let created_at: i64 = row.get_typed(1)?;
-                Ok((u64::try_from(message_id).unwrap_or(u64::MAX), created_at))
+                let source_id: Option<String> = row.get_typed(2)?;
+                let origin_host: Option<String> = row.get_typed(3)?;
+                Ok((
+                    u64::try_from(message_id).unwrap_or(u64::MAX),
+                    created_at,
+                    crate::search::tantivy::normalized_index_source_id(
+                        source_id.as_deref(),
+                        None,
+                        origin_host.as_deref(),
+                    ),
+                ))
             },
         )?;
         assert_eq!(
@@ -13059,18 +13078,19 @@ mod tests {
 
         let filter_maps = SemanticFilterMaps::from_storage(&storage)?;
         let embedder = Arc::new(FixedTestEmbedder::new("test-fixed-2d", &[1.0, 0.0]));
-        let source_hash = crc32fast::hash(crate::sources::provenance::LOCAL_SOURCE_ID.as_bytes());
         let vector_dir = dir.path().join("vector_index");
         std::fs::create_dir_all(&vector_dir)?;
         let mut vector_records = Vec::with_capacity(documents.len());
 
-        for ((message_id, created_at_ms), (_, _, vector)) in message_rows.iter().zip(documents) {
+        for ((message_id, created_at_ms, source_id), (_, _, vector)) in
+            message_rows.iter().zip(documents)
+        {
             let doc_id = SemanticDocId {
                 message_id: *message_id,
                 chunk_idx: 0,
                 agent_id: u32::try_from(agent_id)?,
                 workspace_id: u32::try_from(workspace_id)?,
-                source_id: source_hash,
+                source_id: crc32fast::hash(source_id.as_bytes()),
                 role: ROLE_USER,
                 created_at_ms: *created_at_ms,
                 content_hash: None,
@@ -25592,6 +25612,207 @@ mod tests {
     }
 
     #[test]
+    fn semantic_remote_filter_preserves_unregistered_source_provenance() -> Result<()> {
+        for (sharded, ann_mode) in [
+            (false, SemanticAnnFixtureMode::Missing),
+            (true, SemanticAnnFixtureMode::Missing),
+            (false, SemanticAnnFixtureMode::Native),
+        ] {
+            let fixture = build_semantic_test_fixture_with_source_setup(
+                sharded,
+                ann_mode,
+                |storage| {
+                    let mut backup = crate::sources::provenance::Source::local();
+                    backup.id = "backup-root".into();
+                    storage.upsert_source(&backup)?;
+                    // Reproduce older archives whose conversations outlive
+                    // their source registry rows. Do not fabricate filter maps:
+                    // production loads them from this real canonical archive.
+                    storage.raw().execute("PRAGMA foreign_keys = OFF")?;
+                    storage.raw().execute(
+                        "UPDATE conversations SET source_id = 'retired-laptop',
+                         origin_host = 'dev@retired-laptop' WHERE external_id = 'semantic-0'",
+                    )?;
+                    storage.raw().execute(
+                        "UPDATE conversations SET source_id = '   ',
+                         origin_host = 'dev@legacy-host' WHERE external_id = 'semantic-1'",
+                    )?;
+                    storage.raw().execute(
+                        "UPDATE conversations SET source_id = 'backup-root'
+                         WHERE external_id = 'semantic-2'",
+                    )?;
+                    storage.raw().execute("PRAGMA foreign_keys = ON")?;
+                    assert!(storage.get_source("retired-laptop")?.is_none());
+                    assert!(storage.get_source("dev@legacy-host")?.is_none());
+                    Ok(())
+                },
+            )?;
+            let before = semantic_artifact_tree_snapshot(&fixture.vector_dir)?;
+            for approximate in [false, true] {
+                let (all, _) = fixture.client.search_semantic(
+                    "semantic fixture query",
+                    SearchFilters::default(),
+                    0,
+                    0,
+                    FieldMask::FULL,
+                    approximate,
+                )?;
+                assert_eq!(all.len(), 3, "unfiltered control must retain every message");
+                assert_eq!(all[0].source_id, "retired-laptop");
+                assert_eq!(all[1].source_id, "dev@legacy-host");
+                assert_eq!(all[2].origin_kind, "local");
+                let filters = SearchFilters {
+                    source_filter: SourceFilter::Remote,
+                    agents: HashSet::from(["codex".to_string()]),
+                    workspaces: HashSet::from([all[0].workspace.clone()]),
+                    created_from: Some(1_700_000_000_000),
+                    created_to: Some(1_700_000_000_002),
+                    ..Default::default()
+                };
+                let (remote, stats) = fixture.client.search_semantic(
+                    "semantic fixture query",
+                    filters.clone(),
+                    0,
+                    0,
+                    FieldMask::FULL,
+                    approximate,
+                )?;
+                assert_eq!(
+                    remote.iter().map(|hit| &hit.source_path).collect::<Vec<_>>(),
+                    fixture.source_paths[..2].iter().collect::<Vec<_>>(),
+                    "unknown remote sources must survive exact and native metadata filters"
+                );
+                assert!(remote.iter().all(|hit| hit.origin_kind == "remote"));
+                assert_eq!(
+                    stats.is_some(),
+                    approximate && ann_mode == SemanticAnnFixtureMode::Native,
+                    "the native control must actually execute its admitted graph"
+                );
+                let (page, _) = fixture.client.search_semantic(
+                    "semantic fixture query",
+                    filters.clone(),
+                    1,
+                    1,
+                    FieldMask::FULL,
+                    approximate,
+                )?;
+                assert_eq!(page.len(), 1);
+                assert_eq!(page[0].source_path, fixture.source_paths[1]);
+
+                let (scoped, _) = fixture.client.search_semantic(
+                    "semantic fixture query",
+                    SearchFilters {
+                        session_paths: HashSet::from([
+                            fixture.source_paths[1].clone(),
+                            fixture.source_paths[2].clone(),
+                        ]),
+                        ..filters
+                    },
+                    10,
+                    0,
+                    FieldMask::FULL,
+                    approximate,
+                )?;
+                assert_eq!(scoped.len(), 1);
+                assert_eq!(scoped[0].source_path, fixture.source_paths[1]);
+
+                for (source_filter, expected) in [
+                    (SourceFilter::Local, 2),
+                    (SourceFilter::SourceId("retired-laptop".into()), 0),
+                    (SourceFilter::SourceId("dev@legacy-host".into()), 1),
+                ] {
+                    let (selected, _) = fixture.client.search_semantic(
+                        "semantic fixture query",
+                        SearchFilters {
+                            source_filter,
+                            ..Default::default()
+                        },
+                        10,
+                        0,
+                        FieldMask::FULL,
+                        approximate,
+                    )?;
+                    assert_eq!(selected.len(), 1);
+                    assert_eq!(selected[0].source_path, fixture.source_paths[expected]);
+                }
+            }
+            assert_eq!(semantic_artifact_tree_snapshot(&fixture.vector_dir)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_source_filters_preserve_registry_overrides_and_implicit_local() -> Result<()> {
+        for override_local_kind in [false, true] {
+            let fixture = build_semantic_test_fixture_with_source_setup(
+                false,
+                SemanticAnnFixtureMode::Native,
+                |storage| {
+                    let mut backup = crate::sources::provenance::Source::local();
+                    backup.id = "backup-root".into();
+                    storage.upsert_source(&backup)?;
+                    if override_local_kind {
+                        storage.upsert_source(&crate::sources::provenance::Source::remote(
+                            "local",
+                            "explicit-remote",
+                        ))?;
+                    }
+                    storage.raw().execute("PRAGMA foreign_keys = OFF")?;
+                    if !override_local_kind {
+                        // Missing source metadata still normalizes to local;
+                        // remote exclusion must never broaden this fallback.
+                        storage.raw().execute(
+                            "UPDATE conversations SET source_id = '   ', origin_host = NULL
+                             WHERE external_id = 'semantic-0'",
+                        )?;
+                    }
+                    storage.raw().execute(
+                        "UPDATE conversations SET source_id = 'backup-root'
+                         WHERE external_id = 'semantic-1'",
+                    )?;
+                    storage.raw().execute(
+                        "UPDATE conversations SET source_id = 'unknown-remote'
+                         WHERE external_id = 'semantic-2'",
+                    )?;
+                    storage.raw().execute("PRAGMA foreign_keys = ON")?;
+                    Ok(())
+                },
+            )?;
+            for approximate in [false, true] {
+                for source_filter in [SourceFilter::Local, SourceFilter::Remote] {
+                    let local = matches!(source_filter, SourceFilter::Local);
+                    let expected = match (local, override_local_kind) {
+                        (true, false) => vec![0, 1],
+                        (true, true) => vec![1],
+                        (false, false) => vec![2],
+                        (false, true) => vec![0, 2],
+                    };
+                    let (hits, _) = fixture.client.search_semantic(
+                        "semantic fixture query",
+                        SearchFilters {
+                            source_filter,
+                            ..Default::default()
+                        },
+                        10,
+                        0,
+                        FieldMask::FULL,
+                        approximate,
+                    )?;
+                    assert_eq!(
+                        hits.iter().map(|hit| &hit.source_path).collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|&idx| &fixture.source_paths[idx])
+                            .collect::<Vec<_>>()
+                    );
+                    assert!(hits.iter().all(|hit| (hit.origin_kind == "local") == local));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn semantic_search_session_paths_filter_retries_past_initial_candidates() -> Result<()> {
         let fixture = build_semantic_test_fixture()?;
         let mut filters = SearchFilters::default();
@@ -28723,6 +28944,7 @@ mod tests {
             agents: Some(HashSet::from([3])),
             workspaces: Some(HashSet::from([7])),
             sources: Some(HashSet::from([11])),
+            exclude_sources: false,
             roles: Some(HashSet::from([1])),
             created_from: Some(1_700_000_000_000),
             created_to: Some(1_700_000_000_100),
@@ -28771,6 +28993,7 @@ mod tests {
             agents: Some(HashSet::from([1])),
             workspaces: None,
             sources: None,
+            exclude_sources: false,
             roles: None,
             created_from: None,
             created_to: None,

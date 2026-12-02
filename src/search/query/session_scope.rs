@@ -208,6 +208,7 @@ mod tests {
             agents: Some(HashSet::from([1])),
             workspaces: Some(HashSet::from([2])),
             sources: Some(HashSet::from([3])),
+            exclude_sources: false,
             roles: Some(HashSet::from([1])),
             created_from: Some(100),
             created_to: Some(100),

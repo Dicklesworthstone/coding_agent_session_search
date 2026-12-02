@@ -258,6 +258,7 @@ fn semantic_filter_implements_search_filter_directly() {
         agents: Some(HashSet::from([3])),
         workspaces: Some(HashSet::from([7])),
         sources: Some(HashSet::from([11])),
+        exclude_sources: false,
         roles: Some(HashSet::from([1])),
         created_from: Some(1_700_000_000_000),
         created_to: Some(1_700_000_000_100),
