@@ -40,6 +40,9 @@ use crate::search::daemon_client::{DaemonClient, DaemonError};
 /// this bound and never auto-spawns or mutates daemon state.
 pub const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
+const AVAILABILITY_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+const AVAILABILITY_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
 #[derive(Debug)]
 struct RuntimeProbeSocketResult {
     socket_connectable: bool,
@@ -133,8 +136,10 @@ pub struct UdsDaemonClient {
     config: DaemonClientConfig,
     connection: Mutex<Option<UnixStream>>,
     available: AtomicBool,
+    ever_connected: AtomicBool,
     request_counter: AtomicU64,
     last_health_check: Mutex<Option<Instant>>,
+    failed_availability_probe: Mutex<Option<Instant>>,
 }
 
 impl UdsDaemonClient {
@@ -144,8 +149,10 @@ impl UdsDaemonClient {
             config,
             connection: Mutex::new(None),
             available: AtomicBool::new(false),
+            ever_connected: AtomicBool::new(false),
             request_counter: AtomicU64::new(0),
             last_health_check: Mutex::new(None),
+            failed_availability_probe: Mutex::new(None),
         }
     }
 
@@ -157,6 +164,14 @@ impl UdsDaemonClient {
     fn mark_unavailable(&self) {
         self.available.store(false, Ordering::SeqCst);
         *self.last_health_check.lock() = None;
+    }
+
+    fn has_recent_health(&self) -> bool {
+        self.available.load(Ordering::SeqCst)
+            && self
+                .last_health_check
+                .lock()
+                .is_some_and(|last| last.elapsed() < AVAILABILITY_PROBE_INTERVAL)
     }
 
     fn validate_embedder_id(&self, actual: &str) -> Result<(), DaemonError> {
@@ -290,24 +305,41 @@ impl DaemonClient for UdsDaemonClient {
     }
 
     fn is_available(&self) -> bool {
-        // Quick check without reconnect
-        if !self.available.load(Ordering::SeqCst) {
+        // Merely constructing a client must not start a daemon. Once a real
+        // connection has existed, transport failure must remain recoverable:
+        // verified fallback wrappers ask this before they send any request.
+        if !self.available.load(Ordering::SeqCst) && !self.ever_connected.load(Ordering::SeqCst) {
             return false;
         }
-
-        // Check if health was recently verified (5 second cache for faster failure detection)
-        if let Some(last) = *self.last_health_check.lock()
-            && last.elapsed() < Duration::from_secs(5)
-        {
+        if self.has_recent_health() {
             return true;
+        }
+
+        // Coalesce health/reconnect probes without queueing callers behind a
+        // dead peer. No exchange path acquires this mutex, so holding it while
+        // send_request owns its separate connection lock cannot invert locks.
+        let Some(mut failed_probe) = self.failed_availability_probe.try_lock() else {
+            return false;
+        };
+        if self.has_recent_health() {
+            return true;
+        }
+        if failed_probe.is_some_and(|last| last.elapsed() < AVAILABILITY_PROBE_INTERVAL) {
+            return false;
         }
 
         // The transport invalidates a failed exchange while it owns the
         // stream. A waiting probe's timeout or a peer's retryable overload
         // must not poison another caller's still-valid shared connection.
-        match self.health() {
-            Ok(status) => status.ready,
-            Err(_) => false,
+        match self.send_request_with_timeout(Request::Health, AVAILABILITY_PROBE_TIMEOUT) {
+            Ok(Response::Health(status)) if status.ready => {
+                *failed_probe = None;
+                true
+            }
+            _ => {
+                *failed_probe = Some(Instant::now());
+                false
+            }
         }
     }
 
@@ -922,6 +954,194 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn verified_embedder_recovers_transport_without_admitting_a_changed_generation() -> TestResult {
+        use std::os::unix::net::UnixListener;
+
+        // Real transport and authenticated protocol, with a synthetic hash
+        // producer. This proves retained-client recovery and admission, not
+        // neural inference or retrieval quality.
+        for change_generation in [false, true] {
+            let data_dir = tempfile::tempdir()?;
+            let socket_path = data_dir.path().join("recovery.sock");
+            let listener = UnixListener::bind(&socket_path)?;
+            listener.set_nonblocking(true)?;
+            let (authority, generation) =
+                crate::daemon::initialize_daemon_attestation_authority(data_dir.path())?;
+            let hash = HashEmbedder::new(3, HashAlgorithm::FnvModular);
+            let connection = DaemonConnectionIdentityV1 {
+                schema_version: DAEMON_CONNECTION_IDENTITY_SCHEMA_V1,
+                endpoint_fingerprint: daemon_socket_endpoint_fingerprint(&socket_path),
+                executable_fingerprint: "22".repeat(32),
+                protocol_revision: DAEMON_ATTESTATION_PROTOCOL_REVISION.into(),
+                key_id: authority.key_id().into(),
+                generation,
+                embedding_identity: hash.identity()?.clone(),
+                model_category: ModelCategory::HashEmbedder,
+            };
+            let server = std::thread::spawn(move || -> Result<Vec<String>, String> {
+                let run = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+                    let mut nonces = Vec::new();
+                    for attempt in 0..2 {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let mut peer = loop {
+                            match listener.accept() {
+                                Ok((peer, _)) => break peer,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock
+                                        && Instant::now() < deadline =>
+                                {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        };
+                        peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+                        peer.set_write_timeout(Some(Duration::from_secs(3)))?;
+                        let steps = if attempt == 0 { 5 } else { 2 };
+                        for step in 0..steps {
+                            let mut prefix = [0; 4];
+                            peer.read_exact(&mut prefix)?;
+                            let length = u32::from_be_bytes(prefix) as usize;
+                            if length > 64 * 1024 {
+                                return Err(test_error("oversized recovery fixture request"));
+                            }
+                            let mut payload = vec![0; length];
+                            peer.read_exact(&mut payload)?;
+                            let request = decode_message::<Request>(&payload)?;
+                            let response = match (attempt, step, request.payload) {
+                                (0, 0, Request::ConnectionIdentity) => {
+                                    Response::ConnectionIdentity(connection.clone())
+                                }
+                                (0, 1, Request::Health) | (1, 0, Request::Health) => {
+                                    Response::Health(HealthStatus {
+                                        uptime_secs: 1,
+                                        version: PROTOCOL_VERSION,
+                                        ready: true,
+                                        memory_bytes: 0,
+                                    })
+                                }
+                                (0, 2, Request::HandshakeAttested { challenge })
+                                | (0, 3, Request::HealthAttested { challenge }) => {
+                                    let mut proof = DaemonEmbeddingAttestationV1::unsigned(
+                                        challenge,
+                                        connection.clone(),
+                                        &[],
+                                    )?;
+                                    proof.sign_hmac_sha256(authority.secret())?;
+                                    Response::Attestation(proof)
+                                }
+                                (0, 4, Request::EmbedAttested { challenge, .. }) => {
+                                    nonces.push(challenge.request_nonce);
+                                    // Exhaust this request's one attempt. The next
+                                    // call must recover through is_available().
+                                    break;
+                                }
+                                (
+                                    1,
+                                    1,
+                                    Request::EmbedAttested {
+                                        texts, challenge, ..
+                                    },
+                                ) => {
+                                    nonces.push(challenge.request_nonce.clone());
+                                    let mut actual = connection.clone();
+                                    if change_generation {
+                                        actual.generation += 1;
+                                    }
+                                    let inputs: Vec<_> = texts.iter().map(String::as_str).collect();
+                                    let actual_challenge = DaemonChallengeV1::for_inputs(
+                                        challenge.request_nonce,
+                                        DaemonOperationV1::Embed,
+                                        &inputs,
+                                        &actual,
+                                    )?;
+                                    Response::AttestedEmbedding(
+                                        AttestedDaemonEmbeddingResponseV1::signed(
+                                            actual_challenge,
+                                            actual,
+                                            vec![vec![0.25, 0.5, 0.75]],
+                                            authority.secret(),
+                                        )?,
+                                    )
+                                }
+                                _ => {
+                                    return Err(test_error("unexpected recovery request sequence"));
+                                }
+                            };
+                            peer.write_all(&encode_message(&FramedMessage::new(
+                                request.request_id,
+                                response,
+                            ))?)?;
+                        }
+                    }
+                    Ok(nonces)
+                };
+                run().map_err(|error| error.to_string())
+            });
+
+            let client = Arc::new(UdsDaemonClient::new(DaemonClientConfig {
+                socket_path,
+                auto_spawn: false,
+                data_dir: Some(data_dir.path().to_path_buf()),
+                request_timeout: Duration::from_secs(2),
+                ..Default::default()
+            }));
+            let (candidate, verifier) = client.attestation_channel(data_dir.path())?;
+            let daemon: Arc<dyn DaemonClient> = client.clone();
+            let verified = DaemonFallbackEmbedder::new_verified(
+                daemon,
+                None,
+                DaemonRetryConfig {
+                    max_attempts: 1,
+                    base_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    jitter_pct: 0.0,
+                },
+                candidate,
+                verifier,
+            )?;
+            ensure(
+                verified.embed_sync("interrupted request").is_err(),
+                "the interrupted request must not return a vector",
+            )?;
+            ensure(
+                !client.available.load(Ordering::SeqCst),
+                "transport failure should invalidate the old stream",
+            )?;
+            let recovered = verified.embed_sync("subsequent request");
+            let nonces = server
+                .join()
+                .map_err(|_| test_error("recovery server panicked"))?
+                .map_err(test_error)?;
+            ensure_eq(nonces.len(), 2, "both attempts must reach the wire")?;
+            ensure_eq(
+                nonces
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                2,
+                "recovery must use a fresh nonce",
+            )?;
+            if change_generation {
+                ensure(
+                    matches!(
+                        recovered,
+                        Err(frankensearch::SearchError::UnverifiableRemoteSpace { .. })
+                    ),
+                    "a healthy replacement daemon must not bypass the pinned generation",
+                )?;
+            } else {
+                ensure_eq(
+                    recovered?,
+                    vec![0.25, 0.5, 0.75],
+                    "the retained verified embedder should recover the same producer",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
         if condition {
             Ok(())
@@ -1454,6 +1674,20 @@ mod tests {
         ensure(
             !client.is_available(),
             "second not-ready health check reported available",
+        )?;
+        ensure_eq(
+            client.request_counter.load(Ordering::SeqCst),
+            1,
+            "not-ready probes must observe the cooldown",
+        )?;
+        *client.failed_availability_probe.lock() = Some(
+            Instant::now()
+                .checked_sub(AVAILABILITY_PROBE_INTERVAL)
+                .ok_or_else(|| test_error("clock cannot represent an expired probe"))?,
+        );
+        ensure(
+            !client.is_available(),
+            "expired negative cache must recheck the still-not-ready peer",
         )?;
         server
             .join()

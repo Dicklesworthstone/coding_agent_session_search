@@ -150,7 +150,7 @@ fn spawn_lock_wait_is_bounded_and_does_not_launch_or_change_the_lock() -> io::Re
 }
 
 #[test]
-fn partial_response_is_dropped_and_the_next_call_reconnects_without_replay() -> io::Result<()> {
+fn partial_response_is_dropped_and_availability_reconnects_without_replay() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("peer.sock");
     let listener = UnixListener::bind(&path)?;
@@ -198,8 +198,110 @@ fn partial_response_is_dropped_and_the_next_call_reconnects_without_replay() -> 
     });
     assert!(matches!(client.health(), Err(DaemonError::Timeout(_))));
     invalidated(&client);
-    assert!(client.health().is_ok());
+    assert!(client.is_available());
     assert_eq!(server.join().unwrap()?, ["cass-0", "cass-1"]);
+    Ok(())
+}
+
+#[test]
+fn failed_availability_probes_are_bounded_and_cooled_down() -> io::Result<()> {
+    let (client, mut peer) = pair(Duration::from_secs(10))?;
+    *client.last_health_check.lock() = None;
+    let server = std::thread::spawn(move || -> io::Result<()> {
+        let request = receive(&mut peer)?;
+        let bytes = encode_message(&health(request.request_id)).map_err(io::Error::other)?;
+        peer.write_all(&bytes[..2])?;
+        assert_eq!(
+            peer.read(&mut [0])?,
+            0,
+            "expired probe must close its stream"
+        );
+        Ok(())
+    });
+    let started = Instant::now();
+    assert!(!client.is_available());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    server.join().unwrap()?;
+    invalidated(&client);
+    let requests = client.request_counter.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        assert!(!client.is_available());
+    }
+    assert_eq!(client.request_counter.load(Ordering::SeqCst), requests);
+    assert!(client.failed_availability_probe.lock().is_some());
+    Ok(())
+}
+
+#[test]
+fn simultaneous_availability_checks_do_not_queue_another_probe() -> io::Result<()> {
+    let (client, mut peer) = pair(Duration::from_secs(2))?;
+    let client = Arc::new(client);
+    *client.last_health_check.lock() = None;
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || -> io::Result<()> {
+        let request = receive(&mut peer)?;
+        started_tx.send(()).map_err(io::Error::other)?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        reply(&mut peer, health(request.request_id))
+    });
+    let probing = Arc::clone(&client);
+    let probe = std::thread::spawn(move || probing.is_available());
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(io::Error::other)?;
+    let requests = client.request_counter.load(Ordering::SeqCst);
+    let concurrent = client.is_available();
+    let after = client.request_counter.load(Ordering::SeqCst);
+    reply_tx.send(()).map_err(io::Error::other)?;
+    let recovered = probe.join().unwrap();
+    server.join().unwrap()?;
+    assert!(
+        !concurrent,
+        "an in-flight probe has not established health yet"
+    );
+    assert_eq!(
+        after, requests,
+        "concurrent probes must not queue an exchange"
+    );
+    assert!(recovered);
+    assert!(client.is_available(), "ready health should be cached");
+    Ok(())
+}
+
+#[test]
+fn availability_does_not_start_an_unused_or_explicitly_shutdown_client() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let unused = UdsDaemonClient::new(DaemonClientConfig {
+        socket_path: temp.path().join("unused.sock"),
+        daemon_binary: Some(temp.path().join("must-not-start")),
+        auto_spawn: true,
+        ..Default::default()
+    });
+    assert!(!unused.is_available());
+    assert_eq!(unused.request_counter.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
+
+    let (client, mut peer) = pair(Duration::from_secs(2))?;
+    let server = std::thread::spawn(move || -> io::Result<()> {
+        let request = receive(&mut peer)?;
+        assert!(matches!(request.payload, Request::Shutdown));
+        reply(
+            &mut peer,
+            FramedMessage::new(
+                request.request_id,
+                Response::Shutdown {
+                    message: "stopped".into(),
+                },
+            ),
+        )
+    });
+    client.shutdown().map_err(io::Error::other)?;
+    server.join().unwrap()?;
+    assert!(!client.is_available());
+    assert_eq!(client.request_counter.load(Ordering::SeqCst), 1);
     Ok(())
 }
 

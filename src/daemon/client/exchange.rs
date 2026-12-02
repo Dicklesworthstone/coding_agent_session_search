@@ -73,6 +73,7 @@ impl UdsDaemonClient {
             .as_ref()
             .is_some_and(|stream| stream.peer_addr().is_ok())
         {
+            self.ever_connected.store(true, Ordering::SeqCst);
             return Ok(connection);
         }
         *connection = None;
@@ -82,6 +83,7 @@ impl UdsDaemonClient {
         check(deadline)?;
         *connection = Some(stream);
         *self.last_health_check.lock() = None;
+        self.ever_connected.store(true, Ordering::SeqCst);
         self.available.store(true, Ordering::SeqCst);
         Ok(connection)
     }
@@ -200,7 +202,15 @@ impl UdsDaemonClient {
     }
 
     pub(super) fn send_request(&self, request: Request) -> Result<Response, DaemonError> {
-        let deadline = Deadline::new(self.config.request_timeout);
+        self.send_request_with_timeout(request, self.config.request_timeout)
+    }
+
+    pub(super) fn send_request_with_timeout(
+        &self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Response, DaemonError> {
+        let deadline = Deadline::new(timeout.min(self.config.request_timeout));
         let request_id = format!(
             "cass-{}",
             self.request_counter.fetch_add(1, Ordering::Relaxed)
@@ -272,6 +282,7 @@ impl UdsDaemonClient {
         };
         if matches!(&response, Response::Shutdown { .. }) {
             *guard = None;
+            self.ever_connected.store(false, Ordering::SeqCst);
             self.mark_unavailable();
         }
         drop(guard);
