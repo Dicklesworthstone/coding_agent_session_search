@@ -207,6 +207,11 @@ impl Fixture {
         let mut conversation = session.conversation.clone();
         conversation.title = Some(title.into());
         conversation.messages.clear();
+        // Canonical storage takes a new title for an existing conversation
+        // only from provider-authoritative Shelley metadata (a `shelley`
+        // object beside `source = "shelley"`); other re-ingests keep the
+        // stored title. Send the rename the way the Shelley connector does.
+        conversation.metadata_json["shelley"] = json!({});
         let changed = self.storage.insert_conversation_tree(
             session.agent_id,
             Some(session.workspace_id),
@@ -417,7 +422,9 @@ fn gh540_title_filters_apply_before_the_candidate_limit() -> Result<()> {
             "{description}"
         );
         assert_eq!(result.hits[0].source_id, "work-laptop");
-        assert_eq!(result.hits[0].origin_kind, "ssh");
+        // Search hits report the normalized origin kind: `ssh` sources are
+        // `remote`, as on every other search path.
+        assert_eq!(result.hits[0].origin_kind, "remote");
     }
     let local = query(
         &client,
