@@ -960,14 +960,26 @@ mod deferred_watch_sources {
         let split = append.len() - 1;
         writer.write_all(&append.as_bytes()[..split]).unwrap();
         writer.flush().unwrap();
+        let logs_before_append = fs::read_to_string(&log_path).unwrap().len();
+        // GH #559/#563: an actively written rollout is no longer skipped as a
+        // whole. The watcher admits its verified prefix of complete records
+        // and leaves the unterminated tail for a later scan. Wait for a Codex
+        // scan cycle that admitted this source after the partial append (the
+        // log offset is taken once the partial record is flushed); the
+        // assertions below prove the tail stayed out of the archive.
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let logs = fs::read_to_string(&log_path).unwrap();
             assert!(watcher.0.try_wait().unwrap().is_none(), "{logs}");
-            if logs.lines().any(|line| {
-                line.contains("rollout-idle-writer.jsonl")
-                    && line.contains("skipping session source that appears to be actively written")
-            }) {
+            let after_append = &logs[logs_before_append.min(logs.len())..];
+            let admitted_prefix = after_append.find("admitting guarded Codex record prefix");
+            if let Some(offset) = admitted_prefix
+                && after_append[offset..]
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("rollout-idle-writer.jsonl"))
+                && after_append[offset..].contains("watch_scan kind=Codex")
+            {
                 break;
             }
             assert!(
