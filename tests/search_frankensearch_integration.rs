@@ -1386,6 +1386,79 @@ fn mixed_cjk_analysis_does_not_join_separated_runs_or_drop_latin_requirements() 
     }
 }
 
+#[test]
+fn quoted_ascii_cjk_compounds_keep_exact_terms_and_one_field() {
+    let dir = TempDir::new().expect("quoted mixed-script corpus");
+    let mut index = TantivyIndex::open_or_create(dir.path()).expect("create quoted mixed index");
+    for (name, title, content) in [
+        ("exact", "fixture", "東京abc"),
+        ("prefix_decoy", "fixture", "東京abcdef"),
+        ("phrase", "fixture", "abc東京 def"),
+        ("split_field", "abc東京", "def"),
+        ("split_operand", "abc", "東京 def"),
+        ("ascii", "fixture", "backup ready"),
+        ("ascii_prefix", "fixture", "backups ready"),
+        ("ascii_reversed", "fixture", "ready backup"),
+    ] {
+        let conversation = util::ConversationFixtureBuilder::new("codex")
+            .title(title)
+            .source_path(dir.path().join(format!("{name}.jsonl")))
+            .messages(1)
+            .with_content(0, content)
+            .build_normalized();
+        index
+            .add_conversation(&conversation)
+            .expect("ingest quoted mixed-script fixture");
+    }
+    index
+        .commit()
+        .expect("publish quoted mixed-script fixtures");
+    drop(index);
+    let client = SearchClient::open(dir.path(), None)
+        .expect("reopen quoted mixed index")
+        .expect("quoted mixed reader");
+
+    // CJK fragments retain same-field conjunction. Quotes make the ASCII
+    // tail exact even when an unrelated Cyrillic operand selects the mirror.
+    // Suffix punctuation, edge stars and backslashes use the existing lexer
+    // and sanitizer; a backslash does not escape a closing quote.
+    for query in [
+        r#""東京abc""#,
+        r#""東京abc,""#,
+        r#""東京abc*""#,
+        r#""東京abc\""#,
+    ] {
+        for raw in [query.to_owned(), format!("сервер OR {query}")] {
+            assert_lexical_sources(
+                &client,
+                &raw,
+                SearchFilters::default(),
+                &["exact", "phrase", "split_field"],
+            );
+        }
+    }
+    for query in [r#""abc東京 def""#, r#""abc東京.def""#] {
+        for raw in [query.to_owned(), format!("сервер OR {query}")] {
+            assert_lexical_sources(&client, &raw, SearchFilters::default(), &["phrase"]);
+        }
+    }
+
+    // Unquoted mixed words keep the native implicit prefix, while ordinary
+    // ASCII phrases retain their existing ordered, exact behavior.
+    for (query, expected) in [
+        (
+            "東京abc",
+            vec!["exact", "prefix_decoy", "phrase", "split_field"],
+        ),
+        ("backup", vec!["ascii", "ascii_prefix", "ascii_reversed"]),
+        ("back*", vec!["ascii", "ascii_prefix", "ascii_reversed"]),
+        (r#""backup ready""#, vec!["ascii"]),
+        (r#""ready backup""#, vec!["ascii_reversed"]),
+    ] {
+        assert_lexical_sources(&client, query, SearchFilters::default(), &expected);
+    }
+}
+
 /// No-mock schema-v8 compatibility receipt spanning the operations CASS needs
 /// to survive the facade flip: create, ingest, commit, reopen, merge, query,
 /// drop, and fresh reopen.

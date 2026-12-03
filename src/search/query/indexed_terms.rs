@@ -56,7 +56,16 @@ pub(super) fn parse(parser: &CassQueryParser, raw: &str, filters: &CassQueryFilt
     if !cass_bool_nesting_is_bounded(&tokens) || !cass_bool_groups_have_operands(&tokens) {
         return Query::empty();
     }
-    if !requires_fragments {
+    // The released native parser lowers a quoted ASCII/CJK compound as a
+    // bare operand, restoring implicit prefixes and independent fields.
+    // Inspect admitted phrase tokens so other ASCII/CJK queries retain their
+    // native tree, including unquoted compounds and separately spaced words.
+    let mixed_phrase = tokens.iter().any(|token| {
+        matches!(token, CassBoolToken::Token(FsCassQueryToken::Phrase(text))
+            if has_mixed_ascii_cjk(text)
+                && operand_parts(text).iter().any(|part| has_mixed_ascii_cjk(part)))
+    });
+    if !requires_fragments && !mixed_phrase {
         // Keep the native tree/scoring for ordinary ASCII and CJK queries,
         // but never delegate an expression that would erase an operand.
         let mut has_operand = false;
@@ -599,6 +608,12 @@ mod tests {
             "m*d",
             "日本語",
             "\"日本語 検索\"",
+            "東京abc",
+            "abc東京 def",
+            "abc 東京",
+            "\"東京 abc\"",
+            "\"東京\\abc\"",
+            "\"東京\" abc",
         ] {
             assert_eq!(
                 parse(&parser, raw, &filters),
@@ -612,6 +627,22 @@ mod tests {
                 "native filter shape/scoring for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_mixed_cjk_queries_keep_normalization_admission_bounds() {
+        let parser = parser();
+        let filters = CassQueryFilters::default();
+        for raw in [
+            format!("\"東京abc\"{}", " ".repeat(MAX_QUERY_SCALARS)),
+            format!("{}\"東京abc\"{}", "(".repeat(129), ")".repeat(129)),
+            format!("\"東京abc {}\"", "a".repeat(257)),
+            format!("\"東京abc {}\"", "word ".repeat(MAX_INDEXED_FRAGMENTS)),
+        ] {
+            assert!(parse(&parser, &raw, &filters).is_empty(), "{raw:?}");
+        }
+        let accepted_depth = format!("{}\"東京abc\"{}", "(".repeat(128), ")".repeat(128));
+        assert!(!parse(&parser, &accepted_depth, &filters).is_empty());
     }
 
     #[test]
