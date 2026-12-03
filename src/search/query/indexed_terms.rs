@@ -732,7 +732,7 @@ mod tests {
         for stem in ["İ".repeat(127), format!("{}a", "İ".repeat(127))] {
             let raw = format!("{stem}-*");
             let normalized = format!("{}-", stem.to_lowercase());
-            assert!(stem.len() + 1 <= MAX_INDEXED_TERM_BYTES);
+            assert!(stem.len() + "-".len() <= MAX_INDEXED_TERM_BYTES);
             assert!(normalized.len() > MAX_INDEXED_TERM_BYTES);
             assert_eq!(
                 parse(&parser, &raw, &filters),
