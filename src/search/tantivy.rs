@@ -736,6 +736,47 @@ fn current_schema_hash_file_matches(index_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Admit an incremental writer without replacing an existing generation.
+///
+/// Call while holding the index-run lease, before writing any new sidecars.
+/// Unlike a staged authoritative rebuild, a live writer only owns its selected
+/// sources and cannot replace the rest of the archive after a schema change.
+/// Missing metadata is safe only for an absent or empty directory: retained
+/// manifests, segments and checkpoints may still belong to a recoverable index.
+/// This checks metadata only; the native writer still validates the index.
+pub(crate) fn admit_live_lexical_index_write(index_path: &Path) -> Result<()> {
+    let admission = (|| -> Result<()> {
+        let schema_path = index_path.join("schema_hash.json");
+        match fs::symlink_metadata(&schema_path) {
+            Ok(_) => return current_schema_hash_file_matches(index_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspecting lexical schema metadata"),
+        }
+
+        let mut entries = match fs::read_dir(index_path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error).context("inspecting lexical index directory"),
+        };
+        if let Some(entry) = entries.next() {
+            let entry = entry.context("inspecting an existing lexical artifact")?;
+            anyhow::bail!(
+                "lexical schema metadata is missing from a nonempty index directory (found {})",
+                entry.path().display()
+            );
+        }
+        Ok(())
+    })();
+    admission.with_context(|| {
+        format!(
+            "lexical schema repair required before incremental writes to {}; existing index retained; \
+             run `cass index --full --json` (or `cass index --force-rebuild --json` to rebuild from the \
+             canonical archive only) with the same data directory, then retry the scoped operation",
+            index_path.display()
+        )
+    })
+}
+
 fn relative_artifact_path_string(relative_path: &Path) -> Result<String> {
     let mut parts = Vec::new();
     for component in relative_path.components() {
@@ -2673,6 +2714,78 @@ mod tests {
         let idx = TantivyIndex::open_or_create(dir.path()).expect("create index");
         let reader = idx.reader().expect("reader");
         assert_eq!(reader.doc_count().expect("doc count"), 0);
+    }
+
+    #[test]
+    fn gh586_live_write_admission_allows_fresh_and_current_indexes_without_opening() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("index");
+        admit_live_lexical_index_write(&path).expect("absent path is fresh");
+        assert!(!path.exists(), "admission must not create the index");
+        fs::create_dir(&path).expect("empty directory");
+        admit_live_lexical_index_write(&path).expect("empty directory is fresh");
+
+        let index = TantivyIndex::open_or_create(&path).expect("create current index");
+        drop(index);
+        let manifest = fs::read(path.join("MANIFEST")).expect("native manifest");
+        let opens = crate::search::quill_bridge::reader_open_count();
+        admit_live_lexical_index_write(&path).expect("current schema is admitted");
+        assert_eq!(crate::search::quill_bridge::reader_open_count(), opens);
+        assert_eq!(fs::read(path.join("MANIFEST")).unwrap(), manifest);
+    }
+
+    #[test]
+    fn gh586_live_write_admission_preserves_stale_invalid_and_markerless_indexes() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("index");
+        {
+            let mut index = TantivyIndex::open_or_create(&path).expect("create index");
+            index
+                .add_messages_from_packet(&gh423_lexical_packet(2), None, Some(7), |_| Ok(()))
+                .expect("add messages");
+            index.commit().expect("commit");
+        }
+        let manifest = fs::read(path.join("MANIFEST")).expect("native manifest");
+        let snapshot = open_validated_lexical_snapshot(&path).expect("published index");
+        let segment_path = snapshot.segments()[0].path().to_path_buf();
+        let segment = fs::read(&segment_path).expect("native segment");
+        drop(snapshot);
+        let checkpoint = path.join(".lexical-rebuild-state.json");
+        fs::write(&checkpoint, b"retained rebuild checkpoint").expect("checkpoint");
+        let schema_path = path.join("schema_hash.json");
+        for schema in [
+            br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#.as_slice(),
+            b"{".as_slice(),
+            b"{}".as_slice(),
+        ] {
+            fs::write(&schema_path, schema).expect("old or invalid schema marker");
+            let error = admit_live_lexical_index_write(&path).expect_err("repair required");
+            assert!(error.to_string().contains("cass index --full --json"));
+            assert_eq!(fs::read(&schema_path).unwrap(), schema);
+            assert_eq!(fs::read(path.join("MANIFEST")).unwrap(), manifest);
+            assert_eq!(fs::read(&segment_path).unwrap(), segment);
+            assert_eq!(fs::read(&checkpoint).unwrap(), b"retained rebuild checkpoint");
+        }
+
+        fs::rename(&schema_path, dir.path().join("saved-schema.json")).expect("park marker");
+        let error = admit_live_lexical_index_write(&path).expect_err("not a fresh index");
+        assert!(format!("{error:#}").contains("nonempty index directory"));
+        assert!(!schema_path.exists());
+        assert_eq!(fs::read(path.join("MANIFEST")).unwrap(), manifest);
+        assert_eq!(fs::read(&segment_path).unwrap(), segment);
+        assert_eq!(
+            fs::read(&checkpoint).unwrap(),
+            b"retained rebuild checkpoint"
+        );
+
+        for name in ["MANIFEST.prev", "active.wal", ".lexical-rebuild-state.json"] {
+            let recovery = dir.path().join(name.replace('.', "-"));
+            fs::create_dir(&recovery).expect("recovery directory");
+            let artifact = recovery.join(name);
+            fs::write(&artifact, b"retained recovery evidence").expect("recovery artifact");
+            assert!(admit_live_lexical_index_write(&recovery).is_err(), "{name}");
+            assert_eq!(fs::read(artifact).unwrap(), b"retained recovery evidence");
+        }
     }
 
     #[test]

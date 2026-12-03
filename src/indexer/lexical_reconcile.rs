@@ -513,6 +513,8 @@ pub(crate) fn run_lexical_conversation_reconcile(
         SearchMaintenanceMode::Index,
         super::maintenance_job_kind_for_mode(SearchMaintenanceMode::Index),
     )?;
+    let index_path = expected_index_dir(data_dir);
+    crate::search::tantivy::admit_live_lexical_index_write(&index_path)?;
 
     let storage = FrankenStorage::open_readonly(db_path)
         .with_context(|| format!("opening canonical archive {} read-only", db_path.display()))?;
@@ -591,11 +593,17 @@ pub(crate) fn run_lexical_conversation_reconcile(
     let early_doc = early_doc.ok_or_else(|| anyhow!("missing early reconcile endpoint"))?;
     let late_doc = late_doc.ok_or_else(|| anyhow!("missing late reconcile endpoint"))?;
 
+    // Establish the admitted native index before creating its first sidecar.
+    // A failed fresh open must not leave markerless checkpoint scaffolding
+    // that a later scoped retry cannot distinguish from a damaged generation.
+    // Document publication still follows the durable checkpoint below.
+    let mut index = TantivyIndex::open_or_create(&index_path)?;
+    let doc_count_before = index.doc_count()?;
+
     // 2. Durable checkpoint BEFORE publication. Retry keeps an identical
     // binding or proves the old projected prefix unchanged before rebinding
     // appended rows. Legacy shape-only checkpoints require an unchanged shape
     // and full replay; they cannot prove an append-only extension.
-    let index_path = expected_index_dir(data_dir);
     let checkpoint_path = lexical_reconcile_checkpoint_path(&index_path, conversation_id);
     std::fs::create_dir_all(&index_path)
         .with_context(|| format!("creating index directory {}", index_path.display()))?;
@@ -620,8 +628,6 @@ pub(crate) fn run_lexical_conversation_reconcile(
     super::write_json_pretty_atomically(&checkpoint_path, &checkpoint)?;
 
     // 3. Upsert the full source doc set and publish a successor generation.
-    let mut index = TantivyIndex::open_or_create(&index_path)?;
-    let doc_count_before = index.doc_count()?;
     // 4. Both passes retain publication-bound cursors. A retry validates the
     // canonical prefix and resumes only writes justified by the same admitted
     // manifest; changed publication authority safely restarts a full replay.
@@ -936,6 +942,61 @@ mod tests {
                 "binding {case}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gh586_reconcile_preserves_stale_generation_and_checkpoint_before_archive_open() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        let (storage, row, provenance) =
+            stored_projection(&tmp, vec![message(0, "selected сервер")])?;
+        let conversation_id = row.id.context("test identity")?;
+        let projection = CanonicalProjection {
+            storage: &storage,
+            row: &row,
+            provenance: &provenance,
+            conversation_id,
+            max_content_bytes: RECONCILE_BATCH_MAX_CONTENT_BYTES,
+            max_messages: RECONCILE_BATCH_MAX_MESSAGES,
+        };
+        let (checkpoint, mut docs) = bound_projection(&projection)?;
+        let mut unrelated = docs[0].clone();
+        unrelated.conversation_id = Some(conversation_id + 1);
+        unrelated.source_path = "/tmp/unselected-conversation.jsonl".to_string();
+        unrelated.content = "unselected retained conversation".to_string();
+        docs.push(unrelated);
+
+        let data = tmp.path().join("data");
+        let index_path = expected_index_dir(&data);
+        {
+            let mut index = TantivyIndex::open_or_create(&index_path)?;
+            index.add_prebuilt_documents_slice(&docs)?;
+            index.commit()?;
+            assert_eq!(index.doc_count()?, 2);
+        }
+        let checkpoint_path = lexical_reconcile_checkpoint_path(&index_path, conversation_id);
+        super::super::write_json_pretty_atomically(&checkpoint_path, &checkpoint)?;
+        let checkpoint_bytes = std::fs::read(&checkpoint_path)?;
+        let manifest_bytes = std::fs::read(index_path.join("MANIFEST"))?;
+        let schema_path = index_path.join("schema_hash.json");
+        let old_schema = br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#;
+        std::fs::write(&schema_path, old_schema)?;
+        storage.close()?;
+        let db_path = tmp.path().join("archive.db");
+        let archive_bytes = std::fs::read(&db_path)?;
+
+        let error = run_lexical_conversation_reconcile(&data, &db_path, conversation_id)
+            .expect_err("scoped reconcile must not replace an incompatible generation");
+        assert!(error.to_string().contains("cass index --full --json"));
+        assert_eq!(std::fs::read(&checkpoint_path)?, checkpoint_bytes);
+        assert!(!checkpoint_path.with_extension("progress.json").exists());
+        assert_eq!(std::fs::read(index_path.join("MANIFEST"))?, manifest_bytes);
+        assert_eq!(std::fs::read(&schema_path)?, old_schema);
+        assert_eq!(std::fs::read(&db_path)?, archive_bytes);
+        let published = crate::search::quill_bridge::open_cass_reader(&index_path)?;
+        assert_eq!(published.doc_count()?, 2);
         Ok(())
     }
 

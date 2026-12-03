@@ -1576,6 +1576,127 @@ fn make_codex_session(
     file
 }
 
+/// GH #586: a targeted watch must preserve the complete older generation and
+/// canonical archive until an authoritative schema repair is requested.
+#[test]
+fn gh586_targeted_watch_refuses_stale_schema_before_mutating_archive_or_generation() {
+    use coding_agent_search::search::tantivy::{
+        expected_index_dir, validated_searchable_index_summary,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let db_path = data_dir.join("agent_search.db");
+    let codex_home = home.join(".codex");
+    let selected = make_codex_session(
+        &codex_home,
+        "2026/11/05",
+        "rollout-unicode-selected.jsonl",
+        "selected сервер before update",
+    );
+    let unrelated = make_codex_session(
+        &codex_home,
+        "2026/11/05",
+        "rollout-unicode-unselected.jsonl",
+        "unselected привет retained",
+    );
+    base_cmd(home)
+        .args([
+            "index",
+            "--full",
+            "--json",
+            "--no-progress-events",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .assert()
+        .success();
+    let index_path = expected_index_dir(&data_dir);
+    assert_eq!(
+        validated_searchable_index_summary(&index_path)
+            .unwrap()
+            .docs,
+        4
+    );
+
+    let archive_snapshot = || {
+        let storage = SqliteStorage::open_readonly(&db_path).unwrap();
+        assert_eq!(storage.total_conversation_count().unwrap(), 2);
+        assert_eq!(storage.total_message_count().unwrap(), 4);
+        let conversations: Vec<_> = storage
+            .list_conversations(10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|conversation| {
+                let id = conversation.id.unwrap();
+                (
+                    id,
+                    conversation.source_path,
+                    serde_json::to_value(storage.fetch_messages(id).unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        storage.close().unwrap();
+        conversations
+    };
+    let archive_before = archive_snapshot();
+    fs::write(
+        index_path.join("schema_hash.json"),
+        br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#,
+    )
+    .unwrap();
+    let lexical_snapshot = || {
+        walkdir::WalkDir::new(data_dir.join("index"))
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let path = entry.path().strip_prefix(&data_dir).unwrap().to_path_buf();
+                let bytes = entry
+                    .file_type()
+                    .is_file()
+                    .then(|| fs::read(entry.path()).unwrap());
+                (path, bytes)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let lexical_before = lexical_snapshot();
+    // A real changed source would overwrite its canonical messages if startup
+    // reached ingestion. The unrelated conversation must also remain indexed.
+    make_codex_session(
+        &codex_home,
+        "2026/11/05",
+        "rollout-unicode-selected.jsonl",
+        "selected сервер changed after upgrade",
+    );
+    let selected_bytes = fs::read(&selected).unwrap();
+    let unrelated_bytes = fs::read(&unrelated).unwrap();
+    for watch in [false, true] {
+        let mut command = base_cmd(home);
+        command.arg("index");
+        if watch {
+            command.arg("--watch");
+        }
+        let output = command
+            .arg("--watch-once")
+            .arg(&selected)
+            .args(["--json", "--no-progress-events", "--data-dir"])
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "watch={watch}: {output:?}");
+        assert!(stderr.contains("cass index --full --json"), "{stderr}");
+        assert_eq!(lexical_snapshot(), lexical_before, "watch={watch}");
+        assert_eq!(archive_snapshot(), archive_before, "watch={watch}");
+        assert_eq!(fs::read(&selected).unwrap(), selected_bytes);
+        assert_eq!(fs::read(&unrelated).unwrap(), unrelated_bytes);
+    }
+}
+
 /// GH #586: an ASCII-only lexical derivative must rebuild from the canonical
 /// archive after the Unicode sentinel changes, even without source files.
 #[test]

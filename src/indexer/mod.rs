@@ -2595,6 +2595,7 @@ fn open_lexical_index_with_heartbeat(
     index_path: &Path,
     progress: Option<&Arc<IndexingProgress>>,
 ) -> Result<TantivyIndex> {
+    crate::search::tantivy::admit_live_lexical_index_write(index_path)?;
     let mut t_index = TantivyIndex::open_or_create(index_path)?;
     install_lexical_index_heartbeat(&mut t_index, progress);
     Ok(t_index)
@@ -19058,6 +19059,20 @@ fn run_index_with_storage_ownership(
         job_kind,
         archive_admission,
     )?;
+    if !opts.full
+        && !opts.force_rebuild
+        && opts
+            .watch_once_paths
+            .as_ref()
+            .is_some_and(|paths| !paths.is_empty())
+    {
+        // GH #586: a scoped watch must not discard an incompatible generation
+        // or start archive-wide repair. Refuse before raw capture, canonical
+        // preparation or checkpoint changes; the live open checks again too.
+        crate::search::tantivy::admit_live_lexical_index_write(
+            &crate::search::tantivy::expected_index_dir(&opts.data_dir),
+        )?;
+    }
     // Record optional raw-capture admission separately from canonical indexing.
     // Only the archive's admitted writer may replace its last-run receipt.
     let _raw_mirror_capture_run = crate::raw_mirror::begin_capture_run(&opts.data_dir);
@@ -33841,6 +33856,8 @@ fn targeted_quarantine_retry_inner(
     key: &QuarantineKey,
     source: Option<&QuarantineRetrySource>,
 ) -> Result<quarantine_retry::AttemptResult> {
+    let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+    crate::search::tantivy::admit_live_lexical_index_write(&index_path)?;
     let source = source.context("quarantine retry source metadata is missing")?;
     anyhow::ensure!(
         !should_skip_foreign_zcode_source(&source.provider, &source.source_path),
@@ -33932,7 +33949,6 @@ fn targeted_quarantine_retry_inner(
         "targeted quarantine retry identity changed after canonical preparation"
     );
     let conversations = [conversation];
-    let index_path = index_dir(data_dir)?;
     let mut lexical = TantivyIndex::open_or_create(&index_path)?;
     let outcome = ingest_watch_batch_with_oom_split(
         &storage,
@@ -34131,6 +34147,13 @@ pub fn run_quarantine_retry(
         return Ok(quarantine_retry_report_from_plan(&plan, current_version));
     }
 
+    if plan.planned_attempts > 0 {
+        // Schema repair is not an ingest attempt. Refuse before execute_retry
+        // stamps a failed entry with this version and consumes its eligibility.
+        crate::search::tantivy::admit_live_lexical_index_write(
+            &crate::search::tantivy::expected_index_dir(data_dir),
+        )?;
+    }
     let retry_sources = quarantine_retry_sources(data_dir);
 
     let report = quarantine_retry::execute_retry(
@@ -64032,6 +64055,140 @@ mod tests {
         anyhow::ensure!(
             source_path.is_file(),
             "retry must not delete the source log"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh586_quarantine_retry_preserves_stale_generation_and_canonical_archive() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir(&data_dir)?;
+        let source_path = tmp
+            .path()
+            .join(".codex/sessions/rollout-unicode-retry.jsonl");
+        write_semantic_watch_once_codex_session(&source_path, "unicode-retry", "сервер")?;
+        let source_bytes = std::fs::read(&source_path)?;
+        let context = crate::connectors::ScanContext::with_roots(
+            source_path.clone(),
+            vec![ScanRoot::local(source_path.clone())],
+            None,
+        );
+        let mut scanned = CodexConnector::new().scan(&context)?;
+        anyhow::ensure!(scanned.len() == 1, "one selected conversation");
+        let selected = scanned.pop().context("selected conversation")?;
+        let mut unrelated = selected.clone();
+        unrelated.source_path = tmp.path().join("unselected.jsonl");
+        unrelated.external_id = Some("unselected-conversation".to_string());
+        let db_path = data_dir.join("agent_search.db");
+        let storage = FrankenStorage::open(&db_path)?;
+        let index_path = index_dir(&data_dir)?;
+        {
+            let mut index = TantivyIndex::open_or_create(&index_path)?;
+            let seeded = ingest_watch_batch_with_oom_split(
+                &storage,
+                &mut index,
+                &data_dir,
+                &[selected.clone(), unrelated],
+                &None,
+                true,
+                false,
+            )?;
+            assert_eq!(seeded.processed_conversations, 2);
+            index.commit()?;
+            assert_eq!(index.doc_count()?, 4);
+        }
+        assert_eq!(storage.total_conversation_count()?, 2);
+        assert_eq!(storage.total_message_count()?, 4);
+        storage.close()?;
+        let archive_bytes = std::fs::read(&db_path)?;
+
+        let schema_version = u32::try_from(crate::storage::sqlite::CURRENT_SCHEMA_VERSION)?;
+        let conversation_id = poison_conversation_id(&selected);
+        let key = QuarantineKey::new(&conversation_id, schema_version);
+        let storage_key = format!("{conversation_id}::v{schema_version}");
+        let mut state = QuarantineState::default();
+        state.record_attempt(&key, "ingest_oom", chrono::Utc::now());
+        state
+            .entries
+            .get_mut(&storage_key)
+            .context("retry record")?
+            .cass_version_at_quarantine = None;
+        state.save(&data_dir)?;
+        let state_bytes = std::fs::read(QuarantineState::path(&data_dir))?;
+        let quarantine_dir = data_dir.join("quarantine");
+        std::fs::create_dir_all(&quarantine_dir)?;
+        let poison_path = quarantine_dir.join(INDEX_INGEST_POISON_FILE);
+        std::fs::write(
+            &poison_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "schema_version_at_quarantine": schema_version,
+                    "reason": "index-ingest-out-of-memory",
+                    "agent_slug": "codex",
+                    "source_path": source_path,
+                    "external_id": selected.external_id,
+                    "workspace": selected.workspace,
+                    "started_at": selected.started_at,
+                    "ended_at": selected.ended_at,
+                    "message_count": selected.messages.len(),
+                })
+            ),
+        )?;
+        let poison_bytes = std::fs::read(&poison_path)?;
+        let checkpoint_path = lexical_rebuild_state_path(&index_path);
+        std::fs::write(&checkpoint_path, b"retained generation checkpoint")?;
+        let old_schema = br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#;
+        std::fs::write(index_path.join("schema_hash.json"), old_schema)?;
+        let manifest_bytes = std::fs::read(index_path.join("MANIFEST"))?;
+
+        let config = quarantine_retry::RetryConfig::default();
+        let dry_run = run_quarantine_retry(&data_dir, &config, false)?;
+        assert_eq!(dry_run.total_quarantined_before, 1);
+        let no_attempts = quarantine_retry::RetryConfig {
+            max_attempts: Some(0),
+            ..config.clone()
+        };
+        assert_eq!(
+            run_quarantine_retry(&data_dir, &no_attempts, true)?.attempted,
+            0
+        );
+        let error = run_quarantine_retry(&data_dir, &config, true)
+            .expect_err("quarantine retry must preserve an incompatible generation");
+        assert!(error.to_string().contains("cass index --full --json"));
+        let retained = QuarantineState::load(&data_dir);
+        let record = retained
+            .entries
+            .get(&storage_key)
+            .context("retained retry")?;
+        assert_eq!(record.attempt_count, 1);
+        assert_eq!(record.cass_version_at_quarantine, None);
+        assert_eq!(
+            plan_quarantine_retry(&data_dir, &config)?.planned_attempts,
+            1
+        );
+        assert_eq!(
+            std::fs::read(QuarantineState::path(&data_dir))?,
+            state_bytes
+        );
+        assert_eq!(std::fs::read(&poison_path)?, poison_bytes);
+        assert_eq!(std::fs::read(&source_path)?, source_bytes);
+        assert_eq!(std::fs::read(&db_path)?, archive_bytes);
+        assert_eq!(std::fs::read(index_path.join("MANIFEST"))?, manifest_bytes);
+        assert_eq!(
+            std::fs::read(index_path.join("schema_hash.json"))?,
+            old_schema
+        );
+        assert_eq!(
+            std::fs::read(&checkpoint_path)?,
+            b"retained generation checkpoint"
+        );
+        assert_eq!(
+            crate::search::quill_bridge::open_cass_reader(&index_path)?.doc_count()?,
+            4
         );
         Ok(())
     }
