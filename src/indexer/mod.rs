@@ -31965,6 +31965,7 @@ fn ingest_batch_with_semantic_delta(
     lexical_strategy: LexicalPopulationStrategy,
     defer_checkpoints: bool,
     semantic_delta: Option<&mut WatchSemanticDelta>,
+    clear_quarantine_after_ingest: bool,
 ) -> Result<persist::PersistBatchOutcome> {
     let trace_span = robot_trace_ingest_start(
         "ingest_batch_with_semantic_delta",
@@ -32007,12 +32008,14 @@ fn ingest_batch_with_semantic_delta(
         }
     };
 
-    clear_poison_conversations_after_successful_ingest(
-        data_dir,
-        WATCH_INGEST_POISON_FILE,
-        "watch-ingest-out-of-memory",
-        convs,
-    );
+    if clear_quarantine_after_ingest {
+        clear_poison_conversations_after_successful_ingest(
+            data_dir,
+            WATCH_INGEST_POISON_FILE,
+            "watch-ingest-out-of-memory",
+            convs,
+        );
+    }
 
     if let Some(p) = progress {
         p.current.fetch_add(convs.len(), Ordering::Relaxed);
@@ -32209,6 +32212,7 @@ fn inject_watch_lexical_test_failure(expected: WatchLexicalTestFault) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn ingest_watch_batch_with_oom_split(
     storage: &FrankenStorage,
@@ -32229,6 +32233,7 @@ fn ingest_watch_batch_with_oom_split(
         capture_semantic_delta,
         WatchOomIngestMode::Standard,
         false,
+        true,
     )
 }
 
@@ -32243,6 +32248,7 @@ fn ingest_watch_batch_with_oom_split_inner(
     capture_semantic_delta: bool,
     mode: WatchOomIngestMode,
     replay_canonical: bool,
+    clear_quarantine_after_ingest: bool,
 ) -> Result<WatchIngestBatchOutcome> {
     debug_assert!(!convs.is_empty());
 
@@ -32273,6 +32279,7 @@ fn ingest_watch_batch_with_oom_split_inner(
             },
             defer_checkpoints,
             capture_semantic_delta.then_some(&mut semantic_delta),
+            clear_quarantine_after_ingest,
         )
     };
 
@@ -32306,6 +32313,7 @@ fn ingest_watch_batch_with_oom_split_inner(
                 capture_semantic_delta,
                 mode,
                 replay_canonical,
+                clear_quarantine_after_ingest,
             )?;
             let right = ingest_watch_batch_with_oom_split_inner(
                 storage,
@@ -32317,6 +32325,7 @@ fn ingest_watch_batch_with_oom_split_inner(
                 capture_semantic_delta,
                 mode,
                 replay_canonical,
+                clear_quarantine_after_ingest,
             )?;
             merged.merge(right);
             Ok(merged)
@@ -32365,6 +32374,7 @@ fn ingest_watch_batch_with_oom_split_inner(
                     capture_semantic_delta,
                     WatchOomIngestMode::SoloIsolatedRetry,
                     replay_canonical,
+                    clear_quarantine_after_ingest,
                 )
             };
 
@@ -33858,6 +33868,10 @@ fn targeted_quarantine_retry_inner(
 ) -> Result<quarantine_retry::AttemptResult> {
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
     crate::search::tantivy::admit_live_lexical_index_write(&index_path)?;
+    anyhow::ensure!(
+        !persist::defer_lexical_updates_enabled(),
+        "quarantine retry requires lexical publication; unset CASS_DEFER_LEXICAL_UPDATES before retrying"
+    );
     let source = source.context("quarantine retry source metadata is missing")?;
     anyhow::ensure!(
         !should_skip_foreign_zcode_source(&source.provider, &source.source_path),
@@ -33950,7 +33964,7 @@ fn targeted_quarantine_retry_inner(
     );
     let conversations = [conversation];
     let mut lexical = TantivyIndex::open_or_create(&index_path)?;
-    let outcome = ingest_watch_batch_with_oom_split(
+    let outcome = ingest_watch_batch_with_oom_split_inner(
         &storage,
         &mut lexical,
         data_dir,
@@ -33958,6 +33972,9 @@ fn targeted_quarantine_retry_inner(
         &None,
         true,
         false,
+        WatchOomIngestMode::Standard,
+        true,  // Replay canonical rows, including those committed by a failed attempt.
+        false, // Clear poison records only after this retry publishes successfully.
     )?;
 
     if outcome.quarantined_conversations > 0 {
@@ -33975,6 +33992,10 @@ fn targeted_quarantine_retry_inner(
             outcome.processed_conversations
         )));
     }
+    anyhow::ensure!(
+        outcome.batch_outcome.canonical_conversation_ids.len() == 1,
+        "targeted retry did not admit exactly one canonical conversation"
+    );
     if outcome.batch_outcome.lexical_update_deferred {
         return Ok(quarantine_retry::AttemptResult::Failed(
             outcome
@@ -33983,6 +34004,15 @@ fn targeted_quarantine_retry_inner(
                 .unwrap_or_else(|| "targeted retry deferred its lexical update".to_string()),
         ));
     }
+    // A failed earlier attempt may already have committed every canonical row.
+    // Replaying only newly inserted indices would then clear quarantine while
+    // leaving the conversation absent from search. Reconcile the admitted
+    // identity from canonical rows, with no inline additions staged beforehand.
+    for conversation_id in &outcome.batch_outcome.canonical_conversation_ids {
+        persist::replay_watch_canonical_conversation(&storage, &mut lexical, *conversation_id)?;
+    }
+    #[cfg(test)]
+    inject_watch_lexical_test_failure(WatchLexicalTestFault::Commit)?;
     lexical.commit()?;
     persist::with_ephemeral_writer(
         &storage,
@@ -34148,11 +34178,15 @@ pub fn run_quarantine_retry(
     }
 
     if plan.planned_attempts > 0 {
-        // Schema repair is not an ingest attempt. Refuse before execute_retry
-        // stamps a failed entry with this version and consumes its eligibility.
+        // Schema or configuration repair is not an ingest attempt. Refuse before
+        // execute_retry stamps this version and consumes the entry's eligibility.
         crate::search::tantivy::admit_live_lexical_index_write(
             &crate::search::tantivy::expected_index_dir(data_dir),
         )?;
+        anyhow::ensure!(
+            !persist::defer_lexical_updates_enabled(),
+            "quarantine retry requires lexical publication; unset CASS_DEFER_LEXICAL_UPDATES before retrying; no quarantine attempts were consumed"
+        );
     }
     let retry_sources = quarantine_retry_sources(data_dir);
 
@@ -38345,6 +38379,7 @@ fn reindex_paths_with_semantic_delta(
                     capture_semantic_delta,
                     WatchOomIngestMode::Standard,
                     replay_canonical,
+                    true,
                 )?
             };
             if persist::defer_lexical_updates_enabled() {
@@ -64059,6 +64094,294 @@ mod tests {
         Ok(())
     }
 
+    fn quarantine_retry_codex_fixture(
+        path: &Path,
+        id: &str,
+        marker: &str,
+    ) -> Result<NormalizedConversation> {
+        write_semantic_watch_once_codex_session(path, id, marker)?;
+        let context = crate::connectors::ScanContext::with_roots(
+            path.to_path_buf(),
+            vec![ScanRoot::local(path.to_path_buf())],
+            None,
+        );
+        let mut scanned = CodexConnector::new().scan(&context)?;
+        anyhow::ensure!(scanned.len() == 1, "one fixture conversation");
+        scanned.pop().context("fixture conversation")
+    }
+
+    fn seed_quarantine_retry_watch_record(
+        data_dir: &Path,
+        conversation: &NormalizedConversation,
+    ) -> Result<(String, PathBuf)> {
+        let schema_version = u32::try_from(crate::storage::sqlite::CURRENT_SCHEMA_VERSION)?;
+        let conversation_id = poison_conversation_id(conversation);
+        let key = QuarantineKey::new(&conversation_id, schema_version);
+        let storage_key = format!("{conversation_id}::v{schema_version}");
+        let mut state = QuarantineState::load_for_operator(data_dir)?;
+        state.record_attempt(
+            &key,
+            "watch-ingest-out-of-memory: out of memory",
+            chrono::Utc::now(),
+        );
+        state
+            .entries
+            .get_mut(&storage_key)
+            .context("retry fixture record")?
+            .cass_version_at_quarantine = None;
+        state.save(data_dir)?;
+        let poison_path = data_dir.join("quarantine").join(WATCH_INGEST_POISON_FILE);
+        std::fs::create_dir_all(poison_path.parent().context("poison fixture parent")?)?;
+        std::fs::write(
+            &poison_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "conversation_id": conversation_id,
+                    "schema_version_at_quarantine": schema_version,
+                    "reason": "watch-ingest-out-of-memory",
+                    "agent_slug": conversation.agent_slug,
+                    "source_path": conversation.source_path,
+                    "external_id": conversation.external_id,
+                    "workspace": conversation.workspace,
+                    "started_at": conversation.started_at,
+                    "ended_at": conversation.ended_at,
+                    "message_count": conversation.messages.len(),
+                })
+            ),
+        )?;
+        Ok((storage_key, poison_path))
+    }
+
+    #[test]
+    #[serial]
+    fn gh586_quarantine_retry_repairs_only_selected_committed_rows_and_is_idempotent() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir(&data_dir)?;
+        let selected = quarantine_retry_codex_fixture(
+            &tmp.path().join(".codex/sessions/rollout-selected.jsonl"),
+            "selected-retry",
+            "сервер",
+        )?;
+        let retained = quarantine_retry_codex_fixture(
+            &tmp.path().join(".codex/sessions/rollout-retained.jsonl"),
+            "retained-conversation",
+            "retainedmarker",
+        )?;
+        let unselected = quarantine_retry_codex_fixture(
+            &tmp.path().join(".codex/sessions/rollout-unselected.jsonl"),
+            "unselected-conversation",
+            "unselectedmarker",
+        )?;
+        let source_bytes = std::fs::read(&selected.source_path)?;
+        let db_path = data_dir.join("agent_search.db");
+        let storage = FrankenStorage::open(&db_path)?;
+        let index_path = index_dir(&data_dir)?;
+        {
+            let mut index = TantivyIndex::open_or_create(&index_path)?;
+            persist::persist_conversations_batched(
+                &storage,
+                Some(&mut index),
+                &[retained],
+                LexicalPopulationStrategy::IncrementalInline,
+                true,
+            )?;
+            index.commit()?;
+            assert_eq!(index.doc_count()?, 2);
+        }
+        // Model an interrupted publication: canonical rows exist, but neither
+        // missing conversation has any lexical documents yet.
+        persist::persist_conversations_batched(
+            &storage,
+            None,
+            &[selected.clone(), unselected],
+            LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+            true,
+        )?;
+        let canonical_rows = watch_lexical_canonical_rows(&storage);
+        assert_eq!(canonical_rows.len(), 6);
+        storage.close()?;
+        let retained_ids = watch_lexical_search_ids(&index_path, "retainedmarker");
+        assert_eq!(retained_ids.len(), 2);
+        assert!(watch_lexical_search_ids(&index_path, "сервер").is_empty());
+        assert!(watch_lexical_search_ids(&index_path, "unselectedmarker").is_empty());
+
+        let config = quarantine_retry::RetryConfig::default();
+        let mut selected_ids = None;
+        // The second replay starts from already published canonical documents.
+        for _ in 0..2 {
+            let (_, poison_path) = seed_quarantine_retry_watch_record(&data_dir, &selected)?;
+            let report = run_quarantine_retry(&data_dir, &config, true)?;
+            assert_eq!(report.attempted, 1);
+            assert_eq!(report.cleared, 1);
+            assert_eq!(report.remaining_quarantined, 0);
+            assert!(QuarantineState::load_for_operator(&data_dir)?.is_empty());
+            assert!(std::fs::read_to_string(&poison_path)?.trim().is_empty());
+            let replayed_ids = watch_lexical_search_ids(&index_path, "сервер");
+            assert_eq!(replayed_ids.len(), 2);
+            if let Some(previous_ids) = &selected_ids {
+                assert_eq!(&replayed_ids, previous_ids);
+            }
+            selected_ids = Some(replayed_ids);
+            assert_eq!(
+                watch_lexical_search_ids(&index_path, "retainedmarker"),
+                retained_ids
+            );
+            assert!(watch_lexical_search_ids(&index_path, "unselectedmarker").is_empty());
+            assert_eq!(
+                crate::search::quill_bridge::open_cass_reader(&index_path)?.doc_count()?,
+                4
+            );
+            let storage = FrankenStorage::open(&db_path)?;
+            assert_eq!(watch_lexical_canonical_rows(&storage), canonical_rows);
+            storage.close()?;
+            assert_eq!(std::fs::read(&selected.source_path)?, source_bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh586_quarantine_retry_retains_watch_source_until_lexical_publication() -> Result<()> {
+        for fault in [
+            WatchLexicalTestFault::PublicationAfter(0),
+            WatchLexicalTestFault::Commit,
+        ] {
+            let tmp = TempDir::new()?;
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir(&data_dir)?;
+            let selected = quarantine_retry_codex_fixture(
+                &tmp.path()
+                    .join(".codex/sessions/rollout-retry-failure.jsonl"),
+                "retry-failure",
+                "сервер",
+            )?;
+            let source_bytes = std::fs::read(&selected.source_path)?;
+            let db_path = data_dir.join("agent_search.db");
+            let storage = FrankenStorage::open(&db_path)?;
+            persist::persist_conversations_batched(
+                &storage,
+                None,
+                std::slice::from_ref(&selected),
+                LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                true,
+            )?;
+            let canonical_rows = watch_lexical_canonical_rows(&storage);
+            assert_eq!(canonical_rows.len(), 2);
+            storage.close()?;
+            let index_path = index_dir(&data_dir)?;
+            TantivyIndex::open_or_create(&index_path)?.commit()?;
+            let (storage_key, poison_path) =
+                seed_quarantine_retry_watch_record(&data_dir, &selected)?;
+            let poison_bytes = std::fs::read(&poison_path)?;
+            let config = quarantine_retry::RetryConfig::default();
+            let failed = {
+                let _fault = WatchLexicalFaultGuard::set(fault);
+                run_quarantine_retry(&data_dir, &config, true)?
+            };
+            assert_eq!(failed.attempted, 1);
+            assert_eq!(failed.cleared, 0);
+            assert_eq!(failed.remaining_quarantined, 1);
+            assert_eq!(failed.re_quarantined_oom + failed.re_quarantined_failed, 1);
+            let state = QuarantineState::load_for_operator(&data_dir)?;
+            let record = state.entries.get(&storage_key).context("retained retry")?;
+            assert_eq!(record.attempt_count, 2);
+            assert_eq!(
+                record.cass_version_at_quarantine.as_deref(),
+                Some(current_cass_version())
+            );
+            // Ingest cleanup must not erase the source metadata needed to
+            // resolve the next attempt, even if canonical persistence succeeded.
+            assert_eq!(std::fs::read(&poison_path)?, poison_bytes);
+            assert_eq!(std::fs::read(&selected.source_path)?, source_bytes);
+            let storage = FrankenStorage::open(&db_path)?;
+            assert_eq!(watch_lexical_canonical_rows(&storage), canonical_rows);
+            storage.close()?;
+
+            let forced = quarantine_retry::RetryConfig {
+                eligible_only: false,
+                ..config
+            };
+            let recovered = run_quarantine_retry(&data_dir, &forced, true)?;
+            assert_eq!(recovered.attempted, 1);
+            assert_eq!(recovered.cleared, 1);
+            assert_eq!(recovered.remaining_quarantined, 0);
+            assert_eq!(watch_lexical_search_ids(&index_path, "сервер").len(), 2);
+            assert_eq!(
+                crate::search::quill_bridge::open_cass_reader(&index_path)?.doc_count()?,
+                2
+            );
+            assert!(std::fs::read_to_string(&poison_path)?.trim().is_empty());
+            let storage = FrankenStorage::open(&db_path)?;
+            assert_eq!(watch_lexical_canonical_rows(&storage), canonical_rows);
+            storage.close()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn gh586_quarantine_retry_rejects_lexical_deferral_without_consuming_eligibility() -> Result<()>
+    {
+        let tmp = TempDir::new()?;
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir(&data_dir)?;
+        let selected = quarantine_retry_codex_fixture(
+            &tmp.path()
+                .join(".codex/sessions/rollout-deferred-retry.jsonl"),
+            "deferred-retry",
+            "сервер",
+        )?;
+        let source_bytes = std::fs::read(&selected.source_path)?;
+        let index_path = index_dir(&data_dir)?;
+        TantivyIndex::open_or_create(&index_path)?.commit()?;
+        let manifest_bytes = std::fs::read(index_path.join("MANIFEST"))?;
+        let (storage_key, poison_path) = seed_quarantine_retry_watch_record(&data_dir, &selected)?;
+        let state_bytes = std::fs::read(QuarantineState::path(&data_dir))?;
+        let poison_bytes = std::fs::read(&poison_path)?;
+        let config = quarantine_retry::RetryConfig::default();
+        {
+            let _deferred = set_env("CASS_DEFER_LEXICAL_UPDATES", "1");
+            let dry_run = run_quarantine_retry(&data_dir, &config, false)?;
+            assert_eq!(dry_run.total_quarantined_before, 1);
+            let no_attempts = quarantine_retry::RetryConfig {
+                max_attempts: Some(0),
+                ..config.clone()
+            };
+            assert_eq!(
+                run_quarantine_retry(&data_dir, &no_attempts, true)?.attempted,
+                0
+            );
+            let error = run_quarantine_retry(&data_dir, &config, true)
+                .expect_err("retry cannot succeed while lexical publication is deferred");
+            assert!(error.to_string().contains("CASS_DEFER_LEXICAL_UPDATES"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("no quarantine attempts were consumed")
+            );
+        }
+        let state = QuarantineState::load_for_operator(&data_dir)?;
+        let record = state.entries.get(&storage_key).context("eligible retry")?;
+        assert_eq!(record.attempt_count, 1);
+        assert_eq!(record.cass_version_at_quarantine, None);
+        assert_eq!(
+            plan_quarantine_retry(&data_dir, &config)?.planned_attempts,
+            1
+        );
+        assert_eq!(
+            std::fs::read(QuarantineState::path(&data_dir))?,
+            state_bytes
+        );
+        assert_eq!(std::fs::read(&poison_path)?, poison_bytes);
+        assert_eq!(std::fs::read(&selected.source_path)?, source_bytes);
+        assert_eq!(std::fs::read(index_path.join("MANIFEST"))?, manifest_bytes);
+        assert!(!data_dir.join("agent_search.db").exists());
+        Ok(())
+    }
+
     #[test]
     #[serial]
     fn gh586_quarantine_retry_preserves_stale_generation_and_canonical_archive() -> Result<()> {
@@ -64068,19 +64391,15 @@ mod tests {
         let source_path = tmp
             .path()
             .join(".codex/sessions/rollout-unicode-retry.jsonl");
-        write_semantic_watch_once_codex_session(&source_path, "unicode-retry", "сервер")?;
+        let selected = quarantine_retry_codex_fixture(&source_path, "unicode-retry", "сервер")?;
         let source_bytes = std::fs::read(&source_path)?;
-        let context = crate::connectors::ScanContext::with_roots(
-            source_path.clone(),
-            vec![ScanRoot::local(source_path.clone())],
-            None,
-        );
-        let mut scanned = CodexConnector::new().scan(&context)?;
-        anyhow::ensure!(scanned.len() == 1, "one selected conversation");
-        let selected = scanned.pop().context("selected conversation")?;
-        let mut unrelated = selected.clone();
-        unrelated.source_path = tmp.path().join("unselected.jsonl");
-        unrelated.external_id = Some("unselected-conversation".to_string());
+        // Scanner receipts bind the source path. Build a second real receipt
+        // instead of changing the identity on a clone of the selected source.
+        let unrelated = quarantine_retry_codex_fixture(
+            &tmp.path().join(".codex/sessions/rollout-unselected.jsonl"),
+            "unselected-conversation",
+            "несвязанный",
+        )?;
         let db_path = data_dir.join("agent_search.db");
         let storage = FrankenStorage::open(&db_path)?;
         let index_path = index_dir(&data_dir)?;
