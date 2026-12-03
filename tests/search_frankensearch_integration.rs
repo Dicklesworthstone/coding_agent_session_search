@@ -1459,6 +1459,175 @@ fn quoted_ascii_cjk_compounds_keep_exact_terms_and_one_field() {
     }
 }
 
+#[test]
+fn terminal_hyphen_unicode_prefixes_keep_literal_compounds_and_field_requirements() {
+    let dir = TempDir::new().expect("terminal-hyphen prefix corpus");
+    let mut index = TantivyIndex::open_or_create(dir.path()).expect("create compound prefix index");
+    for (name, title, content) in [
+        ("bare", "fixture", "сервер"),
+        ("compound", "fixture", "СЕРВЕР-КЛИЕНТ"),
+        ("nested", "fixture", "сервер-код-клиент"),
+        ("exact_compound", "fixture", "сервер-код"),
+        ("repeated_separator", "fixture", "сервер--клиент"),
+        ("extended", "fixture", "серверный"),
+        ("cjk_compound", "fixture", "東京сервер-клиент"),
+        ("cjk_bare", "fixture", "東京сервер"),
+        ("split_field", "東京", "сервер-клиент"),
+        ("ascii_compound", "fixture", "backup-copy"),
+        ("ascii_bare", "fixture", "backup"),
+        ("cjk_ascii_compound", "fixture", "東京backup-copy"),
+        ("cjk_ascii_bare", "fixture", "東京backup"),
+        ("ascii_split", "東京", "backup-copy"),
+        ("adjacent", "fixture", "foo сервер-клиент"),
+        ("gap", "fixture", "foo unrelated сервер-клиент"),
+        ("field_gap", "foo", "сервер-клиент"),
+    ] {
+        let conversation = util::ConversationFixtureBuilder::new("codex")
+            .title(title)
+            .source_path(dir.path().join(format!("{name}.jsonl")))
+            .messages(1)
+            .with_content(0, content)
+            .build_normalized();
+        index
+            .add_conversation(&conversation)
+            .expect("ingest compound prefix fixture");
+    }
+    index.commit().expect("publish compound prefix fixtures");
+    drop(index);
+    let client = SearchClient::open(dir.path(), None)
+        .expect("reopen compound prefix index")
+        .expect("compound prefix reader");
+
+    // A literal final hyphen selects compound dictionary entries. It cannot
+    // become an exact component or an ordinary word prefix after analysis.
+    for raw in ["сервер-*", "СЕРВЕР-*", "сервер-**"] {
+        assert_lexical_sources(
+            &client,
+            raw,
+            SearchFilters::default(),
+            &[
+                "compound",
+                "nested",
+                "exact_compound",
+                "cjk_compound",
+                "split_field",
+                "adjacent",
+                "gap",
+                "field_gap",
+            ],
+        );
+    }
+    for (raw, expected) in [
+        ("сервер-код-*", vec!["nested"]),
+        ("\"сервер-код-*\"", vec!["exact_compound"]),
+        ("東京сервер-*", vec!["cjk_compound"]),
+        ("東京backup-*", vec!["cjk_ascii_compound"]),
+        ("東京BACKUP-**", vec!["cjk_ascii_compound"]),
+        ("foo\u{301}сервер-*", vec!["adjacent"]),
+        (
+            "несвязанный OR backup-*",
+            vec!["ascii_compound", "cjk_ascii_compound", "ascii_split"],
+        ),
+        (
+            "сервер OR backup-*",
+            vec![
+                "bare",
+                "compound",
+                "nested",
+                "exact_compound",
+                "repeated_separator",
+                "extended",
+                "cjk_compound",
+                "cjk_bare",
+                "split_field",
+                "ascii_compound",
+                "cjk_ascii_compound",
+                "ascii_split",
+                "adjacent",
+                "gap",
+                "field_gap",
+            ],
+        ),
+        (
+            "сервер NOT сервер-*",
+            vec!["bare", "repeated_separator", "extended", "cjk_bare"],
+        ),
+        ("сервер--*", vec![]),
+        ("backup OR сервер--*", vec![]),
+        ("NOT (сервер--*)", vec![]),
+    ] {
+        assert_lexical_sources(&client, raw, SearchFilters::default(), &expected);
+    }
+}
+
+#[test]
+fn terminal_hyphen_prefix_source_limits_survive_lowercase_expansion_and_boolean_queries() {
+    let dir = TempDir::new().expect("compound source-byte boundary corpus");
+    let stem = "İ".repeat(127);
+    let expanded = format!("{stem}-x");
+    let source_limit_word = "İ".repeat(128);
+    let russian_stem = "я".repeat(127);
+    let russian_compound = format!("{russian_stem}-x");
+    assert_eq!(expanded.len(), 256);
+    assert!(expanded.to_lowercase().len() > 256);
+    assert_eq!(russian_compound.len(), 256);
+    assert_eq!(source_limit_word.len(), 256);
+
+    let mut index = TantivyIndex::open_or_create(dir.path()).expect("create boundary index");
+    for (name, title, content) in [
+        ("expanded", "fixture", expanded.clone()),
+        ("bare", "fixture", stem.clone()),
+        ("mixed", "fixture", format!("東京{expanded}")),
+        ("split", "東京", expanded),
+        ("russian", "fixture", russian_compound),
+        ("source_limit_word", "fixture", source_limit_word.clone()),
+        ("backup", "fixture", "backup".to_owned()),
+    ] {
+        let conversation = util::ConversationFixtureBuilder::new("codex")
+            .title(title)
+            .source_path(dir.path().join(format!("{name}.jsonl")))
+            .messages(1)
+            .with_content(0, &content)
+            .build_normalized();
+        index
+            .add_conversation(&conversation)
+            .expect("ingest boundary fixture");
+    }
+    index.commit().expect("publish boundary fixtures");
+    drop(index);
+    let client = SearchClient::open(dir.path(), None)
+        .expect("reopen boundary index")
+        .expect("boundary reader");
+
+    for (raw, expected) in [
+        (format!("{stem}-*"), vec!["expanded", "mixed", "split"]),
+        (format!("東京{stem}-*"), vec!["mixed"]),
+        (format!("{russian_stem}-*"), vec!["russian"]),
+        // Quoted analysis still treats a trailing hyphen as a separator.
+        (
+            format!("\"{source_limit_word}-*\""),
+            vec!["source_limit_word"],
+        ),
+        ("backup".to_owned(), vec!["backup"]),
+    ] {
+        assert_lexical_sources(&client, &raw, SearchFilters::default(), &expected);
+    }
+    for operand in [
+        format!("{source_limit_word}-*"),
+        format!("{}-*", "я".repeat(128)),
+        format!("東京{}-*", "a".repeat(256)),
+    ] {
+        for raw in [
+            operand.clone(),
+            format!("NOT ({operand})"),
+            format!("backup OR {operand}"),
+            format!("backup NOT {operand}"),
+        ] {
+            assert_lexical_sources(&client, &raw, SearchFilters::default(), &[]);
+        }
+    }
+}
+
 /// No-mock schema-v8 compatibility receipt spanning the operations CASS needs
 /// to survive the facade flip: create, ingest, commit, reopen, merge, query,
 /// drop, and fresh reopen.

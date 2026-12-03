@@ -65,7 +65,15 @@ pub(super) fn parse(parser: &CassQueryParser, raw: &str, filters: &CassQueryFilt
             if has_mixed_ascii_cjk(text)
                 && operand_parts(text).iter().any(|part| has_mixed_ascii_cjk(part)))
     });
-    if !requires_fragments && !mixed_phrase {
+    // Native mixed operands also lose a terminal hyphen before an explicit
+    // prefix. Route only that shape; ordinary ASCII prefixes keep their
+    // released fields, scoring and expansion limits.
+    let mixed_hyphen_prefix = tokens.iter().any(|token| {
+        matches!(token, CassBoolToken::Token(FsCassQueryToken::Term(text))
+            if has_mixed_ascii_cjk(text)
+                && operand_parts(text).iter().any(|part| has_mixed_cjk_hyphen_prefix(part)))
+    });
+    if !requires_fragments && !mixed_phrase && !mixed_hyphen_prefix {
         // Keep the native tree/scoring for ordinary ASCII and CJK queries,
         // but never delegate an expression that would erase an operand.
         let mut has_operand = false;
@@ -195,10 +203,24 @@ fn has_mixed_ascii_cjk(raw: &str) -> bool {
     raw.chars().any(is_cass_cjk) && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
 }
 
+fn has_mixed_cjk_hyphen_prefix(raw: &str) -> bool {
+    has_mixed_ascii_cjk(raw)
+        && matches!(
+            FsCassWildcardPattern::parse(raw),
+            FsCassWildcardPattern::Prefix(_)
+        )
+        && raw
+            .trim_end_matches('*')
+            .strip_suffix('-')
+            .and_then(|stem| stem.chars().next_back())
+            .is_some_and(|ch| ch.is_alphanumeric() && !is_cass_cjk(ch))
+}
+
 struct IndexedFragments {
     terms: Vec<String>,
     positions: Vec<u32>,
     ends_with_token: bool,
+    last_source_span: std::ops::Range<usize>,
 }
 
 /// Analyze original case before Unicode mapping so lowercase expansions (İ
@@ -208,6 +230,7 @@ fn analyzed_fragments(raw: &str) -> Result<IndexedFragments, CassBoolUnsupported
     let mut positions = Vec::new();
     let mut covered_to = 0;
     let mut rejected = false;
+    let mut last_source_span = 0..0;
     CassAnalyzer::default().analyze(Analyzer::CassPrefixNormalize, raw, &mut |token| {
         // The analyzer omits source tokens longer than 256 bytes. Detect any
         // required Unicode run in the gaps instead of weakening AND/NOT.
@@ -225,6 +248,7 @@ fn analyzed_fragments(raw: &str) -> Result<IndexedFragments, CassBoolUnsupported
         } else {
             terms.push(token.text.clone());
             positions.push(token.position);
+            last_source_span = token.offset_from..token.offset_to;
         }
     });
     rejected |= raw[covered_to..].chars().any(char::is_alphanumeric);
@@ -235,7 +259,33 @@ fn analyzed_fragments(raw: &str) -> Result<IndexedFragments, CassBoolUnsupported
         terms,
         positions,
         ends_with_token: covered_to == raw.len(),
+        last_source_span,
     })
+}
+
+/// A trailing hyphen belongs to an explicit compound prefix even though the
+/// tokenizer cannot retain it without a following word. Restore only that
+/// literal byte after the final non-CJK token, preserving its case mapping and
+/// positions. The source-byte bound includes the hyphen, before lowercase can
+/// expand the term; separators or marks between the token and hyphen remain
+/// outside this repair.
+fn retain_terminal_hyphen_prefix(
+    raw: &str,
+    fragments: &mut IndexedFragments,
+) -> Result<(), CassBoolUnsupported> {
+    if raw.get(fragments.last_source_span.end..) != Some("-") {
+        return Ok(());
+    }
+    let last = fragments.terms.last_mut().ok_or(CassBoolUnsupported)?;
+    if last.chars().any(is_cass_cjk) {
+        return Ok(());
+    }
+    if raw.len() - fragments.last_source_span.start > MAX_INDEXED_TERM_BYTES {
+        return Err(CassBoolUnsupported);
+    }
+    last.push('-');
+    fragments.ends_with_token = true;
+    Ok(())
 }
 
 fn lower_term(raw: &str) -> Result<Option<Query>, CassBoolUnsupported> {
@@ -281,7 +331,11 @@ fn lower_term_part(raw: &str) -> Result<Option<Query>, CassBoolUnsupported> {
             if term.is_empty() {
                 return Err(CassBoolUnsupported);
             }
-            let fragments = analyzed_fragments(raw.trim_matches('*'))?;
+            let core = raw.trim_matches('*');
+            let mut fragments = analyzed_fragments(core)?;
+            if prefix {
+                retain_terminal_hyphen_prefix(core, &mut fragments)?;
+            }
             if raw.chars().any(needs_indexed_fragments)
                 || has_mixed_ascii_cjk(raw)
                 || (prefix && !raw.chars().any(is_cass_cjk))
@@ -614,6 +668,15 @@ mod tests {
             "\"東京 abc\"",
             "\"東京\\abc\"",
             "\"東京\" abc",
+            "backup-*",
+            "backup-**",
+            "backup--*",
+            "東京backup*",
+            "backup東京-*",
+            "東京-*",
+            "東京backup--*",
+            "*東京backup-*",
+            "東京ba*ckup-*",
         ] {
             assert_eq!(
                 parse(&parser, raw, &filters),
@@ -626,6 +689,110 @@ mod tests {
                 parser.parse(raw, &filters).query,
                 "native filter shape/scoring for {raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn terminal_hyphen_prefixes_keep_normalized_words_and_positions() {
+        let parser = parser();
+        let fields = QuillCassFields::compiled();
+        let exact_fields = vec![
+            QueryField::new(fields.title, 1.0),
+            QueryField::new(fields.content, 1.0),
+        ];
+        for (raw, terms) in [
+            ("сервер-*", vec![(0, "сервер-")]),
+            ("СЕРВЕР-**", vec![(0, "сервер-")]),
+            ("сервер-код-*", vec![(0, "сервер-код-")]),
+            ("İ-*", vec![(0, "i\u{307}-")]),
+            ("foo\u{301}сервер-*", vec![(0, "foo"), (1, "сервер-")]),
+        ] {
+            let expected = Query::phrase(
+                exact_fields.clone(),
+                terms
+                    .into_iter()
+                    .map(|(position, text)| PositionedTerm::new(position, text))
+                    .collect(),
+                0,
+                true,
+            );
+            assert_eq!(
+                parse(&parser, raw, &CassQueryFilters::default()),
+                expected,
+                "explicit compound prefix {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_hyphen_prefix_limits_count_source_bytes_before_lowercase() {
+        let parser = parser();
+        let filters = CassQueryFilters::default();
+        let fields = QuillCassFields::compiled();
+        for stem in ["İ".repeat(127), format!("{}a", "İ".repeat(127))] {
+            let raw = format!("{stem}-*");
+            let normalized = format!("{}-", stem.to_lowercase());
+            assert!(stem.len() + 1 <= MAX_INDEXED_TERM_BYTES);
+            assert!(normalized.len() > MAX_INDEXED_TERM_BYTES);
+            assert_eq!(
+                parse(&parser, &raw, &filters),
+                Query::phrase(
+                    vec![
+                        QueryField::new(fields.title, 1.0),
+                        QueryField::new(fields.content, 1.0),
+                    ],
+                    vec![PositionedTerm::new(0, normalized)],
+                    0,
+                    true,
+                ),
+                "accepted source-byte boundary {raw:?}"
+            );
+            assert!(!parse(&parser, &format!("東京{raw}"), &filters).is_empty());
+        }
+        for operand in [
+            format!("{}-*", "İ".repeat(128)),
+            format!("{}-*", "я".repeat(128)),
+            format!("東京{}-*", "a".repeat(256)),
+        ] {
+            for raw in [
+                operand.clone(),
+                format!("NOT ({operand})"),
+                format!("backup OR {operand}"),
+                format!("backup NOT {operand}"),
+            ] {
+                assert!(parse(&parser, &raw, &filters).is_empty(), "{raw:?}");
+            }
+        }
+        let oversized_ascii = format!("сервер OR {}-*", "a".repeat(256));
+        assert!(parse(&parser, &oversized_ascii, &filters).is_empty());
+    }
+
+    #[test]
+    fn terminal_hyphen_repair_preserves_quotes_and_separator_gaps() {
+        let parser = parser();
+        let filters = CassQueryFilters::default();
+        for (raw, exact) in [
+            ("\"сервер-*\"", "\"сервер\""),
+            ("\"сервер-код-*\"", "\"сервер-код\""),
+        ] {
+            assert_eq!(
+                parse(&parser, raw, &filters),
+                parse(&parser, exact, &filters)
+            );
+        }
+        let fields = QuillCassFields::compiled();
+        let exact_server = Query::term(
+            vec![
+                QueryField::new(fields.title, 1.0),
+                QueryField::new(fields.content, 1.0),
+            ],
+            "сервер".to_owned(),
+        );
+        for raw in ["сервер\u{301}-*", "сервер🚀-*"] {
+            assert_eq!(parse(&parser, raw, &filters), exact_server, "{raw:?}");
+        }
+        for raw in ["сервер--*", "backup OR сервер--*", "NOT (сервер--*)"] {
+            assert!(parse(&parser, raw, &filters).is_empty(), "{raw:?}");
         }
     }
 
