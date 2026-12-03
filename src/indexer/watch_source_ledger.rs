@@ -438,6 +438,25 @@ impl WatchSourceLedger {
                 ledger.borrow_mut().unstable_sources = true;
                 active_filter.defer_source(&completion.source.source_path);
             }
+            if !source_reuse_enabled && !partial {
+                // An uncacheable producer contract certifies no receipt. A
+                // complete verified prefix must not leave its provisional
+                // delivery reservation behind: an uncertified entry defers the
+                // source and marks the scan unstable on every cycle, although
+                // nothing remains to retry. A partial prefix stays deferred.
+                let mut ledger = ledger.borrow_mut();
+                let path = &completion.source.source_path;
+                if ledger
+                    .completions
+                    .get(path)
+                    .is_some_and(|provisional| !provisional.certified)
+                    && let Some(provisional) = ledger.completions.remove(path)
+                {
+                    ledger.completion_bytes = ledger
+                        .completion_bytes
+                        .saturating_sub(provisional.budget_bytes);
+                }
+            }
             if !source_reuse_enabled || filtered.get() || completion.conversations_emitted == 0 {
                 return Ok(());
             }

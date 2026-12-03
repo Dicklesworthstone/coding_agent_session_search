@@ -1433,12 +1433,114 @@ fn gh574_watch_uncacheable_pi_family_policy_keeps_sources_eligible() -> Result<(
     run_pi_family_contract_child(temp.path(), "uncacheable", "work", Some(&alias))
 }
 
+/// GH #574: the `cass index` producer must publish a complete Pi transcript
+/// under an uncacheable Pi-family contract. Such a contract records no
+/// receipt, and the verified prefix used to be dropped as unauthorized at the
+/// next flush, so the transcript was never indexed and stayed deferred.
+#[cfg(unix)]
+#[test]
+fn gh574_index_uncacheable_pi_family_policy_publishes_sources() -> Result<()> {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+    let temp = TempDir::new()?;
+    write_pi_family_contract_session(temp.path())?;
+    let native = temp
+        .path()
+        .join(std::ffi::OsString::from_vec(b"pi-\xff-store".to_vec()));
+    fs::create_dir(&native)?;
+    let alias = temp.path().join("pi-alias");
+    symlink(&native, &alias)?;
+    run_pi_family_contract_child(temp.path(), "uncacheable-index", "work", Some(&alias))
+}
+
+fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
+    use crate::indexer::{
+        IndexMessage, RawSourceExclusions, STREAMING_CHANNEL_SIZE, STREAMING_MAX_BYTES_IN_FLIGHT,
+        StreamingBatchSender, StreamingByteLimiter, StreamingProducerConfig,
+        scan_with_durable_source_boundaries,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (_, cacheable) = source_ledger_producer_contract("omp")?;
+    anyhow::ensure!(
+        !cacheable,
+        "the alias override must make the contract uncacheable"
+    );
+    let sessions = state.join("launch-sessions");
+    let path = sessions.join("2026-08-24T12-00-00_watch.jsonl");
+    let data_dir = state.join("cass-index-state");
+    let root = ScanRoot::local(sessions);
+    let config = StreamingProducerConfig {
+        source_ledger: Arc::new(HashMap::new()),
+        incomplete_remote_sources: Arc::new(AtomicBool::new(false)),
+        raw_source_exclusions: Arc::new(RawSourceExclusions::default()),
+        flow_limiter: Arc::new(StreamingByteLimiter::new(STREAMING_MAX_BYTES_IN_FLIGHT)),
+        data_dir: data_dir.clone(),
+        additional_scan_roots: vec![root.clone()],
+        local_connector_roots: None,
+        since_ts: None,
+        local_since_ts_by_connector: Arc::new(HashMap::new()),
+        progress: None,
+        active_source_filter: Arc::new(
+            ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
+        ),
+    };
+    let ctx = ScanContext::with_roots(data_dir, vec![root], None);
+    let (tx, rx) = crossbeam_channel::bounded(STREAMING_CHANNEL_SIZE);
+    let mut sender = StreamingBatchSender::new(&tx, config.flow_limiter.clone(), "omp", true);
+    scan_with_durable_source_boundaries(
+        &crate::connectors::omp::OmpConnector::new(),
+        &ctx,
+        &config,
+        &mut sender,
+        |conversation| Ok(Some(conversation)),
+    )?;
+    sender.flush()?;
+    drop(sender);
+    drop(tx);
+    let mut published = Vec::new();
+    for message in rx {
+        match message {
+            IndexMessage::Batch {
+                conversations,
+                byte_reservation,
+                ..
+            } => {
+                config.flow_limiter.release(byte_reservation);
+                published.extend(conversations.into_iter().map(|c| c.source_path));
+            }
+            IndexMessage::SourceComplete { .. } => {
+                anyhow::bail!("an uncacheable contract must not record a source receipt")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        published,
+        vec![path],
+        "the complete transcript must be published"
+    );
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .is_empty(),
+        "a complete transcript leaves nothing to retry"
+    );
+    println!("watch-pi-family-contract-ok");
+    Ok(())
+}
+
 #[test]
 fn gh574_watch_pi_family_contract_child() -> Result<()> {
     let Ok(phase) = dotenvy::var(PI_FAMILY_CONTRACT_CHILD) else {
         return Ok(());
     };
     let state = PathBuf::from(dotenvy::var(PI_FAMILY_CONTRACT_STATE)?);
+    if phase == "uncacheable-index" {
+        return pi_family_uncacheable_index_child(&state);
+    }
     let sessions = state.join("launch-sessions");
     let path = sessions.join("2026-08-24T12-00-00_watch.jsonl");
     let saved_path = state.join("source-receipts.json");

@@ -16048,6 +16048,19 @@ fn scan_with_durable_source_boundaries(
                 .borrow_mut()
                 .remove(&completion_key(&completion.source));
         }
+        if !source_reuse_enabled && !partial {
+            // An uncacheable producer contract records no receipt, so the
+            // completed source never reaches `complete_source`. Its verified
+            // prefix is complete; publish it without a receipt instead of
+            // dropping it as unauthorized at the next flush (every run would
+            // then withhold the source and keep it deferred).
+            let mut sender = sender.borrow_mut();
+            if sender.pending_prefix_source.as_deref()
+                == Some(completion.source.source_path.as_path())
+            {
+                sender.pending_prefix_source = None;
+            }
+        }
         if !source_reuse_enabled
             || filtered.get()
             || completion.conversations_emitted == 0
