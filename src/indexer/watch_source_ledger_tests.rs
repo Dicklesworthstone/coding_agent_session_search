@@ -1335,6 +1335,9 @@ fn write_pi_family_contract_session(state: &Path) -> Result<PathBuf> {
             "{\"type\":\"message\",\"timestamp\":\"2026-08-24T12:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"keep the latest profile\"}}\n",
         ),
     )?;
+    // An inactive transcript: a just-written Pi session is an active source
+    // whose verified-prefix receipt stays partial, so it is never reused.
+    File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
     Ok(path)
 }
 

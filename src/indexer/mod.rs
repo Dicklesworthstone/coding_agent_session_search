@@ -40281,6 +40281,13 @@ mod mirror_scan_skip_tests {
             let empty = sessions.join("2024-01-01T00-00-00_header-only.jsonl");
             fs::write(&healthy, format!("{HEADER}{MESSAGE}"))?;
             fs::write(&empty, HEADER)?;
+            // Age the sessions past the active-session recent-write window. A
+            // just-written local header-only Pi session is unfinished retry
+            // debt (its first message may still be arriving); this test is
+            // about inactive empty sessions.
+            for path in [&healthy, &empty] {
+                File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            }
             let root = if remote {
                 ssh_root(&sessions, "css")
             } else {
@@ -40304,6 +40311,7 @@ mod mirror_scan_skip_tests {
             assert!(emitted.is_empty(), "retry must reuse the completed sibling");
 
             fs::write(&empty, format!("{HEADER}{MESSAGE}"))?;
+            File::open(&empty)?.set_modified(SystemTime::now() - Duration::from_secs(3600))?;
             let (incomplete, emitted, _) = scan(root, tmp.path(), receipts)?;
             assert!(!incomplete, "all admitted sources now completed");
             assert_eq!(emitted, vec![empty]);
@@ -53656,9 +53664,15 @@ mod tests {
                 &path,
                 provider
             ));
+            // SQLite stores keep their existing admission route: the Pi-family
+            // JSONL prefix parser never claims one, and the JSONL active-source
+            // filter does not apply to it (SQLite reads see committed state).
             let sqlite = path.with_extension("sqlite");
             fs::write(&sqlite, b"SQLite format 3\0\n")?;
-            assert!(should_skip_active_session_source_before_parse(
+            assert!(!crate::connectors::omp::can_attempt_active_jsonl_source(
+                provider, &sqlite
+            ));
+            assert!(!should_skip_active_session_source_before_parse(
                 &filter,
                 SourceKind::Local,
                 &sqlite,

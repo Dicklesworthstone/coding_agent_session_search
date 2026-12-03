@@ -1673,7 +1673,9 @@ fn gh574_failed_local_scan_preserves_completed_ssh_source_reuse() -> Result<()> 
             fs::create_dir_all(&data_dir)?;
             for (root, id) in [(&local_root, "local"), (&remote_root, "remote")] {
                 fs::create_dir_all(root)?;
-                let path = root.join("session.jsonl");
+                // Pi-family discovery admits `<timestamp>_<id>.jsonl` session
+                // names only.
+                let path = root.join("2023-11-14T22-13-20_session.jsonl");
                 let transcript = [
                     serde_json::json!({"type": "session", "version": 3, "id": id,
                         "timestamp": "2023-11-14T22:13:20Z", "cwd": "/work/gh574"}),
