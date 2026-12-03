@@ -4484,6 +4484,11 @@
       "description": "Soft cap for cass models backfill checkpoints at whole-conversation prefixes near 8MiB selected content; 0 disables."
     },
     {
+      "name": "CASS_SEMANTIC_MAX_BACKFILL_RSS_MB",
+      "default": "0",
+      "description": "Process-memory cap in MiB for cass models backfill: once resident memory reaches it after a saved checkpoint, the run stops instead of starting another batch. Checked between batches, not a hard ceiling; 0 disables."
+    },
+    {
       "name": "CASS_RESPONSIVENESS_DISABLE",
       "default": "0",
       "description": "Set to 1 to disable the indexer responsiveness governor."

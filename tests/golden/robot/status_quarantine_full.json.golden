@@ -263,7 +263,7 @@
           "fast_dimension": "256",
           "fast_tier_embedder": "hash",
           "idle_delay_seconds": "30",
-          "max_backfill_rss_mb": "256",
+          "max_backfill_rss_mb": "0",
           "max_backfill_threads": "1",
           "max_model_size_mb": "500",
           "max_refinement_docs": "100",

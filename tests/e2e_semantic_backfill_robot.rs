@@ -1072,6 +1072,88 @@ fn robot_models_backfill_checkpoints_then_publishes_fast_tier() -> TestResult {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn backfill_two_batches(
+    data_dir: &Path,
+    db_path: &Path,
+    memory_cap_mb: Option<&str>,
+) -> TestResult<Value> {
+    let mut command = robot_backfill_command(data_dir, db_path);
+    command.args(["--max-batches", "2"]);
+    match memory_cap_mb {
+        Some(cap) => command.env("CASS_SEMANTIC_MAX_BACKFILL_RSS_MB", cap),
+        None => command.env_remove("CASS_SEMANTIC_MAX_BACKFILL_RSS_MB"),
+    };
+    let output = command.output()?;
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// GH #585: CASS_SEMANTIC_MAX_BACKFILL_RSS_MB was parsed and reported but
+/// never enforced, so a run kept starting batches far past it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn gh585_memory_cap_stops_before_the_next_batch_and_resumes() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let data_dir = temp.path().join("data");
+    let db_path = temp.path().join("archive.db");
+    seed_canonical_db(&db_path)?;
+
+    // 1 MiB is below any process baseline. The first batch still runs and
+    // saves its checkpoint; the run then stops instead of starting batch two.
+    let capped = backfill_two_batches(&data_dir, &db_path, Some("1"))?;
+    assert_eq!(capped["status"], "checkpointed", "{capped}");
+    assert_eq!(capped["checkpoint_saved"], true);
+    assert_eq!(capped["conversations_processed"], 1);
+    assert_eq!(capped["batches_attempted"], 1, "{capped}");
+    assert_eq!(capped["batches_completed"], 1);
+    let budget = &capped["memory_budget"];
+    assert_eq!(budget["max_backfill_rss_mb"], 1, "{budget}");
+    assert_eq!(budget["enforced"], true, "{budget}");
+    assert_eq!(budget["stopped_before_next_batch"], true, "{budget}");
+    assert!(
+        budget["resident_mb"].as_u64().is_some_and(|mb| mb >= 1),
+        "{budget}"
+    );
+
+    // A rerun resumes from that checkpoint. A cap the process cannot reach
+    // lets it finish and reports that it never stopped the run.
+    let resumed = backfill_two_batches(&data_dir, &db_path, Some("1048576"))?;
+    assert_eq!(resumed["status"], "published", "{resumed}");
+    assert_eq!(resumed["batches_attempted"], 1);
+    assert_eq!(
+        resumed["embedded_docs"], 1,
+        "the checkpointed conversation must not be embedded again"
+    );
+    assert_eq!(resumed["memory_budget"]["enforced"], true, "{resumed}");
+    assert_eq!(
+        resumed["memory_budget"]["stopped_before_next_batch"], false,
+        "{resumed}"
+    );
+
+    // Unset means no cap: both batches run in one process, and the report
+    // carries no memory budget.
+    let control = temp.path().join("control");
+    fs::create_dir_all(&control)?;
+    let control_db = control.join("archive.db");
+    let control_data = control.join("data");
+    seed_canonical_db(&control_db)?;
+    let uncapped = backfill_two_batches(&control_data, &control_db, None)?;
+    assert_eq!(uncapped["status"], "published", "{uncapped}");
+    assert_eq!(uncapped["batches_attempted"], 2);
+    assert!(uncapped.get("memory_budget").is_none(), "{uncapped}");
+    assert_eq!(
+        ordered_backfill_vectors(&data_dir)?,
+        ordered_backfill_vectors(&control_data)?
+    );
+    Ok(())
+}
+
 #[test]
 fn gh471_robot_backfill_retains_one_model_and_matches_restarted_batches() -> TestResult {
     let temp = tempfile::tempdir()?;

@@ -194,9 +194,15 @@ pub const MAX_MODEL_SIZE_MB: u64 = 500;
 /// On a typical 4-core dev laptop this is ~25 %.
 pub const DEFAULT_MAX_BACKFILL_THREADS: usize = 1;
 
-/// Maximum RSS the backfill worker should target (MB).
-/// This is advisory — the embedder ONNX runtime is the main consumer.
-pub const DEFAULT_MAX_BACKFILL_RSS_MB: u64 = 256;
+/// Process-memory ceiling for `cass models backfill` (MiB); 0 means no cap.
+///
+/// `CASS_SEMANTIC_MAX_BACKFILL_RSS_MB` is checked after each completed batch:
+/// once resident memory reaches it, the run stops at that durable checkpoint
+/// instead of starting another batch, and a rerun resumes (GH #585). It is not
+/// a hard ceiling: one batch can exceed it, so a batch's own size is bounded by
+/// `--batch-conversations` and the per-checkpoint message and byte caps. The
+/// previous default (256) was never enforced anywhere.
+pub const DEFAULT_MAX_BACKFILL_RSS_MB: u64 = 0;
 
 /// How long (seconds) the scheduler waits after last user activity before
 /// starting background work.  This prevents contention during interactive
@@ -270,7 +276,7 @@ pub struct SemanticPolicy {
     /// Max threads for background backfill.
     pub max_backfill_threads: usize,
 
-    /// Max RSS target for backfill worker (MB).
+    /// Process-memory cap checked between `models backfill` batches (MiB; 0 = none).
     pub max_backfill_rss_mb: u64,
 
     /// Idle delay before background work starts (seconds).

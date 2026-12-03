@@ -29903,6 +29903,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_SEMANTIC_EMBED_BATCH_FAIL_AFTER_MS=300000  abort after a returned embedder batch exceeds the cass#257-derived 5m watchdog threshold; 0 disables".to_string(),
             "  CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT=10000 cap models backfill checkpoints at whole-conversation prefixes near 10k selected messages; 0 disables".to_string(),
             "  CASS_SEMANTIC_MAX_BYTES_PER_CHECKPOINT=8388608 cap models backfill checkpoints at whole-conversation prefixes near 8MiB selected content; 0 disables".to_string(),
+            "  CASS_SEMANTIC_MAX_BACKFILL_RSS_MB=0      stop models backfill before its next batch once process memory reaches this many MiB (checked between batches, not a hard ceiling); 0 disables".to_string(),
             "  CASS_STREAMING_CONSUMER_COMBINE=0        DISABLE flat-combining drain in run_streaming_consumer (Card 3; DEFAULT: on). Any non-off value (unset, 1, true, yes, on) leaves combining enabled.".to_string(),
             "  CASS_STREAMING_COMBINE_MAX=<N>           max messages per combined drain (clamped 1..1024, default 64)".to_string(),
             "  CASS_STREAMING_COMBINE_MAX_BYTES=<N>     byte cap per combined drain (clamped 1MiB..STREAMING_MAX, default half)".to_string(),
@@ -102741,6 +102742,11 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "Soft cap for cass models backfill checkpoints at whole-conversation prefixes near 8MiB selected content; 0 disables.",
         ),
         env_var_capability(
+            "CASS_SEMANTIC_MAX_BACKFILL_RSS_MB",
+            Some("0"),
+            "Process-memory cap in MiB for cass models backfill: once resident memory reaches it after a saved checkpoint, the run stops instead of starting another batch. Checked between batches, not a hard ceiling; 0 disables.",
+        ),
+        env_var_capability(
             "CASS_RESPONSIVENESS_DISABLE",
             Some("0"),
             "Set to 1 to disable the indexer responsiveness governor.",
@@ -133123,6 +133129,12 @@ fn run_models_backfill(
         cancelled: Some(cancelled),
         ..RetainedBackfillModel::default()
     };
+    let memory_cap_mb = crate::search::policy::SemanticPolicy::resolve(
+        &crate::search::policy::CliSemanticOverrides::default(),
+    )
+    .max_backfill_rss_mb;
+    let mut memory_check = None;
+    let mut memory_stopped = false;
     let mut attempted = 0u32;
     let mut completed = 0u32;
     let mut last_report = None;
@@ -133182,6 +133194,26 @@ fn run_models_backfill(
                     && report.pointer("/titles/published") == Some(&serde_json::Value::Bool(true));
                 let continue_backfill = (body_pending || titles_pending) && made_progress;
                 last_report = Some(report);
+                // GH #585: once the process has reached
+                // CASS_SEMANTIC_MAX_BACKFILL_RSS_MB, stop at this durable
+                // checkpoint instead of admitting another batch; a rerun
+                // resumes from it. The first batch always runs, so a cap below
+                // the process baseline still makes progress.
+                if memory_cap_mb > 0 {
+                    let check = backfill_memory_check(
+                        memory_cap_mb,
+                        crate::indexer::responsiveness::process_resident_memory_bytes(),
+                    );
+                    memory_check = Some(check);
+                    if continue_backfill
+                        && attempted < options.max_batches
+                        && matches!(check, BackfillMemoryCheck::Reached { .. })
+                        && exit_code().is_none()
+                    {
+                        memory_stopped = true;
+                        break;
+                    }
+                }
                 // Still honor a signal delivered during the final batch.
                 if !continue_backfill && exit_code().is_none() {
                     break;
@@ -133233,6 +133265,9 @@ fn run_models_backfill(
     report["batches_attempted"] = attempted.into();
     report["batches_completed"] = completed.into();
     report["model_initializations"] = retained.initializations.into();
+    if let Some(check) = memory_check {
+        report["memory_budget"] = check.report(memory_cap_mb, memory_stopped);
+    }
 
     if let Some(fmt) = structured_format {
         output_structured_value(report, fmt)?;
@@ -133245,6 +133280,17 @@ fn run_models_backfill(
         );
         println!("  Tier: {}", tier_raw);
         println!("  Batches: {completed} completed / {attempted} attempted");
+        match memory_check {
+            Some(BackfillMemoryCheck::Reached { resident_bytes }) if memory_stopped => println!(
+                "  Memory cap: {} MiB reached ({} MiB resident); stopped before the next batch",
+                memory_cap_mb,
+                resident_bytes / (1024 * 1024)
+            ),
+            Some(BackfillMemoryCheck::Unmeasured) => println!(
+                "  Memory cap: not enforced; process memory is not measurable on this platform"
+            ),
+            _ => {}
+        }
         let batch = report.get("last_completed_batch").unwrap_or(&report);
         for (label, key) in [
             ("Embedder", "embedder_id"),
@@ -133279,6 +133325,123 @@ fn run_models_backfill(
         Some(error) if structured_format.is_some() => Err(CliError::already_reported_from(&error)),
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// What `cass models backfill` found when it compared process memory with
+/// `CASS_SEMANTIC_MAX_BACKFILL_RSS_MB` after a completed batch (GH #585).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillMemoryCheck {
+    /// No cap is configured (`0`).
+    Unlimited,
+    /// A cap is configured, but this platform reports no process memory, so
+    /// the cap cannot be enforced. The report says so instead of ignoring it.
+    Unmeasured,
+    Below {
+        resident_bytes: u64,
+    },
+    Reached {
+        resident_bytes: u64,
+    },
+}
+
+fn backfill_memory_check(cap_mb: u64, resident_bytes: Option<u64>) -> BackfillMemoryCheck {
+    if cap_mb == 0 {
+        return BackfillMemoryCheck::Unlimited;
+    }
+    let Some(resident_bytes) = resident_bytes else {
+        return BackfillMemoryCheck::Unmeasured;
+    };
+    if resident_bytes >= cap_mb.saturating_mul(1024 * 1024) {
+        BackfillMemoryCheck::Reached { resident_bytes }
+    } else {
+        BackfillMemoryCheck::Below { resident_bytes }
+    }
+}
+
+impl BackfillMemoryCheck {
+    fn report(self, cap_mb: u64, stopped_before_next_batch: bool) -> serde_json::Value {
+        let resident_mb = match self {
+            Self::Below { resident_bytes } | Self::Reached { resident_bytes } => {
+                Some(resident_bytes / (1024 * 1024))
+            }
+            Self::Unlimited | Self::Unmeasured => None,
+        };
+        let mut report = serde_json::json!({
+            "max_backfill_rss_mb": cap_mb,
+            "resident_mb": resident_mb,
+            "enforced": matches!(self, Self::Below { .. } | Self::Reached { .. }),
+            "stopped_before_next_batch": stopped_before_next_batch,
+        });
+        if matches!(self, Self::Unmeasured) {
+            report["warning"] = serde_json::Value::from(
+                "process memory is not measurable on this platform; CASS_SEMANTIC_MAX_BACKFILL_RSS_MB was not enforced",
+            );
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod gh585_backfill_memory_cap_tests {
+    use super::{BackfillMemoryCheck, backfill_memory_check};
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn zero_cap_never_stops_and_never_needs_a_sample() {
+        assert_eq!(
+            backfill_memory_check(0, None),
+            BackfillMemoryCheck::Unlimited
+        );
+        assert_eq!(
+            backfill_memory_check(0, Some(u64::MAX)),
+            BackfillMemoryCheck::Unlimited
+        );
+    }
+
+    #[test]
+    fn cap_is_reached_at_the_configured_mebibyte_boundary() {
+        assert_eq!(
+            backfill_memory_check(2, Some(2 * MIB - 1)),
+            BackfillMemoryCheck::Below {
+                resident_bytes: 2 * MIB - 1
+            }
+        );
+        assert_eq!(
+            backfill_memory_check(2, Some(2 * MIB)),
+            BackfillMemoryCheck::Reached {
+                resident_bytes: 2 * MIB
+            }
+        );
+        // An absurd cap saturates instead of wrapping into a tiny one.
+        assert_eq!(
+            backfill_memory_check(u64::MAX, Some(64 * 1024 * MIB)),
+            BackfillMemoryCheck::Below {
+                resident_bytes: 64 * 1024 * MIB
+            }
+        );
+    }
+
+    #[test]
+    fn unmeasurable_memory_is_reported_as_not_enforced() {
+        let check = backfill_memory_check(2560, None);
+        assert_eq!(check, BackfillMemoryCheck::Unmeasured);
+        let report = check.report(2560, false);
+        assert_eq!(report["enforced"], false);
+        assert_eq!(report["stopped_before_next_batch"], false);
+        assert!(report["resident_mb"].is_null());
+        assert!(
+            report["warning"]
+                .as_str()
+                .is_some_and(|text| text.contains("not enforced"))
+        );
+
+        let reached = backfill_memory_check(1, Some(5 * MIB)).report(1, true);
+        assert_eq!(reached["enforced"], true);
+        assert_eq!(reached["resident_mb"], 5);
+        assert_eq!(reached["stopped_before_next_batch"], true);
+        assert!(reached.get("warning").is_none());
     }
 }
 
