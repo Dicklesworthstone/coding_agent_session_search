@@ -229,7 +229,7 @@ mod tests {
                     "unknown",
                     vec![root.into(), selected.clone(), format!("{root}/{private}")]
                 )]),
-                [selected.clone()]
+                std::slice::from_ref(&selected)
             );
             assert!(!remote_probe_source_allowed("unknown", root));
             assert!(!remote_probe_source_allowed(

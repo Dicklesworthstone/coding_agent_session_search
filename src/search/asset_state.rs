@@ -41,7 +41,9 @@ use crate::search::tantivy::SCHEMA_HASH;
 #[cfg(test)]
 use crate::search::vector_index::VECTOR_INDEX_DIR;
 use crate::search::vector_index::{SemanticProgressiveUnavailableReason, vector_index_path};
-use crate::storage::sqlite::{FrankenStorage, SemanticIdentityTier};
+#[cfg(test)]
+use crate::storage::sqlite::FrankenStorage;
+use crate::storage::sqlite::SemanticIdentityTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum SearchMaintenanceMode {
