@@ -126,8 +126,7 @@ fn cass_selects_only_the_explicit_tantivy_compatibility_surface() {
         .map(|(revision, _)| revision.to_owned())
         .expect("frankensearch dependency must pin an immutable Git revision");
     assert!(
-        pinned_revision.len() == 40
-            && pinned_revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        pinned_revision.len() == 40 && pinned_revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "the Frankensearch revision must be a complete commit SHA"
     );
     assert!(
@@ -558,10 +557,10 @@ fn durable_index_hashes(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, 
         .collect()
 }
 
-/// GH #548 must be fixed in the engine actually used by CASS, including the
-/// application's raw query spelling, filtering, cache, and fresh reopen.
-/// This receipt deliberately pins the released generation: a dependency update
-/// that moves to a new namespace does not establish the no-reindex correction.
+/// Unicode queries must use the engine actually selected by CASS, including
+/// the application's raw query spelling, filtering, cache, and fresh reopen.
+/// The v9 identity policy stays selected while its Unicode sentinel requires
+/// rebuilding the old ASCII-only postings.
 #[test]
 fn accented_latin_queries_reopen_the_released_cass_generation() {
     use coding_agent_search::sources::provenance::SourceFilter;
@@ -572,7 +571,7 @@ fn accented_latin_queries_reopen_the_released_cass_generation() {
     );
     assert_eq!(
         coding_agent_search::search::tantivy::SCHEMA_HASH,
-        "quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
+        "quill-fslx-schema-v9-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"
     );
     let dir = TempDir::new().expect("accented corpus directory");
     let mut index = TantivyIndex::open_or_create(dir.path()).expect("create CASS index");
@@ -645,7 +644,7 @@ fn accented_latin_queries_reopen_the_released_cass_generation() {
             ("kérlek NOT \"\"", vec![]),
             ("(kérlek OR backup) -backup", vec!["hu"]),
             ("NOT kérlek", vec!["de", "fr", "pl", "cs", "ascii"]),
-            ("NOT é", vec![]),
+            ("NOT é", vec!["hu", "de", "fr", "pl", "cs", "ascii"]),
             ("NOT \"\"", vec![]),
             ("backup", vec!["ascii"]),
             ("привет", vec![]),
@@ -662,8 +661,8 @@ fn accented_latin_queries_reopen_the_released_cass_generation() {
             ("AND OR", vec![]),
             ("()", vec![]),
             ("backup \u{2003}", vec!["ascii"]),
-            ("*érlek", vec![]),
-            ("ké*rlek", vec![]),
+            ("*érlek", vec!["hu"]),
+            ("ké*rlek", vec!["hu"]),
             ("\"ké*rlek\"", vec![]),
             ("\"ké*rlek nézd\"", vec![]),
         ] {
@@ -712,10 +711,97 @@ fn accented_latin_queries_reopen_the_released_cass_generation() {
     }
 }
 
-/// Fragment expansion must preserve phrase positions and field boundaries.
-/// Bare affected words require adjacent ordered fragments in one field and
-/// retain the legacy final-token prefix. Quoted phrases keep every fragment
-/// exact and also preserve the ordering between separate words.
+/// GH #586: exercise the actual ingest, committed index, query normalization,
+/// count/cache, and fresh-reader paths with the reporter's Russian messages.
+#[test]
+fn unicode_lexical_words_survive_ingest_reopen_and_boolean_queries() {
+    let dir = TempDir::new().expect("Unicode corpus directory");
+    let mut index = TantivyIndex::open_or_create(dir.path()).expect("create Unicode index");
+    for (name, text) in [
+        ("request", "Проверь сервер и перезапусти nginx"),
+        ("reply", "Сервер перезапущен, nginx отвечает 200."),
+        ("greeting", "Привет, как дела? Hello world"),
+        ("hyphen", "проверь веб-сервер"),
+        ("mixed", "Rustсервер42 日本語"),
+        ("ukrainian", "Перевір український ґрунт"),
+        ("greek", "ΔΟΚΙΜΗ κόσμος"),
+        ("arabic", "مرحبا العالم"),
+        ("hebrew", "שלום עולם"),
+        ("latin", "café Straße"),
+        ("ascii", "plain backup"),
+    ] {
+        let conversation = util::ConversationFixtureBuilder::new("claude_code")
+            .title("fixture")
+            .source_path(dir.path().join(format!("{name}.jsonl")))
+            .messages(1)
+            .with_content(0, text)
+            .build_normalized();
+        index
+            .add_conversation(&conversation)
+            .expect("ingest Unicode");
+    }
+    index.commit().expect("publish Unicode corpus");
+    drop(index);
+    let before = durable_index_hashes(dir.path());
+
+    for _ in 0..2 {
+        let client = SearchClient::open(dir.path(), None)
+            .expect("reopen Unicode corpus")
+            .expect("Unicode reader exists");
+        for (query, expected) in [
+            ("сервер", vec!["request", "reply", "hyphen"]),
+            ("СЕРВЕР", vec!["request", "reply", "hyphen"]),
+            ("серв*", vec!["request", "reply", "hyphen"]),
+            ("*ервер", vec!["request", "reply", "hyphen"]),
+            ("се*вер", vec!["request", "reply", "hyphen"]),
+            ("\"проверь сервер\"", vec!["request", "hyphen"]),
+            ("\"сервер проверь\"", vec![]),
+            ("ПРИВЕТ", vec!["greeting"]),
+            ("nginx", vec!["request", "reply"]),
+            ("Hello", vec!["greeting"]),
+            ("веб-сервер", vec!["hyphen"]),
+            ("RUSTСЕРВЕР42", vec!["mixed"]),
+            ("日本語", vec!["mixed"]),
+            ("ҐРУНТ", vec!["ukrainian"]),
+            ("\"ΚΌΣΜΟΣ\"", vec!["greek"]),
+            ("مرحبا", vec!["arabic"]),
+            ("שלום", vec!["hebrew"]),
+            ("CAFÉ", vec!["latin"]),
+            ("сервер AND nginx", vec!["request", "reply"]),
+            ("сервер NOT nginx", vec!["hyphen"]),
+            ("привет OR backup", vec!["greeting", "ascii"]),
+            ("сервер OR 🚀", vec![]),
+            ("NOT 🚀", vec![]),
+        ] {
+            assert_lexical_sources(&client, query, SearchFilters::default(), &expected);
+        }
+        for offset in 0..3 {
+            let page = client
+                .search_with_fallback(
+                    "серв*",
+                    SearchFilters::default(),
+                    1,
+                    offset,
+                    0,
+                    FieldMask::FULL,
+                )
+                .expect("Unicode prefix count and page");
+            assert_eq!(page.total_count, Some(3));
+            assert_eq!(page.hits.len(), 1);
+            assert!(!page.wildcard_fallback);
+        }
+        for query in [
+            format!("NOT {}", "я".repeat(129)),
+            format!("привет OR {}", "я".repeat(129)),
+        ] {
+            assert_lexical_sources(&client, &query, SearchFilters::default(), &[]);
+        }
+    }
+    assert_eq!(durable_index_hashes(dir.path()), before);
+}
+
+/// Unicode words must preserve phrase positions and field boundaries, without
+/// matching the unrelated ASCII fragments emitted by the old tokenizer.
 #[test]
 fn accented_latin_queries_keep_phrase_and_boolean_boundaries() {
     let dir = TempDir::new().expect("accented phrase corpus directory");
@@ -752,43 +838,31 @@ fn accented_latin_queries_keep_phrase_and_boolean_boundaries() {
         .search_with_fallback("kérlek", SearchFilters::default(), 1, 0, 0, FieldMask::FULL)
         .expect("first uncached accented page");
     assert_eq!(first_page.hits.len(), 1);
-    assert_eq!(first_page.total_count, Some(5));
+    assert_eq!(first_page.total_count, Some(3));
 
     for (query, expected) in [
         ("\"kérlek nézd\"", vec!["ordered", "hyphen"]),
         ("\"kérlek !!! nézd\"", vec!["ordered", "hyphen"]),
         ("\"kérlek 🚀 nézd\"", vec![]),
         ("\"nézd kérlek\"", vec!["reversed"]),
-        ("kérlek--nézd", vec!["ordered", "reversed", "gap", "hyphen"]),
-        ("kérlek.nézd", vec!["ordered", "reversed", "gap", "hyphen"]),
+        ("kérlek--nézd", vec!["ordered", "reversed", "hyphen"]),
+        ("kérlek.nézd", vec!["ordered", "reversed", "hyphen"]),
         ("\"kérlek--nézd\"", vec!["ordered", "hyphen"]),
-        ("kérlek", vec!["ordered", "reversed", "gap", "hyphen", "suffixword"]),
-        ("\"kérlek\"", vec!["ordered", "reversed", "gap", "hyphen"]),
-        ("\"*kérlek*\"", vec!["ordered", "reversed", "gap", "hyphen"]),
-        (
-            "kérl*",
-            vec![
-                "ordered",
-                "reversed",
-                "gap",
-                "hyphen",
-                "suffixword",
-            ],
-        ),
-        ("kérlek -\"kérlek nézd\"", vec!["reversed", "gap", "suffixword"]),
+        ("kérlek", vec!["ordered", "reversed", "hyphen"]),
+        ("\"kérlek\"", vec!["ordered", "reversed", "hyphen"]),
+        ("\"*kérlek*\"", vec!["ordered", "reversed", "hyphen"]),
+        ("kérl*", vec!["ordered", "reversed", "hyphen"]),
+        ("kérlek -\"kérlek nézd\"", vec!["reversed"]),
         (
             "(kérlek OR backup) AND -\"kérlek nézd\"",
-            vec!["reversed", "gap", "suffixword", "ascii"],
+            vec!["reversed", "ascii"],
         ),
         ("\"kérlek é nézd\"", vec![]),
         ("\"kérlek привет nézd\"", vec![]),
         ("kérlek AND 🚀", vec![]),
         ("kérlek AND \"\"", vec![]),
         ("kérlek AND \"AND\"", vec![]),
-        (
-            "kérlek OR \"NOT\"",
-            vec!["ordered", "reversed", "gap", "hyphen", "suffixword"],
-        ),
+        ("kérlek OR \"NOT\"", vec!["ordered", "reversed", "hyphen"]),
     ] {
         assert_lexical_sources(&client, query, SearchFilters::default(), &expected);
     }
@@ -837,12 +911,15 @@ fn accented_latin_queries_keep_phrase_and_boolean_boundaries() {
             FieldMask::FULL,
         )
         .expect("sparse accented fallback");
-    assert_eq!(sparse.hits.len(), 5);
+    assert_eq!(sparse.hits.len(), 3);
     assert!(
         !sparse.wildcard_fallback,
         "unsupported accent substring retry must retain tokenizer-aligned hits"
     );
-    assert_eq!(client.wildcard_fallback_skipped_reason(), Some("query_normalization"));
+    assert_eq!(
+        client.wildcard_fallback_skipped_reason(),
+        Some("query_normalization")
+    );
 }
 
 #[test]
@@ -894,7 +971,7 @@ fn accented_prefixes_cover_deep_long_and_single_fragment_terms_without_truncatio
         // window. The suffix also makes more than 50 distinct dictionary
         // terms, and the tested long prefix exceeds the column's 20 chars.
         let content = format!(
-            "{padding}kérlekabcdefghijklmnopqrstuv{ordinal:03} İstanbul{ordinal:03}"
+            "{padding}kérlekabcdefghijklmnopqrstuv{ordinal:03} İstanbul{ordinal:03} abcdefghijklmnopqrstuv{ordinal:03}"
         );
         let conversation = util::ConversationFixtureBuilder::new("codex")
             .title("fixture")
@@ -902,17 +979,27 @@ fn accented_prefixes_cover_deep_long_and_single_fragment_terms_without_truncatio
             .messages(1)
             .with_content(0, &content)
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest prefix");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest prefix");
     }
     for (name, title, content) in [
-        ("displaced", "fixture", "k unrelated rlekabcdefghijklmnopqrstuv000"),
+        (
+            "displaced",
+            "fixture",
+            "k unrelated rlekabcdefghijklmnopqrstuv000",
+        ),
         ("reversed", "fixture", "rlekabcdefghijklmnopqrstuv000 k"),
         ("crossfield", "k", "rlekabcdefghijklmnopqrstuv000"),
-        ("wrong_head", "fixture", "king rlekabcdefghijklmnopqrstuv000"),
+        (
+            "wrong_head",
+            "fixture",
+            "king rlekabcdefghijklmnopqrstuv000",
+        ),
         ("accent_tail", "fixture", "café"),
         ("extended_tail", "fixture", "cafeteria"),
-        ("mixed", "fixture", "日本語 stanbulwide"),
-        ("mixed_crossfield", "日本語", "stanbulwide"),
+        ("mixed", "fixture", "日本語 éstanbulwide"),
+        ("mixed_crossfield", "日本語", "éstanbulwide"),
     ] {
         let conversation = util::ConversationFixtureBuilder::new("codex")
             .title(title)
@@ -920,7 +1007,9 @@ fn accented_prefixes_cover_deep_long_and_single_fragment_terms_without_truncatio
             .messages(1)
             .with_content(0, content)
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest control");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest control");
     }
     index.commit().expect("publish prefix corpus");
     drop(index);
@@ -929,7 +1018,13 @@ fn accented_prefixes_cover_deep_long_and_single_fragment_terms_without_truncatio
         .expect("reopen prefix corpus")
         .expect("prefix reader exists");
     let expected_refs = expected.iter().map(String::as_str).collect::<Vec<_>>();
-    for query in ["kérlek", "kérlek*", "kérlekabcdefghijklmnopqr*", "İstanbul0*"] {
+    for query in [
+        "kérlek",
+        "kérlek*",
+        "kérlekabcdefghijklmnopqr*",
+        "İstanbul0*",
+        "сервер OR abcdefghijklmnopqrstu*",
+    ] {
         assert_lexical_sources(&client, query, SearchFilters::default(), &expected_refs);
     }
     assert_lexical_sources(&client, "\"kérlek\"", SearchFilters::default(), &[]);
@@ -988,7 +1083,9 @@ fn accented_implicit_prefixes_keep_twenty_scalar_boundary_and_quoted_exactness()
             .messages(1)
             .with_content(0, content)
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest boundary");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest boundary");
     }
     index.commit().expect("publish boundary corpus");
     drop(index);
@@ -998,7 +1095,12 @@ fn accented_implicit_prefixes_keep_twenty_scalar_boundary_and_quoted_exactness()
     for (query, expected) in [
         (
             twenty.clone(),
-            vec!["twenty", "twenty_extended", "twenty_one", "twenty_one_extended"],
+            vec![
+                "twenty",
+                "twenty_extended",
+                "twenty_one",
+                "twenty_one_extended",
+            ],
         ),
         (format!("\"{twenty}\""), vec!["twenty"]),
         (twenty_one.clone(), vec!["twenty_one"]),
@@ -1027,7 +1129,9 @@ fn accented_prefix_overflow_propagates_through_counts_and_retry_without_partial_
             .messages(1)
             .with_content(0, format!("kérlek{ordinal:04}"))
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest expansion");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest expansion");
     }
     index.commit().expect("publish overflowing dictionary");
     drop(index);
@@ -1036,14 +1140,7 @@ fn accented_prefix_overflow_propagates_through_counts_and_retry_without_partial_
         .expect("budget reader exists");
     for query in ["kérlek", "kérlek*", "NOT kérlek*", "backup OR kérlek*"] {
         let error = client
-            .search_with_fallback(
-                query,
-                SearchFilters::default(),
-                10,
-                0,
-                20,
-                FieldMask::FULL,
-            )
+            .search_with_fallback(query, SearchFilters::default(), 10, 0, 20, FieldMask::FULL)
             .expect_err("over-budget expansions must not produce partial pages or counts");
         assert!(
             matches!(
@@ -1076,7 +1173,9 @@ fn raw_unicode_spelling_is_preserved_in_lexical_queries_and_cache_keys() {
             .messages(1)
             .with_content(0, text)
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest original spelling");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest original spelling");
     }
     index.commit().expect("publish original spelling");
     drop(index);
@@ -1090,8 +1189,6 @@ fn raw_unicode_spelling_is_preserved_in_lexical_queries_and_cache_keys() {
         for (query, expected) in [
             ("kérlek", "nfc"),
             ("ke\u{301}rlek", "nfd"),
-            ("Key", "kelvin"),
-            ("Key", "ascii"),
             ("İSTANBUL", "dotted"),
             ("istanbul", "lowercase"),
         ] {
@@ -1107,6 +1204,14 @@ fn raw_unicode_spelling_is_preserved_in_lexical_queries_and_cache_keys() {
                 "{query:?}"
             );
         }
+        for query in ["Key", "Key"] {
+            assert_lexical_sources(
+                &client,
+                query,
+                SearchFilters::default(),
+                &["kelvin", "ascii"],
+            );
+        }
     }
     for raw in ["é", "K", "İ", "привет", "🚀", "!!!"] {
         let result = client
@@ -1114,7 +1219,10 @@ fn raw_unicode_spelling_is_preserved_in_lexical_queries_and_cache_keys() {
             .expect("unsearchable input must fail closed");
         assert!(result.hits.is_empty(), "{raw:?}");
         assert!(!result.wildcard_fallback, "{raw:?}");
-        assert_eq!(client.wildcard_fallback_skipped_reason(), Some("query_normalization"));
+        assert_eq!(
+            client.wildcard_fallback_skipped_reason(),
+            Some("query_normalization")
+        );
         assert!(
             result.suggestions.iter().all(|suggestion| suggestion.kind
                 != coding_agent_search::search::query::SuggestionKind::WildcardQuery),
@@ -1151,7 +1259,14 @@ fn refused_groups_and_bounds_cannot_recover_through_counts_or_wildcard_retry() {
         .expect("admission reader");
 
     let baseline = client
-        .search_with_fallback("backup", SearchFilters::default(), 10, 0, 0, FieldMask::FULL)
+        .search_with_fallback(
+            "backup",
+            SearchFilters::default(),
+            10,
+            0,
+            0,
+            FieldMask::FULL,
+        )
         .expect("ordinary query");
     assert_eq!(baseline.hits.len(), 1);
     assert_eq!(baseline.total_count, Some(1));
@@ -1179,14 +1294,7 @@ fn refused_groups_and_bounds_cannot_recover_through_counts_or_wildcard_retry() {
         // cached result nor automatic substring retry may weaken admission.
         for limit in [1, 0, 1] {
             let result = client
-                .search_with_fallback(
-                    &raw,
-                    SearchFilters::default(),
-                    limit,
-                    0,
-                    3,
-                    FieldMask::FULL,
-                )
+                .search_with_fallback(&raw, SearchFilters::default(), limit, 0, 3, FieldMask::FULL)
                 .unwrap_or_else(|error| panic!("refused query {raw:?}: {error:#}"));
             assert!(result.hits.is_empty(), "{raw:?}, limit={limit}");
             assert_eq!(result.total_count, Some(0), "{raw:?}, limit={limit}");
@@ -1246,6 +1354,9 @@ fn mixed_cjk_analysis_does_not_join_separated_runs_or_drop_latin_requirements() 
         ("onebigram", "fixture", "kérlek 日本 evidence"),
         ("splitfield", "kérlek", "日本語 evidence"),
         ("cjkonly", "fixture", "日本語 evidence"),
+        ("asciimixed", "fixture", "abc東京 evidence"),
+        ("asciisplit", "abc", "東京 evidence"),
+        ("tokyo", "fixture", "東京 evidence"),
     ] {
         let conversation = util::ConversationFixtureBuilder::new("codex")
             .title(title)
@@ -1253,7 +1364,9 @@ fn mixed_cjk_analysis_does_not_join_separated_runs_or_drop_latin_requirements() 
             .messages(1)
             .with_content(0, content)
             .build_normalized();
-        index.add_conversation(&conversation).expect("ingest mixed runs");
+        index
+            .add_conversation(&conversation)
+            .expect("ingest mixed runs");
     }
     index.commit().expect("publish mixed runs");
     drop(index);
@@ -1266,6 +1379,8 @@ fn mixed_cjk_analysis_does_not_join_separated_runs_or_drop_latin_requirements() 
         ("kérlek日本語", vec!["mixed"]),
         ("\"kérlek 日本語\"", vec!["mixed"]),
         ("日本語", vec!["mixed", "splitfield", "cjkonly"]),
+        ("сервер OR abc東京", vec!["asciimixed"]),
+        ("сервер OR \"abc東京\"", vec!["asciimixed"]),
     ] {
         assert_lexical_sources(&client, query, SearchFilters::default(), &expected);
     }

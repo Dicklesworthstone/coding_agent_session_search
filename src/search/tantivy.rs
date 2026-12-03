@@ -32,8 +32,9 @@ use frankensearch::lexical_tantivy::{
     Index, Schema, cass_build_schema as fs_build_schema,
     cass_ensure_tokenizer as fs_ensure_tokenizer, tantivy_crate,
 };
-// Query-engine upgrades must retain the released v9 directory and identity
-// contract. Upstream's default v10 namespace is an independent migration.
+// Unicode indexing retains the released v9 directory and identity contract,
+// but changes the schema sentinel so ASCII-only postings must be rebuilt.
+// Upstream's default v11 namespace has a separate document identity policy.
 use frankensearch::quill::cass::legacy_v9::{
     CASS_SCHEMA_HASH, CASS_SCHEMA_VERSION, cass_document_identity, cass_index_dir as fs_index_dir,
     cass_schema_hash_matches,

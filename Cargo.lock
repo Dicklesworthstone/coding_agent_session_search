@@ -1944,7 +1944,7 @@ dependencies = [
 [[package]]
 name = "frankensearch"
 version = "0.7.1"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "asupersync",
  "frankensearch-core",
@@ -1963,7 +1963,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-core"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "asupersync",
  "compact_str 0.10.0",
@@ -1979,7 +1979,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-embed"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "asupersync",
  "frankensearch-core",
@@ -1994,7 +1994,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-fusion"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "ahash",
  "asupersync",
@@ -2014,7 +2014,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-index"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2039,7 +2039,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-lexical"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "asupersync",
  "frankensearch-core",
@@ -2053,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-quill"
 version = "0.4.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -2080,7 +2080,7 @@ dependencies = [
 [[package]]
 name = "frankensearch-rerank"
 version = "0.5.0"
-source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=d3d58a9f788e67b9cc0956efbf657f3257ab89e4#d3d58a9f788e67b9cc0956efbf657f3257ab89e4"
+source = "git+https://github.com/Dicklesworthstone/frankensearch?rev=bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33#bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33"
 dependencies = [
  "asupersync",
  "bytemuck",

@@ -260,11 +260,11 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "frankensearch",
         crate_package_name: "frankensearch",
         manifest_package_field: None,
-        // GH #548: the query executor and explicit legacy_v9 adapter are
-        // not yet published. Preserve the reviewed Git source, existing
-        // feature set and v9 CASS identity contract together.
+        // GH #586 and GH #548: Unicode lexical indexing, the query executor
+        // and explicit legacy_v9 adapter are not yet published. Preserve the
+        // reviewed Git source, feature set and v9 CASS identity together.
         expected_git: "https://github.com/Dicklesworthstone/frankensearch",
-        expected_rev: "d3d58a9f788e67b9cc0956efbf657f3257ab89e4",
+        expected_rev: "bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33",
         expected_version: "0.7.1",
         // cass #308: the ort/ONNX `fastembed` stack was removed; semantic
         // embedding + reranking are now pure-Rust via frankensearch's `native`

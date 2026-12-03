@@ -1576,6 +1576,161 @@ fn make_codex_session(
     file
 }
 
+/// GH #586: an ASCII-only lexical derivative must rebuild from the canonical
+/// archive after the Unicode sentinel changes, even without source files.
+#[test]
+fn unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive() {
+    use coding_agent_search::search::query::{FieldMask, SearchClient, SearchFilters};
+    use coding_agent_search::search::tantivy::{
+        SCHEMA_HASH, TantivyIndex, expected_index_dir, validated_searchable_index_summary,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let db_path = data_dir.join("agent_search.db");
+    let source = make_codex_session(
+        &home.join(".codex"),
+        "2026/11/05",
+        "rollout-unicode-rebuild.jsonl",
+        "Проверь сервер и перезапусти nginx. Привет, как дела? Hello world",
+    );
+    let source_bytes = fs::read(&source).unwrap();
+    let run_full_index = || {
+        base_cmd(home)
+            .args([
+                "index",
+                "--full",
+                "--json",
+                "--no-progress-events",
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .assert()
+            .success();
+    };
+    run_full_index();
+
+    let archive_snapshot = || {
+        let storage = SqliteStorage::open_readonly(&db_path).unwrap();
+        let conversations = storage.list_conversations(10, 0).unwrap();
+        assert_eq!(conversations.len(), 1);
+        let conversation = &conversations[0];
+        let id = conversation.id.expect("archived conversation identity");
+        let snapshot = (
+            (
+                storage.total_conversation_count().unwrap(),
+                storage.total_message_count().unwrap(),
+            ),
+            id,
+            conversation.source_path.clone(),
+            serde_json::to_value(storage.fetch_messages(id).unwrap()).unwrap(),
+        );
+        storage.close().unwrap();
+        snapshot
+    };
+    let before = archive_snapshot();
+    assert_eq!(before.0, (1, 2));
+
+    let index_path = expected_index_dir(&data_dir);
+    assert_eq!(index_path.file_name().unwrap(), "v9-quill");
+    fs::rename(&index_path, home.join("unicode-index-before-simulation")).unwrap();
+    let mut stale_index = TantivyIndex::open_or_create(&index_path).unwrap();
+    let ascii_only = util::ConversationFixtureBuilder::new("codex")
+        .title("ASCII-only derivative")
+        .source_path(&before.2)
+        .messages(2)
+        .with_content(0, "nginx Hello world")
+        .with_content(1, "nginx Hello world response")
+        .build_normalized();
+    stale_index.add_conversation(&ascii_only).unwrap();
+    stale_index.commit().unwrap();
+    assert_eq!(stale_index.doc_count().unwrap(), 2);
+    drop(stale_index);
+    {
+        let reader = SearchClient::open(&index_path, None)
+            .expect("open simulated ASCII-only derivative")
+            .expect("simulated derivative exists");
+        assert!(
+            reader
+                .search("сервер", SearchFilters::default(), 10, 0, FieldMask::FULL)
+                .unwrap()
+                .is_empty(),
+            "the old lexical derivative must reproduce the missing Cyrillic hits"
+        );
+        assert_eq!(
+            reader
+                .search("nginx", SearchFilters::default(), 10, 0, FieldMask::FULL)
+                .unwrap()
+                .len(),
+            2,
+            "the simulated derivative must still serve its ASCII postings"
+        );
+    }
+    fs::write(
+        index_path.join("schema_hash.json"),
+        br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#,
+    )
+    .unwrap();
+    let stale_schema = validated_searchable_index_summary(&index_path)
+        .expect_err("the previous schema sentinel must require a rebuild");
+    assert!(
+        format!("{stale_schema:#}").contains("lexical artifact schema mismatch"),
+        "expected rejection of the old tokenizer sentinel: {stale_schema:#}"
+    );
+
+    // Keep the transcript intact outside every connector root. The second
+    // index run can recover its Unicode words only from agent_search.db.
+    let parked = TempDir::new().unwrap();
+    let parked_source = parked.path().join("original-session.jsonl");
+    fs::rename(&source, &parked_source).unwrap();
+    assert!(!source.exists());
+    run_full_index();
+
+    assert_eq!(archive_snapshot(), before, "canonical archive must survive");
+    assert_eq!(fs::read(&parked_source).unwrap(), source_bytes);
+    let marker: serde_json::Value =
+        serde_json::from_slice(&fs::read(index_path.join("schema_hash.json")).unwrap()).unwrap();
+    assert_eq!(marker["schema_hash"], SCHEMA_HASH);
+    assert_eq!(
+        validated_searchable_index_summary(&index_path)
+            .unwrap()
+            .docs,
+        2
+    );
+    let archived_source = before.2.to_string_lossy();
+    for query in ["сервер", "СЕРВЕР", "серв*", "привет", "Hello", "nginx"] {
+        let output = base_cmd(home)
+            .args([
+                "search",
+                query,
+                "--robot",
+                "--mode",
+                "lexical",
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{query:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hits = result["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{query:?}: {result}");
+        assert!(
+            hits.iter()
+                .all(|hit| hit["source_path"].as_str() == Some(archived_source.as_ref()))
+        );
+    }
+}
+
 /// dnluu: the index command must publish freshness evidence after its final
 /// canonical writes and WAL checkpoint. Search must not be needed to repair
 /// the evidence before the health preflight can accept a successful index.

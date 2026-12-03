@@ -405,6 +405,8 @@ fn multilingual_cli_stdio_and_mcp_share_the_v9_query_contract() -> anyhow::Resul
         (6, "fixture", "café"),
         (7, "fixture", "cafeteria"),
         (8, "fixture", "日本語"),
+        (9, "fixture", "Проверь сервер и перезапусти nginx"),
+        (10, "fixture", "Привет, как дела? Hello world"),
     ]
     .into_iter()
     .map(|(id, title, content)| CassDocument {
@@ -437,10 +439,17 @@ fn multilingual_cli_stdio_and_mcp_share_the_v9_query_contract() -> anyhow::Resul
         ("Straße", &[4]),
         ("café*", &[6]),
         ("日本語", &[8]),
-        ("kérlek OR é", &[]),
-        ("NOT é", &[]),
+        ("kérlek OR é", &[1]),
+        ("NOT é", &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
         ("NOT 🚀", &[]),
-        ("kérlek OR *kérlek*", &[]),
+        ("kérlek OR *kérlek*", &[1]),
+        ("сервер", &[9]),
+        ("СЕРВЕР", &[9]),
+        ("серв*", &[9]),
+        ("\"проверь сервер\"", &[9]),
+        ("ПРИВЕТ", &[10]),
+        ("привет OR сервер", &[9, 10]),
+        ("сервер AND NOT nginx", &[]),
         ("*", &[]),
         ("OR", &[]),
         ("\"\"", &[]),
@@ -533,8 +542,12 @@ fn multilingual_cli_stdio_and_mcp_share_the_v9_query_contract() -> anyhow::Resul
         ("kérlek", vec![1]),
         ("ke\u{301}rlek", vec![5]),
         ("kérl*", vec![1]),
-        ("NOT é", vec![]),
+        ("NOT é", vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
         ("kérlek OR 🚀", vec![]),
+        ("сервер", vec![9]),
+        ("СЕРВЕР", vec![9]),
+        ("серв*", vec![9]),
+        ("привет", vec![10]),
     ] {
         let child = Command::new(assert_cmd::cargo::cargo_bin!("cass"))
             .args([

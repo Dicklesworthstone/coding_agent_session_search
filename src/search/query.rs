@@ -10155,7 +10155,11 @@ impl SearchClient {
                         String::new()
                     };
                     let content_hash = stable_hit_hash(
-                        if content.is_empty() { &snippet } else { &content },
+                        if content.is_empty() {
+                            &snippet
+                        } else {
+                            &content
+                        },
                         &source_path,
                         line_number,
                         created_at,
@@ -24510,9 +24514,9 @@ mod tests {
         for raw in [
             "🚀",
             "!!!",
-            "NOT é",
+            "NOT 🚀",
             "backup OR \"\"",
-            "*kérlek*",
+            "*ke\u{301}rlek*",
             "AND",
             "()",
             "\"f*o\"",
@@ -24541,6 +24545,10 @@ mod tests {
             "日本語",
             "\"*kérlek*\"",
             "café*",
+            "NOT é",
+            "*kérlek*",
+            "СЕРВЕР",
+            "серв*",
         ] {
             let explanation = QueryExplanation::analyze(raw, &SearchFilters::default());
             assert!(
@@ -25618,10 +25626,8 @@ mod tests {
             (true, SemanticAnnFixtureMode::Missing),
             (false, SemanticAnnFixtureMode::Native),
         ] {
-            let fixture = build_semantic_test_fixture_with_source_setup(
-                sharded,
-                ann_mode,
-                |storage| {
+            let fixture =
+                build_semantic_test_fixture_with_source_setup(sharded, ann_mode, |storage| {
                     let mut backup = crate::sources::provenance::Source::local();
                     backup.id = "backup-root".into();
                     storage.upsert_source(&backup)?;
@@ -25645,8 +25651,7 @@ mod tests {
                     assert!(storage.get_source("retired-laptop")?.is_none());
                     assert!(storage.get_source("dev@legacy-host")?.is_none());
                     Ok(())
-                },
-            )?;
+                })?;
             let before = semantic_artifact_tree_snapshot(&fixture.vector_dir)?;
             for approximate in [false, true] {
                 let (all, _) = fixture.client.search_semantic(
@@ -25678,7 +25683,10 @@ mod tests {
                     approximate,
                 )?;
                 assert_eq!(
-                    remote.iter().map(|hit| &hit.source_path).collect::<Vec<_>>(),
+                    remote
+                        .iter()
+                        .map(|hit| &hit.source_path)
+                        .collect::<Vec<_>>(),
                     fixture.source_paths[..2].iter().collect::<Vec<_>>(),
                     "unknown remote sources must survive exact and native metadata filters"
                 );
@@ -25736,7 +25744,10 @@ mod tests {
                     assert_eq!(selected[0].source_path, fixture.source_paths[expected]);
                 }
             }
-            assert_eq!(semantic_artifact_tree_snapshot(&fixture.vector_dir)?, before);
+            assert_eq!(
+                semantic_artifact_tree_snapshot(&fixture.vector_dir)?,
+                before
+            );
         }
         Ok(())
     }

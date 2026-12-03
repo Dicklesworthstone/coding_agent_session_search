@@ -2015,27 +2015,39 @@ Phrases match their words adjacent and in order (no slop). Useful for error mess
 
 **Tip**: Ordinary ASCII prefix wildcards (`foo*`) retain the existing edge n-grams: prefixes of 2–20 characters, taken from titles and from the first 4 KiB of each message. Suffix and substring wildcards expand over the index's term dictionary, at most 16,384 terms per pattern; a pattern matching more terms fails rather than scanning. ASCII punctuation separates terms: `test_*` is a prefix match on `test`, `c++` searches for `c`, and `foo.bar` means `foo` AND `bar` anywhere in the message. Phrases (`"..."`) match adjacent words in order (slop 0).
 
-Accented Latin queries use the same fragments as the existing index. For example,
-`"kérlek"` requires adjacent exact `k` and `rlek` terms in one field. Bare words
-of 2–20 Unicode scalars retain the existing implicit final-token prefix:
-`kérlek` also matches `kérleknek`, while `"kérlek"` does not. An explicit
-`kérl*` requires `k` followed by a term starting with `rl`. These prefixes search the full
-dictionary, including text beyond the first 4 KiB and prefixes longer than 20
-characters. They allow up to 1,024 matching terms per field and immutable index
-segment; exceeding that budget returns an error instead of a partial result.
-If a final accented character was discarded by the original tokenizer, the last
-surviving fragment stays exact: `café*` searches for `caf`, not `cafeteria`.
+Lexical indexing recognizes Unicode alphanumeric words, including Cyrillic,
+Greek, Arabic, Hebrew and accented Latin. Case is normalized with Unicode
+lowercasing: `сервер` and `СЕРВЕР` find the same word, and `серв*` finds its
+prefix. Hyphenated words retain both the compound and its parts. CJK text keeps
+the existing overlapping bigrams.
 
-This correction reads the existing `v9-quill` index without a schema rebuild.
-The existing ingestion fingerprint policy may revalidate source files on the
-next incremental indexing run after the dependency update.
-It preserves the old tokenizer's limits: adjacent literal `k rlek` can match
-`kérlek`, and canonically equivalent Unicode spellings can produce different
+Unicode words remain whole: `"kérlek"` matches the exact word rather than the
+unrelated adjacent ASCII fragments `k rlek`. Bare words of 2–20 Unicode scalars
+retain the existing implicit final-token prefix: `kérlek` also matches
+`kérleknek`, while `"kérlek"` does not. Explicit Unicode prefixes such as
+`kérl*` and `серв*` search the full term dictionary, including text beyond the
+first 4 KiB and prefixes longer than 20 characters. They allow up to 1,024
+matching terms per field and immutable index segment; exceeding that budget
+returns an error instead of a partial result. `café*` keeps the accent and
+does not match `cafeteria`. Unicode suffix, substring and interior wildcards
+are supported within a single word, for example `*сервер`, `*серв*` and `се*вер`.
+
+The Unicode schema requires rebuilding older ASCII-only lexical postings:
+
+```bash
+cass index --full
+```
+
+CASS preserves the `v9-quill` directory and document identities; the new schema
+fingerprint rejects old postings and the rebuild uses the canonical archive.
+Words are limited to 256 UTF-8 source bytes before lowercasing, which can expand
+the normalized text. This is Unicode lowercase matching, not Unicode
+normalization or full case folding. Non-alphanumeric combining marks remain
+separators, so canonically equivalent spellings can still produce different
 terms. Mixed CJK queries require the analyzer's actual terms in one field, with
-the existing conjunction behavior for overlapping bigrams. Unsupported scripts
-or an operand with no indexed terms refuse the whole nonempty query, including
-under `OR` and `NOT`; they cannot turn into an empty browse query. Accented
-suffix, substring and interior wildcard patterns are unsupported. A quoted
+the existing conjunction behavior for overlapping bigrams. An operand with no
+indexed terms, including an oversized source word, refuses the whole nonempty
+query under `OR` and `NOT`; it cannot become an empty browse query. A quoted
 phrase ignores edge stars under the existing syntax but rejects interior stars.
 
 ### Query Modifiers
@@ -2973,7 +2985,7 @@ Data integrity is paramount. `cass` treats the SQLite database (`src/storage/sql
 Every lexical generation stores a `schema_hash.json` file containing the schema fingerprint:
 
 ```json
-{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}
+{"schema_hash":"quill-fslx-schema-v9-unicode-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}
 ```
 
 ### Automatic Recovery Scenarios
@@ -4148,7 +4160,7 @@ uniform SQLite 0.4.12 versions, a single resolution per package, and registry so
 | `frankensqlite` / `fsqlite-types` and the whole SQLite family | crates.io `=0.4.12` (tag v0.4.12 = `26aa19afcbd5afdb01658a10bb33417ad0b513be`). Carries 0.4.12's fixes for explicit-transaction inserts corrupting a table b-tree (bd-obwsy, the 0.4.10 advisory), AUTOINCREMENT after ROLLBACK (bd-gwoit) and stock-truncated empty WALs (bd-yxqs9), plus 0.4.1's GH#462 reserved-page WAL repair, 0.4.2's derived WAL-index recovery for read-only opens (GH#477), 0.4.4's durable pending-freelist repairs, 0.4.6's page-referenced-twice (bd-b5vmw) and lost-index-entry (bd-11sz4) fixes, 0.4.7's large multi-row INSERT index fix (bd-2eebi), serialized-DDL race fix (bd-4iaoi), GH#503 shadow-autoindex repair open, bounded page plane and first-`sqlite_master` full-file read fix, and 0.4.9's prompt stale-WAL-index refusal for strict read-only opens (48c6cf6b2) and first-write recovery from stock SQLite's empty WAL index (GH#443 / cass GH#509). The whole family resolves from one exact registry version; `build.rs` rejects any fsqlite-family registry patch, duplicate package resolution, wrong version, or non-crates.io lockfile source. `src/franken_sync.rs` keeps cass's synchronous call shape through a current-thread asupersync `block_on` bridge. |
 | `franken-agent-detection` | git `a0dd013a8c1e374d6a80949637e5e51cbb45550b` (package version 0.3.10; native ZCode session indexing and OpenCode disambiguation, GH#573; host-approved inactive Codex tail recovery, GH#560; bounded complete-record recovery after torn Pi/OMP, Codex and Claude JSONL prefixes, GH#553; structured ChatGPT voice transcripts and stable message identities, GH#552; narrow OpenClaw explicit-file isolation, historical sessions, opaque mirror discovery, and physical-store migration backports; native qualification pending; `build.rs` checks the repository, revision and version), features `zcode` (native ZCode SQLite sessions, without raw mirroring), `codex-zstd` (compressed Codex rollouts), `pi-durable` and `pi-sqlite` (Pi durable-harness stores, `pi_agent_rust` SQLite sessions) |
 | `asupersync` | crates.io `=0.5.0` (the line fsqlite 0.4.x names in its public API) |
-| `frankensearch` | `=0.7.1` at Git revision `d3d58a9f788e67b9cc0956efbf657f3257ab89e4`, with the entire Frankensearch family from that revision. Carries GH #548 tokenizer-aligned queries, complete bounded positional prefixes, the explicit `cass::legacy_v9` adapter and a concat-merge term merge without per-term allocations (the merge inside each run of the end-of-rebuild fold). CASS retains v9 paths, sentinels and every write/delete identity; upstream v10 defaults remain unchanged. Features remain `hash`, `cass-compat`, `quill`, `ann`, `native`; `cass-compat` enables `lexical-tantivy`, the retained Tantivy-backed differential oracle. The new APIs are not yet in a registry release. |
+| `frankensearch` | `=0.7.1` at Git revision `bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33`, with the entire Frankensearch family from that revision. Carries GH #586 Unicode lexical indexing, GH #548 tokenizer-aligned queries, complete bounded positional prefixes, the explicit `cass::legacy_v9` adapter and a concat-merge term merge without per-term allocations (the merge inside each run of the end-of-rebuild fold). CASS retains the `v9-quill` directory and every write/delete identity, but the Unicode schema sentinel requires rebuilding older ASCII-only postings with `cass index --full`. Upstream defaults use `v11-quill` and retain their separate document identity policy. Features remain `hash`, `cass-compat`, `quill`, `ann`, `native`; `cass-compat` enables `lexical-tantivy`, the retained Tantivy-backed differential oracle. The new APIs are not yet in a registry release. |
 | `frankentui` (`ftui`, `ftui-runtime`, `ftui-tty`, `ftui-extras`) | crates.io `=0.5.0` (2026-08-21; previously git `5f78cfa0` / 0.3.1 — the 0.5 API compiled with zero call-site changes) |
 | `toon` (`tru`) | crates.io `=0.3.0` (2026-11-21) with `default-features = false, features = ["serde"]`: 0.3.0 splits the crate into `lib`, `serde` and `cli` features, and CASS needs only the `serde_json` conversions, so the CLI and its build-time dependencies stay out of the graph. Previously `=0.2.4`, whose production sources were byte-identical to the earlier git rev `d7185c78` |
 

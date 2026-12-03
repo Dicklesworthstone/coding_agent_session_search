@@ -1,9 +1,9 @@
-//! Query-only compatibility with the tokenizer in CASS's released v9 index.
+//! Query normalization aligned with CASS's Unicode lexical tokenizer.
 //!
 //! Based on the contributor's tokenizer reuse in Frankensearch PR #74. CASS
-//! selects Quill's explicit legacy-v9 document contract while using the current
-//! query executor, so normalization and bounded positional prefixes do not
-//! change existing index paths, sentinels, or document identities.
+//! selects Quill's explicit legacy-v9 identity policy while using Unicode word
+//! runs. The Unicode schema sentinel requires rebuilding older ASCII-only
+//! postings without changing document identities.
 //!
 //! Affected words use adjacent fragments in one field. Bare operands retain
 //! the legacy implicit prefix for 2–20 scalars when the last token reaches the
@@ -11,9 +11,10 @@
 //! term dictionary and preserve adjacency.
 //! Expansion beyond the engine's CASS budget fails instead of truncating the
 //! result set. Mixed CJK fragments use a same-field conjunction because
-//! bigrams share positions; an ASCII terminal prefix still expands completely.
-//! Canonically equivalent spellings can have different legacy indexed terms;
-//! adjacent literal fragments remain indistinguishable from an accented word.
+//! bigrams share positions; a Unicode terminal word prefix expands completely.
+//! Non-alphanumeric combining marks remain separators, so equivalent spellings can
+//! still have different indexed terms. Precomposed accented letters stay in
+//! their word and cannot match unrelated adjacent ASCII fragments.
 
 use frankensearch::quill::query::{
     BooleanClause, BooleanOperator, CassQueryFilters, CassQueryParser, Occur, PositionedTerm,
@@ -161,8 +162,7 @@ fn operand_parts(raw: &str) -> Vec<String> {
         .collect()
 }
 
-// These are the exact ranges in the released CASS tokenizer. Broadening them
-// would change the query/index language contract rather than repair it.
+// Keep these ranges aligned with the engine's CJK bigram tokenizer.
 fn is_cass_cjk(ch: char) -> bool {
     matches!(
         ch,
@@ -182,38 +182,43 @@ fn needs_indexed_fragments(ch: char) -> bool {
     !ch.is_ascii() && !is_cass_cjk(ch)
 }
 
+fn has_mixed_ascii_cjk(raw: &str) -> bool {
+    raw.chars().any(is_cass_cjk) && raw.bytes().any(|byte| byte.is_ascii_alphanumeric())
+}
+
 struct IndexedFragments {
     terms: Vec<String>,
     positions: Vec<u32>,
     ends_with_token: bool,
 }
 
-/// Analyze original case before any Unicode mapping. In particular, İ must
-/// remain an index separator, rather than first becoming an indexed ASCII i.
+/// Analyze original case before Unicode mapping so lowercase expansions (İ
+/// becomes i + combining dot) are not split into different query terms.
 fn analyzed_fragments(raw: &str) -> Result<IndexedFragments, CassBoolUnsupported> {
     let mut terms = Vec::new();
     let mut positions = Vec::new();
     let mut covered_to = 0;
     let mut rejected = false;
     CassAnalyzer::default().analyze(Analyzer::CassPrefixNormalize, raw, &mut |token| {
-        // The released analyzer silently omits >256-byte tokens. Detect any
-        // such required ASCII run in the gaps instead of weakening AND/NOT.
+        // The analyzer omits source tokens longer than 256 bytes. Detect any
+        // required Unicode run in the gaps instead of weakening AND/NOT.
         if token.offset_from > covered_to {
             rejected |= raw[covered_to..token.offset_from]
-                .bytes()
-                .any(|byte| byte.is_ascii_alphanumeric());
+                .chars()
+                .any(char::is_alphanumeric);
         }
         covered_to = covered_to.max(token.offset_to);
-        if terms.len() == MAX_INDEXED_FRAGMENTS || token.text.len() > MAX_INDEXED_TERM_BYTES {
+        // The analyzer owns the source-byte limit. CJK bigrams retain the
+        // offsets of their whole run, and lowercase can expand a word's bytes;
+        // neither is a reason to reject an otherwise indexable term here.
+        if terms.len() == MAX_INDEXED_FRAGMENTS {
             rejected = true;
         } else {
             terms.push(token.text.clone());
             positions.push(token.position);
         }
     });
-    rejected |= raw[covered_to..]
-        .bytes()
-        .any(|byte| byte.is_ascii_alphanumeric());
+    rejected |= raw[covered_to..].chars().any(char::is_alphanumeric);
     if rejected || terms.is_empty() {
         return Err(CassBoolUnsupported);
     }
@@ -268,12 +273,18 @@ fn lower_term_part(raw: &str) -> Result<Option<Query>, CassBoolUnsupported> {
                 return Err(CassBoolUnsupported);
             }
             let fragments = analyzed_fragments(raw.trim_matches('*'))?;
-            if raw.chars().any(needs_indexed_fragments) {
-                let ascii_tail = fragments.terms.last().is_some_and(|term| term.is_ascii());
+            if raw.chars().any(needs_indexed_fragments)
+                || has_mixed_ascii_cjk(raw)
+                || (prefix && !raw.chars().any(is_cass_cjk))
+            {
+                let word_tail = fragments
+                    .terms
+                    .last()
+                    .is_some_and(|term| !term.chars().any(is_cass_cjk));
                 let implicit_prefix = (2..=20).contains(&raw.chars().take(21).count());
                 return Ok(Some(lower_fragments(
                     &fragments,
-                    (prefix || implicit_prefix) && fragments.ends_with_token && ascii_tail,
+                    (prefix || implicit_prefix) && fragments.ends_with_token && word_tail,
                 )));
             }
             if term.chars().any(is_cass_cjk) {
@@ -298,12 +309,16 @@ fn lower_term_part(raw: &str) -> Result<Option<Query>, CassBoolUnsupported> {
             }
             Ok(Some(Query::term(searchable_fields(), term)))
         }
-        // A wildcard over one dictionary term cannot span the fragments of
-        // an affected word. Refuse it before Boolean complementation.
+        // A wildcard may span one Unicode word, but cannot cross CJK bigram
+        // runs or separators that would produce multiple dictionary terms.
         FsCassWildcardPattern::Suffix(_)
         | FsCassWildcardPattern::Substring(_)
         | FsCassWildcardPattern::Complex(_) => {
-            if raw.chars().any(needs_indexed_fragments) {
+            let word_glob = raw
+                .chars()
+                .all(|ch| matches!(ch, '*' | '-') || (ch.is_alphanumeric() && !is_cass_cjk(ch)));
+            if (raw.chars().any(needs_indexed_fragments) && !word_glob) || has_mixed_ascii_cjk(raw)
+            {
                 return Err(CassBoolUnsupported);
             }
             analyzed_fragments(raw.trim_matches('*'))?;
@@ -340,7 +355,7 @@ fn lower_fragments(fragments: &IndexedFragments, prefix: bool) -> Query {
     }
     // CJK bigrams share a position but are all required, not alternatives.
     // Keep the legacy same-field conjunction for these runs. Only the final
-    // ASCII fragment can carry a prefix, using the same bounded dictionary
+    // word fragment can carry a prefix, using the same bounded dictionary
     // expansion as a positional Latin query rather than the prefix column.
     let alternatives = [fields.title, fields.content]
         .into_iter()
@@ -353,7 +368,10 @@ fn lower_fragments(fragments: &IndexedFragments, prefix: bool) -> Query {
                     if prefix && index + 1 == terms.len() {
                         Query::phrase(
                             fields,
-                            vec![PositionedTerm::new(fragments.positions[index], text.clone())],
+                            vec![PositionedTerm::new(
+                                fragments.positions[index],
+                                text.clone(),
+                            )],
                             0,
                             true,
                         )
@@ -377,7 +395,8 @@ fn lower_phrase(raw: &str) -> Result<Option<Query>, CassBoolUnsupported> {
     if parts.is_empty() {
         return Err(CassBoolUnsupported);
     }
-    let affected = raw.chars().any(needs_indexed_fragments);
+    let affected = raw.chars().any(needs_indexed_fragments)
+        || parts.iter().any(|part| has_mixed_ascii_cjk(part));
     for part in &parts {
         if part.contains('*') {
             return Err(CassBoolUnsupported);
@@ -598,15 +617,19 @@ mod tests {
     #[test]
     fn tokenizer_runs_before_case_mapping_and_rejects_empty_results() {
         for (raw, expected) in [
-            ("KÉRLEK", vec!["k", "rlek"]),
-            ("İstanbul", vec!["stanbul"]),
-            ("GRÖẞERE", vec!["gr", "ere"]),
-            ("Straße", vec!["stra", "e"]),
+            ("KÉRLEK", vec!["kérlek"]),
+            ("İstanbul", vec!["i\u{307}stanbul"]),
+            ("GRÖẞERE", vec!["größere"]),
+            ("Straße", vec!["straße"]),
             ("cafe\u{301}", vec!["cafe"]),
             ("ke\u{301}rlek", vec!["ke", "rlek"]),
-            ("Key", vec!["ey"]),
-            ("日本語é", vec!["日本", "本語"]),
-            ("日é本", vec!["日", "本"]),
+            ("Key", vec!["key"]),
+            ("СЕРВЕР", vec!["сервер"]),
+            ("Привет", vec!["привет"]),
+            ("שלום", vec!["שלום"]),
+            ("مرحبا", vec!["مرحبا"]),
+            ("日本語é", vec!["日本", "本語", "é"]),
+            ("日é本", vec!["日", "é", "本"]),
         ] {
             let fragments = analyzed_fragments(raw)
                 .ok()
@@ -618,14 +641,23 @@ mod tests {
                 .ok()
                 .expect("mixed CJK input")
                 .positions,
-            vec![0, 0],
+            vec![0, 0, 1],
             "all bigrams from one CJK run share an analyzer position"
         );
-        for raw in ["éß", "K", "İ", "привет", "🚀", "*", ""] {
+        for raw in ["🚀", "*", ""] {
             assert!(analyzed_fragments(raw).is_err(), "{raw:?}");
         }
         assert!(analyzed_fragments(&format!("{}é", "a".repeat(257))).is_err());
         assert!(analyzed_fragments(&"aé".repeat(257)).is_err());
+        assert!(analyzed_fragments(&"я".repeat(128)).is_ok());
+        assert!(analyzed_fragments(&"я".repeat(129)).is_err());
+        assert_eq!(
+            analyzed_fragments(&"İ".repeat(128))
+                .ok()
+                .expect("source-byte limit precedes lowercase expansion")
+                .terms,
+            vec!["i\u{307}".repeat(128)]
+        );
     }
 
     #[test]
@@ -633,10 +665,23 @@ mod tests {
         let parser = parser();
         let filters = CassQueryFilters::default();
         for operand in [
-            "é", "K", "İ", "привет", "שלום", "مرحبا", "🚀", "!!!", "*", "**",
-            "()", "(NOT)", "(AND OR)", "(())", "( \t)", "(",
-            "\"\"", "\"   \"", "\"***\"", "*érlek", "*kérlek*", "ké*rlek",
-            "\"kérlek 🚀 nézd\"", "\"kérlek é nézd\"", "\"f*o\"", "\"foo f*o\"",
+            "🚀",
+            "!!!",
+            "*",
+            "**",
+            "()",
+            "(NOT)",
+            "(AND OR)",
+            "(())",
+            "( \t)",
+            "(",
+            "\"\"",
+            "\"   \"",
+            "\"***\"",
+            "*ke\u{301}rlek",
+            "\"kérlek 🚀 nézd\"",
+            "\"f*o\"",
+            "\"foo f*o\"",
         ] {
             for raw in [
                 operand.to_owned(),
@@ -651,7 +696,40 @@ mod tests {
             assert!(parse(&parser, raw, &filters).is_empty(), "{raw:?}");
         }
         for raw in ["", " \t\n ", "\u{2003}"] {
-            assert!(matches!(parse(&parser, raw, &filters).root(), QueryNode::All));
+            assert!(matches!(
+                parse(&parser, raw, &filters).root(),
+                QueryNode::All
+            ));
+        }
+    }
+
+    #[test]
+    fn unicode_words_remain_searchable_in_boolean_and_wildcard_queries() {
+        let parser = parser();
+        let filters = CassQueryFilters::default();
+        for operand in [
+            "é",
+            "K",
+            "İ",
+            "привет",
+            "שלום",
+            "مرحبا",
+            "серв*",
+            "*сервер",
+            "*серв*",
+            "се*вер",
+            "*kérlek*",
+            "ké*rlek",
+            "\"kérlek é nézd\"",
+            "\"ПРОВЕРЬ СЕРВЕР\"",
+        ] {
+            for raw in [
+                operand.to_owned(),
+                format!("NOT {operand}"),
+                format!("backup OR {operand}"),
+            ] {
+                assert!(!parse(&parser, &raw, &filters).is_empty(), "{raw:?}");
+            }
         }
     }
 
@@ -661,8 +739,18 @@ mod tests {
             assert!(allows_automatic_wildcard(raw), "{raw:?}");
         }
         for raw in [
-            "", "!!!", "*", "AND", "backup OR é", "kérlek", "ke\u{301}rlek",
-            "Key", "é", "🚀", "\"exact phrase\"", "foo*",
+            "",
+            "!!!",
+            "*",
+            "AND",
+            "backup OR é",
+            "kérlek",
+            "ke\u{301}rlek",
+            "Key",
+            "é",
+            "🚀",
+            "\"exact phrase\"",
+            "foo*",
         ] {
             assert!(!allows_automatic_wildcard(raw), "{raw:?}");
         }
@@ -695,6 +783,7 @@ mod tests {
         let filters = CassQueryFilters::default();
         for oversized in [
             "aé".repeat(257),
+            "я".repeat(129),
             format!("{}é", "a".repeat(257)),
             "é".repeat(MAX_QUERY_SCALARS + 1),
             format!("{}kérlek{}", "(".repeat(129), ")".repeat(129)),
