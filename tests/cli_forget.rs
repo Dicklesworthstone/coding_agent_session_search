@@ -2555,7 +2555,12 @@ fn gh565_forget_retries_with_retired_fallback_and_publishes_lexical_index() -> T
     );
     let kept_id = storage
         .raw()
-        .query("SELECT id FROM conversations WHERE external_id = 'keep-b'")?[0]
+        // Codex conversations are identified by their rollout path relative
+        // to the sessions directory, not by the session_meta id.
+        .query(
+            "SELECT id FROM conversations \
+             WHERE external_id = '2026/09/20/rollout-2026-09-20T10-00-00-keep-b'",
+        )?[0]
         .get_typed::<i64>(0)?;
     let retained_rows = |storage: &FrankenStorage| -> TestResult<BTreeMap<String, Vec<String>>> {
         let mut snapshot = BTreeMap::new();
