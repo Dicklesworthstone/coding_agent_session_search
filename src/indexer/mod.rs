@@ -78103,9 +78103,13 @@ c.close()
                 .as_bytes(),
             )?;
             // Make this a changed source without depending on filesystem
-            // timestamp resolution or a scheduling delay between runs.
+            // timestamp resolution or a scheduling delay between runs. The
+            // mtime must lie in the past and outside the active-session
+            // recent-write window: a recently written (or future-dated) Codex
+            // rollout is admitted as a partial verified prefix that keeps its
+            // replay debt on purpose, which is not the stop path under test.
             fs::File::options().write(true).open(&session)?.set_times(
-                fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)),
+                fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(600)),
             )?;
             let progress = Arc::new(IndexingProgress::default());
             opts.progress = Some(Arc::clone(&progress));
@@ -78219,8 +78223,10 @@ c.close()
                     )
                     .as_bytes(),
                 )?;
+                // Past and outside the recent-write window, as above: a
+                // future-dated rollout would stay a partial verified prefix.
                 fs::File::options().write(true).open(session)?.set_times(
-                    fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(2)),
+                    fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(600)),
                 )?;
             }
             let progress = Arc::new(IndexingProgress::default());
