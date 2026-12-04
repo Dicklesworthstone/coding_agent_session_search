@@ -1,5 +1,5 @@
-//! Exercise provider boundary behavior without opening canonical or lexical
-//! storage. The fixture reproduces Codex/Claude's completion rule: a delivered
+//! Exercise provider boundaries and their canonical/lexical publication.
+//! The fixture reproduces Codex/Claude's completion rule: a delivered
 //! prefix has no completion event if its source changed before certification.
 
 use super::*;
@@ -1371,6 +1371,7 @@ fn run_pi_family_contract_child(
         "CASS_EXCLUDE_PATHS",
         "CASS_EXCLUDE_WORKSPACES",
         "CASS_SKIP_SUBAGENTS",
+        "CASS_DEFER_LEXICAL_UPDATES",
     ] {
         command.env_remove(key);
     }
@@ -1604,8 +1605,14 @@ fn gh574_watch_pi_family_contract_child() -> Result<()> {
         assert_eq!(delivered[0].messages[0].content, "keep the latest profile");
         assert!(ledger.reused_sources.is_empty());
         if phase == "uncacheable" {
-            assert!(ledger.completions.is_empty());
+            assert_eq!(ledger.completions.len(), 1);
+            let completion = &ledger.completions[&path];
+            assert!(completion.certified && !completion.partial);
+            assert!(!completion.can_publish_receipt);
+            assert!(!ledger.unstable_sources);
+            ledger.align_prefix_metadata(&mut delivered[0])?;
             assert_eq!(ledger.admitted_keys, saved.keys().cloned().collect());
+            exercise_uncacheable_watch_publication(&state, &path, &ctx)?;
         } else {
             assert_eq!(ledger.completions.len(), 1);
             let completion = &ledger.completions[&path];
@@ -1629,5 +1636,194 @@ fn gh574_watch_pi_family_contract_child() -> Result<()> {
         }
     }
     println!("watch-pi-family-contract-ok");
+    Ok(())
+}
+
+fn exercise_uncacheable_watch_publication(
+    state: &Path,
+    path: &Path,
+    ctx: &ScanContext,
+) -> Result<()> {
+    let data_dir = state.join("uncacheable-watch-publication");
+    fs::create_dir_all(&data_dir)?;
+    let opts = IndexOptions {
+        full: false,
+        force_rebuild: false,
+        watch: true,
+        watch_once_paths: Some(vec![path.to_path_buf()]),
+        db_path: data_dir.join("archive.db"),
+        data_dir: data_dir.clone(),
+        semantic: false,
+        build_hnsw: false,
+        embedder: "hash".to_string(),
+        progress: None,
+        watch_interval_secs: 30,
+    };
+    let root = ctx.scan_roots[0].clone();
+    let roots = [(ConnectorKind::Omp, root.clone())];
+    let storage = Mutex::new(FrankenStorage::open(&opts.db_path)?);
+    let index = Mutex::new(None);
+    let index_path = index_dir(&data_dir)?;
+    let watermarks = Mutex::new(HashMap::new());
+    let run = || {
+        reindex_paths(
+            &opts,
+            vec![path.to_path_buf()],
+            &roots,
+            &watermarks,
+            &storage,
+            &index,
+            &index_path,
+            false,
+        )
+    };
+    let rows = || -> Result<Vec<(i64, String)>> {
+        Ok(storage.lock().unwrap().raw().query_map_collect(
+            "SELECT id, content FROM messages ORDER BY id",
+            &[],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?)
+    };
+    let search_ids = |term: &str| -> Result<BTreeSet<String>> {
+        let reader = crate::search::quill_bridge::open_cass_reader(&index_path)?;
+        let parser = frankensearch::quill::query::CassQueryParser::new(
+            frankensearch::quill::schema::CASS_SEMANTIC_SCHEMA,
+        )?;
+        let query = parser.parse(term, &Default::default());
+        let page =
+            crate::search::quill_bridge::search_paginated(&reader, &query.query, 32, 0, true)?;
+        let ids: BTreeSet<_> = page
+            .hits
+            .iter()
+            .map(|hit| hit.document_id.clone())
+            .collect();
+        assert_eq!(
+            ids.len(),
+            page.hits.len(),
+            "no duplicate lexical identities"
+        );
+        assert_eq!(page.total_count, Some(ids.len()));
+        Ok(ids)
+    };
+
+    // Exercise the real watch path, including canonical proof alignment,
+    // ingestion, lexical commit and receipt acknowledgement. Scan delivery
+    // alone used to pass while preflight refused this same complete packet.
+    assert_eq!(run()?, 1);
+    let first = rows()?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].1, "keep the latest profile");
+    let first_hits = search_ids("profile")?;
+    assert_eq!(first_hits.len(), 1);
+    assert!(load_watch_lexical_replay_debt(&storage.lock().unwrap())?.is_empty());
+    let saved = storage.lock().unwrap().source_ingest_ledger_entries()?;
+    assert_eq!(saved.len(), 1, "retain the write-ahead overlap proof");
+    for value in saved.values() {
+        let value: serde_json::Value = serde_json::from_str(value)?;
+        assert_eq!(value["publication_invalidated"], true);
+        assert_eq!(value["watch_published"], false);
+        assert!(crate::connectors::codex::observation_receipt(&value)?.is_some());
+    }
+
+    assert_eq!(run()?, 1, "uncacheable sources must be reparsed on retry");
+    assert_eq!(
+        rows()?,
+        first,
+        "retry must preserve canonical row identities"
+    );
+    assert_eq!(search_ids("profile")?, first_hits);
+    OpenOptions::new().append(true).open(path)?.write_all(
+        b"{\"type\":\"message\",\"timestamp\":\"2026-08-24T12:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":\"uncacheableappendcanary\"}}\n",
+    )?;
+    File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    assert_eq!(run()?, 1);
+    let appended = rows()?;
+    assert_eq!(appended.len(), 2);
+    assert_eq!(appended[0], first[0]);
+    assert_eq!(appended[1].1, "uncacheableappendcanary");
+    let appended_hits = search_ids("uncacheableappendcanary")?;
+    assert_eq!(appended_hits.len(), 1);
+    assert!(load_watch_lexical_replay_debt(&storage.lock().unwrap())?.is_empty());
+
+    // A full source can grow after scan completion. Its proof must survive
+    // the full-to-partial downgrade even though reuse is unavailable. Simulate
+    // interruption after write-ahead admission and use the saved proof again.
+    let saved = storage.lock().unwrap().source_ingest_ledger_entries()?;
+    let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+    let connector = crate::connectors::omp::OmpConnector::new();
+    let mut ledger = WatchSourceLedger::default();
+    let mut delivered = Vec::new();
+    ledger.scan(
+        &connector,
+        "omp",
+        ctx,
+        &saved,
+        true,
+        true,
+        &filter,
+        None,
+        &mut |conversation| {
+            delivered.push(conversation);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(delivered.len(), 1);
+    assert!(ledger.completions[path].certified);
+    assert!(!ledger.completions[path].partial);
+    OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(b"{\"type\":")?;
+    ledger.revalidate_prefixes(&filter, None)?;
+    assert!(ledger.unstable_sources);
+    assert!(ledger.completions[path].partial);
+    assert!(ledger.completions[path].certified);
+    let debt = WatchLexicalReplayDebt::for_root(ConnectorKind::Omp, &root);
+    ledger.begin_publication(&storage.lock().unwrap(), &debt, None)?;
+    let preflight = preflight_watch_codex_sources(
+        &storage.lock().unwrap(),
+        &mut ledger,
+        &mut delivered,
+        &None,
+    )?;
+    assert_eq!(preflight.deferred_conversations, 0);
+    assert_eq!(delivered.len(), 1);
+    assert!(
+        crate::connectors::codex::metadata_receipt(&delivered[0].metadata)?
+            .unwrap()
+            .partial
+    );
+    let protected = storage.lock().unwrap().source_ingest_ledger_entries()?;
+    assert_eq!(protected.len(), 1);
+    for value in protected.values() {
+        let value: serde_json::Value = serde_json::from_str(value)?;
+        assert_eq!(value["publication_invalidated"], true);
+        assert_eq!(value["watch_published"], false);
+        assert!(
+            crate::connectors::codex::observation_receipt(&value)?
+                .unwrap()
+                .partial
+        );
+    }
+    drop(ledger);
+
+    let source = fs::read_to_string(path)?;
+    fs::write(
+        path,
+        source.replacen("keep the latest profile", "rewritten prior history", 1),
+    )?;
+    File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    assert!(
+        run().is_err(),
+        "restart must refuse changed committed source bytes"
+    );
+    assert_eq!(rows()?, appended);
+    assert_eq!(search_ids("profile")?, first_hits);
+    assert_eq!(search_ids("uncacheableappendcanary")?, appended_hits);
+    assert!(search_ids("rewritten")?.is_empty());
+    assert_eq!(
+        storage.lock().unwrap().source_ingest_ledger_entries()?,
+        protected
+    );
     Ok(())
 }

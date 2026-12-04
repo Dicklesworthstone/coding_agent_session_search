@@ -29,6 +29,10 @@ struct Completion {
     entry: SourceIngestLedgerEntry,
     partial: bool,
     certified: bool,
+    /// A complete prefix still needs its bounded proof through publication
+    /// when the live parsing policy cannot be encoded for durable reuse.
+    /// Such proof authorizes this scan only, never a reusable source receipt.
+    can_publish_receipt: bool,
     capture_pending: bool,
     budget_bytes: usize,
 }
@@ -438,26 +442,15 @@ impl WatchSourceLedger {
                 ledger.borrow_mut().unstable_sources = true;
                 active_filter.defer_source(&completion.source.source_path);
             }
-            if !source_reuse_enabled && !partial {
-                // An uncacheable producer contract certifies no receipt. A
-                // complete verified prefix must not leave its provisional
-                // delivery reservation behind: an uncertified entry defers the
-                // source and marks the scan unstable on every cycle, although
-                // nothing remains to retry. A partial prefix stays deferred.
-                let mut ledger = ledger.borrow_mut();
-                let path = &completion.source.source_path;
-                if ledger
-                    .completions
-                    .get(path)
-                    .is_some_and(|provisional| !provisional.certified)
-                    && let Some(provisional) = ledger.completions.remove(path)
-                {
-                    ledger.completion_bytes = ledger
-                        .completion_bytes
-                        .saturating_sub(provisional.budget_bytes);
-                }
-            }
-            if !source_reuse_enabled || filtered.get() || completion.conversations_emitted == 0 {
+            // The packet's typed prefix proof is checked again by canonical
+            // preflight. Retain its certified completion even if the producer
+            // contract forbids caching: removing the provisional entry here
+            // would deliver a packet that can never pass that preflight.
+            // Uncacheable partial prefixes retain their existing deferral.
+            if (!source_reuse_enabled && (partial || prefix_observation.is_none()))
+                || filtered.get()
+                || completion.conversations_emitted == 0
+            {
                 return Ok(());
             }
             let Some(key) = source_ledger_key(&completion.source, &ctx) else {
@@ -527,6 +520,7 @@ impl WatchSourceLedger {
                     entry,
                     partial,
                     certified: true,
+                    can_publish_receipt: source_reuse_enabled,
                     capture_pending: false,
                     budget_bytes: bytes,
                 },
@@ -586,6 +580,7 @@ impl WatchSourceLedger {
                             entry,
                             partial: true,
                             certified: false,
+                            can_publish_receipt: false,
                             capture_pending: false,
                             budget_bytes: bytes,
                         },
@@ -754,6 +749,12 @@ impl WatchSourceLedger {
                     let Some(completion) = self.completions.get(path) else {
                         continue;
                     };
+                    if !completion.can_publish_receipt {
+                        // Keep the invalidated write-ahead overlap proof. It
+                        // protects a later parse after a crash or source growth
+                        // but cannot authorize source reuse under this policy.
+                        continue;
+                    }
                     let observation = if completion.capture_pending {
                         let mut value: serde_json::Value =
                             serde_json::from_str(&completion.entry.observation)?;
@@ -812,6 +813,7 @@ mod canonical_refusal_tests {
             },
             partial: false,
             certified: true,
+            can_publish_receipt: true,
             capture_pending: false,
             budget_bytes: 0,
         }
