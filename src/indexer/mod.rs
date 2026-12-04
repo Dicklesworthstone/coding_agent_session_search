@@ -34663,7 +34663,7 @@ impl ConnectorKind {
             Self::OpenHands => Box::new(franken_agent_detection::OpenHandsConnector::new()),
             Self::Goose => Box::new(franken_agent_detection::GooseConnector::new()),
             Self::Crush => Box::new(franken_agent_detection::CrushConnector::new()),
-            Self::Hermes => Box::new(franken_agent_detection::HermesConnector::new()),
+            Self::Hermes => Box::new(crate::connectors::hermes::HermesConnector::new()),
             Self::Codebuff => Box::new(crate::connectors::codebuff::CodebuffConnector::new()),
             Self::PiDurable => Box::new(franken_agent_detection::PiDurableConnector::new()),
             Self::Continue => Box::new(crate::connectors::continue_dev::ContinueConnector::new()),
@@ -35409,8 +35409,10 @@ fn is_database_watch_root(kind: ConnectorKind, root: &ScanRoot) -> bool {
 fn is_database_watch_path(kind: ConnectorKind, path: &Path) -> bool {
     kind == ConnectorKind::Shelley
         || (kind == ConnectorKind::ZCode && explicit_watch_once_file_may_be_database(kind, path))
-        || (matches!(kind, ConnectorKind::Devin | ConnectorKind::OpenCode)
-            && path.extension().is_some_and(|extension| extension == "db"))
+        || (matches!(
+            kind,
+            ConnectorKind::Devin | ConnectorKind::OpenCode | ConnectorKind::Hermes
+        ) && path.extension().is_some_and(|extension| extension == "db"))
         || (kind == ConnectorKind::OpenClaw
             && path
                 .file_name()
@@ -35490,8 +35492,8 @@ fn openclaw_database_for_sidecar(path: &Path) -> Option<PathBuf> {
 
 // SQLite can checkpoint and unlink a journal before an event is classified.
 // Use the surviving primary to identify a candidate, then match it against
-// each enabled OpenCode root before attributing the event or starting a scan.
-fn opencode_event_database(path: &Path) -> Option<PathBuf> {
+// each enabled provider root before attributing the event or starting a scan.
+fn sqlite_event_database(path: &Path) -> Option<PathBuf> {
     let database = match path.extension()?.to_str()? {
         "db" => path.to_path_buf(),
         "db-wal" | "db-shm" | "db-journal" => path.with_extension("db"),
@@ -35534,6 +35536,18 @@ fn selected_opencode_database(root: &ScanRoot, database: &Path) -> Option<PathBu
     opencode_watch_candidates(root).into_iter().find(|configured| {
         configured == database || dunce::canonicalize(configured).is_ok_and(|path| path == database)
     })
+}
+
+/// Share Hermes's shallow profile discovery with watch registration. The
+/// connector inventories metadata only, so polling never opens a history DB.
+fn hermes_database_candidates(root: &ScanRoot) -> Result<Vec<PathBuf>> {
+    let ctx = ScanContext::with_roots(PathBuf::new(), vec![root.clone()], None);
+    Ok(crate::connectors::hermes::HermesConnector::new()
+        .discover_source_files(&ctx)?
+        .into_iter()
+        .filter(|source| source.role == crate::connectors::DiscoveredSourceRole::SqliteDatabase)
+        .map(|source| source.source_path)
+        .collect())
 }
 
 /// Database readers take an explicit file root as their database and fail the
@@ -35885,6 +35899,16 @@ fn refresh_watch_root_registrations<W: Watcher>(
         .collect();
     let mut discovery_retries = BTreeSet::new();
     for (kind, root) in roots {
+        if *kind == ConnectorKind::Hermes {
+            // Each profile has an independent WAL. Enroll every admitted DB
+            // while retaining the directory watch for profiles created later.
+            for database in hermes_database_candidates(root)? {
+                if database != root.path {
+                    registration_roots.push((*kind, root.with_path(database)));
+                }
+            }
+            continue;
+        }
         if *kind == ConnectorKind::OpenCode {
             // Detection may return both opencode.db and its store directory.
             // Logical root coalescing retains the directory. Enroll the DB
@@ -37013,6 +37037,50 @@ mod watch_registration_tests {
     }
 
     #[test]
+    fn gh588_hermes_profiles_join_database_polling_when_they_arrive() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join(".hermes");
+        let first = home.join("profiles/dev/state.db");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, b"SQLite format 3\0").unwrap();
+        let roots = vec![(ConnectorKind::Hermes, ScanRoot::local(home.clone()))];
+        let mut watcher = recommended_watcher(|_| {}).unwrap();
+        let mut registered = BTreeMap::new();
+        let before =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        let first_physical = dunce::canonicalize(&first).unwrap();
+        assert_eq!(
+            before.database_roots,
+            BTreeSet::from([first_physical.clone()])
+        );
+        assert!(registered[&dunce::canonicalize(&home).unwrap()].recursive);
+
+        let arriving = home.join("profiles/work/state.db");
+        fs::create_dir_all(arriving.parent().unwrap()).unwrap();
+        fs::write(&arriving, b"SQLite format 3\0").unwrap();
+        let after =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        let arriving_physical = dunce::canonicalize(&arriving).unwrap();
+        assert_eq!(
+            after.database_roots,
+            BTreeSet::from([first_physical, arriving_physical.clone()])
+        );
+        assert!(after.reconcile.contains(&arriving_physical));
+        assert_eq!(
+            registered.len(),
+            1,
+            "the home retains recursive native coverage"
+        );
+        assert!(
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None)
+                .unwrap()
+                .reconcile
+                .is_empty(),
+            "unchanged profile discovery must not repeatedly rescan the home"
+        );
+    }
+
+    #[test]
     fn openclaw_database_poll_discovery_preserves_layout_scope_and_provenance() {
         let temp = TempDir::new().unwrap();
         let mirror = temp.path().join("opaque-mirror");
@@ -37818,25 +37886,27 @@ fn reindex_paths_with_semantic_delta(
         // OpenCode filters sessions by provider activity time. A transaction
         // committed today can import historical messages. On a database event
         // reconcile that one selected store, leaving legacy JSON scans incremental.
-        let reconcile_opencode_db =
-            kind == ConnectorKind::OpenCode && is_database_watch_root(kind, &root);
-        let since_ts = if force_full || explicit_watch_once || replay_canonical || reconcile_opencode_db
-        {
-            None
-        } else {
-            let guard = state
-                .lock()
-                .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
-            let previous_ts = guard.get(&kind).copied();
-            match (previous_ts, min_ts) {
-                // No previous watermark and no trigger timestamp: full scan this root.
-                (None, None) => None,
-                // Only one side available: use it.
-                (Some(ts), None) | (None, Some(ts)) => Some(ts.saturating_sub(1)),
-                // Use the older timestamp so out-of-order file events are not skipped.
-                (Some(prev), Some(batch_min)) => Some(prev.min(batch_min).saturating_sub(1)),
-            }
-        };
+        // Hermes also needs a full owner refresh after a WAL was checkpointed
+        // and removed: the source of the event no longer has a freshness clock.
+        let reconcile_selected_db = matches!(kind, ConnectorKind::OpenCode | ConnectorKind::Hermes)
+            && is_database_watch_root(kind, &root);
+        let since_ts =
+            if force_full || explicit_watch_once || replay_canonical || reconcile_selected_db {
+                None
+            } else {
+                let guard = state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("state lock poisoned"))?;
+                let previous_ts = guard.get(&kind).copied();
+                match (previous_ts, min_ts) {
+                    // No previous watermark and no trigger timestamp: full scan this root.
+                    (None, None) => None,
+                    // Only one side available: use it.
+                    (Some(ts), None) | (None, Some(ts)) => Some(ts.saturating_sub(1)),
+                    // Use the older timestamp so out-of-order file events are not skipped.
+                    (Some(prev), Some(batch_min)) => Some(prev.min(batch_min).saturating_sub(1)),
+                }
+            };
 
         let since_ts = watch_scan_lower_bound(kind, since_ts);
 
@@ -41013,7 +41083,7 @@ struct MatchedWatchRoot<'a> {
     root: &'a ScanRoot,
     match_path: &'a PathBuf,
     depth: usize,
-    opencode_database: Option<PathBuf>,
+    selected_database: Option<PathBuf>,
 }
 
 fn classify_paths(
@@ -41023,8 +41093,36 @@ fn classify_paths(
 ) -> Vec<(ConnectorKind, ScanRoot, Option<i64>, Option<i64>)> {
     // Key -> (Root, MinTS, MaxTS)
     let mut batch_map: BatchClassificationMap = HashMap::new();
-    let has_opencode_root = roots.iter().any(|(kind, _)| *kind == ConnectorKind::OpenCode);
+    let has_opencode_root = roots
+        .iter()
+        .any(|(kind, _)| *kind == ConnectorKind::OpenCode);
+    let has_hermes_root = roots.iter().any(|(kind, _)| *kind == ConnectorKind::Hermes);
     let zcode_databases = zcode_watch_database_paths(roots);
+    // Inventory each profile set once per batch, not once for every WAL event.
+    // Canonical keys match notification aliases; values preserve scan identity.
+    let hermes_databases: Vec<BTreeMap<PathBuf, PathBuf>> = roots
+        .iter()
+        .map(|(kind, root)| {
+            if *kind != ConnectorKind::Hermes {
+                return BTreeMap::new();
+            }
+            match hermes_database_candidates(root) {
+                Ok(candidates) => candidates
+                    .into_iter()
+                    .map(|path| {
+                        (
+                            dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+                            path,
+                        )
+                    })
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(root = %root.path.display(), %error, "Hermes watch discovery failed");
+                    BTreeMap::new()
+                }
+            }
+        })
+        .collect();
     // Keep provenance on the original roots while comparing both sides in
     // the same path namespace, including macOS /var aliases and linked roots.
     let match_root_paths: Vec<PathBuf> = roots
@@ -41075,7 +41173,17 @@ fn classify_paths(
                 .then(|| explicit_watch_once_connector_hint(p))
                 .flatten()
         });
-        let opencode_database = has_opencode_root.then(|| opencode_event_database(p)).flatten();
+        let opencode_database = has_opencode_root
+            .then(|| sqlite_event_database(p))
+            .flatten();
+        let hermes_database = has_hermes_root
+            .then(|| sqlite_event_database(p))
+            .flatten()
+            .filter(|database| {
+                hermes_databases
+                    .iter()
+                    .any(|candidates| candidates.contains_key(database))
+            });
         let openclaw_database = openclaw_database_for_sidecar(p);
         let zcode_database = zcode_database_for_watch_path(p, &zcode_databases);
         let surviving_database = openclaw_database
@@ -41087,6 +41195,11 @@ fn classify_paths(
                     .map(|database| (ConnectorKind::ZCode, database))
             })
             .or_else(|| {
+                hermes_database
+                    .as_ref()
+                    .map(|database| (ConnectorKind::Hermes, database))
+            })
+            .or_else(|| {
                 opencode_database
                     .as_ref()
                     .map(|database| (ConnectorKind::OpenCode, database))
@@ -41096,7 +41209,10 @@ fn classify_paths(
             if error.kind() == std::io::ErrorKind::NotFound
                 && let Some((kind, database)) = surviving_database
                 && (prefer_explicit_paths
-                    || matches!(kind, ConnectorKind::ZCode | ConnectorKind::OpenCode))
+                    || matches!(
+                        kind,
+                        ConnectorKind::ZCode | ConnectorKind::OpenCode | ConnectorKind::Hermes
+                    ))
             {
                 // A checkpoint can remove WAL/SHM after the caller selected
                 // it; rollback-journal deletion is itself a ZCode commit
@@ -41119,10 +41235,11 @@ fn classify_paths(
             // transcript, so retain only the deepest root per connector and
             // source provenance. Distinct sources remain distinct scans.
             let mut matching_roots: Vec<MatchedWatchRoot<'_>> = Vec::new();
-            for (((kind, root), match_root_path), alternate_root_path) in roots
+            for ((((kind, root), match_root_path), alternate_root_path), hermes_candidates) in roots
                 .iter()
                 .zip(&match_root_paths)
                 .zip(&alternate_root_paths)
+                .zip(&hermes_databases)
             {
                 if metadata_from_database
                     && surviving_database.is_none_or(|(owner, _)| owner != *kind)
@@ -41137,7 +41254,7 @@ fn classify_paths(
                 // Readers can change SQLite's shared-memory index without a
                 // commit. The database, WAL and journal carry durable changes.
                 // An explicitly requested SHM still reconciles its owner.
-                if *kind == ConnectorKind::OpenCode
+                if matches!(kind, ConnectorKind::OpenCode | ConnectorKind::Hermes)
                     && !prefer_explicit_paths
                     && p.extension().is_some_and(|extension| extension == "db-shm")
                 {
@@ -41147,6 +41264,14 @@ fn classify_paths(
                     opencode_database
                         .as_deref()
                         .and_then(|database| selected_opencode_database(root, database))
+                } else {
+                    None
+                };
+                let hermes_target = if *kind == ConnectorKind::Hermes {
+                    hermes_database
+                        .as_ref()
+                        .and_then(|database| hermes_candidates.get(database))
+                        .cloned()
                 } else {
                     None
                 };
@@ -41167,6 +41292,16 @@ fn classify_paths(
                             continue;
                         };
                         database
+                    }
+                    ConnectorKind::Hermes if hermes_target.is_some() => {
+                        hermes_database.as_ref().unwrap_or(p)
+                    }
+                    ConnectorKind::Hermes
+                        if metadata_from_database
+                            || p.extension().is_some_and(|extension| extension == "db")
+                            || is_database_watch_sidecar(p) =>
+                    {
+                        continue;
                     }
                     _ => p,
                 };
@@ -41196,7 +41331,7 @@ fn classify_paths(
                         root,
                         match_path: match_root_path,
                         depth,
-                        opencode_database: opencode_target,
+                        selected_database: opencode_target.or(hermes_target),
                     };
                     if let Some(selected) = matching_roots.iter_mut().find(|selected| {
                         selected.kind == *kind && selected.root.origin == root.origin
@@ -41214,7 +41349,7 @@ fn classify_paths(
                 let kind = selected.kind;
                 let root = selected.root;
                 let match_root_path = selected.match_path;
-                let scan_path = if let Some(database) = selected.opencode_database {
+                let scan_path = if let Some(database) = selected.selected_database {
                     database
                 } else if kind == ConnectorKind::ZCode
                     && let Some(database) = &zcode_database
@@ -51600,6 +51735,81 @@ mod tests {
                 .cmp(&right["original_path"].as_str())
         });
         manifests
+    }
+
+    #[test]
+    fn gh588_hermes_capture_inventory_admits_required_wal_for_exact_and_alias_roots() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("hermes-home");
+        let database = home.join("profiles/dev/state.db");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::write(&database, b"SQLite format 3\0").unwrap();
+        let wal = database_path_with_suffix(&database, "-wal");
+        let shm = database_path_with_suffix(&database, "-shm");
+        fs::write(&wal, b"committed profile history").unwrap();
+        fs::write(&shm, b"shared memory metadata").unwrap();
+        let physical_database = dunce::canonicalize(&database).unwrap();
+        let physical_wal = dunce::canonicalize(&wal).unwrap();
+        let physical_shm = dunce::canonicalize(&shm).unwrap();
+        let selectors = vec![database.clone()];
+        #[cfg(unix)]
+        let selectors = {
+            let mut selectors = selectors;
+            let home_alias = temp.path().join("home-alias");
+            let file_alias = temp.path().join("selected-profile.db");
+            std::os::unix::fs::symlink(&home, &home_alias).unwrap();
+            std::os::unix::fs::symlink(&database, &file_alias).unwrap();
+            selectors.extend([home_alias, file_alias]);
+            selectors
+        };
+        let origin = Origin::remote_with_host("hermes-capture", "workstation");
+        for selector in selectors {
+            let root = ScanRoot::remote(selector.clone(), origin.clone(), Some(Platform::Windows));
+            let ctx =
+                ScanContext::with_roots(temp.path().join("cass-data"), vec![root.clone()], None);
+            let sources = ConnectorKind::Hermes
+                .create_connector(None)
+                .discover_source_files(&ctx)
+                .unwrap();
+            assert_eq!(sources.len(), 3, "selection: {}", selector.display());
+            for source in &sources {
+                assert_eq!(
+                    validate_discovered_source_path(source),
+                    Ok(()),
+                    "capture must admit {} selected through {}",
+                    source.source_path.display(),
+                    selector.display()
+                );
+                assert_eq!(source.scan_root, physical_database.parent().unwrap());
+                assert_eq!(source.origin, origin);
+                assert_eq!(source.platform, root.platform);
+                assert_eq!(source.provider_slug, "hermes");
+            }
+            for (path, role, required) in [
+                (
+                    &physical_database,
+                    crate::connectors::DiscoveredSourceRole::SqliteDatabase,
+                    true,
+                ),
+                (
+                    &physical_wal,
+                    crate::connectors::DiscoveredSourceRole::MetadataSidecar,
+                    true,
+                ),
+                (
+                    &physical_shm,
+                    crate::connectors::DiscoveredSourceRole::MetadataSidecar,
+                    false,
+                ),
+            ] {
+                let source = sources
+                    .iter()
+                    .find(|source| source.source_path == *path)
+                    .expect("canonical database and sidecars must all be inventoried");
+                assert_eq!(source.role, role);
+                assert_eq!(source.required_for_reconstruction, required);
+            }
+        }
     }
 
     #[test]
@@ -77426,6 +77636,128 @@ c.close()
     }
 
     #[test]
+    fn gh588_hermes_profile_database_and_wal_events_select_one_store() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".hermes");
+        let database = home.join("profiles/dev/state.db");
+        let sibling = home.join("profiles/work/state.db");
+        for path in [&database, &sibling] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"SQLite format 3\0").unwrap();
+        }
+        let wal = database_sidecar_paths(&database)[0].clone();
+        fs::write(&wal, b"committed profile changes").unwrap();
+        let origin = Origin::remote_with_host("hermes-host", "workstation");
+        for root_path in [home, database.clone()] {
+            let root = ScanRoot::remote(root_path, origin.clone(), Some(Platform::Windows))
+                .with_rewrite("C:/work", "/workspace");
+            let roots = [(ConnectorKind::Hermes, root.clone())];
+            for explicit in [false, true] {
+                let classified =
+                    classify_paths(vec![wal.clone(), database.clone()], &roots, explicit);
+                assert_eq!(
+                    classified.len(),
+                    1,
+                    "one profile event must not scan its siblings"
+                );
+                let (kind, selected, since, watermark) = &classified[0];
+                assert_eq!(*kind, ConnectorKind::Hermes);
+                assert_eq!(
+                    dunce::canonicalize(&selected.path).unwrap(),
+                    dunce::canonicalize(&database).unwrap()
+                );
+                assert_eq!(selected.origin, origin);
+                assert_eq!(selected.platform, root.platform);
+                assert_eq!(
+                    selected.rewrite_workspace("C:/work/repo", Some("hermes")),
+                    "/workspace/repo"
+                );
+                assert!(since.is_some() && watermark.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn gh588_hermes_checkpointed_sidecars_reconcile_only_the_surviving_owner() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".hermes");
+        let database = home.join("profiles/dev/state.db");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::write(&database, b"SQLite format 3\0").unwrap();
+        let roots = [
+            (
+                ConnectorKind::OpenCode,
+                ScanRoot::local(tmp.path().to_path_buf()),
+            ),
+            (ConnectorKind::Hermes, ScanRoot::local(home)),
+        ];
+        for suffix in ["-wal", "-journal", "-shm"] {
+            let removed = database_path_with_suffix(&database, suffix);
+            for explicit in [false, true] {
+                let classified = classify_paths(vec![removed.clone()], &roots, explicit);
+                if suffix == "-shm" && !explicit {
+                    assert!(classified.is_empty(), "reader SHM activity is not a commit");
+                } else {
+                    assert_eq!(classified.len(), 1);
+                    assert_eq!(classified[0].0, ConnectorKind::Hermes);
+                    assert_eq!(
+                        dunce::canonicalize(&classified[0].1.path).unwrap(),
+                        dunce::canonicalize(&database).unwrap()
+                    );
+                }
+            }
+        }
+        let absent = tmp.path().join("absent/state.db-wal");
+        assert!(classify_paths(vec![absent], &roots, false).is_empty());
+    }
+
+    #[test]
+    fn gh588_hermes_watch_events_do_not_admit_unselected_nested_databases() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".hermes");
+        let selected = home.join("profiles/dev/state.db");
+        let nested = home.join("profiles/dev/backup/state.db");
+        for database in [&selected, &nested] {
+            fs::create_dir_all(database.parent().unwrap()).unwrap();
+            fs::write(database, b"SQLite format 3\0").unwrap();
+        }
+        let wal = database_sidecar_paths(&nested)[0].clone();
+        fs::write(&wal, b"unselected database WAL").unwrap();
+        let roots = [(ConnectorKind::Hermes, ScanRoot::local(home))];
+        for explicit in [false, true] {
+            assert!(classify_paths(vec![nested.clone(), wal.clone()], &roots, explicit).is_empty());
+            assert_eq!(
+                classify_paths(vec![selected.clone()], &roots, explicit).len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn gh588_hermes_watch_factory_discovers_profile_only_homes() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join(".hermes");
+        let database = home.join("profiles/dev/state.db");
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        fs::write(&database, b"SQLite format 3\0").unwrap();
+        let ctx = ScanContext::with_roots(
+            tmp.path().join("cass-data"),
+            vec![ScanRoot::local(home)],
+            None,
+        );
+        let sources = ConnectorKind::Hermes
+            .create_connector(None)
+            .discover_source_files(&ctx)
+            .unwrap();
+        let physical_database = dunce::canonicalize(&database).unwrap();
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.source_path == physical_database)
+        );
+    }
+
+    #[test]
     fn classify_paths_copilot_wal_retains_scope_origin_and_coalesces_primary() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
@@ -87341,7 +87673,10 @@ c.close()
             );
             // copilot: CASS widens detection to VS Code's native chat stores,
             // so its detect() legitimately differs where such stores exist.
-            if matches!(configured_name, "codex" | "omp" | "pi_agent" | "copilot") {
+            if matches!(
+                configured_name,
+                "codex" | "omp" | "pi_agent" | "copilot" | "hermes"
+            ) {
                 assert!(
                     !std::ptr::fn_addr_eq(configured_factory, upstream_factory),
                     "{configured_name}: cass must install its own adapter, not the upstream one"

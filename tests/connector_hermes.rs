@@ -1,4 +1,4 @@
-//! Conformance harness for the Hermes connector via CASS's FAD re-export.
+//! Conformance harness for the Hermes connector and CASS's profile discovery.
 //!
 //! Hermes stores sessions in `~/.hermes/state.db` (SQLite). Schema:
 //!   `sessions`: id (TEXT PK), source, model, title, parent_session_id,
@@ -12,12 +12,22 @@
 //! resilience edge cases the other SQLite connectors (crush) assert.
 
 use coding_agent_search::connectors::hermes::HermesConnector;
-use coding_agent_search::connectors::{Connector, NormalizedConversation, ScanContext};
+use coding_agent_search::connectors::{
+    Connector, DiscoveredSourceFile, DiscoveredSourceRole, NormalizedConversation, Origin,
+    Platform, ScanContext, ScanRoot, get_connector_factories,
+};
 use coding_agent_search::franken_sync::Connection;
-use coding_agent_search::franken_sync::compat::ConnectionExt;
+use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
 use coding_agent_search::franken_sync::params;
+use coding_agent_search::indexer::persist::map_to_internal;
+use coding_agent_search::model::types::{Agent, AgentKind};
+use coding_agent_search::storage::sqlite::SqliteStorage;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
 fn create_hermes_db(path: &Path) -> Connection {
@@ -275,4 +285,926 @@ fn hermes_non_utf8_bytes_return_empty_result_without_panic() {
     fs::write(&db_path, [0xff, 0xfe, 0xfd, 0x00, 0x80]).unwrap();
 
     assert!(scan_db(&db_path).is_empty());
+}
+
+fn runtime_connector() -> Box<dyn Connector + Send> {
+    let (_, factory) = get_connector_factories()
+        .into_iter()
+        .find(|(name, _)| *name == "hermes")
+        .expect("Hermes must be available through CASS's production registry");
+    factory()
+}
+
+fn write_store(home: &Path, session_id: &str, content: &str) -> PathBuf {
+    fs::create_dir_all(home).expect("create Hermes home");
+    let path = home.join("state.db");
+    let conn = create_hermes_db(&path);
+    insert_session(
+        &conn,
+        session_id,
+        Some("cli"),
+        Some("fixture-model"),
+        Some(content),
+        Some(1_700_000_000.0),
+        None,
+        1,
+        0,
+        0,
+    );
+    insert_message(&conn, session_id, "user", content, 1_700_000_001.0);
+    drop(conn);
+    path
+}
+
+fn explicit_context(data_dir: &Path, roots: &[&Path]) -> ScanContext {
+    ScanContext::with_roots(
+        data_dir.to_path_buf(),
+        roots
+            .iter()
+            .map(|root| ScanRoot::local(root.to_path_buf()))
+            .collect(),
+        None,
+    )
+}
+
+fn assert_capturable_database_bundle(
+    sources: &[DiscoveredSourceFile],
+    database: &Path,
+    selected_root: &ScanRoot,
+) {
+    let database = dunce::canonicalize(database).unwrap();
+    let mut wal_name = database.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal = PathBuf::from(wal_name);
+    assert_eq!(
+        sources
+            .iter()
+            .filter(|source| source.role == DiscoveredSourceRole::SqliteDatabase)
+            .map(|source| source.source_path.clone())
+            .collect::<Vec<_>>(),
+        vec![database.clone()],
+        "capture must retain exactly the selected physical database"
+    );
+    assert!(sources.iter().any(|source| {
+        source.source_path == wal
+            && source.role == DiscoveredSourceRole::MetadataSidecar
+            && source.required_for_reconstruction
+    }));
+    for source in sources {
+        assert_eq!(source.scan_root, database.parent().unwrap());
+        assert!(source.source_path.starts_with(&source.scan_root));
+        assert_eq!(
+            source.source_path,
+            dunce::canonicalize(&source.source_path).unwrap(),
+            "capture paths must not contain symlink components"
+        );
+        assert_eq!(source.origin, selected_root.origin);
+        assert_eq!(source.platform, selected_root.platform);
+    }
+}
+
+#[test]
+fn hermes_registry_indexes_root_and_profiles_with_stable_distinct_identities() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("hermes-home");
+    let stores = [
+        (
+            "default",
+            write_store(&home, "shared-session", "root history"),
+        ),
+        (
+            "dev",
+            write_store(&home.join("profiles/dev"), "shared-session", "dev history"),
+        ),
+        (
+            "work",
+            write_store(
+                &home.join("profiles/work"),
+                "shared-session",
+                "work history",
+            ),
+        ),
+    ];
+    let ctx = explicit_context(&temp.path().join("cass-data"), &[&home]);
+    let connector = runtime_connector();
+    let conversations = connector.scan(&ctx).expect("scan all Hermes profiles");
+    assert_eq!(conversations.len(), 3);
+    assert_eq!(
+        conversations
+            .iter()
+            .map(|conversation| conversation
+                .external_id
+                .as_deref()
+                .expect("session identity"))
+            .collect::<BTreeSet<_>>()
+            .len(),
+        3,
+        "equal native session IDs in independent stores must never merge"
+    );
+
+    for (profile, database) in &stores {
+        let conversation = conversations
+            .iter()
+            .find(|conversation| conversation.metadata["profile"] == *profile)
+            .expect("each store must retain its profile attribution");
+        assert_eq!(conversation.metadata["session_id"], "shared-session");
+        assert_eq!(conversation.source_path, database.join("shared-session"));
+        if *profile == "default" {
+            assert_eq!(conversation.external_id.as_deref(), Some("shared-session"));
+        }
+        let mut selectors = vec![database.as_path()];
+        if *profile != "default" {
+            selectors.push(database.parent().unwrap());
+        }
+        for selector in selectors {
+            let selected = HermesConnector::new()
+                .scan(&explicit_context(&ctx.data_dir, &[selector]))
+                .expect("scan a single store");
+            assert_eq!(selected.len(), 1, "selector: {}", selector.display());
+            assert_eq!(selected[0].external_id, conversation.external_id);
+            assert_eq!(selected[0].metadata["profile"], *profile);
+        }
+    }
+
+    let identities = |conversations: &[NormalizedConversation]| {
+        conversations
+            .iter()
+            .map(|conversation| {
+                (
+                    conversation.source_path.clone(),
+                    conversation.external_id.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let repeated = connector.scan(&ctx).expect("repeat profile scan");
+    assert_eq!(repeated.len(), 3);
+    assert_eq!(identities(&repeated), identities(&conversations));
+
+    let discovered = connector
+        .discover_source_files(&ctx)
+        .expect("discover profile databases");
+    let actual: BTreeSet<_> = discovered
+        .iter()
+        .filter(|source| source.role == DiscoveredSourceRole::SqliteDatabase)
+        .map(|source| source.source_path.clone())
+        .collect();
+    let expected: BTreeSet<_> = stores
+        .iter()
+        .map(|(_, path)| dunce::canonicalize(path).unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn hermes_profile_only_homes_keep_explicit_scope_and_do_not_recurse_into_backups() {
+    let temp = TempDir::new().unwrap();
+    let copied_home = temp.path().join("copied-home");
+    let hermes_home = copied_home.join(".hermes");
+    let dev = write_store(
+        &hermes_home.join("profiles/dev"),
+        "dev-session",
+        "dev history",
+    );
+    write_store(&hermes_home.join("backups"), "backup", "unselected backup");
+    write_store(
+        &hermes_home.join("profiles/dev/backups"),
+        "profile-backup",
+        "unselected profile backup",
+    );
+    fs::create_dir_all(hermes_home.join("profiles/empty")).unwrap();
+    let data_dir = temp.path().join("cass-data");
+    write_store(&data_dir, "unrelated", "unrelated data directory");
+
+    for selected_home in [&copied_home, &hermes_home] {
+        let ctx = explicit_context(&data_dir, &[selected_home]);
+        let conversations = runtime_connector().scan(&ctx).expect("profile-only home");
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].metadata["profile"], "dev");
+        assert_eq!(conversations[0].source_path, dev.join("dev-session"));
+    }
+    let absent = temp.path().join("missing-home");
+    assert!(
+        runtime_connector()
+            .scan(&explicit_context(&data_dir, &[&absent]))
+            .expect("absent explicit home is empty")
+            .is_empty(),
+        "an empty explicit selection must not fall back to ctx.data_dir or the live home"
+    );
+}
+
+#[test]
+fn hermes_profile_identity_is_store_scoped_and_overlapping_roots_are_deduplicated() {
+    let temp = TempDir::new().unwrap();
+    let first = temp.path().join("first-home");
+    let second = temp.path().join("second-home");
+    let first_db = write_store(&first.join("profiles/dev"), "shared-session", "first dev");
+    let second_db = write_store(&second.join("profiles/dev"), "shared-session", "second dev");
+    let ctx = explicit_context(
+        &temp.path().join("cass-data"),
+        &[&first, first_db.parent().unwrap(), &first_db, &second],
+    );
+    let conversations = runtime_connector()
+        .scan(&ctx)
+        .expect("scan overlapping stores");
+    assert_eq!(conversations.len(), 2);
+    assert_ne!(conversations[0].external_id, conversations[1].external_id);
+    assert!(
+        conversations
+            .iter()
+            .all(|conversation| conversation.metadata["profile"] == "dev")
+    );
+    for db in [first_db, second_db] {
+        assert!(
+            conversations
+                .iter()
+                .any(|conversation| conversation.source_path == db.join("shared-session"))
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hermes_symlink_aliases_share_one_physical_profile_identity() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("hermes-home");
+    let database = write_store(&home.join("profiles/dev"), "session", "physical profile");
+    let writer = Connection::open(database.to_string_lossy().as_ref()).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    insert_message(
+        &writer,
+        "session",
+        "assistant",
+        "physical WAL",
+        1_700_000_002.0,
+    );
+    assert!(database.with_file_name("state.db-wal").is_file());
+    let alias = temp.path().join("home-alias");
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let alias_db = alias.join("profiles/dev/state.db");
+    let data_dir = temp.path().join("cass-data");
+    let connector = runtime_connector();
+    let direct = connector
+        .scan(&explicit_context(&data_dir, &[&database]))
+        .unwrap();
+    let overlapping = explicit_context(&data_dir, &[&alias, &home, &database, &alias_db]);
+    let conversations = connector.scan(&overlapping).unwrap();
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].external_id, direct[0].external_id);
+    assert_eq!(conversations[0].metadata["profile"], "dev");
+    let sources = connector.discover_source_files(&overlapping).unwrap();
+    assert_eq!(
+        sources
+            .iter()
+            .filter(|source| source.role == DiscoveredSourceRole::SqliteDatabase)
+            .count(),
+        1,
+        "aliases must not produce duplicate source captures"
+    );
+    assert_capturable_database_bundle(&sources, &database, &overlapping.scan_roots[0]);
+
+    let alias_wal = alias_db.with_file_name("state.db-wal");
+    let file_alias = temp.path().join("linked-state.db");
+    std::os::unix::fs::symlink(&database, &file_alias).unwrap();
+    let file_alias_wal = file_alias.with_file_name("linked-state.db-wal");
+    assert!(
+        !file_alias_wal.exists(),
+        "the WAL lives beside the symlink target"
+    );
+    for selected in [&alias, &alias_db, &alias_wal, &file_alias, &file_alias_wal] {
+        let root = ScanRoot::remote(
+            selected.to_path_buf(),
+            Origin::remote_with_host("hermes-mirror", "workstation"),
+            Some(Platform::Linux),
+        );
+        let ctx = ScanContext::with_roots(data_dir.clone(), vec![root.clone()], None);
+        let sources = connector.discover_source_files(&ctx).unwrap();
+        assert_capturable_database_bundle(&sources, &database, &root);
+    }
+}
+
+#[test]
+fn hermes_incremental_scan_keeps_old_profiles_and_reads_exact_profile_wal() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("hermes-home");
+    let dev = write_store(&home.join("profiles/dev"), "old-session", "original prompt");
+    let old_profile = write_store(
+        &home.join("profiles/archive"),
+        "old-archive",
+        "previously missed history",
+    );
+    let writer = Connection::open(dev.to_string_lossy().as_ref()).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    let database_before = fs::read(&dev).unwrap();
+    insert_message(
+        &writer,
+        "old-session",
+        "assistant",
+        "new WAL answer",
+        1_700_000_002.0,
+    );
+    let wal = dev.with_file_name("state.db-wal");
+    assert!(
+        fs::metadata(&wal).unwrap().len() > 32,
+        "fixture must retain committed WAL frames"
+    );
+    assert_eq!(
+        fs::read(&dev).unwrap(),
+        database_before,
+        "new message must be in the WAL only"
+    );
+
+    let cutoff = 1_700_000_010_000_u64;
+    for db in [&dev, &old_profile] {
+        fs::File::options()
+            .write(true)
+            .open(db)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(cutoff - 1))
+            .unwrap();
+    }
+    fs::File::options()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_millis(cutoff + 1))
+        .unwrap();
+    let data_dir = temp.path().join("cass-data");
+    let mut ctx = explicit_context(&data_dir, &[&home]);
+    ctx.since_ts = Some(i64::try_from(cutoff).unwrap());
+    let conversations = runtime_connector()
+        .scan(&ctx)
+        .expect("incremental profile scan");
+    assert_eq!(
+        conversations.len(),
+        2,
+        "the first profile-aware refresh must recover histories older than the global watermark"
+    );
+    let updated = conversations
+        .iter()
+        .find(|conversation| conversation.metadata["profile"] == "dev")
+        .unwrap();
+    assert_eq!(updated.messages.len(), 2);
+    assert_eq!(updated.messages[1].content, "new WAL answer");
+
+    let mut exact = explicit_context(&data_dir, &[&wal]);
+    exact.since_ts = ctx.since_ts;
+    let selected = runtime_connector()
+        .scan(&exact)
+        .expect("exact profile WAL scan");
+    assert_eq!(
+        selected.len(),
+        1,
+        "a WAL event must not expand to sibling profiles"
+    );
+    assert_eq!(selected[0].external_id, updated.external_id);
+    assert_eq!(selected[0].metadata["profile"], "dev");
+    assert_eq!(selected[0].messages[1].content, "new WAL answer");
+    for selected in [&dev, &wal] {
+        let root = ScanRoot::local(selected.to_path_buf());
+        let ctx = ScanContext::with_roots(data_dir.clone(), vec![root.clone()], None);
+        let sources = runtime_connector().discover_source_files(&ctx).unwrap();
+        assert_capturable_database_bundle(&sources, &dev, &root);
+    }
+}
+
+#[test]
+fn hermes_corrupt_profile_does_not_hide_healthy_stores() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("hermes-home");
+    write_store(&home, "root-session", "root history");
+    write_store(
+        &home.join("profiles/z-healthy"),
+        "healthy-session",
+        "healthy profile history",
+    );
+    let corrupt = home.join("profiles/a-corrupt/state.db");
+    fs::create_dir_all(corrupt.parent().unwrap()).unwrap();
+    fs::write(&corrupt, b"corrupt Hermes database").unwrap();
+    let mut conversations = Vec::new();
+    // A selected corrupt store may report a partial error, but every healthy
+    // store must still reach the consumer, including profiles ordered after it.
+    let _scan_result = runtime_connector().scan_with_callback(
+        &explicit_context(&temp.path().join("cass-data"), &[&home]),
+        &mut |conversation| {
+            conversations.push(conversation);
+            Ok(())
+        },
+    );
+    assert_eq!(conversations.len(), 2);
+    assert_eq!(
+        conversations
+            .iter()
+            .map(|conversation| conversation.metadata["profile"].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["default", "z-healthy"])
+    );
+}
+
+#[test]
+fn hermes_profile_upgrade_preserves_legacy_rows_without_merging_root_or_other_profiles() {
+    assert_hermes_profile_upgrade(true);
+}
+
+#[test]
+fn hermes_default_only_watch_preserves_legacy_profile_before_later_profile_scan() {
+    assert_hermes_profile_upgrade(false);
+}
+
+fn assert_hermes_profile_upgrade(batched: bool) {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("hermes-home");
+    let root_db = write_store(&home, "shared-session", "default conversation");
+    let dev_db = write_store(
+        &home.join("profiles/dev"),
+        "shared-session",
+        "legacy development conversation",
+    );
+    let work_db = write_store(
+        &home.join("profiles/work"),
+        "shared-session",
+        "independent work conversation",
+    );
+    let data_dir = temp.path().join("cass-data");
+    let legacy = franken_agent_detection::HermesConnector::new()
+        .scan(&explicit_context(&data_dir, &[&dev_db]))
+        .expect("read profile with the pre-upgrade parser");
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].external_id.as_deref(), Some("shared-session"));
+
+    let archive = SqliteStorage::open(&temp.path().join("archive.db")).unwrap();
+    let agent_id = archive
+        .ensure_agent(&Agent {
+            id: None,
+            slug: "hermes".to_owned(),
+            name: "Hermes".to_owned(),
+            version: None,
+            kind: AgentKind::Cli,
+        })
+        .unwrap();
+    let original = archive
+        .insert_conversation_tree(agent_id, None, &map_to_internal(&legacy[0]))
+        .expect("persist the existing bare-ID profile history");
+    let original_message_id: i64 = archive
+        .raw()
+        .query_row_map("SELECT id FROM messages", &[], |row| row.get_typed(0))
+        .unwrap();
+    let ctx = explicit_context(&data_dir, &[&home]);
+    let connector = runtime_connector();
+    let mut conversations = connector.scan(&ctx).expect("scan all stores after upgrade");
+    // Watch queues and persistence batches need not retain discovery order.
+    conversations.sort_by_key(|conversation| conversation.metadata["profile"] != "default");
+    assert_eq!(conversations[0].metadata["profile"], "default");
+    if !batched {
+        let default_only = connector
+            .scan(&explicit_context(&data_dir, &[&root_db]))
+            .expect("a watch event can select the default database alone");
+        assert_eq!(default_only.len(), 1);
+        let outcome = archive
+            .insert_conversation_tree(agent_id, None, &map_to_internal(&default_only[0]))
+            .expect("persist a default-only event before any profile packet");
+        assert_ne!(outcome.conversation_id, original.conversation_id);
+        let intermediate = archive.list_conversations(10, 0).unwrap();
+        assert_eq!(intermediate.len(), 2);
+        let preserved = intermediate
+            .iter()
+            .find(|conversation| conversation.id == Some(original.conversation_id))
+            .expect("the legacy profile row must survive the default-only event");
+        assert_ne!(preserved.external_id.as_deref(), Some("shared-session"));
+        assert_eq!(preserved.source_path, dev_db.join("shared-session"));
+        assert_eq!(preserved.metadata_json["profile"], "dev");
+        assert_eq!(preserved.metadata_json["session_id"], "shared-session");
+    }
+    let mapped: Vec<_> = conversations.iter().map(map_to_internal).collect();
+    let outcomes = if batched {
+        let batch: Vec<_> = mapped
+            .iter()
+            .map(|conversation| (agent_id, None, conversation))
+            .collect();
+        archive
+            .insert_conversations_batched(&batch)
+            .expect("persist the default-first aggregate batch")
+    } else {
+        mapped
+            .iter()
+            .map(|conversation| {
+                archive
+                    .insert_conversation_tree(agent_id, None, conversation)
+                    .expect("persist the later profile-aware history")
+            })
+            .collect()
+    };
+    assert_eq!(outcomes.len(), 3);
+    let mut first_ids = BTreeMap::new();
+    for (conversation, outcome) in conversations.iter().zip(outcomes) {
+        let profile = conversation.metadata["profile"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(first_ids.insert(profile, outcome.conversation_id).is_none());
+    }
+    assert_eq!(first_ids.len(), 3);
+    assert_eq!(first_ids["dev"], original.conversation_id);
+    assert_ne!(first_ids["default"], original.conversation_id);
+    assert_ne!(first_ids["work"], original.conversation_id);
+    assert_ne!(first_ids["default"], first_ids["work"]);
+    let persisted = archive.list_conversations(10, 0).unwrap();
+    assert_eq!(persisted.len(), 3);
+    for (profile, id) in &first_ids {
+        let conversation = persisted
+            .iter()
+            .find(|conversation| conversation.id == Some(*id))
+            .unwrap();
+        assert_eq!(conversation.metadata_json["profile"], profile.as_str());
+        assert_eq!(conversation.metadata_json["session_id"], "shared-session");
+    }
+
+    for conversation in connector.scan(&ctx).expect("repeat upgraded scan") {
+        let outcome = archive
+            .insert_conversation_tree(agent_id, None, &map_to_internal(&conversation))
+            .expect("replay the upgraded profile");
+        let profile = conversation.metadata["profile"].as_str().unwrap();
+        assert_eq!(outcome.conversation_id, first_ids[profile]);
+    }
+    let rows = archive
+        .raw()
+        .query(
+            "SELECT c.id,c.source_path,m.id,m.content FROM conversations c
+             JOIN messages m ON m.conversation_id=c.id ORDER BY c.source_path,m.idx",
+        )
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "upgrade and replay must not duplicate messages"
+    );
+    let by_path: BTreeMap<_, _> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get_typed::<String>(1).unwrap(),
+                (
+                    row.get_typed::<i64>(0).unwrap(),
+                    row.get_typed::<i64>(2).unwrap(),
+                    row.get_typed::<String>(3).unwrap(),
+                ),
+            )
+        })
+        .collect();
+    for (database, profile, content) in [
+        (&root_db, "default", "default conversation"),
+        (&dev_db, "dev", "legacy development conversation"),
+        (&work_db, "work", "independent work conversation"),
+    ] {
+        let path = database
+            .join("shared-session")
+            .to_string_lossy()
+            .into_owned();
+        let (conversation_id, message_id, stored_content) = &by_path[&path];
+        assert_eq!(*conversation_id, first_ids[profile]);
+        assert_eq!(stored_content, content);
+        if profile == "dev" {
+            assert_eq!(*message_id, original_message_id);
+        }
+    }
+}
+
+fn isolated_command(program: &Path, home: &Path, hermes_home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("PATH", "")
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("HERMES_HOME", hermes_home)
+        .env("CASS_DATA_DIR", home.join("cass-data"))
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_INLINE_ANALYTICS_UPDATES", "1")
+        .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+        .env("RUST_MIN_STACK", "134217728")
+        .current_dir(home);
+    if let Ok(system_root) = dotenvy::var("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    command
+}
+
+#[test]
+fn hermes_configured_profile_only_home_is_detected_with_literal_path_separators() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom,hermes;home");
+    write_store(
+        &hermes_home.join("profiles/dev"),
+        "dev-session",
+        "configured profile",
+    );
+    write_store(
+        &home.join(".hermes"),
+        "unrelated-default",
+        "unrelated default history",
+    );
+    let mut child = isolated_command(&std::env::current_exe().unwrap(), home, &hermes_home);
+    child
+        .args([
+            "--exact",
+            "hermes_configured_profile_only_home_child",
+            "--nocapture",
+        ])
+        .env("CASS_HERMES_PROFILE_TEST_CHILD", "1")
+        .env("CASS_HERMES_PROFILE_TEST_HOME", home);
+    let output = assert_cmd::Command::from_std(child)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated profile detection failed: {output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CASS_HERMES_PROFILE_CHILD_OK"));
+}
+
+#[test]
+fn hermes_configured_profile_only_home_child() {
+    if dotenvy::var("CASS_HERMES_PROFILE_TEST_CHILD")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return;
+    }
+    let home = PathBuf::from(dotenvy::var("CASS_HERMES_PROFILE_TEST_HOME").unwrap());
+    let hermes_home = PathBuf::from(dotenvy::var("HERMES_HOME").unwrap());
+    let connector = runtime_connector();
+    let detection = connector.detect();
+    assert!(
+        detection.detected,
+        "profile-only Hermes home must be detected"
+    );
+    let canonical_home = hermes_home.canonicalize().unwrap();
+    assert!(
+        detection
+            .root_paths
+            .iter()
+            .any(|root| root.canonicalize().ok().as_ref() == Some(&canonical_home)),
+        "detection must include the home directory so newly created profiles can be watched"
+    );
+    let ctx = ScanContext::local_default(home.join("cass-data"), None);
+    let conversations = connector.scan(&ctx).expect("configured profile-only scan");
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].metadata["profile"], "dev");
+    assert_eq!(conversations[0].metadata["session_id"], "dev-session");
+    assert!(conversations[0].source_path.starts_with(hermes_home));
+    eprintln!("CASS_HERMES_PROFILE_CHILD_OK");
+}
+
+#[test]
+fn hermes_non_db_filename_override_preserves_precedence_and_explicit_scope() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("configured-home");
+    write_store(&hermes_home, "home-session", "unselected configured root");
+    write_store(
+        &hermes_home.join("profiles/selected"),
+        "selected-session",
+        "explicitly selected profile",
+    );
+    write_store(
+        &home.join(".hermes"),
+        "default-session",
+        "unselected default root",
+    );
+    write_store(
+        &home.join("cass-data"),
+        "unrelated-state",
+        "unselected data directory",
+    );
+    let database = home.join("history.sqlite");
+    let conn = create_hermes_db(&database);
+    insert_session(
+        &conn,
+        "override-session",
+        Some("cli"),
+        None,
+        Some("database override"),
+        Some(1_700_000_000.0),
+        None,
+        1,
+        0,
+        0,
+    );
+    insert_message(
+        &conn,
+        "override-session",
+        "user",
+        "explicit database override",
+        1_700_000_001.0,
+    );
+    drop(conn);
+    let mut child = isolated_command(&std::env::current_exe().unwrap(), home, &hermes_home);
+    child
+        .args([
+            "--exact",
+            "hermes_non_db_filename_override_child",
+            "--nocapture",
+        ])
+        .env("CASS_HERMES_OVERRIDE_TEST_CHILD", "1")
+        .env("CASS_HERMES_PROFILE_TEST_HOME", home)
+        .env("HERMES_SQLITE_DB", database);
+    let output = assert_cmd::Command::from_std(child)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated database override failed: {output:?}"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("CASS_HERMES_OVERRIDE_CHILD_OK"));
+}
+
+#[test]
+fn hermes_non_db_filename_override_child() {
+    if dotenvy::var("CASS_HERMES_OVERRIDE_TEST_CHILD")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return;
+    }
+    let home = PathBuf::from(dotenvy::var("CASS_HERMES_PROFILE_TEST_HOME").unwrap());
+    let database = PathBuf::from(dotenvy::var("HERMES_SQLITE_DB").unwrap());
+    let hermes_home = PathBuf::from(dotenvy::var("HERMES_HOME").unwrap());
+    let data_dir = home.join("cass-data");
+    let connector = runtime_connector();
+    let detection = connector.detect();
+    assert!(detection.detected);
+    assert_eq!(detection.root_paths.len(), 1);
+    assert_eq!(
+        detection.root_paths[0].canonicalize().unwrap(),
+        database.canonicalize().unwrap()
+    );
+    let ctx = ScanContext::local_default(data_dir.clone(), None);
+    let conversations = connector.scan(&ctx).expect("non-.db configured database");
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].metadata["session_id"], "override-session");
+    assert_eq!(
+        conversations[0].source_path,
+        database.join("override-session")
+    );
+
+    let selected_home = hermes_home.join("profiles/selected");
+    let selected_db = selected_home.join("state.db");
+    for selected in [&selected_home, &selected_db] {
+        let explicit = explicit_context(&data_dir, &[selected]);
+        let conversations = connector
+            .scan(&explicit)
+            .expect("explicit profile wins over global override");
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].metadata["profile"], "selected");
+        assert_eq!(conversations[0].metadata["session_id"], "selected-session");
+        assert_eq!(
+            conversations[0].source_path,
+            selected_db.join("selected-session")
+        );
+        let sources = connector.discover_source_files(&explicit).unwrap();
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|source| source.role == DiscoveredSourceRole::SqliteDatabase)
+                .map(|source| source.source_path.clone())
+                .collect::<Vec<_>>(),
+            vec![dunce::canonicalize(&selected_db).unwrap()]
+        );
+    }
+    assert!(
+        connector
+            .scan(&explicit_context(&data_dir, &[&home.join("missing.db")]))
+            .expect("missing explicit database must remain scoped")
+            .is_empty()
+    );
+    eprintln!("CASS_HERMES_OVERRIDE_CHILD_OK");
+}
+
+fn cli_json(home: &Path, hermes_home: &Path, args: &[&str]) -> Value {
+    let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_cass")), home, hermes_home);
+    command.args(["--color", "never"]).args(args);
+    let output = assert_cmd::Command::from_std(command)
+        .timeout(Duration::from_secs(180))
+        .output()
+        .expect("run CASS against isolated Hermes stores");
+    assert!(output.status.success(), "CASS {args:?} failed: {output:?}");
+    serde_json::from_slice(&output.stdout).expect("CASS JSON response")
+}
+
+#[test]
+fn hermes_cli_indexes_and_searches_same_id_profiles_without_replay_duplicates() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom-hermes");
+    for (relative, content) in [
+        ("", "hermesprofileneedle default conversation"),
+        (
+            "profiles/dev",
+            "hermesprofileneedle development conversation",
+        ),
+        ("profiles/work", "hermesprofileneedle work conversation"),
+    ] {
+        write_store(&hermes_home.join(relative), "shared-session", content);
+    }
+    let result = cli_json(home, &hermes_home, &["index", "--full", "--json"]);
+    assert_eq!(result["success"], true, "{result}");
+    let canonical = || {
+        let archive =
+            SqliteStorage::open_readonly(&home.join("cass-data/agent_search.db")).unwrap();
+        // The public reader decodes both metadata_bin and historical JSON.
+        let mut conversations = archive.list_conversations(10, 0).unwrap();
+        conversations.retain(|conversation| conversation.agent_slug == "hermes");
+        conversations.sort_by(|left, right| left.source_path.cmp(&right.source_path));
+        let mut rows = Vec::new();
+        for conversation in conversations {
+            let id = conversation.id.unwrap();
+            let external_id = conversation.external_id.unwrap();
+            let identity_metadata = serde_json::json!({
+                "profile": conversation.metadata_json["profile"],
+                "session_id": conversation.metadata_json["session_id"],
+            });
+            for message in archive.fetch_messages(id).unwrap() {
+                rows.push((
+                    id,
+                    external_id.clone(),
+                    identity_metadata.clone(),
+                    message.id.unwrap(),
+                    message.content,
+                ));
+            }
+        }
+        rows
+    };
+    let before = canonical();
+    assert_eq!(before.len(), 3);
+    assert_eq!(
+        before
+            .iter()
+            .map(|row| row.0)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        3,
+        "independent profiles must occupy independent canonical conversations"
+    );
+    assert_eq!(
+        before
+            .iter()
+            .map(|row| &row.1)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        3
+    );
+    let profiles: BTreeSet<_> = before
+        .iter()
+        .map(|row| {
+            let metadata = &row.2;
+            assert_eq!(metadata["session_id"], "shared-session");
+            metadata["profile"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        profiles,
+        BTreeSet::from(["default".to_owned(), "dev".to_owned(), "work".to_owned()])
+    );
+
+    let search = cli_json(
+        home,
+        &hermes_home,
+        &[
+            "search",
+            "hermesprofileneedle",
+            "--agent",
+            "hermes",
+            "--mode",
+            "lexical",
+            "--json",
+            "--no-maintenance",
+        ],
+    );
+    assert_eq!(search["hits"].as_array().map(Vec::len), Some(3), "{search}");
+    assert_ne!(
+        search.pointer("/budget/timed_out").and_then(Value::as_bool),
+        Some(true)
+    );
+    let replay = cli_json(home, &hermes_home, &["index", "--full", "--json"]);
+    assert_eq!(replay["success"], true, "{replay}");
+    assert_eq!(
+        canonical(),
+        before,
+        "reindexing must preserve canonical conversation and message identities"
+    );
 }

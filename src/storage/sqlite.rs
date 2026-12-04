@@ -10456,6 +10456,13 @@ fn franken_find_existing_conversation_with_tail_by_key(
         external_id,
     } = key
     {
+        franken_promote_legacy_hermes_profile_collision(
+            tx,
+            source_id,
+            *agent_id,
+            external_id,
+            conv,
+        )?;
         let lookup_key = conversation_external_lookup_key(source_id, *agent_id, external_id);
         if let Some(existing) = franken_find_external_conversation_tail_lookup(tx, &lookup_key)? {
             return Ok(Some(existing));
@@ -19278,8 +19285,12 @@ impl FrankenStorage {
             let mut session_count_delta = 1_i64;
             let conversation_key = conversation_merge_key(agent_id, conv);
 
-            let existing_conv_id = if let Some(existing_id) =
-                pending_conversation_ids.get(&conversation_key)
+            // Hermes may re-key an archived profile's bare native ID while
+            // handling a default-store packet. Revalidate its canonical key
+            // instead of accepting an earlier binding from this batch.
+            let existing_conv_id = if let Some(existing_id) = pending_conversation_ids
+                .get(&conversation_key)
+                .filter(|_| conv.agent_slug != "hermes")
             {
                 Some(*existing_id)
             } else {
@@ -20477,11 +20488,124 @@ fn franken_insert_external_conversation_tail_lookup(
 ///   already embeds the conversation uuid and is never reused for a different
 ///   session. Conversations under the IDE store re-key from the bare `<uuid>`
 ///   to `ide/<uuid>` once the connector distinguishes the two stores (#454).
+/// - `hermes`: logical paths are `<database>/<encoded-native-session-id>`.
+///   A profile indexed explicitly before multi-profile discovery retains its
+///   canonical row when its bare ID becomes store-qualified (#588). The
+///   existing start/message checks still guard against a reused database path.
 ///
 /// Other providers may legitimately reuse a source path for unrelated
 /// external sessions and must stay out of this lane.
 fn source_path_is_durable_conversation_identity(agent_slug: &str) -> bool {
-    matches!(agent_slug, "omp" | "pi_agent" | "antigravity")
+    matches!(agent_slug, "omp" | "pi_agent" | "antigravity" | "hermes")
+}
+
+/// Free the default store's native ID when it still belongs to a profile
+/// indexed before store-qualified Hermes identities. This must run before
+/// either derived external lookup is accepted: watch packets and persistence
+/// batches can reach the default store before the profile is scanned again.
+fn franken_promote_legacy_hermes_profile_collision(
+    tx: &FrankenTransaction<'_>,
+    source_id: &str,
+    agent_id: i64,
+    external_id: &str,
+    conv: Option<&Conversation>,
+) -> Result<()> {
+    let Some(conv) = conv.filter(|conv| {
+        conv.agent_slug == "hermes"
+            && conv
+                .metadata_json
+                .get("session_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(external_id)
+    }) else {
+        return Ok(());
+    };
+    let existing: Option<(i64, String)> = tx
+        .query_row_map(
+            "SELECT id, source_path FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3",
+            fparams![source_id, agent_id, external_id],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )
+        .optional()?;
+    let Some((existing_id, existing_source_path)) = existing else {
+        return Ok(());
+    };
+    let existing_source_path = Path::new(&existing_source_path);
+    let reconcile_same_store_metadata = || -> Result<()> {
+        if let Some(profile) = conv
+            .metadata_json
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            && franken_reconcile_hermes_profile_metadata(tx, existing_id, profile, external_id)?
+        {
+            record_semantic_conversation_changes(tx, &[existing_id], true)?;
+        }
+        Ok(())
+    };
+    if existing_source_path == conv.source_path {
+        return reconcile_same_store_metadata();
+    }
+
+    let encoded_session_id = urlencoding::encode(external_id);
+    let handle_matches_native_id = |path: &Path| {
+        path.file_name().and_then(|name| name.to_str()) == Some(encoded_session_id.as_ref())
+    };
+    anyhow::ensure!(
+        handle_matches_native_id(existing_source_path)
+            && handle_matches_native_id(&conv.source_path),
+        "cannot reconcile Hermes native ID {external_id:?} across different source handles; history preserved"
+    );
+    let existing_database = existing_source_path
+        .parent()
+        .context("Hermes archived source handle has no database owner")?;
+    let incoming_database = conv
+        .source_path
+        .parent()
+        .context("Hermes incoming source handle has no database owner")?;
+    let existing_physical = dunce::canonicalize(existing_database).ok();
+    if let (Some(existing_physical), Ok(incoming_physical)) = (
+        existing_physical.as_ref(),
+        dunce::canonicalize(incoming_database),
+    ) && *existing_physical == incoming_physical
+    {
+        return reconcile_same_store_metadata();
+    }
+
+    let profile_external_id =
+        crate::connectors::hermes::profile_external_id(existing_database, external_id)
+            .with_context(|| {
+                format!(
+                    "cannot reconcile Hermes native ID {external_id:?} across independent databases: archived store {} is not a named profile; history preserved",
+                    existing_database.display()
+                )
+            })?;
+    let profile = existing_physical
+        .as_deref()
+        .and_then(crate::connectors::hermes::profile_name)
+        .or_else(|| crate::connectors::hermes::profile_name(existing_database))
+        .context("Hermes archived profile has no profile name")?;
+    let occupied_id: Option<i64> = tx
+        .query_row_map(
+            "SELECT id FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3",
+            fparams![source_id, agent_id, profile_external_id.as_str()],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    anyhow::ensure!(
+        occupied_id.is_none_or(|id| id == existing_id),
+        "cannot promote legacy Hermes profile for source_id={source_id}: its store-qualified identity already belongs to another conversation; history preserved"
+    );
+    franken_rekey_conversation_external_identity(
+        tx,
+        source_id,
+        agent_id,
+        &profile_external_id,
+        existing_id,
+        Some((&profile, external_id)),
+    )?;
+    Ok(())
 }
 
 /// Recover the first ingest after a previously indexed transcript acquires a
@@ -20558,12 +20682,83 @@ fn franken_promote_pi_family_external_identity_by_source_path(
         existing_id
     };
 
+    let hermes_profile = (conv.agent_slug == "hermes")
+        .then(|| {
+            Some((
+                conv.metadata_json.get("profile")?.as_str()?,
+                conv.metadata_json.get("session_id")?.as_str()?,
+            ))
+        })
+        .flatten();
+    franken_rekey_conversation_external_identity(
+        tx,
+        source_id,
+        agent_id,
+        external_id,
+        existing_id,
+        hermes_profile,
+    )
+    .map(Some)
+}
+
+fn franken_reconcile_hermes_profile_metadata(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    profile: &str,
+    session_id: &str,
+) -> Result<bool> {
+    let mut metadata = tx.query_row_map(
+        "SELECT metadata_json, metadata_bin FROM conversations WHERE id = ?1",
+        fparams![conversation_id],
+        |row| Ok(franken_read_metadata_compat(row, 0, 1)),
+    )?;
+    anyhow::ensure!(
+        metadata.is_object(),
+        "cannot promote Hermes profile metadata for conversation {conversation_id}: canonical metadata is not an object"
+    );
+    anyhow::ensure!(
+        metadata
+            .get("session_id")
+            .is_none_or(|value| value.as_str() == Some(session_id)),
+        "cannot promote Hermes profile metadata for conversation {conversation_id}: native session ID contradicts its source handle"
+    );
+    if metadata.get("profile").and_then(serde_json::Value::as_str) == Some(profile)
+        && metadata.get("session_id").and_then(serde_json::Value::as_str) == Some(session_id)
+    {
+        return Ok(false);
+    }
+    metadata["profile"] = serde_json::json!(profile);
+    metadata["session_id"] = serde_json::json!(session_id);
+    let (json, binary) = franken_metadata_insert_payload(&metadata)?;
+    tx.execute_compat(
+        "UPDATE conversations SET metadata_json = ?1, metadata_bin = ?2 WHERE id = ?3",
+        fparams![json.as_deref(), binary.as_deref(), conversation_id],
+    )?;
+    Ok(true)
+}
+
+/// Update the canonical identity and both derived lookups together, retaining
+/// conversation/message row IDs and announcing the identity change to search.
+fn franken_rekey_conversation_external_identity(
+    tx: &FrankenTransaction<'_>,
+    source_id: &str,
+    agent_id: i64,
+    external_id: &str,
+    existing_id: i64,
+    hermes_profile: Option<(&str, &str)>,
+) -> Result<ExistingConversationWithTail> {
     let existing_external_id: Option<String> = tx.query_row_map(
         "SELECT external_id FROM conversations WHERE id = ?1",
         fparams![existing_id],
         |row| row.get_typed(0),
     )?;
-    if existing_external_id.as_deref() != Some(external_id) {
+    let metadata_changed = if let Some((profile, session_id)) = hermes_profile {
+        franken_reconcile_hermes_profile_metadata(tx, existing_id, profile, session_id)?
+    } else {
+        false
+    };
+    let identity_changed = existing_external_id.as_deref() != Some(external_id);
+    if identity_changed {
         tx.execute_compat(
             "DELETE FROM conversation_external_lookup WHERE conversation_id = ?1",
             fparams![existing_id],
@@ -20576,6 +20771,8 @@ fn franken_promote_pi_family_external_identity_by_source_path(
             "UPDATE conversations SET external_id = ?1 WHERE id = ?2",
             fparams![external_id, existing_id],
         )?;
+    }
+    if identity_changed || metadata_changed {
         record_semantic_conversation_changes(tx, &[existing_id], true)?;
     }
 
@@ -20596,7 +20793,7 @@ fn franken_promote_pi_family_external_identity_by_source_path(
         external_id,
         existing,
     )?;
-    Ok(Some(existing))
+    Ok(existing)
 }
 
 fn franken_update_external_conversation_tail_lookup_key(
@@ -20730,6 +20927,13 @@ fn franken_find_existing_conversation_by_key_impl(
             agent_id,
             external_id,
         } => {
+            franken_promote_legacy_hermes_profile_collision(
+                tx,
+                source_id,
+                *agent_id,
+                external_id,
+                conv,
+            )?;
             let lookup_key = conversation_external_lookup_key(source_id, *agent_id, external_id);
             if let Some(existing_id) = franken_find_external_conversation_lookup(tx, &lookup_key)? {
                 return Ok(Some(existing_id));

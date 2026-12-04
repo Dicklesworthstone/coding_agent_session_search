@@ -34,6 +34,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ## [Unreleased]
 
+- **Hermes named profiles (#588).** Index the root store and immediate
+  `profiles/<name>/state.db` stores into one archive, including profile-only
+  homes and custom `HERMES_HOME` paths. Preserve profile attribution and
+  separate equal native session IDs across stores. Explicit database and
+  sidecar selections stay narrow; normal indexing includes older profile
+  history and watch mode refreshes database/WAL changes.
+
 Main commits after e5a2e9e1, the base of v0.11.0, are not yet described
 here. One fix not in v0.11.0: the active-writer census counts fusectl (the
 kernel's FUSE control filesystem) as local rather than remote.

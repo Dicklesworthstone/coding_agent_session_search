@@ -341,6 +341,10 @@ fn antigravity_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(antigravity::AntigravityConnector::new())
 }
 
+fn hermes_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(hermes::HermesConnector::new())
+}
+
 /// Return connector factories with CASS-specific wrappers applied.
 ///
 /// Codex passes through CASS's enrichment wrapper so modern `function_call`
@@ -355,6 +359,7 @@ fn antigravity_connector_factory() -> Box<dyn Connector + Send> {
 /// Devin selects the Windows roaming store while preserving explicit source scope.
 /// Antigravity admits explicitly selected primary transcript files without
 /// widening their scope beyond the owning conversation.
+/// Hermes discovers each named profile and qualifies its session identities.
 #[must_use]
 pub fn get_connector_factories() -> Vec<(&'static str, ConnectorFactory)> {
     get_connector_registrations()
@@ -410,6 +415,7 @@ pub(crate) fn get_connector_registrations() -> Vec<source_dependencies::Connecto
                 "grok_bot" => ConnectorRegistration::new(name, grok_bot_connector_factory),
                 "copilot" => ConnectorRegistration::new(name, copilot_connector_factory),
                 "antigravity" => ConnectorRegistration::new(name, antigravity_connector_factory),
+                "hermes" => ConnectorRegistration::new(name, hermes_connector_factory),
                 _ => ConnectorRegistration::new(name, factory),
             };
             registration.factory = openclaw::with_wal_freshness(name, registration.factory);
