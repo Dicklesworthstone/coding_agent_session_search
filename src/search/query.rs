@@ -11687,27 +11687,34 @@ mod tests {
 
         let identities = context
             .iter()
-            .map(|(hit, role)| (hit.conversation_id, hit.line_number, role.as_str()))
+            .map(|row| {
+                (
+                    row.hit.conversation_id,
+                    row.hit.line_number,
+                    row.role.as_str(),
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             identities,
             vec![
                 (Some(1), Some(2), "assistant"),
                 (Some(1), Some(3), "tool"),
+                (Some(1), Some(4), "assistant"),
                 (Some(2), Some(2), "assistant"),
             ],
             "overlapping anchors deduplicate canonical rows; a shared path never merges sessions"
         );
         assert_eq!(
-            context[0].0.content,
+            context[0].hit.content,
             "We chose UTF-8 with a BOM because the customer opens the CSV in Excel."
         );
-        assert!(context.iter().all(|(hit, _)| hit.score == 0.0));
-        assert!(context.iter().all(|(hit, _)| hit.source_id == "local"));
+        assert!(context.iter().all(|row| row.hit.score == 0.0));
+        assert!(context.iter().all(|row| row.hit.source_id == "local"));
         assert!(
             context
                 .iter()
-                .all(|(hit, _)| !hit.content.contains("another question")),
+                .all(|row| !row.hit.content.contains("another question")),
             "follow-ups stop at the next user turn"
         );
         Ok(())
@@ -11783,7 +11790,7 @@ mod tests {
             1,
             "message time must trim the following window"
         );
-        assert_eq!(context[0].0.line_number, Some(2));
+        assert_eq!(context[0].hit.line_number, Some(2));
 
         let mut wrong_agent = allowed.clone();
         wrong_agent.agents = HashSet::from(["claude_code".to_string()]);
@@ -11822,13 +11829,13 @@ mod tests {
         remote.source_filter = SourceFilter::Remote;
         let context = client.pack_answer_context(&[remote_anchor], &remote)?;
         assert_eq!(context.len(), 1);
-        assert_eq!(context[0].0.conversation_id, Some(3));
-        assert_eq!(context[0].0.source_id, "laptop");
+        assert_eq!(context[0].hit.conversation_id, Some(3));
+        assert_eq!(context[0].hit.source_id, "laptop");
         Ok(())
     }
 
     #[test]
-    fn pack_answer_context_bounds_anchors_and_following_ordinals() -> Result<()> {
+    fn pack_answer_context_bounds_anchors_and_following_rows() -> Result<()> {
         let connection = pack_context_fixture_connection()?;
         for conversation in 100_i64..133 {
             connection.execute_compat(
@@ -11836,7 +11843,7 @@ mod tests {
                  VALUES (?, 1, 1, 'local', NULL, 'Bounded fixture', '/archive/bounded.sqlite', 1000)",
                 &[ParamValue::from(conversation)],
             )?;
-            for index in 0_i64..3 {
+            for index in 0_i64..11 {
                 connection.execute_compat(
                     "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)",
                     &[
@@ -11855,14 +11862,19 @@ mod tests {
             .map(|conversation| pack_context_anchor(&client, conversation * 100))
             .collect::<Result<Vec<_>>>()?;
         let context = client.pack_answer_context(&anchors, &SearchFilters::default())?;
-        assert_eq!(context.len(), 32);
+        assert_eq!(context.len(), 32 * 8);
         assert!(
-            context.iter().all(|(hit, _)| {
-                hit.conversation_id
+            context.iter().all(|row| {
+                row.hit
+                    .conversation_id
                     .is_some_and(|id| (100..132).contains(&id))
-                    && hit.line_number == Some(2)
+                    && row
+                        .hit
+                        .line_number
+                        .is_some_and(|line| (2..=9).contains(&line))
+                    && row.anchor_message_index == 1
             }),
-            "the thirty-third anchor and second following message must stay outside the bound"
+            "the thirty-third anchor and ninth following message must stay outside the bound"
         );
         Ok(())
     }
@@ -11889,11 +11901,127 @@ mod tests {
         assert_eq!(
             context
                 .iter()
-                .map(|(hit, _)| hit.line_number)
+                .map(|row| row.hit.line_number)
                 .collect::<Vec<_>>(),
-            vec![Some(4)],
+            vec![Some(3), Some(4)],
             "body limits must not erase the next user-turn boundary"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_links_sparse_turns_through_tools_without_crossing_users() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        connection.execute_batch(
+            "UPDATE messages SET idx = idx * 10;
+             UPDATE messages SET content = 'I will inspect the CSV compatibility settings.' WHERE id = 12;
+             UPDATE messages SET content = 'We chose UTF-8 with a BOM for the CSV format in Excel.' WHERE id = 14;",
+        )?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let question = pack_context_anchor(&client, 11)?;
+        let expected_hash = question.content_hash;
+        let context = client.pack_answer_context(&[question], &SearchFilters::default())?;
+        assert_eq!(context.len(), 3);
+        assert_eq!(context[0].hit.line_number, Some(11));
+        assert_eq!(context[1].role, "tool");
+        assert_eq!(context[2].hit.line_number, Some(31));
+        assert!(context[2].hit.content.starts_with("We chose UTF-8"));
+        assert!(context.iter().all(|row| {
+            row.anchor_message_index == 1 && row.anchor_content_hash == expected_hash
+        }));
+        assert!(
+            context
+                .iter()
+                .all(|row| !row.hit.content.contains("another question"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_has_one_body_budget_and_refuses_unknown_turn_boundaries() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        let body = "x".repeat(64 * 1024);
+        connection.execute_batch(
+            "INSERT INTO conversations VALUES
+                 (100, 1, 1, 'local', NULL, 'Budget', '/archive/budget.jsonl', 1000);
+             INSERT INTO messages VALUES (1000, 100, 0, 'user', 'Which storage format did we choose?', 1000);",
+        )?;
+        for index in 1_i64..=10 {
+            connection.execute_compat(
+                "INSERT INTO messages VALUES (?, 100, ?, 'assistant', ?, 2000)",
+                &[
+                    ParamValue::from(1000 + index),
+                    ParamValue::from(index),
+                    ParamValue::from(body.as_str()),
+                ],
+            )?;
+        }
+        connection.execute_compat(
+            "UPDATE messages SET content = ? WHERE id = 22",
+            &[ParamValue::from(body.as_str())],
+        )?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let large = pack_context_anchor(&client, 1000)?;
+        let other = pack_context_anchor(&client, 21)?;
+        let small = pack_context_anchor(&client, 31)?;
+        let context =
+            client.pack_answer_context(&[large, other, small], &SearchFilters::default())?;
+        assert_eq!(
+            context
+                .iter()
+                .filter(|row| row.hit.conversation_id == Some(100))
+                .count(),
+            0,
+            "the eighth 64-KiB body cannot fit after charging the prompt; its absence must suppress earlier replies"
+        );
+        assert!(
+            !context.iter().any(|row| row.hit.conversation_id == Some(2)),
+            "a different anchor must not reset the whole-call byte budget"
+        );
+        assert!(context.iter().any(|row| row.hit.conversation_id == Some(3)));
+        assert!(
+            context
+                .iter()
+                .map(|row| row.hit.content.len())
+                .sum::<usize>()
+                < 512 * 1024
+        );
+        for role in ["u".repeat(129), "mystery".to_string(), " UsEr ".to_string()] {
+            let connection = pack_context_fixture_connection()?;
+            connection.execute_compat(
+                "UPDATE messages SET role = ? WHERE id = 13",
+                &[ParamValue::from(role)],
+            )?;
+            let client = cass_layer_b_test_client(Some(connection.into_connection()));
+            let question = pack_context_anchor(&client, 11)?;
+            let context = client.pack_answer_context(&[question], &SearchFilters::default())?;
+            assert_eq!(
+                context.len(),
+                1,
+                "an unknown role or next user must stop turn expansion"
+            );
+            assert_eq!(context[0].hit.line_number, Some(2));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_refuses_an_unavailable_latest_assistant_body() -> Result<()> {
+        for body in ["x".repeat(128 * 1024 + 1), " \n\t".to_string()] {
+            let connection = pack_context_fixture_connection()?;
+            connection.execute_compat(
+                "UPDATE messages SET content = ? WHERE id = 14",
+                &[ParamValue::from(body)],
+            )?;
+            let client = cass_layer_b_test_client(Some(connection.into_connection()));
+            let question = pack_context_anchor(&client, 11)?;
+            assert!(
+                client
+                    .pack_answer_context(&[question], &SearchFilters::default())?
+                    .is_empty(),
+                "an oversized or empty latest reply must not revive an earlier decision"
+            );
+        }
         Ok(())
     }
 

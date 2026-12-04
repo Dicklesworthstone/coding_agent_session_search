@@ -1584,6 +1584,151 @@ fn decision_lookup_returns_the_cited_answer_with_one_evidence_slot() -> Result<(
 }
 
 #[test]
+fn decision_lookup_recovers_a_same_turn_answer_after_analysis_and_tools()
+-> Result<(), Box<dyn Error>> {
+    let question = "What did we decide about the CSV format for Excel?";
+    let answer = "We chose UTF-8 with a BOM for the CSV format in Excel.";
+    let deferred = "We decided to wait before choosing the CSV format for Excel.";
+    let home = TempDir::new()?;
+    let sessions = home.path().join(".codex/sessions/2026/04/23");
+    let data_dir = home.path().join("cass_data");
+    fs::create_dir_all(&sessions)?;
+    let files = [
+        "rollout-turn-answer.jsonl",
+        "rollout-turn-next-user.jsonl",
+        "rollout-turn-deferred.jsonl",
+        "rollout-turn-choice-then-deferred.jsonl",
+    ];
+    for (case, name) in files.iter().enumerate() {
+        let mut file = fs::File::create(sessions.join(name))?;
+        let meta = serde_json::json!({
+            "timestamp": "2024-05-01T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": name, "cwd": home.path(), "cli_version": "0.42.0" }
+        });
+        writeln!(file, "{meta}")?;
+        let intermediate = if case == 1 {
+            serde_json::json!({
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "Let's start a different task."}]
+            })
+        } else {
+            // A tool can quote a plausible answer; its body is never an
+            // assistant conclusion, even when the actual reply is deferred.
+            serde_json::json!({
+                "type": "function_call_output", "call_id": "inspect-csv",
+                "output": "We chose ASCII for the CSV format in Excel."
+            })
+        };
+        let final_body = if case == 2 { deferred } else { answer };
+        let mut payloads = vec![
+            serde_json::json!({
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": question}]
+            }),
+            serde_json::json!({
+                "type": "message", "role": "assistant", "phase": "commentary",
+                "content": [{"type": "output_text", "text": "I'll inspect the CSV compatibility settings."}]
+            }),
+            intermediate,
+            serde_json::json!({
+                "type": "message", "role": "assistant",
+                "phase": if case == 3 { "commentary" } else { "final_answer" },
+                "content": [{"type": "output_text", "text": final_body}]
+            }),
+        ];
+        if case == 3 {
+            // A real assistant choice after the tool must not be resurrected
+            // when the same turn's later assistant reply defers the decision.
+            payloads.push(serde_json::json!({
+                "type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": deferred}]
+            }));
+        }
+        for (index, payload) in payloads.into_iter().enumerate() {
+            let record = serde_json::json!({
+                "timestamp": format!("2024-05-01T10:00:0{}Z", index + 1),
+                "type": "response_item", "payload": payload
+            });
+            writeln!(file, "{record}")?;
+        }
+    }
+    let mut index = isolated_cass_cmd(home.path());
+    index.env("CASS_AUTO_REFRESH", "0").arg("index");
+    for name in files {
+        index.arg("--watch-once").arg(sessions.join(name));
+    }
+    index
+        .args(["--json", "--data-dir"])
+        .arg(&data_dir)
+        .timeout(std::time::Duration::from_secs(120))
+        .assert()
+        .success();
+
+    // The strict phrase matches only the user question. Every recovered
+    // answer must be admitted from that exact canonical turn and cited itself.
+    let query = format!("\"{question}\"");
+    let selected_sessions = home.path().join("selected-sessions.txt");
+    for (case, name) in files.iter().enumerate() {
+        fs::write(
+            &selected_sessions,
+            format!("{}\n", sessions.join(name).display()),
+        )?;
+        let output = isolated_cass_cmd(home.path())
+            .env("CASS_AUTO_REFRESH", "0")
+            .args([
+                "pack",
+                &query,
+                "--mode",
+                "lexical",
+                "--robot",
+                "--max-evidence",
+                "1",
+                "--require-evidence",
+                "--sessions-from",
+            ])
+            .arg(&selected_sessions)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let json: Value = serde_json::from_slice(&output.stdout)?;
+        let evidence = json["evidence"].as_array().expect("evidence array");
+        assert_eq!(evidence.len(), 1, "{json}");
+        assert_eq!(
+            evidence[0]["excerpt"],
+            if case == 0 { answer } else { question },
+            "{json}"
+        );
+        let citation = &evidence[0]["citation"];
+        assert_eq!(citation["verified"], true, "{json}");
+        assert_eq!(
+            citation["message_index"],
+            if case == 0 { 4 } else { 1 },
+            "{json}"
+        );
+        assert_eq!(
+            citation["line_start"],
+            if case == 0 { 5 } else { 2 },
+            "{json}"
+        );
+        if case == 0 {
+            assert_eq!(citation["match_type"], "answer_context", "{json}");
+        }
+        assert!(
+            citation["source_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(*name)),
+            "{json}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pack_explicit_lexical_mode_is_not_reported_as_a_fallback() {
     assert_pack_command_returns_evidence("pack", &["--mode", "lexical"]);
 }

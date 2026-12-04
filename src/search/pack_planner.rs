@@ -214,6 +214,15 @@ impl Default for PackReadinessSnapshot {
     }
 }
 
+/// A prompt verified in the same canonical read transaction as this reply.
+/// Session identity remains the candidate's own; these coordinates never
+/// replace the reply's citation or make an arbitrary later search hit a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackContextAnchor {
+    pub message_index: usize,
+    pub content_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PackCandidate {
     pub candidate_id: String,
@@ -247,6 +256,10 @@ pub struct PackCandidate {
     pub query_phrase_count: usize,
     pub source_readiness: PackSourceReadiness,
     pub source_explicitly_requested: bool,
+    // Only an in-process canonical read may supply this association. It must
+    // neither alter the machine artifact nor be restored from untrusted JSON.
+    #[serde(skip)]
+    pub answer_context_anchors: Vec<PackContextAnchor>,
 }
 
 impl PackCandidate {
@@ -303,6 +316,7 @@ impl PackCandidate {
             query_phrase_count,
             source_readiness: PackSourceReadiness::Healthy,
             source_explicitly_requested: false,
+            answer_context_anchors: Vec::new(),
         };
         candidate.candidate_id = evidence_id(&candidate);
         candidate
@@ -319,6 +333,20 @@ impl PackCandidate {
 
     fn is_answer_context(&self) -> bool {
         self.match_type == "answer_context"
+    }
+
+    fn is_reply_to(&self, prompt: &Self) -> bool {
+        let (Some(reply_index), Some(prompt_index)) = (self.message_index, prompt.message_index)
+        else {
+            return false;
+        };
+        self.session_key() == prompt.session_key()
+            && reply_index > prompt_index
+            && ((!self.is_answer_context() && prompt_index.checked_add(1) == Some(reply_index))
+                || self.answer_context_anchors.iter().any(|anchor| {
+                    anchor.message_index == prompt_index
+                        && anchor.content_hash == prompt.content_hash
+                }))
     }
 
     fn verified_line_range(&self) -> Option<(usize, usize)> {
@@ -1699,9 +1727,10 @@ fn selected_reason(
         .unwrap_or(PackSelectedReason::BudgetFit)
 }
 
-/// Only displace a first-ranked decision question with a directly adjacent,
-/// on-topic resolution. Identical prompts in other sessions may have different
-/// replies. Always keep the answer's own identity, score, excerpt and citation.
+/// Only displace a first-ranked decision question with an on-topic resolution
+/// in its canonical turn, or a directly adjacent independent search match.
+/// Identical prompts in other sessions may have different replies. Always keep
+/// the answer's own identity, score, excerpt and citation.
 fn preferred_decision_reply(
     best: ScoredCandidate,
     eligible: &[ScoredCandidate],
@@ -1741,7 +1770,7 @@ fn preferred_decision_reply(
         return None;
     }
     let fingerprint = fingerprints[best.index]?;
-    let reply_positions: HashSet<_> = eligible
+    let prompts: Vec<_> = eligible
         .iter()
         .filter_map(|scored| {
             let prompt = &candidates[scored.index];
@@ -1755,43 +1784,53 @@ fn preferred_decision_reply(
             {
                 return None;
             }
-            Some((prompt.session_key(), prompt.message_index?.checked_add(1)?))
+            prompt.message_index?;
+            Some(prompt)
         })
         .collect();
 
-    let question_session = candidates[best.index].session_key();
-    let mut own_reply = None;
-    let mut alternative = None;
-    let mut conflicting_alternatives = false;
     let ranks_ahead = |new: ScoredCandidate, old: Option<ScoredCandidate>| {
         old.is_none_or(|old| {
             candidate_ordering(&new, &candidates[new.index], &old, &candidates[old.index]).is_lt()
         })
     };
+    let mut latest_replies = vec![None; prompts.len()];
     for &scored in eligible {
         let candidate = &candidates[scored.index];
-        let Some(ordinal) = candidate.message_index else {
+        if !matches!(
+            candidate.role,
+            PackEvidenceRole::AssistantConclusion | PackEvidenceRole::Unknown
+        ) {
             continue;
-        };
-        let session = candidate.session_key();
-        let own_session = session == question_session;
+        }
+        for (prompt, latest) in prompts.iter().zip(&mut latest_replies) {
+            // Find the latest associated assistant reply before testing its
+            // conclusion or budget. A later deferral or oversized reply must
+            // not revive an earlier choice from this same prompt occurrence.
+            if candidate.is_reply_to(prompt)
+                && latest.is_none_or(|old: ScoredCandidate| {
+                    candidate.message_index > candidates[old.index].message_index
+                        || (candidate.message_index == candidates[old.index].message_index
+                            && ranks_ahead(scored, Some(old)))
+                })
+            {
+                *latest = Some(scored);
+            }
+        }
+    }
+
+    let mut own_reply = None;
+    let mut alternative = None;
+    let mut conflicting_alternatives = false;
+    for scored in latest_replies.into_iter().flatten() {
+        let candidate = &candidates[scored.index];
         if scored.score.token_cost > evidence_tokens
-            || !matches!(
-                candidate.role,
-                PackEvidenceRole::AssistantConclusion | PackEvidenceRole::Unknown
-            )
-            || !reply_positions.contains(&(session, ordinal))
             || !states_decision_on(&excerpts[scored.index].0, &topics)
         {
             continue;
         }
         // A repeated question in the same conversation can also have a different answer.
-        if own_session
-            && candidates[best.index]
-                .message_index
-                .and_then(|n| n.checked_add(1))
-                == Some(ordinal)
-        {
+        if candidate.is_reply_to(&candidates[best.index]) {
             if ranks_ahead(scored, own_reply) {
                 own_reply = Some(scored);
             }
@@ -3340,6 +3379,7 @@ mod tests {
             query_phrase_count: 0,
             source_readiness: PackSourceReadiness::Healthy,
             source_explicitly_requested: false,
+            answer_context_anchors: Vec::new(),
         }
     }
 
@@ -3762,6 +3802,10 @@ mod tests {
         reply.lexical_score = None;
         reply.semantic_score = None;
         reply.hybrid_rank = None;
+        reply.answer_context_anchors.push(PackContextAnchor {
+            message_index: prompt.message_index.unwrap(),
+            content_hash: prompt.content_hash.clone(),
+        });
         let mut unrelated_hit = pack_search_hit("The weather is sunny.", "/s/other.jsonl", 3);
         unrelated_hit.conversation_id = Some(2);
         unrelated_hit.line_number = Some(2);
@@ -3798,6 +3842,312 @@ mod tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn canonical_turn_context_selects_the_latest_decision_after_analysis_and_tools() {
+        let question = "What did we decide about the CSV format for Excel?";
+        let answer = "We chose UTF-8 with a BOM for the CSV format in Excel.";
+        let prompt =
+            PackCandidate::from_search_hit(&pack_search_hit(question, "/s/turn.jsonl", 1), 0, 1);
+        let context = |index, role, body| {
+            let mut hit = pack_search_hit(body, "/s/turn.jsonl", index as u64);
+            hit.line_number = Some(index);
+            let mut candidate = PackCandidate::from_search_hit(&hit, 0, 0);
+            candidate.match_type = "answer_context".into();
+            candidate.lexical_score = None;
+            candidate.role = role;
+            candidate.answer_context_anchors.push(PackContextAnchor {
+                message_index: 1,
+                content_hash: prompt.content_hash.clone(),
+            });
+            candidate
+        };
+        for analysis in [
+            "I'll check the CSV format expected by Excel.",
+            "We chose Latin-1 for the CSV format in Excel.",
+        ] {
+            let reply = context(4, PackEvidenceRole::Unknown, answer);
+            let candidates = vec![
+                prompt.clone(),
+                context(2, PackEvidenceRole::Unknown, analysis),
+                context(
+                    3,
+                    PackEvidenceRole::ToolResult,
+                    "We chose ASCII for the CSV format in Excel.",
+                ),
+                reply.clone(),
+            ];
+            for reverse in [false, true] {
+                let mut candidates = candidates.clone();
+                if reverse {
+                    candidates.reverse();
+                }
+                let mut req = request(candidates);
+                req.limits.max_evidence = 1;
+                let plan = plan_answer_pack(req).unwrap();
+                assert_eq!(plan.evidence.len(), 1);
+                assert_eq!(plan.evidence[0].excerpt, answer);
+                assert_eq!(plan.evidence[0].candidate, reply);
+                assert_eq!(plan.evidence[0].candidate.message_index, Some(4));
+                assert_eq!(plan.evidence[0].selection.relevance_score, 0.0);
+                assert_eq!(
+                    plan.evidence[0].selection.selected_reason,
+                    PackSelectedReason::DecisionReply
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_turn_context_does_not_revive_a_choice_before_a_later_reply() {
+        let question = "Which compression codec did we choose for backups?";
+        let prompt = PackCandidate::from_search_hit(
+            &pack_search_hit(question, "/s/deferred-turn.jsonl", 1),
+            2,
+            0,
+        );
+        let context = |index, role, body| {
+            let mut hit = pack_search_hit(body, &prompt.source_path, index as u64);
+            hit.line_number = Some(index);
+            let mut candidate = PackCandidate::from_search_hit(&hit, 0, 0);
+            candidate.match_type = "answer_context".into();
+            candidate.lexical_score = None;
+            candidate.role = role;
+            candidate.answer_context_anchors.push(PackContextAnchor {
+                message_index: prompt.message_index.unwrap(),
+                content_hash: prompt.content_hash.clone(),
+            });
+            candidate
+        };
+        let early = context(
+            4,
+            PackEvidenceRole::Unknown,
+            "We chose gzip for the backup compression codec.",
+        );
+        let base = vec![
+            prompt.clone(),
+            context(
+                2,
+                PackEvidenceRole::Unknown,
+                "I'll inspect the backup compression settings.",
+            ),
+            context(
+                3,
+                PackEvidenceRole::ToolResult,
+                "We chose lz4 for the backup compression codec.",
+            ),
+            early.clone(),
+        ];
+        let first = |candidates, max_tokens| {
+            let mut req = request(candidates);
+            req.limits.max_tokens = max_tokens;
+            req.limits.max_evidence = 1;
+            req.limits.max_excerpt_chars = 8_000;
+            plan_answer_pack(req).unwrap().evidence.remove(0)
+        };
+        assert_eq!(first(base.clone(), 1_024).candidate, early);
+
+        let oversized = format!(
+            "We chose zstd for the backup compression codec. {}",
+            "Further explanation. ".repeat(200),
+        );
+        let evidence_tokens = pack_planner_budget(&request(Vec::new()).limits)
+            .unwrap()
+            .evidence_tokens;
+        assert!(estimated_tokens(&oversized) > evidence_tokens);
+        assert!(oversized.chars().count() < 8_000);
+        for (case, body) in [
+            (
+                "deferral",
+                "We decided to wait before choosing a backup compression codec.",
+            ),
+            (
+                "nonconclusion",
+                "I'll verify the backup compression settings before making a choice.",
+            ),
+            ("token budget", oversized.as_str()),
+        ] {
+            let later = context(5, PackEvidenceRole::Unknown, body);
+            for reverse in [false, true] {
+                let mut candidates = base.clone();
+                candidates.push(later.clone());
+                if reverse {
+                    candidates.reverse();
+                }
+                let evidence = first(candidates, 1_024);
+                assert_eq!(evidence.candidate, prompt, "later reply: {case}");
+                assert_ne!(
+                    evidence.selection.selected_reason,
+                    PackSelectedReason::DecisionReply,
+                );
+            }
+        }
+        // The longer latest reply qualifies when the budget actually fits it;
+        // the smaller budget must withhold it, never substitute the old choice.
+        let later = context(5, PackEvidenceRole::Unknown, &oversized);
+        let mut candidates = base;
+        candidates.push(later.clone());
+        assert_eq!(first(candidates, 2_048).candidate, later);
+    }
+
+    #[test]
+    fn alternative_turn_revisions_are_resolved_before_cross_turn_conflicts() {
+        let question = "Which compression codec did we choose for backups?";
+        let mut primary_hit = pack_search_hit(question, "/s/primary.jsonl", 10);
+        primary_hit.score = 20.0;
+        let primary = PackCandidate::from_search_hit(&primary_hit, 2, 0);
+        let mut second_hit = pack_search_hit(question, "/s/shared.db", 20);
+        second_hit.conversation_id = Some(2);
+        let second = PackCandidate::from_search_hit(&second_hit, 2, 0);
+        let mut third_hit = pack_search_hit(question, "/s/shared.db", 30);
+        third_hit.conversation_id = Some(3);
+        third_hit.score = 9.0;
+        let third = PackCandidate::from_search_hit(&third_hit, 2, 0);
+        let context = |prompt: &PackCandidate, index, hash, body| {
+            let mut hit = pack_search_hit(body, &prompt.source_path, hash);
+            hit.conversation_id = prompt.conversation_id;
+            hit.line_number = Some(index);
+            let mut candidate = PackCandidate::from_search_hit(&hit, 0, 0);
+            candidate.match_type = "answer_context".into();
+            candidate.lexical_score = None;
+            candidate.answer_context_anchors.push(PackContextAnchor {
+                message_index: prompt.message_index.unwrap(),
+                content_hash: prompt.content_hash.clone(),
+            });
+            candidate
+        };
+        let early = context(
+            &second,
+            2,
+            21,
+            "We chose gzip for the backup compression codec.",
+        );
+        let latest = context(
+            &second,
+            4,
+            22,
+            "We chose zstd for the backup compression codec.",
+        );
+        let conflicting = context(
+            &third,
+            4,
+            31,
+            "We chose lz4 for the backup compression codec.",
+        );
+        let first = |candidates| {
+            let mut req = request(candidates);
+            req.limits.max_evidence = 1;
+            plan_answer_pack(req).unwrap().evidence.remove(0)
+        };
+        for reverse in [false, true] {
+            let mut candidates = vec![
+                primary.clone(),
+                second.clone(),
+                early.clone(),
+                latest.clone(),
+            ];
+            if reverse {
+                candidates.reverse();
+            }
+            assert_eq!(first(candidates.clone()).candidate, latest);
+            candidates.extend([third.clone(), conflicting.clone()]);
+            assert_eq!(first(candidates).candidate, primary);
+        }
+    }
+
+    #[test]
+    fn later_context_requires_the_exact_prompt_and_session_binding() {
+        let question = "Which compression codec did we choose for backups?";
+        let answer = "We selected zstd for the backup compression codec.";
+        let mut prompt =
+            PackCandidate::from_search_hit(&pack_search_hit(question, "/s/store.db", 10), 2, 0);
+        prompt.role = PackEvidenceRole::UserRequirement;
+        let mut hit = pack_search_hit(answer, "/s/store.db", 11);
+        hit.line_number = Some(4);
+        let mut reply = PackCandidate::from_search_hit(&hit, 0, 0);
+        reply.match_type = "answer_context".into();
+        reply.lexical_score = None;
+        reply.answer_context_anchors.push(PackContextAnchor {
+            message_index: 1,
+            content_hash: prompt.content_hash.clone(),
+        });
+        let first = |item| {
+            let mut req = request(vec![prompt.clone(), item]);
+            req.limits.max_evidence = 1;
+            plan_answer_pack(req).unwrap().evidence.remove(0)
+        };
+        assert_eq!(first(reply.clone()).candidate, reply);
+
+        for changed in [
+            PackCandidate {
+                answer_context_anchors: Vec::new(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                message_index: Some(2),
+                answer_context_anchors: Vec::new(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                answer_context_anchors: vec![PackContextAnchor {
+                    message_index: 2,
+                    content_hash: prompt.content_hash.clone(),
+                }],
+                ..reply.clone()
+            },
+            PackCandidate {
+                answer_context_anchors: vec![PackContextAnchor {
+                    message_index: 1,
+                    content_hash: "stale".into(),
+                }],
+                ..reply.clone()
+            },
+            PackCandidate {
+                conversation_id: Some(2),
+                ..reply.clone()
+            },
+            PackCandidate {
+                source_id: "other-source".into(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                source_path: "/s/other.db".into(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                agent: "other-agent".into(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                role: PackEvidenceRole::ToolResult,
+                ..reply.clone()
+            },
+            PackCandidate {
+                excerpt: "We decided to wait before choosing a backup compression codec.".into(),
+                ..reply.clone()
+            },
+            PackCandidate {
+                match_type: "exact".into(),
+                lexical_score: Some(1.0),
+                answer_context_anchors: Vec::new(),
+                ..reply.clone()
+            },
+        ] {
+            assert_eq!(first(changed).candidate, prompt);
+        }
+
+        // JSON cannot confer the authority of a canonical archive read, even
+        // if it supplies a field with the internal association's spelling.
+        let mut serialized = serde_json::to_value(&reply).unwrap();
+        assert!(serialized.get("answer_context_anchors").is_none());
+        serialized["answer_context_anchors"] = serde_json::json!([{
+            "message_index": 1,
+            "content_hash": prompt.content_hash.clone(),
+        }]);
+        let restored: PackCandidate = serde_json::from_value(serialized).unwrap();
+        assert!(restored.answer_context_anchors.is_empty());
+        assert_eq!(first(restored).candidate, prompt);
     }
 
     #[test]

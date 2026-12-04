@@ -37463,8 +37463,9 @@ fn run_cli_pack(
     // Canonical context has its own small hard bound and never displaces an
     // engine-ranked retrieval slot. Its match type prevents ordinary ranking
     // from treating an unqueried neighbor as an independent search match.
-    for (hit, stored_role) in answer_context {
-        let stored_role = stored_role.trim().to_ascii_lowercase();
+    for context in answer_context {
+        let hit = context.hit;
+        let stored_role = context.role.trim().to_ascii_lowercase();
         if matches!(stored_role.as_str(), "system" | "developer") {
             continue;
         }
@@ -37485,6 +37486,14 @@ fn run_cli_pack(
             "tool_call" | "tool-call" => PackEvidenceRole::ToolCallArgument,
             _ => PackEvidenceRole::Unknown,
         };
+        if matches!(stored_role.as_str(), "assistant" | "agent") {
+            candidate.answer_context_anchors.push(
+                crate::search::pack_planner::PackContextAnchor {
+                    message_index: context.anchor_message_index,
+                    content_hash: format!("{:016x}", context.anchor_content_hash),
+                },
+            );
+        }
         if let Some(existing) = candidates
             .iter_mut()
             .find(|existing| existing.candidate_id == candidate.candidate_id)
@@ -37492,6 +37501,9 @@ fn run_cli_pack(
             if candidate.role != PackEvidenceRole::Unknown {
                 existing.role = candidate.role;
             }
+            existing
+                .answer_context_anchors
+                .extend(candidate.answer_context_anchors);
             continue;
         }
         candidates.push(candidate);
