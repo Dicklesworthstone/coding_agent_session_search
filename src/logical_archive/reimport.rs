@@ -1,13 +1,13 @@
 //! Idempotent reimport is a comparison, not permission to replace or merge.
 //! The caller holds the destination lock and has admitted the input header.
 
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Seek};
 use std::path::Path;
 
 use anyhow::{Result, anyhow, ensure};
 use coding_agent_search::franken_sync::{Connection, FileIdentity};
 
-use super::codec::{self, Completion, Header, Validator};
+use super::codec::{self, Completion, Header, Record, Validator};
 use super::{export, import};
 
 fn identity(path: &Path) -> Result<FileIdentity> {
@@ -29,8 +29,45 @@ fn require_same_file(connection: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn canonical_completion(
+    input: &mut (impl BufRead + Seek),
+    reader: &Connection,
+    expected: &(Header, Completion),
+) -> Result<Completion> {
+    // Revisit the same admitted handle only after its original completion has
+    // validated. Revalidate this pass as well: a file descriptor does not stop
+    // in-place edits, and normalized equality cannot authenticate wire bytes.
+    input
+        .rewind()
+        .map_err(|error| export::io_failure("cannot rewind logical archive comparison", error))?;
+    let Some(Record::Header { header }) = codec::read_record(input, 1)? else {
+        return Err(super::integrity("logical archive must begin with a header"));
+    };
+    ensure!(
+        header == expected.0,
+        "logical archive header changed during comparison"
+    );
+    let mut validator = Validator::new(header.clone()).map_err(super::integrity_unless_io)?;
+    let mut canonical = import::CanonicalValidator::new(header)?;
+    let mut line = 2u64;
+    while let Some(mut record) = codec::read_record(input, line)? {
+        validator
+            .validate(&record)
+            .map_err(|error| super::integrity(format!("record {line}: {error}")))?;
+        canonical.validate(reader, &mut record)?;
+        line = line
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("logical record position overflow"))?;
+    }
+    ensure!(
+        validator.finish().map_err(super::integrity_unless_io)? == *expected,
+        "logical archive changed during comparison; nothing was replaced"
+    );
+    canonical.finish()
+}
+
 pub(super) fn verify_existing(
-    input: &mut impl BufRead,
+    input: &mut (impl BufRead + Seek),
     header: Header,
     destination: &Path,
 ) -> Result<(Header, Completion)> {
@@ -61,10 +98,14 @@ pub(super) fn verify_existing(
         expected.0.schema_version,
         &mut io::sink(),
     )?;
-    ensure!(
-        actual.1 == expected.1,
-        "restore conflict: existing canonical data differs from the verified input; nothing was replaced"
-    );
+    // Current canonical exports already match directly. Only a mismatch needs
+    // the extra authenticated pass for older INTEGER-in-REAL representations.
+    if actual.1 != expected.1 {
+        ensure!(
+            actual.1 == canonical_completion(input, &reader, &expected)?,
+            "restore conflict: existing canonical data differs from the verified input; nothing was replaced"
+        );
+    }
     import::verify_schema_authority(&reader, &expected.0.storage_schema_version)?;
     import::verify_database(&reader)?;
     require_same_file(&reader, destination)?;

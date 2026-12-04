@@ -252,6 +252,118 @@ pub fn tables(connection: &Connection) -> Result<Vec<Table>> {
     Ok(output)
 }
 
+/// SQLite may store a whole-number REAL using an integer serial type. The
+/// logical value still has REAL affinity, even when an engine exposes that
+/// physical integer on read (FrankenSQLite 0.4.12, GH#589). Keep this metadata
+/// outside the wire descriptor so existing archives retain their wire digest.
+pub(super) struct RealAffinity {
+    columns: Vec<bool>,
+}
+
+fn has_real_affinity(declared_type: &str) -> bool {
+    let kind = declared_type.to_ascii_uppercase();
+    // SQLite applies these rules in order: FLOATING POINT has INTEGER
+    // affinity, and REAL TEXT / REAL BLOB are not REAL-affinity declarations.
+    !kind.contains("INT")
+        && !["CHAR", "CLOB", "TEXT", "BLOB"]
+            .iter()
+            .any(|name| kind.contains(name))
+        && ["REAL", "FLOA", "DOUB"]
+            .iter()
+            .any(|name| kind.contains(name))
+}
+
+/// The wire descriptor does not carry declared types. Only these reviewed
+/// canonical columns may interpret an older INTEGER cell as REAL on import or
+/// comparison. An existing destination's changed declaration must not authorize
+/// conversion of an ordinary integer column. A schema-inventory test keeps this
+/// policy aligned with the initializer; these columns also exist in v20-v23.
+fn canonical_real_column(table: &str, column: &str) -> bool {
+    match table {
+        "conversations" | "token_usage" | "token_daily_stats" => column == "estimated_cost_usd",
+        "model_pricing" => matches!(
+            column,
+            "input_cost_per_mtok"
+                | "output_cost_per_mtok"
+                | "cache_read_cost_per_mtok"
+                | "cache_creation_cost_per_mtok"
+        ),
+        _ => false,
+    }
+}
+
+impl RealAffinity {
+    pub(super) fn read(connection: &Connection, table: &Table) -> Result<Self> {
+        table.validate()?;
+        let metadata = connection
+            .query(&format!("PRAGMA table_info({})", quoted(&table.name)?))
+            .map_err(|error| {
+                source_failure(
+                    format!("cannot read logical table {} column affinities", table.name),
+                    error,
+                )
+            })?;
+        ensure!(
+            metadata.len() == table.columns.len(),
+            "logical table {} column affinity metadata does not match its descriptor",
+            table.name
+        );
+        let mut columns = Vec::with_capacity(metadata.len());
+        for (column, expected) in metadata.iter().zip(&table.columns) {
+            let name = column.get_typed::<String>(1).map_err(|error| {
+                source_failure("cannot decode logical column affinity name", error)
+            })?;
+            ensure!(
+                name == *expected,
+                "logical table {} column affinity metadata is out of order",
+                table.name
+            );
+            let declared_type = column.get_typed::<String>(2).map_err(|error| {
+                source_failure("cannot decode logical column declared type", error)
+            })?;
+            columns.push(has_real_affinity(&declared_type));
+        }
+        Ok(Self { columns })
+    }
+
+    pub(super) fn for_canonical_archive(connection: &Connection, table: &Table) -> Result<Self> {
+        let mut affinity = Self::read(connection, table)?;
+        for (real, column) in affinity.columns.iter_mut().zip(&table.columns) {
+            let canonical = canonical_real_column(&table.name, column);
+            ensure!(
+                !canonical || *real,
+                "logical table {} canonical REAL column has a different affinity",
+                table.name
+            );
+            *real &= canonical;
+        }
+        Ok(affinity)
+    }
+
+    pub(super) fn normalize(&self, cells: &mut [Cell]) -> Result<()> {
+        ensure!(
+            cells.len() == self.columns.len(),
+            "logical row does not match its column affinity metadata"
+        );
+        for (cell, real) in cells.iter_mut().zip(&self.columns) {
+            if *real && let Cell::Integer(integer) = cell {
+                let value = *integer as f64;
+                // A valid SQLite integer-serial REAL is exactly representable.
+                // Do not silently round arbitrary archived i64s. Use i128 for
+                // the check: a cast back to i64 saturates at i64::MAX.
+                ensure!(
+                    value as i128 == i128::from(*integer),
+                    "integer in a REAL-affinity column cannot be represented losslessly"
+                );
+                *cell = Cell::Real(format!("{:016x}", value.to_bits()));
+            }
+        }
+        // Existing REAL bits (including negative zero), NULL, TEXT and BLOB
+        // remain exact. Affinity is not an unconditional CAST of every cell.
+        Ok(())
+    }
+}
+
 /// Inspect syntax only. A keyword in a quoted identifier, literal, comment or
 /// nested expression is not an allocation declaration. The engine has already
 /// admitted the stored CREATE TABLE; no archived SQL is executed here.
@@ -715,6 +827,7 @@ pub(super) fn snapshot_for_version(
                 )
             })?;
         let sql = ordered_scan_sql(connection, &table)?;
+        let affinity = RealAffinity::read(connection, &table)?;
         let mut failure = None;
         let mut rows_written = 0u64;
         let streamed = connection.query_with_params_for_each(&sql, &[], |row| {
@@ -728,7 +841,11 @@ pub(super) fn snapshot_for_version(
                     cells(row.values())
                 } else {
                     cells_for_version(row.values(), format_version)
-                };
+                }
+                .and_then(|mut cells| {
+                    affinity.normalize(&mut cells)?;
+                    Ok(cells)
+                });
                 let record = Record::Row {
                     values: converted.map_err(|error| {
                         row_failure(

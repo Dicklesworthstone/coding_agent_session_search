@@ -40,7 +40,7 @@ fn replay(connection: &Connection, bytes: &[u8]) -> Result<(Header, Completion)>
     let Some(Record::Header { header }) = reader.record(1)? else {
         bail!("missing test header");
     };
-    restore(connection, &mut reader, header)
+    restore(connection, &mut reader, header).map(|(receipt, _)| receipt)
 }
 
 #[test]

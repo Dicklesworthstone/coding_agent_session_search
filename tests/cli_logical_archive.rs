@@ -296,6 +296,119 @@ fn allocation_state(database: &Path) -> BTreeMap<String, i64> {
     state
 }
 
+fn real_affinity_fixture(source: &Path) {
+    let connection = SqliteStorage::open(source).unwrap().into_raw();
+    connection
+        .execute_batch(
+            "INSERT INTO model_pricing VALUES
+                 ('GH589-PRIVATE-MODEL', 'fixture', 15.0, 15.5, 0.0, NULL, '2026-12-04');
+             INSERT INTO token_daily_stats
+                 (day_id, agent_slug, api_call_count, estimated_cost_usd, last_updated)
+             VALUES (20057, 'GH589-PRIVATE-AGENT', 9007199254740993, 0.0, 1733000000000);",
+        )
+        .unwrap();
+    connection.close().unwrap();
+}
+
+/// Reproduce the old exporter on the two tables from GH #589. Keep a valid
+/// independently authenticated wire stream: rejecting its checksum would not
+/// exercise the persisted REAL-affinity mismatch that made restoration fail.
+fn legacy_real_affinity_archive(source: &Path, destination: &Path, input_price: i64) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"cass.logical_archive.v3\0");
+    let mut table = String::new();
+    let mut price_columns = None;
+    let mut output = String::new();
+    let mut converted = 0;
+    let mut price_rows = 0;
+    let mut completion_digest = None;
+    for original in fs::read_to_string(source).unwrap().lines() {
+        let mut record: Value = serde_json::from_str(original).unwrap();
+        let mut line = original.to_owned();
+        match record["type"].as_str().unwrap() {
+            "header" => {
+                assert_eq!(record["header"]["schema_version"], 3);
+                let timestamp = record["header"]["exported_at_ms"].as_i64().unwrap();
+                let canonical = line.replacen(
+                    &format!("\"exported_at_ms\":{timestamp}"),
+                    "\"exported_at_ms\":0",
+                    1,
+                );
+                digest.update(canonical.as_bytes());
+                digest.update(b"\n");
+            }
+            "table" => {
+                table = record["table"]["name"].as_str().unwrap().to_owned();
+                if table == "model_pricing" {
+                    let columns = record["table"]["columns"].as_array().unwrap();
+                    price_columns = Some((
+                        columns
+                            .iter()
+                            .position(|name| name == "model_pattern")
+                            .unwrap(),
+                        columns
+                            .iter()
+                            .position(|name| name == "input_cost_per_mtok")
+                            .unwrap(),
+                    ));
+                }
+                digest.update(line.as_bytes());
+                digest.update(b"\n");
+            }
+            "row" => {
+                if matches!(table.as_str(), "model_pricing" | "token_daily_stats") {
+                    let values = record["values"].as_array_mut().unwrap();
+                    for cell in values.iter_mut() {
+                        if cell["kind"] == "real" {
+                            let value = f64::from_bits(
+                                u64::from_str_radix(cell["value"].as_str().unwrap(), 16).unwrap(),
+                            );
+                            if value.fract() == 0.0 {
+                                *cell =
+                                    serde_json::json!({"kind": "integer", "value": value as i64});
+                                converted += 1;
+                            }
+                        }
+                    }
+                    if table == "model_pricing" {
+                        let (pattern, price) = price_columns.unwrap();
+                        if values[pattern]["value"] == "GH589-PRIVATE-MODEL" {
+                            values[price] =
+                                serde_json::json!({"kind": "integer", "value": input_price});
+                            price_rows += 1;
+                        }
+                    }
+                    // Row and scalar-cell field order is type/values and
+                    // kind/value, matching their canonical wire encoding.
+                    line = serde_json::to_string(&record).unwrap();
+                }
+                digest.update(line.as_bytes());
+                digest.update(b"\n");
+            }
+            "completion" => {
+                let actual = hex::encode(digest.clone().finalize());
+                line = line.replacen(
+                    record["completion"]["content_sha256"].as_str().unwrap(),
+                    &actual,
+                    1,
+                );
+                completion_digest = Some(actual);
+            }
+            // ubs:ignore -- intentional unit-test contract assertion.
+            other => panic!("unexpected small-fixture record {other}"),
+        }
+        output.push_str(&line);
+        output.push('\n');
+    }
+    assert!(
+        converted >= 3,
+        "whole-price and zero-cost cells were not exercised"
+    );
+    assert_eq!(price_rows, 1, "fixture price override must reach one row");
+    fs::write(destination, output).unwrap();
+    completion_digest.expect("fixture completion")
+}
+
 fn wire_header(archive: &Path) -> Value {
     let mut line = String::new();
     BufReader::new(fs::File::open(archive).unwrap())
@@ -936,6 +1049,167 @@ fn real_binary_late_invalid_text_failure_is_private_and_never_published() {
         [".invalid-text.jsonl.logical-archive.lock".to_owned()]
     );
     assert!(!root.path().join("unused-default").exists());
+}
+
+#[test]
+fn real_binary_real_affinity_restores_legacy_cells_without_hiding_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let source_directory = root.path().join("source");
+    fs::create_dir(&source_directory).unwrap();
+    let source = source_directory.join("agent_search.db");
+    real_affinity_fixture(&source);
+    let source_before = source_file_digests(&source_directory);
+    let current = root.path().join("current.jsonl");
+    let exported = export(root.path(), &source, &current);
+    let legacy = root.path().join("legacy-real-cells.jsonl");
+    let legacy_digest = legacy_real_affinity_archive(&current, &legacy, 15);
+    assert_ne!(exported["content_sha256"], legacy_digest);
+    let verified = receipt(
+        command(root.path())
+            .args(["archive", "verify"])
+            .arg(&legacy)
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(verified["content_sha256"], legacy_digest);
+    assert_eq!(verified["tables"], exported["tables"]);
+
+    let restored_directory = root.path().join("restored");
+    fs::create_dir(&restored_directory).unwrap();
+    let target = restored_directory.join("agent_search.db");
+    let imported = receipt(import(root.path(), &legacy, &target, false));
+    assert_eq!(imported["destination_status"], "created");
+    // The receipt still authenticates the supplied wire, even though its
+    // canonical REAL cells have a different digest after normalization.
+    assert_eq!(imported["content_sha256"], legacy_digest);
+    let reader =
+        open_with_flags(target.to_str().unwrap(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let prices = reader
+        .query_row(
+            "SELECT input_cost_per_mtok, output_cost_per_mtok, cache_read_cost_per_mtok,
+                    cache_creation_cost_per_mtok
+             FROM model_pricing WHERE model_pattern = 'GH589-PRIVATE-MODEL'",
+        )
+        .unwrap();
+    assert_eq!(prices.get_typed::<f64>(0).unwrap(), 15.0);
+    assert_eq!(prices.get_typed::<f64>(1).unwrap(), 15.5);
+    assert_eq!(prices.get_typed::<f64>(2).unwrap(), 0.0);
+    assert_eq!(prices.get_typed::<Option<f64>>(3).unwrap(), None);
+    let stats = reader
+        .query_row(
+            "SELECT api_call_count, estimated_cost_usd FROM token_daily_stats
+             WHERE agent_slug = 'GH589-PRIVATE-AGENT'",
+        )
+        .unwrap();
+    assert_eq!(stats.get_typed::<i64>(0).unwrap(), 9_007_199_254_740_993);
+    assert_eq!(stats.get_typed::<f64>(1).unwrap(), 0.0);
+    reader.close_without_checkpoint().unwrap();
+
+    let before = source_file_digests(&restored_directory);
+    let repeated = receipt(import(root.path(), &legacy, &target, true));
+    assert_eq!(repeated["destination_status"], "unchanged");
+    assert_eq!(repeated["content_sha256"], legacy_digest);
+    assert_eq!(source_file_digests(&restored_directory), before);
+    let reexported = export(root.path(), &target, &root.path().join("reexported.jsonl"));
+    assert_eq!(reexported["content_sha256"], exported["content_sha256"]);
+    let canonical_target = root.path().join("canonical.db");
+    let canonical_import = receipt(import(root.path(), &current, &canonical_target, false));
+    assert_eq!(
+        canonical_import["content_sha256"],
+        exported["content_sha256"]
+    );
+
+    // Even a semantically equal Integer(15) -> Real(15.0) edit must fail its
+    // original wire digest, including on the read-only retry path.
+    let tampered = root.path().join("tampered.jsonl");
+    let original = fs::read_to_string(&legacy).unwrap();
+    let changed = original.replacen(
+        "\"kind\":\"integer\",\"value\":15}",
+        "\"kind\":\"real\",\"value\":\"402e000000000000\"}",
+        1,
+    );
+    assert_ne!(original, changed);
+    fs::write(&tampered, changed).unwrap();
+    let unpublished = root.path().join("must-not-publish.db");
+    for (destination, identical) in [(&unpublished, false), (&target, true)] {
+        let refused = import(root.path(), &tampered, destination, identical);
+        assert_eq!(refused.status.code(), Some(5));
+        assert!(refused.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "logical-archive-integrity");
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains("GH589-PRIVATE"));
+    }
+    assert!(!unpublished.exists());
+    assert_eq!(source_file_digests(&restored_directory), before);
+
+    // A valid wire checksum cannot make a rounded integer lossless. The upper
+    // i64 edge also catches a saturating float-to-i64 round-trip check.
+    for value in [9_007_199_254_740_993_i64, i64::MAX] {
+        let lossy = root.path().join(format!("lossy-{value}.jsonl"));
+        let digest = legacy_real_affinity_archive(&current, &lossy, value);
+        let checked = receipt(
+            command(root.path())
+                .args(["archive", "verify"])
+                .arg(&lossy)
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(checked["content_sha256"], digest);
+        let destination = root.path().join(format!("lossy-{value}.db"));
+        let refused = import(root.path(), &lossy, &destination, false);
+        assert_eq!(refused.status.code(), Some(9));
+        assert!(refused.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be represented losslessly")
+        );
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains("GH589-PRIVATE"));
+        assert!(!destination.exists());
+    }
+
+    // Neither a changed REAL value nor an adjacent large INTEGER can pass as
+    // identical. The integer differs beyond f64's exact contiguous range.
+    for (name, sql) in [
+        (
+            "price-conflict",
+            "UPDATE model_pricing SET input_cost_per_mtok = 16.0
+             WHERE model_pattern = 'GH589-PRIVATE-MODEL'",
+        ),
+        (
+            "integer-conflict",
+            "UPDATE token_daily_stats SET api_call_count = 9007199254740992
+             WHERE agent_slug = 'GH589-PRIVATE-AGENT'",
+        ),
+    ] {
+        let directory = root.path().join(name);
+        fs::create_dir(&directory).unwrap();
+        let conflicting = directory.join("agent_search.db");
+        fs::copy(&target, &conflicting).unwrap();
+        // Establish the ordinary persistent destination lock before taking
+        // the byte-preservation manifest for the conflicting retry.
+        let matched = receipt(import(root.path(), &legacy, &conflicting, true));
+        assert_eq!(matched["destination_status"], "unchanged");
+        let writer = Connection::open(conflicting.to_str().unwrap()).unwrap();
+        assert_eq!(writer.execute(sql).unwrap(), 1);
+        writer.close().unwrap();
+        let conflict_before = source_file_digests(&directory);
+        let refused = import(root.path(), &legacy, &conflicting, true);
+        assert_eq!(refused.status.code(), Some(9));
+        assert!(refused.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("conflict")
+        );
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains("GH589-PRIVATE"));
+        assert_eq!(source_file_digests(&directory), conflict_before);
+    }
+    assert_eq!(source_file_digests(&source_directory), source_before);
 }
 
 #[test]

@@ -30,6 +30,21 @@ Fixtures follow the project's **no-mock policy** — see `TESTING.md`.
 
 ## Fixture Details
 
+### logical_archive_real_affinity.sqlite
+
+Stock SQLite database for GH #589, generated with Python's `sqlite3` module
+using SQLite 3.53.1. It contains a schema-version marker, keyed REAL samples
+(`0`, `15`, `-15`, `15.5`, NULL, nonnumeric TEXT and BLOB), and a keyed row of
+declared-type precedence cases. Stock SQLite stores the whole-number REAL
+samples with integer serial types; the archive must still encode them as REAL.
+The precedence row covers REAL, FLOAT, DOUBLE PRECISION, FLOATING POINT,
+REAL TEXT, REAL BLOB, NUMERIC, INTEGER, BLOB, no type, REAL CLOB and REAL CHAR.
+
+**Tested by:** `src/logical_archive/export_tests.rs`. No Python or stock-SQLite
+installation is required to run the Rust regression.
+
+**SHA-256:** `d195f7276039c2691393f5bf5e1dbbffd936112a1e0de415736fdac5eea8b092`.
+
 ### aider/
 
 **Scenario:** Parsing Aider's markdown-based chat history format.

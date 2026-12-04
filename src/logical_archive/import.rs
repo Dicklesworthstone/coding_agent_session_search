@@ -3,7 +3,7 @@
 //! Batches are private until the whole stream and the persisted rows are proved.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -56,6 +56,58 @@ impl<R: BufRead> BufRead for Input<R> {
     fn consume(&mut self, count: usize) {
         self.inner.consume(count);
         self.record_bytes = self.record_bytes.saturating_add(count);
+    }
+}
+
+impl<R: Seek> Seek for Input<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.record_bytes = 0;
+        self.inner.seek(position)
+    }
+}
+
+/// A separate projection of already authenticated wire records. Never feed a
+/// normalized record into the input validator: the original completion must
+/// still authenticate exactly what the archive contains, including cell kinds.
+pub(super) struct CanonicalValidator {
+    validator: Validator,
+    affinity: Option<export::RealAffinity>,
+}
+
+impl CanonicalValidator {
+    pub(super) fn new(header: Header) -> Result<Self> {
+        Ok(Self {
+            validator: Validator::new(header)?,
+            affinity: None,
+        })
+    }
+
+    pub(super) fn validate(&mut self, connection: &Connection, record: &mut Record) -> Result<()> {
+        match record {
+            Record::Table { table } => {
+                self.affinity = Some(export::RealAffinity::for_canonical_archive(
+                    connection, table,
+                )?);
+            }
+            Record::Row { values } => {
+                self.affinity
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("canonical row precedes its table"))?
+                    .normalize(values)?;
+            }
+            Record::Completion { completion } => {
+                // The archived completion was checked by the wire validator.
+                // This footer closes only our independently derived projection.
+                *completion = self.validator.completion();
+            }
+            Record::Header { .. } => {}
+        }
+        self.validator.validate(record)?;
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<Completion> {
+        Ok(self.validator.finish()?.1)
     }
 }
 
@@ -340,12 +392,13 @@ fn restore<R: BufRead>(
     connection: &Connection,
     input: &mut Input<R>,
     header: Header,
-) -> Result<(Header, Completion)> {
+) -> Result<((Header, Completion), Completion)> {
     let expected = export::tables(connection)?;
     ensure!(
         export::schema_version(connection)? == header.storage_schema_version,
         "logical archive storage schema differs from this binary; cross-schema migration is not supported"
     );
+    let mut canonical = CanonicalValidator::new(header.clone())?;
     let mut validator = Validator::new(header).map_err(super::integrity_unless_io)?;
     connection
         .execute("PRAGMA foreign_keys = OFF")
@@ -389,7 +442,7 @@ fn restore<R: BufRead>(
     let mut batch_records = 0usize;
     let mut batch_bytes = 0usize;
     let mut line = 2u64;
-    while let Some(record) = input.record(line)? {
+    while let Some(mut record) = input.record(line)? {
         if batch_records == MAX_BATCH_RECORDS
             || input.record_bytes > MAX_BATCH_BYTES.saturating_sub(batch_bytes)
         {
@@ -412,12 +465,15 @@ fn restore<R: BufRead>(
         validator
             .validate(&record)
             .map_err(|error| super::integrity(format!("record {line}: {error}")))?;
+        if let Record::Table { table } = &record {
+            ensure!(
+                expected.get(table_count) == Some(table),
+                "record {line}: logical table does not match this binary's canonical schema"
+            );
+        }
+        canonical.validate(connection, &mut record)?;
         match record {
             Record::Table { table } => {
-                ensure!(
-                    expected.get(table_count) == Some(&table),
-                    "record {line}: logical table does not match this binary's canonical schema"
-                );
                 // One prepared INSERT per descriptor, not one SQL parse/compile
                 // per archive row. It remains idle across private batch commits.
                 let insert = connection.prepare(&insert_sql(&table)?).map_err(|error| {
@@ -465,6 +521,7 @@ fn restore<R: BufRead>(
             .ok_or_else(|| anyhow!("logical record position overflow"))?;
     }
     let result = validator.finish().map_err(super::integrity_unless_io)?;
+    let canonical = canonical.finish()?;
     ensure!(
         table_count == expected.len(),
         "logical archive omits canonical tables required by this binary"
@@ -485,7 +542,7 @@ fn restore<R: BufRead>(
     connection.execute("COMMIT").map_err(|error| {
         super::database_failure("cannot commit the verified private restore database", error)
     })?;
-    Ok(result)
+    Ok((result, canonical))
 }
 
 /// Allocation history is canonical state even when the row which advanced it
@@ -718,7 +775,7 @@ fn import_open_file(
         .map_err(|error| {
             super::database_failure("cannot require durable private restore writes", error)
         })?;
-    let result = restore(&connection, &mut input, header)?;
+    let (result, canonical) = restore(&connection, &mut input, header)?;
     // Bind the replay to its inspection before materialization or publication.
     require_inspected_receipt(&result, inspected)?;
     verify_schema_authority(&connection, &result.0.storage_schema_version)?;
@@ -735,7 +792,9 @@ fn import_open_file(
 
     // Reopen the persisted database and hash its actual typed rows, descriptors,
     // metadata and relationships. Input verification alone cannot detect an
-    // affinity conversion, initializer side effect, or storage write defect.
+    // unexpected affinity conversion, initializer side effect, or write defect.
+    // The expected projection applies only lossless INTEGER-to-REAL affinity
+    // in reviewed REAL columns; the public receipt keeps the original digest.
     let reader = export::open_source(&candidate)?;
     verify_schema_authority(&reader, &result.0.storage_schema_version)?;
     verify_database(&reader)?;
@@ -758,7 +817,7 @@ fn import_open_file(
         )
     })?;
     ensure!(
-        actual.1 == result.1,
+        actual.1 == canonical,
         "restored database does not reproduce the archive's canonical digest"
     );
     require_candidate_without_sidecars(&candidate)?;

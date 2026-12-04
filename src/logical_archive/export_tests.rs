@@ -61,6 +61,167 @@ fn export_preserves_every_source_file_and_verifies_published_bytes() {
 }
 
 #[test]
+fn stock_sqlite_integer_serial_reals_export_with_logical_affinity() -> Result<()> {
+    // Generated once with Python's stock SQLite 3.53.1, not FrankenSQLite:
+    // samples(id INTEGER PRIMARY KEY, value REAL) contains 0, 15, -15,
+    // 15.5, NULL, nonnumeric TEXT and BLOB. Whole REALs use integer serial
+    // types on disk. affinity_precedence contains 15 in each declared type.
+    let source = tempfile::tempdir()?;
+    let database = source.path().join("stock-sqlite.db");
+    fs::write(
+        &database,
+        include_bytes!("../../tests/fixtures/logical_archive_real_affinity.sqlite"),
+    )?;
+    let before = contents(source.path());
+    let connection = open_source(&database)?;
+    for version in [
+        codec::VERSION,
+        codec::CHUNKED_VERSION,
+        codec::SEQUENCE_VERSION,
+    ] {
+        let mut bytes = Vec::new();
+        let receipt =
+            snapshot_for_version(&connection, "real-affinity".into(), version, &mut bytes)?;
+        assert_eq!(receipt, codec::verify(&mut bytes.as_slice())?);
+        let mut reader = bytes.as_slice();
+        let mut table = String::new();
+        let mut samples = Vec::new();
+        let mut precedence = Vec::new();
+        let mut line = 1;
+        while let Some(record) = codec::read_record(&mut reader, line)? {
+            match record {
+                Record::Table { table: descriptor } => table = descriptor.name,
+                Record::Row { values } if table == "samples" => {
+                    samples.push(values[1].clone());
+                }
+                Record::Row { values } if table == "affinity_precedence" => precedence = values,
+                _ => {}
+            }
+            line += 1;
+        }
+        assert_eq!(
+            samples,
+            vec![
+                Cell::Real("0000000000000000".into()),
+                Cell::Real("402e000000000000".into()),
+                Cell::Real("c02e000000000000".into()),
+                Cell::Real("402f000000000000".into()),
+                Cell::Null,
+                Cell::Text("PRIVATE-NONNUMERIC".into()),
+                Cell::Blob("AAH/".into()),
+            ],
+            "wire version {version} must expose SQL-level REAL values"
+        );
+        assert_eq!(
+            precedence,
+            vec![
+                Cell::Integer(1),
+                Cell::Real("402e000000000000".into()), // REAL
+                Cell::Real("402e000000000000".into()), // FLOAT
+                Cell::Real("402e000000000000".into()), // DOUBLE PRECISION
+                Cell::Integer(15),                     // FLOATING POINT
+                Cell::Text("15".into()),               // REAL TEXT
+                Cell::Integer(15),                     // REAL BLOB
+                Cell::Integer(15),                     // NUMERIC
+                Cell::Integer(15),                     // INTEGER
+                Cell::Integer(15),                     // BLOB
+                Cell::Integer(15),                     // no declared type
+                Cell::Text("15".into()),               // REAL CLOB
+                Cell::Text("15".into()),               // REAL CHAR
+            ]
+        );
+    }
+    connection.execute("ROLLBACK")?;
+    connection.close_without_checkpoint()?;
+    assert_eq!(before, contents(source.path()));
+    Ok(())
+}
+
+#[test]
+fn real_affinity_normalization_is_lossless_and_preserves_other_cells() -> Result<()> {
+    let affinity = RealAffinity {
+        columns: vec![true],
+    };
+    for integer in [0, 15, -15, 1_i64 << 53, i64::MIN] {
+        let mut cells = vec![Cell::Integer(integer)];
+        affinity.normalize(&mut cells)?;
+        assert_eq!(
+            cells,
+            vec![Cell::Real(format!("{:016x}", (integer as f64).to_bits()))]
+        );
+    }
+    for integer in [(1_i64 << 53) + 1, -((1_i64 << 53) + 1), i64::MAX] {
+        let mut cells = vec![Cell::Integer(integer)];
+        assert!(affinity.normalize(&mut cells).is_err());
+        assert_eq!(cells, vec![Cell::Integer(integer)]);
+    }
+    for cell in [
+        Cell::Real("8000000000000000".into()), // exact negative zero
+        Cell::Real("402f000000000000".into()),
+        Cell::Null,
+        Cell::Text("15".into()),
+        Cell::Blob("AAH/".into()),
+    ] {
+        let mut cells = vec![cell.clone()];
+        affinity.normalize(&mut cells)?;
+        assert_eq!(cells, vec![cell]);
+    }
+    let integer_affinity = RealAffinity {
+        columns: vec![false],
+    };
+    let mut cells = vec![Cell::Integer(i64::MAX)];
+    integer_affinity.normalize(&mut cells)?;
+    assert_eq!(cells, vec![Cell::Integer(i64::MAX)]);
+    assert!(affinity.normalize(&mut []).is_err());
+    Ok(())
+}
+
+#[test]
+fn reviewed_real_columns_match_the_canonical_schema() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let connection = coding_agent_search::storage::sqlite::SqliteStorage::open(
+        &root.path().join("canonical.db"),
+    )?
+    .into_raw();
+    let mut count = 0;
+    for table in tables(&connection)? {
+        let affinity = RealAffinity::read(&connection, &table)?;
+        let reviewed = RealAffinity::for_canonical_archive(&connection, &table)?;
+        assert_eq!(
+            affinity.columns, reviewed.columns,
+            "review new REAL columns in {}",
+            table.name
+        );
+        count += affinity.columns.iter().filter(|real| **real).count();
+    }
+    assert_eq!(count, 7);
+    connection.close()?;
+    Ok(())
+}
+
+#[test]
+fn existing_schema_cannot_authorize_unreviewed_integer_widening() -> Result<()> {
+    let connection = Connection::open(":memory:")?;
+    connection.execute(
+        "CREATE TABLE model_pricing (id INTEGER PRIMARY KEY, input_cost_per_mtok REAL, ordinary REAL)",
+    )?;
+    let table = tables(&connection)?.remove(0);
+    let affinity = RealAffinity::for_canonical_archive(&connection, &table)?;
+    let mut cells = vec![Cell::Integer(1), Cell::Integer(15), Cell::Integer(15)];
+    affinity.normalize(&mut cells)?;
+    assert_eq!(
+        cells,
+        vec![
+            Cell::Integer(1),
+            Cell::Real("402e000000000000".into()),
+            Cell::Integer(15)
+        ]
+    );
+    connection.close()?;
+    Ok(())
+}
+
+#[test]
 fn allocation_declarations_ignore_literals_identifiers_comments_and_expressions() {
     for sql in [
         "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT)",

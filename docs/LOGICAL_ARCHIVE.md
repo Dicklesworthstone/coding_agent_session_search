@@ -51,6 +51,12 @@ silently losing data. Unsupported identifiers, key types, and rows
 exceeding the 256 MiB encoded logical-row limit are refused explicitly. Export
 never truncates them or substitutes references to external provider files.
 
+REAL-affinity columns are exported as logical REAL values even when SQLite
+stores a whole number such as `15.0` or `0.0` with an integer serial type on disk.
+Declared-type precedence follows SQLite, including `FLOAT` and `DOUBLE` as REAL
+affinity and `FLOATING POINT` as INTEGER affinity. Existing REAL bits, NULL,
+TEXT and BLOB values are preserved; this is not an unconditional numeric cast.
+
 The destination uses a separate adjacent lock, with a five-second lock
 acquisition deadline. An export is written to a private temporary file in the
 same directory, flushed, synced, and independently reread through the verifier
@@ -254,9 +260,21 @@ and its sidecars and the separate publication image during restoration.
 Import rejects content-bearing sidecars beside the image, closes the writer,
 then reopens that image read-only. It checks persisted foreign keys and integrity
 and re-exports the actual typed rows, plus v3 allocation state, to a digest sink
-using the input's admitted wire version. Its digest must equal the input
-completion. This catches storage-affinity conversions, missing writes and
-schema side effects that input-only verification would miss. Sidecar absence is
+using the input's admitted wire version. Its digest must equal an independently
+computed canonical projection of the verified input. Normally this is the input
+completion itself. Older exports affected by FrankenSQLite 0.4.12's REAL-affinity
+read behavior can contain INTEGER cells for whole-number REAL values. Import
+accepts those only in the reviewed canonical cost/price columns, only where the
+database declaration confirms REAL affinity, and only when conversion to binary64
+is exact. Ordinary integer columns remain signed 64-bit values; lossy conversions
+are refused. The original wire checksum, counts, ordering and completion still
+validate before normalization, and the import receipt retains the original
+`content_sha256`. Re-exporting an affected older backup produces REAL cells and
+therefore a different digest. Identical retries and reviewed schema migrations
+apply the same lossless comparison without replacing existing data.
+
+This catches unexpected storage-affinity conversions, missing writes and schema
+side effects that input-only verification would miss. Sidecar absence is
 checked again after closing the reader. Only this synced image is published,
 using a same-filesystem hard link that cannot replace an existing destination;
 unsupported filesystems fail instead of falling back to an overwriting copy or

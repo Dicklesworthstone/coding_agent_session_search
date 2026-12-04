@@ -770,10 +770,23 @@ fn compare_table_rows<R: BufRead>(
     cursor: &mut ProjectionCursor<R>,
 ) -> Result<()> {
     let sql = export::ordered_scan_sql(connection, table)?;
+    // Prepare before inspecting affinities so a missing/unreadable table keeps
+    // its typed engine failure and does not consume any archive rows.
+    let statement = connection.prepare(&sql).map_err(|error| {
+        super::database_failure(
+            format!(
+                "cannot compare persisted migrated logical table {} before row 1, after 0 complete rows",
+                table.name
+            ),
+            error,
+        )
+    })?;
+    let affinity = export::RealAffinity::read(connection, table)?;
+    let archived_affinity = export::RealAffinity::for_canonical_archive(connection, table)?;
 
     let mut failure = None;
     let mut rows_compared = 0_u64;
-    let streamed = connection.query_with_params_for_each(&sql, &[], |row| {
+    let streamed = statement.query_with_params_for_each(&[], |row| {
         let result = (|| -> Result<()> {
             let next_row = rows_compared
                 .checked_add(1)
@@ -784,13 +797,20 @@ fn compare_table_rows<R: BufRead>(
                     table.name
                 );
             };
-            let Record::Row { values: archived } = record else {
+            let Record::Row {
+                values: mut archived,
+            } = record
+            else {
                 bail!(
                     "persisted migrated table {} contains more rows than the archive",
                     table.name
                 );
             };
-            let actual = export::cells(row.values())?;
+            // ProjectionCursor authenticated the original cell kinds first.
+            // Compare SQL-level REAL values without excusing other coercions.
+            archived_affinity.normalize(&mut archived)?;
+            let mut actual = export::cells(row.values())?;
+            affinity.normalize(&mut actual)?;
             ensure!(
                 migrated_row_equal(table, &archived, &actual)?,
                 "persisted migrated row differs from verified archive table {}",
@@ -1205,6 +1225,54 @@ mod tests {
             )],
         )?;
         Ok(connection)
+    }
+
+    #[test]
+    fn projection_accepts_legacy_real_cells_without_excusing_wire_changes() -> Result<()> {
+        let connection = projection_database("PRIVATE-BODY")?;
+        connection.execute_batch(
+            "CREATE TABLE _schema_migrations (version INTEGER PRIMARY KEY, description TEXT);
+             CREATE TABLE model_pricing (
+                 id INTEGER PRIMARY KEY, input_cost_per_mtok REAL, ordinary INTEGER);
+             INSERT INTO model_pricing VALUES (1, 15.0, 9007199254740993);",
+        )?;
+        for version in [
+            codec::VERSION,
+            codec::CHUNKED_VERSION,
+            codec::SEQUENCE_VERSION,
+        ] {
+            let mut records = projection_records(Some(Cell::Text("20".into())), "PRIVATE-BODY");
+            records.push(Record::Table {
+                table: Table {
+                    name: "model_pricing".into(),
+                    columns: vec!["id".into(), "input_cost_per_mtok".into(), "ordinary".into()],
+                    primary_key: vec![0],
+                },
+            });
+            records.push(Record::Row {
+                values: vec![
+                    Cell::Integer(1),
+                    Cell::Integer(15),
+                    Cell::Integer(9_007_199_254_740_993),
+                ],
+            });
+            let (wire, inspected) = archive_wire(projection_header(version, 20), &records)?;
+            verify_projection_rows(&connection, Cursor::new(wire), &inspected)?;
+
+            // The SQL value is identical after normalization, but the old
+            // completion cannot authenticate this changed cell kind.
+            let Some(Record::Row { values }) = records.last_mut() else {
+                bail!("fixture lacks its final price row");
+            };
+            values[1] = Cell::Real("402e000000000000".into());
+            let changed = unchecked_projection_wire(&inspected, &records)?;
+            let error = verify_projection_rows(&connection, Cursor::new(changed), &inspected)
+                .expect_err("normalization must not bypass original wire authentication");
+            assert!(error.to_string().contains("digest mismatch"));
+            assert!(!error.to_string().contains("PRIVATE-"));
+        }
+        connection.close()?;
+        Ok(())
     }
 
     #[test]
