@@ -1,0 +1,160 @@
+{
+  "version": "cass 0.11.0",
+  "captured": "2026-12-05",
+  "archive": {
+    "conversations": 17,
+    "messages": 40
+  },
+  "replay": {
+    "triage": {
+      "cmd": "cass triage --json | jq '{surface, status, recommended: [.recommended_commands[].purpose]}'",
+      "out": "{\n  \"surface\": \"triage\",\n  \"status\": \"unhealthy\",\n  \"recommended\": []\n}",
+      "exit": 0
+    },
+    "search": {
+      "cmd": "cass search \"stale lock\" --robot --fields minimal --limit 3",
+      "out": "{\n  \"query\": \"stale lock\",\n  \"limit\": 3,\n  \"offset\": 0,\n  \"count\": 3,\n  \"total_matches\": 5,\n  \"hits\": [\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 1,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 9\n    },\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 2,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 9\n    },\n    {\n      \"source_path\": \"~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl\",\n      \"line_number\": 3,\n      \"agent\": \"claude_code\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 12\n    }\n  ],\n  \"max_tokens\": null,\n  \"request_id\": null,\n  \"cursor\": null,\n  \"hits_clamped\": false,\n  \"budget\": {\n    \"elapsed_ms\": 9,\n    \"budget_ms\": 120000,\n    \"timed_out\": false,\n    \"skipped_sections\": [],\n    \"recommended_next_probe\": null\n  }\n}",
+      "exit": 0
+    },
+    "view": {
+      "cmd": "cass view ~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl --message-index 2 -C 1 --json | jq '{content_source, lines: [.lines[] | {message_index, role, content}]}'",
+      "out": "{\n  \"content_source\": \"archive\",\n  \"lines\": [\n    {\n      \"message_index\": 1,\n      \"role\": \"user\",\n      \"content\": \"Sync hangs forever after the laptop wakes from sleep. Can you find out why?\"\n    },\n    {\n      \"message_index\": 2,\n      \"role\": \"assistant\",\n      \"content\": \"The sync worker takes sync.lock before it starts and only removes it on a clean exit. When the laptop sleeps mid-sync, the process is killed and the stale lock stays behind, so every later run waits on it.\\n[Tool: Read - src/sync/lock.rs]\"\n    },\n    {\n      \"message_index\": 3,\n      \"role\": \"user\",\n      \"content\": \"Can we detect a stale lock instead of waiting forever?\"\n    }\n  ]\n}",
+      "exit": 0
+    },
+    "pack": {
+      "cmd": "cass pack \"stale lock\" --robot --max-tokens 4000 --max-evidence 3 | jq '{realized: (.realized | {search_mode, candidate_count, selected_evidence_count}), evidence: [.evidence[] | {excerpt, agent: .citation.agent, trust: .trust.trust_tier}], omitted: [.omitted.items[].reason], warnings}'",
+      "out": "{\n  \"realized\": {\n    \"search_mode\": \"lexical\",\n    \"candidate_count\": 5,\n    \"selected_evidence_count\": 3\n  },\n  \"evidence\": [\n    {\n      \"excerpt\": \"Is a pid file enough to detect a stale lock, or should sync use flock?\",\n      \"agent\": \"pi_agent\",\n      \"trust\": \"unverified\"\n    },\n    {\n      \"excerpt\": \"[Thinking] pid files can be reused by an unrelated process after a reboot; flock releases on process death.\\nPrefer flock: the kernel releases it when the process dies, so a crash can never leave a stale lock. A pid file can name a pid that a different process reuses after a reboot.\",\n      \"agent\": \"pi_agent\",\n      \"trust\": \"unverified\"\n    },\n    {\n      \"excerpt\": \"Can we detect a stale lock instead of waiting forever?\",\n      \"agent\": \"claude_code\",\n      \"trust\": \"unverified\"\n    }\n  ],\n  \"omitted\": [\n    \"max_evidence_reached\",\n    \"max_evidence_reached\"\n  ],\n  \"warnings\": [\n    \"semantic_fallback_lexical\",\n    \"source_readiness:local:incomplete_metadata\",\n    \"privacy_redactions_applied\"\n  ]\n}",
+      "exit": 0
+    },
+    "error": {
+      "cmd": "cass search \"rate limit\" --robot 2>&1",
+      "out": "{\"error\":{\"code\":3,\"kind\":\"missing-index\",\"message\":\"cass has not been initialized in ~/Library/Application Support/com.coding-agent-search.coding-agent-search yet, so search cannot run until the first index completes.\",\"hint\":\"Run 'cass index --full' once to discover local sessions and build the initial archive.\",\"retryable\":true}}",
+      "exit": 3
+    },
+    "capabilities": {
+      "cmd": "cass capabilities --json | jq 'keys'",
+      "out": "[\n  \"api_version\",\n  \"build_commit\",\n  \"build_commit_date\",\n  \"commands\",\n  \"connectors\",\n  \"contract_version\",\n  \"crate_version\",\n  \"env_vars\",\n  \"exit_codes\",\n  \"features\",\n  \"global_flags\",\n  \"limits\",\n  \"mistake_recoveries\",\n  \"source_ingest_reuse\",\n  \"version\",\n  \"workflows\"\n]",
+      "exit": 0
+    }
+  },
+  "fallback": {
+    "cmd": "cass search \"stale lock\" --robot --robot-meta --limit 1 | jq '._meta | {requested_search_mode, search_mode, fallback_tier, fallback_reason}'",
+    "out": "{\n  \"requested_search_mode\": \"hybrid\",\n  \"search_mode\": \"lexical\",\n  \"fallback_tier\": \"lexical\",\n  \"fallback_reason\": \"semantic context unavailable: consent required for model download\"\n}",
+    "exit": 0
+  },
+  "semanticError": {
+    "cmd": "cass search \"stale lock\" --robot --mode semantic 2>&1",
+    "out": "{\"error\":{\"code\":15,\"kind\":\"semantic-unavailable\",\"message\":\"Semantic search not available: consent required for model download\",\"hint\":\"Run 'cass models install' and then 'cass index --semantic', or omit --mode semantic when lexical evidence is acceptable\",\"retryable\":false}}",
+    "exit": 15
+  },
+  "exportHtml": {
+    "cmd": "cass export-html ~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl --output-dir ~/exports --json",
+    "out": "{\n  \"success\": true,\n  \"privacy\": {\n    \"policy\": \"redact-secrets\",\n    \"redaction_applied\": false,\n    \"sensitive_output\": false\n  },\n  \"exported\": {\n    \"session_path\": \"~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl\",\n    \"output_path\": \"~/exports/claude_-users-me-src-notes-_2026_12_02_1402_sync_hangs_forever_after_the.html\",\n    \"filename\": \"claude_-users-me-src-notes-_2026_12_02_1402_sync_hangs_forever_after_the.html\",\n    \"size_bytes\": 83626,\n    \"encrypted\": false,\n    \"messages_count\": 4,\n    \"agent\": \"claude_code\",\n    \"workspace\": \"~/.claude/projects/-Users-me-src-notes-sync\",\n    \"title\": \"Sync hangs forever after the laptop wakes from sleep. Can you find out why?\"\n  }\n}",
+    "exit": 0
+  },
+  "corrections": [
+    {
+      "label": "Alias and dash",
+      "cmd": "cass find \"auth bug\" -robot --limit 5",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: 'find' → 'search' (canonical subcommand name); '-robot' → '--robot' (use double-dash for long flags). Canonical form: search auth bug --robot --limit 5"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "snake_case",
+      "cmd": "cass search auth error --max_results 5 --json",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: '--max_results' → '--max-results' (long flags use kebab-case); 'search --max-results <value>' → 'search --limit 5' (result-count alias); 'search auth error' → 'search \"auth error\"' (multi-word query positional). Canonical form: search auth error --json --limit 5"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "Typos",
+      "cmd": "cass serach \"token refresh\" --robot --limt 5",
+      "notes": [
+        "note: auto-corrected: Corrected subcommand typo 'serach' to 'search'; Corrected typo '--limt' to '--limit'"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "Familiar names",
+      "cmd": "cass search deadlock --provider codex --last 7 --format json",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: 'search --format json' → 'search --robot-format json' (structured output format); 'search --last <value>' → 'search --since -7d' (time-window alias); 'search --provider <value>' → 'search --agent codex' (provider alias). Canonical form: search deadlock --agent codex --since -7d --robot-format json"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "Flag first",
+      "cmd": "cass --json search migration",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: Leading --json/--robot moved after the subcommand (structured output flag). Canonical form: search migration --json"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "Bare --json",
+      "cmd": "cass --json",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: Top-level --json/--robot → 'triage --json' (read-only agent preflight). Canonical form: triage --json"
+      ],
+      "exit": 0
+    },
+    {
+      "label": "Shorthand",
+      "cmd": "cass current --json",
+      "notes": [
+        "note: auto-corrected: Auto-corrected: 'current' → 'sessions --current' (current-session shorthand). Canonical form: sessions --current --json"
+      ],
+      "exit": 0
+    }
+  ],
+  "formats": {
+    "claude_code": {
+      "path": "~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl",
+      "raw": "{\"parentUuid\":null,\"cwd\":\"/Users/me/src/notes-sync\",\"sessionId\":\"3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47\",\"version\":\"2.1.4\",\"gitBranch\":\"main\",\"uuid\":\"3f1c9a2e-0000\",\"timestamp\":\"2026-12-02T14:02:11.408Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Sync hangs forever after the laptop wakes from sleep. Can you find out why?\"}}\n{\"parentUuid\":\"3f1c9a2e-0000\",\"cwd\":\"/Users/me/src/notes-sync\",\"sessionId\":\"3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47\",\"version\":\"2.1.4\",\"gitBranch\":\"main\",\"uuid\":\"3f1c9a2e-0001\",\"timestamp\":\"2026-12-02T14:02:19.120Z\",\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-5\",\"role\":\"assistant\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"The sync worker takes sync.lock before it starts and only removes it on a clean exit. When the laptop sleeps mid-sync, the process is killed and the stale lock stays behind, so every later run waits on it.\"},{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/sync/lock.rs\"}}],\"usage\":{\"input_tokens\":4100,\"cache_read_input_tokens\":9000,\"output_tokens\":68}}}\n{\"parentUuid\":\"3f1c9a2e-0001\",\"cwd\":\"/Users/me/src/notes-sync\",\"sessionId\":\"3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47\",\"version\":\"2.1.4\",\"gitBranch\":\"main\",\"uuid\":\"3f1c9a2e-0002\",\"timestamp\":\"2026-12-02T14:05:40.002Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Can we detect a stale lock instead of waiting forever?\"}}\n{\"parentUuid\":\"3f1c9a2e-0002\",\"cwd\":\"/Users/me/src/notes-sync\",\"sessionId\":\"3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47\",\"version\":\"2.1.4\",\"gitBranch\":\"main\",\"uuid\":\"3f1c9a2e-0003\",\"timestamp\":\"2026-12-02T14:06:02.731Z\",\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-5\",\"role\":\"assistant\",\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"Yes. The lock file now records the owner's pid and start time. A new run checks whether that process is still alive; if not, the lock is stale and gets replaced. Live locks still block, with a clear message naming the pid.\"},{\"type\":\"tool_use\",\"id\":\"toolu_3\",\"name\":\"Edit\",\"input\":{\"file_path\":\"src/sync/lock.rs\"}}],\"usage\":{\"input_tokens\":7500,\"cache_read_input_tokens\":27000,\"output_tokens\":74}}}",
+      "stored": {
+        "cmd": "cass view ~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl --message-index 1 -C 9 --json | jq '[.lines[] | {message_index, role, content}]'",
+        "out": "[\n  {\n    \"message_index\": 1,\n    \"role\": \"user\",\n    \"content\": \"Sync hangs forever after the laptop wakes from sleep. Can you find out why?\"\n  },\n  {\n    \"message_index\": 2,\n    \"role\": \"assistant\",\n    \"content\": \"The sync worker takes sync.lock before it starts and only removes it on a clean exit. When the laptop sleeps mid-sync, the process is killed and the stale lock stays behind, so every later run waits on it.\\n[Tool: Read - src/sync/lock.rs]\"\n  },\n  {\n    \"message_index\": 3,\n    \"role\": \"user\",\n    \"content\": \"Can we detect a stale lock instead of waiting forever?\"\n  },\n  {\n    \"message_index\": 4,\n    \"role\": \"assistant\",\n    \"content\": \"Yes. The lock file now records the owner's pid and start time. A new run checks whether that process is still alive; if not, the lock is stale and gets replaced. Live locks still block, with a clear message naming the pid.\\n[Tool: Edit - src/sync/lock.rs]\"\n  }\n]",
+        "exit": 0
+      }
+    },
+    "codex": {
+      "path": "~/.codex/sessions/2026/11/30/rollout-2026-11-30T10-41-07-0193b6a2.jsonl",
+      "raw": "{\"timestamp\":\"2026-11-30T10:41:07.551Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"0193b6a2-5c1d-7e8f-9a0b-1c2d3e4f5a6b\",\"cwd\":\"/Users/me/src/notes-sync\",\"cli_version\":\"0.64.0\",\"git\":{\"branch\":\"main\"}}}\n{\"timestamp\":\"2026-11-30T10:41:07.551Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"sqlite says database is locked while sync runs. Fix it without slowing sync down.\"}]}}\n{\"timestamp\":\"2026-11-30T10:41:20.000Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"tool_call\",\"name\":\"bash\",\"call_id\":\"call_1\",\"input\":{\"cmd\":\"rg -n 'BEGIN|busy_timeout' src/\",\"cwd\":\"/Users/me/src/notes-sync\"}}}\n{\"timestamp\":\"2026-11-30T10:43:52.877Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"The worker opens a write transaction and then waits on the network, so every reader hits database is locked. I moved the HTTP call outside the transaction, turned on WAL mode and set busy_timeout to 5000 ms. The lock errors are gone in the stress test.\"}]}}\n{\"timestamp\":\"2026-11-30T10:43:53.010Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"input_tokens\":18233,\"output_tokens\":912}}",
+      "stored": {
+        "cmd": "cass view ~/.codex/sessions/2026/11/30/rollout-2026-11-30T10-41-07-0193b6a2.jsonl --message-index 1 -C 9 --json | jq '[.lines[] | {message_index, role, content}]'",
+        "out": "[\n  {\n    \"message_index\": 1,\n    \"role\": \"user\",\n    \"content\": \"sqlite says database is locked while sync runs. Fix it without slowing sync down.\"\n  },\n  {\n    \"message_index\": 2,\n    \"role\": \"assistant\",\n    \"content\": \"[Tool: bash]\"\n  },\n  {\n    \"message_index\": 3,\n    \"role\": \"assistant\",\n    \"content\": \"The worker opens a write transaction and then waits on the network, so every reader hits database is locked. I moved the HTTP call outside the transaction, turned on WAL mode and set busy_timeout to 5000 ms. The lock errors are gone in the stress test.\"\n  }\n]",
+        "exit": 0
+      }
+    },
+    "gemini": {
+      "path": "~/.gemini/tmp/6c2f9e81/chats/session-2026-11-26T11-20.json",
+      "raw": "{\n  \"sessionId\": \"a81e44d0-3b2c-4d5e-8f60-7a8b9c0d1e2f\",\n  \"projectHash\": \"6c2f9e81\",\n  \"startTime\": \"2026-11-26T11:20:03Z\",\n  \"lastUpdated\": \"2026-11-26T11:20:41Z\",\n  \"messages\": [\n    {\n      \"type\": \"user\",\n      \"content\": \"The API rejects the JWT right after login, then accepts it a minute later. Why?\",\n      \"timestamp\": \"2026-11-26T11:20:03Z\"\n    },\n    {\n      \"type\": \"model\",\n      \"content\": \"The gateway clock runs 90 seconds behind the identity provider, so the token's iat is in the future when it arrives. Allowing 120 seconds of clock skew in the JWT verifier fixes login and the first token refresh.\",\n      \"timestamp\": \"2026-11-26T11:20:41Z\"\n    }\n  ]\n}",
+      "stored": {
+        "cmd": "cass view ~/.gemini/tmp/6c2f9e81/chats/session-2026-11-26T11-20.json --message-index 1 -C 9 --json | jq '[.lines[] | {message_index, role, content}]'",
+        "out": "[\n  {\n    \"message_index\": 1,\n    \"role\": \"user\",\n    \"content\": \"The API rejects the JWT right after login, then accepts it a minute later. Why?\"\n  },\n  {\n    \"message_index\": 2,\n    \"role\": \"assistant\",\n    \"content\": \"The gateway clock runs 90 seconds behind the identity provider, so the token's iat is in the future when it arrives. Allowing 120 seconds of clock skew in the JWT verifier fixes login and the first token refresh.\"\n  }\n]",
+        "exit": 0
+      }
+    },
+    "aider": {
+      "path": "~/.aider.chat.history.md",
+      "raw": "\n# aider chat started at 2026-11-21 16:05:12\n\n> /add src/auth/session.ts\n\n#### store the refresh token in an httpOnly cookie instead of localStorage\n\nI'll move the refresh token into an httpOnly, SameSite=strict cookie, keep the access token in memory only, and make the refresh endpoint read the cookie.\n\n#### also clear that cookie when the password is reset\n\nDone: resetting the password now revokes every session and clears the refresh token cookie, so the next request goes to login instead of failing a refresh.",
+      "stored": {
+        "cmd": "cass view ~/.aider.chat.history.md --message-index 1 -C 9 --json | jq '[.lines[] | {message_index, role, content}]'",
+        "out": "[\n  {\n    \"message_index\": 1,\n    \"role\": \"system\",\n    \"content\": \"# aider chat started at 2026-11-21 16:05:12\"\n  },\n  {\n    \"message_index\": 2,\n    \"role\": \"user\",\n    \"content\": \"/add src/auth/session.ts\"\n  },\n  {\n    \"message_index\": 3,\n    \"role\": \"assistant\",\n    \"content\": \"#### store the refresh token in an httpOnly cookie instead of localStorage\\n\\nI'll move the refresh token into an httpOnly, SameSite=strict cookie, keep the access token in memory only, and make the refresh endpoint read the cookie.\\n\\n#### also clear that cookie when the password is reset\\n\\nDone: resetting the password now revokes every session and clears the refresh token cookie, so the next request goes to login instead of failing a refresh.\"\n  }\n]",
+        "exit": 0
+      }
+    },
+    "pi_agent": {
+      "path": "~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl",
+      "raw": "{\"type\":\"session\",\"id\":\"c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f\",\"timestamp\":\"2026-11-18T08:30:00.000Z\",\"cwd\":\"/Users/me/src/notes-sync\",\"provider\":\"anthropic\",\"modelId\":\"claude-sonnet-4-5\",\"thinkingLevel\":\"medium\"}\n{\"type\":\"message\",\"timestamp\":\"2026-11-18T08:30:01.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Is a pid file enough to detect a stale lock, or should sync use flock?\"}],\"timestamp\":1794990601000}}\n{\"type\":\"message\",\"timestamp\":\"2026-11-18T08:30:09.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"pid files can be reused by an unrelated process after a reboot; flock releases on process death.\"},{\"type\":\"text\",\"text\":\"Prefer flock: the kernel releases it when the process dies, so a crash can never leave a stale lock. A pid file can name a pid that a different process reuses after a reboot.\"}],\"timestamp\":1794990609000}}",
+      "stored": {
+        "cmd": "cass view ~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl --message-index 1 -C 9 --json | jq '[.lines[] | {message_index, role, content}]'",
+        "out": "[\n  {\n    \"message_index\": 1,\n    \"role\": \"user\",\n    \"content\": \"Is a pid file enough to detect a stale lock, or should sync use flock?\"\n  },\n  {\n    \"message_index\": 2,\n    \"role\": \"assistant\",\n    \"content\": \"[Thinking] pid files can be reused by an unrelated process after a reboot; flock releases on process death.\\nPrefer flock: the kernel releases it when the process dies, so a crash can never leave a stale lock. A pid file can name a pid that a different process reuses after a reboot.\"\n  }\n]",
+        "exit": 0
+      }
+    }
+  }
+}

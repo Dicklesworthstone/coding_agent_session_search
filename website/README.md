@@ -1,0 +1,88 @@
+# cass-tool.com
+
+The website for cass: a home page that explains what cass does with working demos, and the repository README split into searchable documentation pages. It is a static site built with Bun and served by a Cloudflare Worker.
+
+## Build and preview
+
+Run these in `website/` with Bun installed.
+
+```sh
+bun install --frozen-lockfile
+bun run preview        # build, then serve out/ at http://localhost:4173
+```
+
+`bun run build` writes the pages to `out/`, indexes them with Pagefind and then checks that every internal link, fragment and asset resolves. Pages work without JavaScript: each figure renders its first state at build time, and the scripts only make it respond.
+
+`bun run test` type-checks and runs the unit tests for the figures' logic.
+
+## Screenshots and terminal output are real
+
+Every screenshot of cass and every block of cass output on the site comes from the real binary. Nothing is drawn or typed to look like cass. `bun run capture` produces all of it:
+
+1. `capture/sample-home.ts` writes a sample home directory with 17 sessions in the formats Claude Code, Codex, Gemini CLI, Aider and Pi-Agent really write. Every value in them is invented, token counts included.
+2. `capture/capture.ts` puts that home in the system temp directory, never under your own home: the TUI prints some workspaces as full paths. It runs `cass index --full` and `cass analytics rebuild` against the home with nothing from your environment but a minimal `PATH`, so no real session, path or setting can leak in. It then runs each command the site shows and saves the command, its output and its exit code to `src/captured.json`, with the sample home shown as `~`.
+3. [vhs](https://github.com/charmbracelet/vhs) plays `capture/tui.tape` against the same home: the Quick Start a new archive opens on, a search for `lock`, one conversation, a search for `token refresh` and the analytics dashboard. They become `media/tui-*.webp`; the Quick Start is cropped to its dialog.
+4. `bun src/stills.ts` redraws the share cards, which show the version in `Cargo.toml`.
+
+It needs `cass`, `jq`, `vhs` and `magick` on `PATH` (`CASS_BIN` picks another cass, such as a build of the current `main`). Commit `src/captured.json` and `media/` afterwards. The build warns when the captures come from a different cass version than `Cargo.toml`.
+
+Where a figure models behavior instead of showing it (ranking, fusion, path mappings, the pack planner, redaction, the query demo), it is labeled "Worked example" or "Interactive" and its note says what is illustrative.
+
+## Where the facts come from
+
+The site reads the repository while it builds, so the numbers on the page follow the code:
+
+| On the page | Read from |
+| --- | --- |
+| Version and release date | `Cargo.toml`, `CHANGELOG.md` |
+| Commits, golden files, test files | `git` in the repository root |
+| Fuzz targets | `fuzz/fuzz_targets/` |
+| Error kinds | `tests/golden/robot/error_envelope_kinds.json.golden` |
+| Theme count | `ALL: [Self; N]` in `src/ui/components/theme.rs` |
+| Schema migrations | `MIGRATION_NAMES` in `src/storage/sqlite.rs` |
+| Secret patterns | `SECRET_PATTERNS` in `src/indexer/redact_secrets.rs` |
+| AGENTS.md snippet, `sources.toml` example and docs | `README.md` |
+
+The build stops if one of these can no longer be read, rather than printing a stale number.
+
+The figures port small pieces of cass to the browser: the TUI ranking formulas (`src/ui/ranking.rs`), path mappings (`PathMapping::apply`), the sixteen redaction patterns and reciprocal rank fusion. The query demo is a small BM25 index over invented sessions that follows cass's query grammar; it is not the Quill engine. `src/figures.test.ts` checks the ports against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
+
+## Layout
+
+| Path | Holds |
+| --- | --- |
+| `src/facts.ts` | Numbers read from the repository |
+| `src/captured.json`, `src/captured.ts` | Real cass output from `bun run capture` |
+| `src/agents.ts` | The 35 connectors with their locations, formats, colors and glyphs |
+| `src/home.ts`, `src/chapters/` | The home page |
+| `src/figures/` | Each figure's data and view, plus the script that drives it |
+| `src/docs.ts` | The README split into pages, with links rewritten |
+| `src/client/home.ts` | Loads a figure's script when it nears the screen |
+| `src/stills.ts` | The link-preview cards in `media/share/` |
+| `capture/` | The sample archive, the capture script and the vhs tape |
+| `static/` | Stylesheets, the shared script and the icon |
+
+## Share cards
+
+`media/share/` holds 1200 × 630 cards for Open Graph and 1200 × 600 versions for X (`<name>-wide.jpg`):
+
+- `home`: the headline beside the hero's diagram of agents flowing into one index.
+- `docs`: the documentation's groups and how many pages each has.
+- `docs/<slug>`: one per docs page, in its group's color, with the page's section titles and the other pages of its group.
+
+Chrome draws them from HTML, using the site's own fonts. `bun run capture` redraws them; after changing the hero copy, the diagram or the docs, run:
+
+```sh
+bun run stills                     # every card
+bun src/stills.ts home docs/quickstart   # only these
+```
+
+The build links each page to its card with a hash of the file in the URL, so a redrawn card is fetched again by sites that cache previews.
+
+## Publish
+
+```sh
+bun run deploy
+```
+
+This rebuilds the site and publishes it to the Cloudflare Worker in `wrangler.jsonc`, which serves cass-tool.com and redirects www to it.
