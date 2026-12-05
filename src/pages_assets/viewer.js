@@ -33,7 +33,7 @@ import {
   getRouter,
   parseSearchParams,
 } from "./router.js";
-import { clearSearch, getSearchState, initSearch, setSearchRoute } from "./search.js";
+import { cleanupSearch, clearSearch, getSearchState, initSearch, setSearchRoute } from "./search.js";
 import { cleanupSettings, initSettings, render as renderSettings } from "./settings.js";
 import {
   copyConversationLink,
@@ -1181,9 +1181,13 @@ export function cleanup() {
 
   cleanupSettings();
   closeDatabase();
-  clearSearch({ reloadRecent: false });
+  cleanupSearch();
   cleanupConversationViewer();
   clearStatsCache();
+  // These nodes can contain private paths, counts and route diagnostics even
+  // after the database has closed and the auth screen has hidden the viewer.
+  if (elements.appContent) elements.appContent.innerHTML = "";
+  for (const key of Object.keys(elements)) elements[key] = null;
   console.log("[Viewer] Cleaned up");
 }
 

@@ -1276,6 +1276,17 @@ export function clearSearch(options = {}) {
   }
 }
 
+/** Release the archive's filter inventory as well as the current result page. */
+export function cleanupSearch() {
+  if (elements.resultsList) clearSearch({ reloadRecent: false });
+  for (const control of [elements.workspaceFilter, elements.agentFilter]) {
+    if (control) control.innerHTML = "";
+  }
+  if (elements.container) elements.container.innerHTML = "";
+  for (const key of Object.keys(elements)) elements[key] = null;
+  onResultSelect = null;
+}
+
 /**
  * Get current search state
  */
