@@ -1183,7 +1183,9 @@ mod tests {
             }
         }
         storage.close()?;
-        super::super::rebuild_tantivy_from_db(&db_path, &rebuilt_data, 2, None)?;
+        // One conversation per source (48c5abae9 added the third); the
+        // rebuild refuses to publish when this total disagrees.
+        super::super::rebuild_tantivy_from_db(&db_path, &rebuilt_data, conversations.len(), None)?;
         let repaired_path = expected_index_dir(&repaired_data);
         let mut index = TantivyIndex::open_or_create(&repaired_path)?;
         index.add_prebuilt_documents_slice(&retained)?;

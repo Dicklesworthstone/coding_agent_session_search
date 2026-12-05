@@ -19939,9 +19939,31 @@ fn normalized_storage_source_parts(
     }
 }
 
+/// The kind in a conversation's `cass.origin` metadata, when that metadata
+/// describes the conversation's own source. Metadata that names another source
+/// (left over from an earlier attribution, e.g. a repaired or re-assigned
+/// conversation) says nothing about this one. Its kind used to reach
+/// `upsert_source` and reclassify the registry: a stale `kind: ssh` turned the
+/// `local` source and named local sources into remote ones, and every later
+/// full lexical rebuild stored their documents as remote.
 fn conversation_origin_kind(conv: &Conversation) -> Option<&str> {
-    conv.metadata_json
-        .pointer("/cass/origin/kind")
+    let origin = conv.metadata_json.pointer("/cass/origin")?;
+    let own_source = conv.source_id.trim();
+    let described_source = origin
+        .get("source_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|source_id| !source_id.is_empty());
+    if let Some(described_source) = described_source
+        && !own_source.is_empty()
+        && described_source != own_source
+        && !(described_source.eq_ignore_ascii_case(LOCAL_SOURCE_ID)
+            && own_source.eq_ignore_ascii_case(LOCAL_SOURCE_ID))
+    {
+        return None;
+    }
+    origin
+        .get("kind")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|kind| !kind.is_empty())
@@ -44927,6 +44949,73 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             recreated.unwrap().host_label.as_deref(),
             Some("builder-cache")
         );
+    }
+
+    /// A conversation's `cass.origin` metadata may still name an earlier
+    /// source. Storing it must not reclassify the source it now belongs to;
+    /// metadata that does describe its own source still classifies it.
+    #[test]
+    fn stale_origin_metadata_naming_another_source_keeps_registry_kind() {
+        let dir = TempDir::new().unwrap();
+        let storage = SqliteStorage::open(&dir.path().join("test.db")).unwrap();
+        let agent = storage
+            .ensure_agent(&Agent {
+                id: None,
+                slug: "codex".into(),
+                name: "Codex".into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })
+            .unwrap();
+        let mut named_local = Source::local();
+        named_local.id = "full-history-plan".into();
+        storage.upsert_source(&named_local).unwrap();
+        let conversation = |source_id: &str, origin: serde_json::Value| Conversation {
+            id: None,
+            agent_slug: "codex".into(),
+            workspace: None,
+            external_id: Some(format!("stale-origin-{source_id}")),
+            title: Some("Stale origin".into()),
+            source_path: PathBuf::from(format!("/archive/{source_id}.jsonl")),
+            started_at: Some(1_700_000_000_000),
+            ended_at: None,
+            approx_tokens: None,
+            metadata_json: serde_json::json!({"cass": {"origin": origin}}),
+            messages: vec![Message {
+                id: None,
+                idx: 0,
+                role: MessageRole::User,
+                author: None,
+                created_at: Some(1_700_000_000_000),
+                content: "stale origin metadata".into(),
+                extra_json: serde_json::json!({}),
+                snippets: Vec::new(),
+            }],
+            source_id: source_id.into(),
+            origin_host: None,
+        };
+        let stale = serde_json::json!({
+            "source_id": "obsolete-source", "kind": "ssh", "host": "obsolete-host"
+        });
+        for source_id in [LOCAL_SOURCE_ID, "full-history-plan"] {
+            storage
+                .insert_conversation_tree(agent, None, &conversation(source_id, stale.clone()))
+                .unwrap();
+            let registered = storage.get_source(source_id).unwrap().unwrap();
+            assert_eq!(registered.kind, SourceKind::Local, "{source_id}");
+        }
+
+        // Metadata describing the conversation's own source still counts.
+        let own = serde_json::json!({
+            "source_id": "laptop", "kind": "ssh", "host": "laptop.example"
+        });
+        let mut remote = conversation("laptop", own);
+        remote.origin_host = Some("laptop.example".into());
+        storage
+            .insert_conversation_tree(agent, None, &remote)
+            .unwrap();
+        let registered = storage.get_source("laptop").unwrap().unwrap();
+        assert_eq!(registered.kind, SourceKind::Ssh);
     }
 
     #[test]
