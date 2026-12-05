@@ -170,7 +170,7 @@ fn sqlite_runtime_artifact_paths(path: &Path) -> Vec<PathBuf> {
 /// Exact, finite Pages SQLite artifact family shared by publication cleanup
 /// and secret-scan attestation. Do not replace this with a prefix glob: nearby
 /// paths may belong to another process or generation.
-fn sqlite_fixed_artifact_paths(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn sqlite_fixed_artifact_paths(path: &Path) -> Vec<PathBuf> {
     let mut paths = sqlite_content_artifact_paths(path);
     paths.extend(sqlite_runtime_artifact_paths(path));
     paths

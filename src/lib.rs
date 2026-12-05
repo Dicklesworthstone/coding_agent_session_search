@@ -21944,7 +21944,7 @@ fn store_chatgpt_import_conversation(
     } else {
         (incoming.clone(), ChatGptImportChange::Imported)
     };
-    publish_chatgpt_import_snapshot(path, change == ChatGptImportChange::Updated, |file| {
+    publish_file_snapshot(path, change == ChatGptImportChange::Updated, |file| {
         serde_json::to_writer(file, &snapshot).map_err(io::Error::other)
     })?;
     Ok(change)
@@ -22083,7 +22083,7 @@ fn merge_chatgpt_import_node(existing: &mut serde_json::Value, incoming: &serde_
 
 /// Stage a complete file beside its destination. Readers see the complete old
 /// or new snapshot, never a truncated in-place rewrite.
-fn publish_chatgpt_import_snapshot(
+fn publish_file_snapshot(
     path: &Path,
     replace: bool,
     write_staged: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
@@ -22091,11 +22091,11 @@ fn publish_chatgpt_import_snapshot(
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "conversation path has no parent",
+            "snapshot path has no parent",
         )
     })?;
     let mut staged = tempfile::Builder::new()
-        .prefix(".cass-chatgpt-import-")
+        .prefix(".cass-snapshot-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
     write_staged(staged.as_file_mut())?;
@@ -22179,7 +22179,7 @@ mod chatgpt_import_file_stem_tests {
 #[cfg(test)]
 mod chatgpt_import_refresh_tests {
     use super::{
-        ChatGptImportChange, publish_chatgpt_import_snapshot, store_chatgpt_import_conversation,
+        ChatGptImportChange, publish_file_snapshot, store_chatgpt_import_conversation,
     };
     use serde_json::{Value, json};
     use std::io::{self, Write};
@@ -22514,7 +22514,7 @@ mod chatgpt_import_refresh_tests {
         let path = tmp.path().join("growing-chat.json");
         let original = serde_json::to_vec(&snapshot()).unwrap();
         std::fs::write(&path, &original).unwrap();
-        let failure = publish_chatgpt_import_snapshot(&path, true, |file| {
+        let failure = publish_file_snapshot(&path, true, |file| {
             file.write_all(b"partial replacement")?;
             Err(io::Error::other("injected staging failure"))
         });
@@ -22522,7 +22522,7 @@ mod chatgpt_import_refresh_tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
 
-        let collision = publish_chatgpt_import_snapshot(&path, false, |file| {
+        let collision = publish_file_snapshot(&path, false, |file| {
             file.write_all(b"new file must not replace existing")
         });
         assert!(collision.is_err());
@@ -119720,6 +119720,93 @@ fn run_resume(
     Ok(())
 }
 
+/// Publish a regular export atomically without replacing its transcript, a
+/// provider database containing the virtual session, or CASS's archive.
+fn write_conversation_export(
+    output: &Path,
+    database: &Path,
+    local_session: Option<&Path>,
+    contents: &[u8],
+) -> io::Result<()> {
+    let output_name = output
+        .file_name()
+        .ok_or_else(|| io::Error::other("export destination must name a file"))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let named_output = dunce::canonicalize(parent)?.join(output_name);
+    let (destination, existing) = match std::fs::symlink_metadata(&named_output) {
+        Ok(_) => {
+            // Resolve existing links before atomic publication. Refuse a
+            // dangling link instead of silently replacing the link itself.
+            let metadata = std::fs::metadata(&named_output)?;
+            let destination = if metadata.is_file() {
+                dunce::canonicalize(&named_output)?
+            } else {
+                // A /dev/stdout backed by a pipe has no canonical filename.
+                named_output
+            };
+            (destination, Some(metadata))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (named_output, None),
+        Err(e) => return Err(e),
+    };
+
+    let conflict = || io::Error::other("export destination overlaps the source session or database");
+    let mut protected = Vec::new();
+    let mut databases = vec![database];
+    if let Some(session) = local_session {
+        // SQLite-backed providers store logical handles as db/session-id.
+        if let Some(container) = session.ancestors().skip(1).find(|path| path.is_file()) {
+            databases.push(container);
+        } else {
+            protected.push(normalize_path_identity(session));
+        }
+    }
+    for database in databases {
+        let database = normalize_path_identity(database);
+        // Parallel WAL segments can be created after admission. Reserve
+        // their names even when there is no current segment to inspect.
+        if let Some(name) = database.file_name()
+            && destination.parent() == database.parent()
+            && destination.file_name().is_some_and(|candidate| {
+                candidate.to_string_lossy().starts_with(&format!("{}-wal-seg-", name.to_string_lossy()))
+            })
+        {
+            return Err(conflict());
+        }
+        protected.extend(pages::sqlite_fixed_artifact_paths(&database));
+        protected.push(database);
+    }
+    for input in protected {
+        if input == destination {
+            return Err(conflict());
+        }
+        if existing.as_ref().is_some_and(std::fs::Metadata::is_file)
+            && input.is_file()
+            && same_file::is_same_file(&destination, &input)?
+        {
+            return Err(conflict());
+        }
+    }
+
+    if let Some(metadata) = &existing {
+        // Preserve write-permission checks and stream destinations such as
+        // /dev/null. Never rename a regular temporary file over a device.
+        let mut writable = OpenOptions::new().write(true).open(&destination)?;
+        if writable.metadata()?.is_file() != metadata.is_file() {
+            return Err(io::Error::other("export destination changed file type"));
+        }
+        if !metadata.is_file() {
+            return writable.write_all(contents);
+        }
+    }
+    publish_file_snapshot(&destination, existing.is_some(), |file| {
+        file.write_all(contents)
+    })
+}
+
 /// Export a conversation to markdown or other formats
 #[allow(clippy::too_many_arguments)]
 fn run_export(
@@ -119734,9 +119821,6 @@ fn run_export(
     include_secrets: bool,
     messages_only: bool,
 ) -> CliResult<()> {
-    use std::fs::File;
-    use std::io::Write;
-
     let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export")?;
@@ -120006,22 +120090,19 @@ fn run_export(
     };
 
     if let Some(out_path) = output {
-        let mut out_file = File::create(out_path).map_err(|e| CliError {
+        write_conversation_export(
+            out_path,
+            &db_path,
+            allow_direct_file.then_some(path),
+            formatted.as_bytes(),
+        )
+        .map_err(|error| CliError {
             code: 9,
-            kind: CliErrorKind::FileCreate.kind_str(),
-            message: format!("Failed to create output file: {e}"),
+            kind: CliErrorKind::FileWrite.kind_str(),
+            message: format!("Failed to publish export at {}: {error}", out_path.display()),
             hint: None,
             retryable: false,
         })?;
-        out_file
-            .write_all(formatted.as_bytes())
-            .map_err(|e| CliError {
-                code: 9,
-                kind: CliErrorKind::FileWrite.kind_str(),
-                message: format!("Failed to write output: {e}"),
-                hint: None,
-                retryable: false,
-            })?;
         println!("Exported to: {}", out_path.display());
     } else if clipboard {
         match copy_to_system_clipboard(&formatted) {
@@ -120238,6 +120319,31 @@ fn sync_export_parent_directory(_path: &Path) -> io::Result<()> {
     // Windows does not document FlushFileBuffers for directory handles. The
     // staged file itself is synced before and after the no-clobber publish.
     Ok(())
+}
+
+#[cfg(test)]
+mod conversation_export_output_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_session_protects_its_container_and_recovery_files() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("archive.db");
+        let provider = root.path().join("opencode.db");
+        let session = provider.join("session-42");
+        std::fs::write(&provider, b"provider history")?;
+        for protected in [
+            provider.clone(),
+            root.path().join("opencode.db-wal"),
+            root.path().join("opencode.db-wal-seg-1"),
+            archive.clone(),
+        ] {
+            assert!(write_conversation_export(&protected, &archive, Some(&session), b"export").is_err());
+        }
+        assert_eq!(std::fs::read(&provider)?, b"provider history");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
