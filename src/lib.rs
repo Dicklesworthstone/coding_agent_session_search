@@ -35211,6 +35211,15 @@ fn run_cli_search(
         effective_robot,
         display_format,
     );
+    // The search layer cuts content to the preview bound before the robot
+    // renderer sees it. The renderer, not the search layer, owns the output
+    // contract: a cut adds `...` inside the budget and `content_truncated`.
+    // Ask for one character past the bound so the renderer can still see
+    // that the content overflowed it. Stored previews hold 400 characters
+    // plus a marker, so a bound of at most 400 + 1 never adds hydration.
+    let preview_content_budget = field_mask.preview_content_limit();
+    let field_mask =
+        field_mask.with_preview_content_limit(preview_content_budget.map(|chars| chars + 1));
 
     // Parse aggregate fields if provided
     let agg_fields = aggregate
@@ -36292,6 +36301,12 @@ fn run_cli_search(
         } else {
             (base, base, base, base)
         }
+    };
+    // Content arrives cut to the preview bound plus one witness character, so
+    // the content budget never exceeds that bound: anything longer was cut.
+    let content_budget = match (content_budget, preview_content_budget) {
+        (Some(budget), Some(bound)) => Some(budget.min(bound)),
+        (budget, bound) => budget.or(bound),
     };
 
     let truncation_budgets = FieldBudgets {
