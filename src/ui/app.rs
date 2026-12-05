@@ -23157,73 +23157,23 @@ fn write_export_bytes_no_overwrite(
     output_path: &std::path::Path,
     payload: &[u8],
 ) -> Result<std::path::PathBuf, String> {
-    use std::fs::OpenOptions;
-    use std::io::{ErrorKind, Write};
-
     let parent = output_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    if !parent.exists()
-        && let Err(err) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("Cannot create output directory: {err}"));
-    }
-
-    let base_filename = output_path
+        .unwrap_or_else(|| Path::new("."));
+    let filename = output_path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("Invalid output filename: {}", output_path.display()))?
-        .to_string();
-    let (stem, ext) = if let Some(dot_pos) = base_filename.rfind('.') {
-        (&base_filename[..dot_pos], &base_filename[dot_pos..])
-    } else {
-        (base_filename.as_str(), "")
-    };
-    let mut candidate = output_path.to_path_buf();
+        .ok_or_else(|| format!("Invalid output filename: {}", output_path.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("Cannot create output directory: {err}"))?;
 
-    // Allow plenty of retries to match unique_filename's collision strategy.
-    for attempt in 0..1024 {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(payload) {
-                    return Err(export_write_error("writing", &candidate, err));
-                }
-                if let Err(err) = file.sync_all() {
-                    return Err(export_write_error("syncing", &candidate, err));
-                }
-                if let Err(err) = sync_parent_directory(&candidate) {
-                    return Err(export_write_error("finalizing", &candidate, err));
-                }
-                return Ok(candidate);
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                let next = unique_filename(parent, &base_filename);
-                if next == candidate {
-                    // Fallback path in unique_filename can repeat under extreme
-                    // collisions within the same second; force forward progress.
-                    candidate = parent.join(format!("{stem}_retry_{}{ext}", attempt + 1));
-                } else {
-                    candidate = next;
-                }
-            }
-            Err(err) => return Err(format!("Failed to write export: {err}")),
-        }
-    }
-
-    Err(format!(
-        "Failed to reserve unique output filename after {} attempts: {}",
-        1024,
-        output_path.display()
-    ))
-}
-
-fn export_write_error(action: &str, path: &Path, err: impl std::fmt::Display) -> String {
-    format!("Failed {action} export {}: {err}", path.display())
+    // Use the CLI's private staging file so readers can only open a complete
+    // export at its final name, including when concurrent saves collide.
+    let mut published = parent.join(filename);
+    crate::write_unique_export_output_file(parent, filename, &mut published, payload)
+        .map_err(|err| format!("Failed to publish export {}: {err}", output_path.display()))?;
+    Ok(published)
 }
 
 fn tui_prefers_direct_followup_file(hit: &SearchHit) -> bool {
@@ -32234,6 +32184,12 @@ mod tests {
             std::fs::read_to_string(&exported_path).expect("read new screenshot"),
             "new capture"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&exported_path).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

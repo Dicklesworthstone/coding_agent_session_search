@@ -198,9 +198,11 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#553 adds bounded complete-record recovery after torn JSONL prefixes.
         // GH#560 adds host-approved inactive-tail recovery to the primary Codex parser.
         // GH#573 adds native ZCode SQLite sessions on the same runtime family.
+        // GH#590 restores OpenCode session_part assistants and API usage, with
+        // complete snapshots on DB/WAL changes and retryable read failures.
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "a0dd013a8c1e374d6a80949637e5e51cbb45550b",
+        expected_rev: "224184da59adc2229072cd79ed8e8b751f2375a7",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.

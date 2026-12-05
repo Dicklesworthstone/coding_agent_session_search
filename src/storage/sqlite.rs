@@ -1978,8 +1978,14 @@ pub fn is_user_data_file(path: &Path) -> bool {
 /// scan of the connector under its current contract succeeds, the connector
 /// is scanned without a cutoff; durable source reuse still skips unchanged
 /// files. codex: a rollout Codex compresses to `.jsonl.zst` keeps the plain
-/// rollout's modification time (GH #513).
-const CONNECTOR_SCAN_CONTRACTS: &[(&str, &str)] = &[("codex", "rollout-jsonl-zst")];
+/// rollout's modification time (GH #513). opencode: 2.4 assistant content
+/// moved into session_part while previously scanned sessions kept their old
+/// activity timestamps (GH #590). The dependency revision also invalidates
+/// durable source completions through CASS_SOURCE_INGEST_CONTRACT.
+const CONNECTOR_SCAN_CONTRACTS: &[(&str, &str)] = &[
+    ("codex", "rollout-jsonl-zst"),
+    ("opencode", "session-part-v2"),
+];
 
 /// The scan contract a connector's watermark must be recorded under.
 pub fn connector_scan_contract(connector_name: &str) -> Option<&'static str> {
@@ -9356,11 +9362,125 @@ fn chatgpt_message_identity(extra: &serde_json::Value) -> Option<&str> {
 
 fn native_messages_are_reconciled(conv: &Conversation) -> bool {
     matches!(conv.agent_slug.as_str(), "grok_bot" | "codebuff")
+        || opencode_v2_snapshot(conv)
         || (conv.agent_slug == "chatgpt"
             && conv
                 .messages
                 .iter()
                 .all(|message| chatgpt_message_identity(&message.extra_json).is_some()))
+}
+
+fn opencode_v2_snapshot(conv: &Conversation) -> bool {
+    conv.agent_slug == "opencode"
+        && conv
+            .metadata_json
+            .get("opencode_schema")
+            .and_then(serde_json::Value::as_str)
+            == Some("v2")
+}
+
+fn opencode_native_message_id(message: &Message) -> Result<&str> {
+    message
+        .extra_json
+        .get("message_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .context("OpenCode v2 message requires its native message_id")
+}
+
+/// The session_part migration can reveal messages in the middle of an already
+/// indexed conversation. Reconcile by native ID, then use OpenCode's seq order;
+/// an occupied display position must never suppress a recovered turn (GH #590).
+/// Retain absent IDs so a partial source snapshot cannot erase archived history.
+fn plan_opencode_snapshot(
+    existing: &[Message],
+    conv: &Conversation,
+) -> Result<Option<Vec<Message>>> {
+    if !opencode_v2_snapshot(conv) {
+        return Ok(None);
+    }
+    let mut messages = existing.to_vec();
+    let mut native = HashMap::new();
+    for (position, message) in messages.iter().enumerate() {
+        anyhow::ensure!(
+            message.idx >= 0,
+            "OpenCode canonical message has a negative position"
+        );
+        let id = opencode_native_message_id(message)?;
+        anyhow::ensure!(
+            native.insert(id.to_owned(), position).is_none(),
+            "OpenCode canonical history contains duplicate native message IDs"
+        );
+    }
+    let mut packet_ids = HashSet::new();
+    for incoming in &conv.messages {
+        let id = opencode_native_message_id(incoming)?;
+        anyhow::ensure!(
+            packet_ids.insert(id),
+            "OpenCode snapshot contains duplicate native message IDs"
+        );
+        let mut replacement = incoming.clone();
+        if let Some(&position) = native.get(id) {
+            let old = &messages[position];
+            anyhow::ensure!(
+                old.role == incoming.role,
+                "OpenCode native message changed immutable role"
+            );
+            for key in ["session_id", "type", "seq"] {
+                if let (Some(old_value), Some(new_value)) = (
+                    old.extra_json.get(key).filter(|value| !value.is_null()),
+                    incoming
+                        .extra_json
+                        .get(key)
+                        .filter(|value| !value.is_null()),
+                ) {
+                    anyhow::ensure!(
+                        old_value == new_value,
+                        "OpenCode native message changed immutable {key}"
+                    );
+                }
+            }
+            replacement.id = old.id;
+            // OpenCode retries reuse the native ID and seq while resetting
+            // time.created. Keep the first archived timestamp so a later
+            // completion updates its original message and analytics buckets.
+            replacement.created_at = old.created_at;
+            if replacement.author.is_none() {
+                replacement.author.clone_from(&old.author);
+            }
+            messages[position] = replacement;
+        } else {
+            replacement.id = None;
+            native.insert(id.to_owned(), messages.len());
+            messages.push(replacement);
+        }
+    }
+    messages.sort_by(|left, right| {
+        let sequence = |message: &Message| {
+            message
+                .extra_json
+                .get("seq")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(i64::MAX)
+        };
+        sequence(left).cmp(&sequence(right)).then_with(|| {
+            left.extra_json["message_id"]
+                .as_str()
+                .cmp(&right.extra_json["message_id"].as_str())
+        })
+    });
+    for (position, message) in messages.iter_mut().enumerate() {
+        message.idx = i64::try_from(position).context("OpenCode canonical position exhausted")?;
+    }
+    Ok(Some(messages))
+}
+
+fn plan_native_snapshot(existing: &[Message], conv: &Conversation) -> Result<Option<Vec<Message>>> {
+    if opencode_v2_snapshot(conv) {
+        plan_opencode_snapshot(existing, conv)
+    } else {
+        plan_chatgpt_snapshot(existing, conv)
+    }
 }
 
 fn chatgpt_source_envelope(extra: &serde_json::Value) -> serde_json::Value {
@@ -9628,13 +9748,13 @@ fn plan_chatgpt_snapshot(
     Ok(Some(messages))
 }
 
-fn franken_reconcile_chatgpt_messages<'a>(
+fn franken_reconcile_snapshot_messages<'a>(
     tx: &FrankenTransaction<'_>,
     agent_id: i64,
     conv: &'a Conversation,
     revisions: &mut Vec<NativeMessageRevision>,
 ) -> Result<Cow<'a, Conversation>> {
-    if conv.agent_slug != "chatgpt" {
+    if conv.agent_slug != "chatgpt" && !opencode_v2_snapshot(conv) {
         return Ok(Cow::Borrowed(conv));
     }
     let existing_id = if let Some(external_id) = conv.external_id.as_deref() {
@@ -9655,7 +9775,7 @@ fn franken_reconcile_chatgpt_messages<'a>(
     } else {
         Vec::new()
     };
-    let Some(planned) = plan_chatgpt_snapshot(&existing, conv)? else {
+    let Some(planned) = plan_native_snapshot(&existing, conv)? else {
         return Ok(Cow::Borrowed(conv));
     };
     let mut reconciled = conv.clone();
@@ -9687,7 +9807,7 @@ fn franken_reconcile_chatgpt_messages<'a>(
             tx.execute_compat(
                 "UPDATE messages SET idx = ?2 WHERE id = ?1",
                 fparams![
-                    old.id.context("ChatGPT canonical row lacks ID")?,
+                    old.id.context("Native snapshot canonical row lacks ID")?,
                     -old.idx - 1
                 ],
             )?;
@@ -9701,7 +9821,7 @@ fn franken_reconcile_chatgpt_messages<'a>(
         };
         let old = by_id
             .get(&id)
-            .context("ChatGPT planned row is outside its canonical conversation")?;
+            .context("Native snapshot planned row is outside its canonical conversation")?;
         if old.idx == message.idx && chatgpt_payload_matches(old, message) {
             if reposition {
                 tx.execute_compat(
@@ -9727,12 +9847,14 @@ fn franken_reconcile_chatgpt_messages<'a>(
         franken_insert_snippets(tx, id, &message.snippets)?;
         let mut before = (**old).clone();
         let mut after = message.clone();
-        before.extra_json = chatgpt_source_envelope(&before.extra_json);
-        after.extra_json = chatgpt_source_envelope(&after.extra_json);
+        if conv.agent_slug == "chatgpt" {
+            before.extra_json = chatgpt_source_envelope(&before.extra_json);
+            after.extra_json = chatgpt_source_envelope(&after.extra_json);
+        }
         revisions.push(NativeMessageRevision {
-            agent_slug: "chatgpt".into(),
+            agent_slug: conv.agent_slug.clone(),
             projection_needed: !chatgpt_payload_matches(&before, &after),
-            conversation_id: existing_id.context("ChatGPT canonical row lacks conversation")?,
+            conversation_id: existing_id.context("Native snapshot canonical row lacks conversation")?,
             started_at: reconciled.started_at,
             source_id: conv.source_id.clone(),
             previous_content_chars: i64::try_from(old.content.len())
@@ -9744,7 +9866,7 @@ fn franken_reconcile_chatgpt_messages<'a>(
     if revisions.len() > revision_start {
         record_semantic_conversation_changes(
             tx,
-            &[existing_id.context("ChatGPT revision lacks conversation")?],
+            &[existing_id.context("Native snapshot revision lacks conversation")?],
             true,
         )?;
     }
@@ -9978,6 +10100,7 @@ fn franken_apply_message_revision_projections(
     storage: &FrankenStorage,
     tx: &FrankenTransaction<'_>,
     revision: &NativeMessageRevision,
+    pricing_table: &PricingTable,
     defer_lexical_updates: bool,
 ) -> Result<()> {
     let message_id = revision.fts.message_id;
@@ -10061,6 +10184,9 @@ fn franken_apply_message_revision_projections(
     if revision.agent_slug == "codebuff" {
         usage.tool_call_count = codebuff_tool_count(&message.extra_json);
         usage.has_tool_calls = usage.tool_call_count > 0;
+    }
+    if revision.agent_slug == "opencode" {
+        return franken_apply_opencode_revision_analytics(tx, revision, old, &usage, pricing_table);
     }
     // Pinned FAD estimates both native providers without model attribution.
     // A later extractor upgrade needs explicit model-bucket reconciliation.
@@ -10238,6 +10364,325 @@ fn franken_apply_message_revision_projections(
     Ok(())
 }
 
+/// OpenCode snapshots can replace an estimated pending turn with completed
+/// provider usage, including a newly known model. Revise each independently
+/// materialized analytics track inside the canonical message transaction.
+fn franken_apply_opencode_revision_analytics(
+    tx: &FrankenTransaction<'_>,
+    revision: &NativeMessageRevision,
+    old_metrics: Option<MessageMetricsEntry>,
+    usage: &crate::connectors::ExtractedTokenUsage,
+    pricing_table: &PricingTable,
+) -> Result<()> {
+    let message_id = revision.fts.message_id;
+    let content_chars = i64::try_from(revision.message.content.len())
+        .context("message length exceeds analytics range")?;
+    let model = usage
+        .model_name
+        .as_deref()
+        .map(crate::connectors::normalize_model);
+    let family = model
+        .as_ref()
+        .map_or_else(|| "unknown".to_string(), |model| model.family.clone());
+    let tier = model
+        .as_ref()
+        .map_or_else(|| "unknown".to_string(), |model| model.tier.clone());
+    let provider = usage
+        .provider
+        .clone()
+        .or_else(|| model.as_ref().map(|model| model.provider.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+    if let Some(old) = old_metrics {
+        let mut new = old.clone();
+        new.content_chars = content_chars;
+        new.content_tokens_est = content_chars / 4;
+        new.model_name.clone_from(&usage.model_name);
+        new.model_family.clone_from(&family);
+        new.model_tier.clone_from(&tier);
+        new.provider.clone_from(&provider);
+        new.api_input_tokens = usage.input_tokens;
+        new.api_output_tokens = usage.output_tokens;
+        new.api_cache_read_tokens = usage.cache_read_tokens;
+        new.api_cache_creation_tokens = usage.cache_creation_tokens;
+        new.api_thinking_tokens = usage.thinking_tokens;
+        new.api_service_tier.clone_from(&usage.service_tier);
+        new.api_data_source = usage.data_source.as_str().to_string();
+        new.tool_call_count = i64::from(usage.tool_call_count);
+        new.has_tool_calls = usage.has_tool_calls;
+        new.has_plan = has_plan_for_role(&new.role, &revision.message.content);
+        franken_replace_rollup_contribution(tx, &old, &new)?;
+        tx.execute_compat(
+            "UPDATE message_metrics SET content_chars = ?2, content_tokens_est = ?3,
+             api_input_tokens = ?4, api_output_tokens = ?5, api_cache_read_tokens = ?6,
+             api_cache_creation_tokens = ?7, api_thinking_tokens = ?8,
+             tool_call_count = ?9, has_tool_calls = ?10, has_plan = ?11,
+             model_name = ?12, model_family = ?13, model_tier = ?14, provider = ?15,
+             api_service_tier = ?16, api_data_source = ?17 WHERE message_id = ?1",
+            fparams![
+                message_id,
+                new.content_chars,
+                new.content_tokens_est,
+                new.api_input_tokens,
+                new.api_output_tokens,
+                new.api_cache_read_tokens,
+                new.api_cache_creation_tokens,
+                new.api_thinking_tokens,
+                new.tool_call_count,
+                i64::from(new.has_tool_calls),
+                i64::from(new.has_plan),
+                new.model_name.as_deref(),
+                new.model_family.as_str(),
+                new.model_tier.as_str(),
+                new.provider.as_str(),
+                new.api_service_tier.as_deref(),
+                new.api_data_source.as_str()
+            ],
+        )?;
+    }
+
+    // Track B's persisted ledger is its own proof of the old contribution;
+    // independently rebuilt Track A metrics cannot stand in for that proof.
+    let ledger = tx.query_params(
+        "SELECT day_id, source_id, COALESCE(model_family, 'unknown'), role, content_chars,
+         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+         thinking_tokens, total_tokens, tool_call_count, estimated_cost_usd
+         FROM token_usage WHERE message_id = ?1",
+        fparams![message_id],
+    )?;
+    if let Some(old) = ledger.first() {
+        let day: i64 = old.get_typed(0)?;
+        let source: String = old.get_typed(1)?;
+        let old_family: String = old.get_typed(2)?;
+        let role: String = old.get_typed(3)?;
+        let old_delta = TokenStatsDelta {
+            api_call_count: 1,
+            user_message_count: i64::from(role == "user"),
+            assistant_message_count: i64::from(matches!(role.as_str(), "assistant" | "agent")),
+            tool_message_count: i64::from(role == "tool"),
+            total_content_chars: old.get_typed(4)?,
+            total_input_tokens: old.get_typed::<Option<i64>>(5)?.unwrap_or(0),
+            total_output_tokens: old.get_typed::<Option<i64>>(6)?.unwrap_or(0),
+            total_cache_read_tokens: old.get_typed::<Option<i64>>(7)?.unwrap_or(0),
+            total_cache_creation_tokens: old.get_typed::<Option<i64>>(8)?.unwrap_or(0),
+            total_thinking_tokens: old.get_typed::<Option<i64>>(9)?.unwrap_or(0),
+            grand_total_tokens: old.get_typed::<Option<i64>>(10)?.unwrap_or(0),
+            total_tool_calls: old.get_typed(11)?,
+            estimated_cost_usd: old.get_typed::<Option<f64>>(12)?.unwrap_or(0.0),
+            ..TokenStatsDelta::default()
+        };
+        let estimated_cost = pricing_table.compute_cost(
+            usage.model_name.as_deref(),
+            day,
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cache_read_tokens,
+            usage.cache_creation_tokens,
+        );
+        let mut previous = TokenStatsAggregator::new();
+        previous.deltas.insert(
+            (
+                day,
+                revision.agent_slug.clone(),
+                source.clone(),
+                old_family.clone(),
+            ),
+            old_delta,
+        );
+        let mut current = TokenStatsAggregator::new();
+        current.record(
+            &revision.agent_slug,
+            &source,
+            day,
+            &family,
+            &role,
+            usage,
+            content_chars,
+            estimated_cost.unwrap_or(0.0),
+        );
+        franken_replace_token_stats_contribution(tx, &previous, &current, &old_family, &family)?;
+        tx.execute_compat(
+            "UPDATE token_usage SET content_chars = ?2, input_tokens = ?3, output_tokens = ?4,
+             cache_read_tokens = ?5, cache_creation_tokens = ?6, thinking_tokens = ?7,
+             total_tokens = ?8, tool_call_count = ?9, has_tool_calls = ?10,
+             model_name = ?11, model_family = ?12, model_tier = ?13, provider = ?14,
+             service_tier = ?15, data_source = ?16, estimated_cost_usd = ?17
+             WHERE message_id = ?1",
+            fparams![
+                message_id,
+                content_chars,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_creation_tokens,
+                usage.thinking_tokens,
+                usage.total_tokens(),
+                i64::from(usage.tool_call_count),
+                i64::from(usage.has_tool_calls),
+                usage.model_name.as_deref(),
+                family.as_str(),
+                tier.as_str(),
+                provider.as_str(),
+                usage.service_tier.as_deref(),
+                usage.data_source.as_str(),
+                estimated_cost
+            ],
+        )?;
+        franken_update_conversation_token_summaries_in_tx(tx, revision.conversation_id)?;
+        let day = revision
+            .started_at
+            .map(FrankenStorage::day_id_from_millis)
+            .unwrap_or(0);
+        tx.execute_compat(
+            "UPDATE daily_stats SET total_chars = total_chars + ?3, last_updated = ?4
+             WHERE day_id = ?1 AND agent_slug IN (?5, 'all') AND source_id IN (?2, 'all')",
+            fparams![
+                day,
+                revision.source_id.as_str(),
+                content_chars - revision.previous_content_chars,
+                FrankenStorage::now_millis(),
+                revision.agent_slug.as_str()
+            ],
+        )?;
+    } else {
+        tx.execute_compat(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            fparams![
+                DAILY_STATS_HEALTH_GENERATION_META_KEY,
+                DAILY_STATS_CONTENT_REVISION_PENDING.to_string()
+            ],
+        )?;
+        tx.execute_compat(
+            "DELETE FROM meta WHERE key = ?1",
+            fparams![DAILY_STATS_HEALTH_META_KEY],
+        )?;
+    }
+    Ok(())
+}
+
+/// Replace one materialized Track B contribution, including changes of model
+/// family. A missing old bucket remains deferred. A new family bucket receives
+/// a full contribution only when its previous counterpart was materialized.
+fn franken_replace_token_stats_contribution(
+    tx: &FrankenTransaction<'_>,
+    previous: &TokenStatsAggregator,
+    current: &TokenStatsAggregator,
+    old_family: &str,
+    new_family: &str,
+) -> Result<()> {
+    let new_entries = current.expand();
+    let mut admitted = HashSet::new();
+    for (day, agent, source, family, delta) in previous.expand() {
+        if !franken_subtract_token_stats_contribution(tx, day, &agent, &source, &family, &delta)? {
+            continue;
+        }
+        for (new_day, new_agent, new_source, new_model, _) in &new_entries {
+            if *new_day == day
+                && *new_agent == agent
+                && *new_source == source
+                && ((family == old_family && new_model == new_family)
+                    || (family == "all" && new_model == "all"))
+            {
+                admitted.insert((
+                    *new_day,
+                    new_agent.clone(),
+                    new_source.clone(),
+                    new_model.clone(),
+                ));
+            }
+        }
+    }
+    let entries: Vec<_> = new_entries
+        .into_iter()
+        .filter(|(day, agent, source, family, _)| {
+            admitted.contains(&(*day, agent.clone(), source.clone(), family.clone()))
+        })
+        .collect();
+    franken_update_token_daily_stats_batched_in_tx(tx, &entries)?;
+    Ok(())
+}
+
+fn franken_subtract_token_stats_contribution(
+    tx: &FrankenTransaction<'_>,
+    day: i64,
+    agent: &str,
+    source: &str,
+    family: &str,
+    delta: &TokenStatsDelta,
+) -> Result<bool> {
+    let present = tx
+        .query_row_map(
+            "SELECT 1 FROM token_daily_stats WHERE day_id = ?1 AND agent_slug = ?2
+         AND source_id = ?3 AND model_family = ?4",
+            fparams![day, agent, source, family],
+            |row| row.get_typed::<i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !present {
+        return Ok(false);
+    }
+    let mut params = vec![
+        ParamValue::from(day),
+        ParamValue::from(agent),
+        ParamValue::from(source),
+        ParamValue::from(family),
+    ];
+    let mut assignments = Vec::new();
+    let mut guards = Vec::new();
+    // A message revision never moves or increments a session contribution.
+    for (column, value) in [
+        ("api_call_count", delta.api_call_count),
+        ("user_message_count", delta.user_message_count),
+        ("assistant_message_count", delta.assistant_message_count),
+        ("tool_message_count", delta.tool_message_count),
+        ("total_input_tokens", delta.total_input_tokens),
+        ("total_output_tokens", delta.total_output_tokens),
+        ("total_cache_read_tokens", delta.total_cache_read_tokens),
+        (
+            "total_cache_creation_tokens",
+            delta.total_cache_creation_tokens,
+        ),
+        ("total_thinking_tokens", delta.total_thinking_tokens),
+        ("grand_total_tokens", delta.grand_total_tokens),
+        ("total_content_chars", delta.total_content_chars),
+        ("total_tool_calls", delta.total_tool_calls),
+    ] {
+        anyhow::ensure!(value >= 0, "OpenCode token ledger has negative {column}");
+        params.push(ParamValue::from(value));
+        assignments.push(format!("{column} = {column} - ?{}", params.len()));
+        guards.push(format!("{column} >= ?{}", params.len()));
+    }
+    anyhow::ensure!(
+        delta.estimated_cost_usd.is_finite() && delta.estimated_cost_usd >= 0.0,
+        "OpenCode token ledger has invalid estimated cost"
+    );
+    params.push(ParamValue::from(delta.estimated_cost_usd));
+    assignments.push(format!(
+        "estimated_cost_usd = MAX(0.0, estimated_cost_usd - ?{})",
+        params.len()
+    ));
+    guards.push(format!(
+        "estimated_cost_usd + 0.000000001 >= ?{}",
+        params.len()
+    ));
+    params.push(ParamValue::from(FrankenStorage::now_millis()));
+    assignments.push(format!("last_updated = ?{}", params.len()));
+    let changed = tx.execute_compat(
+        &format!(
+            "UPDATE token_daily_stats SET {} WHERE day_id = ?1 AND agent_slug = ?2
+            AND source_id = ?3 AND model_family = ?4 AND {}",
+            assignments.join(", "),
+            guards.join(" AND ")
+        ),
+        &params,
+    )?;
+    anyhow::ensure!(
+        changed == 1,
+        "OpenCode token analytics drift: underfilled source bucket"
+    );
+    Ok(true)
+}
+
 fn franken_replace_rollup_contribution(
     tx: &FrankenTransaction<'_>,
     old: &MessageMetricsEntry,
@@ -10299,12 +10744,12 @@ fn franken_replace_rollup_contribution(
             .is_some();
         if !present {
             current.models_daily.remove(&(
-                *day,
-                agent.clone(),
-                *workspace,
-                source.clone(),
-                family.clone(),
-                tier.clone(),
+                new.day_id,
+                new.agent_slug.clone(),
+                new.workspace_id,
+                new.source_id.clone(),
+                new.model_family.clone(),
+                new.model_tier.clone(),
             ));
             continue;
         }
@@ -11167,21 +11612,21 @@ impl FrankenStorage {
         Ok(changed)
     }
 
-    /// Read-only admission uses the same ChatGPT planner as the write path.
-    pub(crate) fn chatgpt_message_revisions_needed(&self, conv: &Conversation) -> Result<bool> {
-        if conv.agent_slug != "chatgpt" {
+    /// Read-only admission uses the same native snapshot planner as the write path.
+    pub(crate) fn snapshot_message_revisions_needed(&self, conv: &Conversation) -> Result<bool> {
+        if conv.agent_slug != "chatgpt" && !opencode_v2_snapshot(conv) {
             return Ok(false);
         }
         let conv = normalized_conversation_for_storage(conv);
         let existing: Option<i64> = if let Some(external_id) = conv.external_id.as_deref() {
             self.conn.query_row_map(
-                "SELECT id FROM conversations WHERE source_id = ?1 AND external_id = ?2 AND agent_id = (SELECT id FROM agents WHERE slug = 'chatgpt')",
-                fparams![conv.source_id.as_str(), external_id], |row| row.get_typed(0),
+                "SELECT id FROM conversations WHERE source_id = ?1 AND external_id = ?2 AND agent_id = (SELECT id FROM agents WHERE slug = ?3)",
+                fparams![conv.source_id.as_str(), external_id, conv.agent_slug.as_str()], |row| row.get_typed(0),
             ).optional()?
         } else {
             return Ok(self.conn.query_row_map(
-                "SELECT id FROM conversations WHERE source_id = ?1 AND source_path = ?2 AND agent_id = (SELECT id FROM agents WHERE slug = 'chatgpt') LIMIT 1",
-                fparams![conv.source_id.as_str(), path_to_string(&conv.source_path)], |row| row.get_typed::<i64>(0),
+                "SELECT id FROM conversations WHERE source_id = ?1 AND source_path = ?2 AND agent_id = (SELECT id FROM agents WHERE slug = ?3) LIMIT 1",
+                fparams![conv.source_id.as_str(), path_to_string(&conv.source_path), conv.agent_slug.as_str()], |row| row.get_typed::<i64>(0),
             ).optional()?.is_some());
         };
         let Some(id) = existing else {
@@ -11193,7 +11638,7 @@ impl FrankenStorage {
             self.conn
                 .query_with_params(CHATGPT_CANONICAL_SNIPPETS_SQL, &[SqliteValue::from(id)])?,
         )?;
-        let Some(planned) = plan_chatgpt_snapshot(&messages, &conv)? else {
+        let Some(planned) = plan_native_snapshot(&messages, &conv)? else {
             return Ok(false);
         };
         let by_id: HashMap<_, _> = messages
@@ -15828,7 +16273,8 @@ impl FrankenStorage {
         conv: &Conversation,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
-        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt") {
+        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt") || opencode_v2_snapshot(conv)
+        {
             return self
                 .insert_conversations_batched_with_analytics(
                     &[(agent_id, workspace_id, conv)],
@@ -19265,7 +19711,7 @@ impl FrankenStorage {
                 normalized_conv.as_ref(),
                 &mut native_revisions,
             )?;
-            let chatgpt_conv = franken_reconcile_chatgpt_messages(
+            let snapshot_conv = franken_reconcile_snapshot_messages(
                 &tx,
                 agent_id,
                 codebuff_conv.as_ref(),
@@ -19276,7 +19722,7 @@ impl FrankenStorage {
                 .map(|revision| revision.message.idx)
                 .collect();
             let reconciled_conv =
-                franken_reconcile_native_message_indices(&tx, agent_id, chatgpt_conv.as_ref())?;
+                franken_reconcile_native_message_indices(&tx, agent_id, snapshot_conv.as_ref())?;
             let conv = reconciled_conv.as_ref();
             let mut total_chars: i64 = 0;
             let mut inserted_indices = Vec::with_capacity(conv.messages.len());
@@ -19855,6 +20301,7 @@ impl FrankenStorage {
                     self,
                     &tx,
                     revision,
+                    &pricing_table,
                     defer_lexical_updates,
                 )?;
             }
@@ -42196,6 +42643,107 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     }
 
     #[test]
+    fn gh590_opencode_snapshot_recovers_occupied_positions_by_native_sequence() -> Result<()> {
+        let message = |id: &str, seq, idx, role, content: &str| Message {
+            id: None,
+            idx,
+            role,
+            author: None,
+            // Every timestamp deliberately matches: only native seq defines order.
+            created_at: Some(1_700_000_000_000),
+            content: content.into(),
+            extra_json: serde_json::json!({
+                "message_id": id, "session_id": "ses_590", "seq": seq
+            }),
+            snippets: Vec::new(),
+        };
+        let mut previous = vec![
+            message("msg_z_user", 10, 0, MessageRole::User, "same words"),
+            message("msg_a_synthetic", 30, 1, MessageRole::User, "same words"),
+        ];
+        previous[0].id = Some(41);
+        previous[1].id = Some(42);
+        let before = serde_json::to_value(&previous)?;
+        let mut incoming = Conversation {
+            id: None,
+            agent_slug: "opencode".into(),
+            workspace: None,
+            external_id: Some("ses_590".into()),
+            title: None,
+            source_path: PathBuf::from("/opencode.db#ses_590"),
+            started_at: Some(1_700_000_000_000),
+            ended_at: Some(1_700_000_000_000),
+            approx_tokens: None,
+            metadata_json: serde_json::json!({"opencode_schema": "v2"}),
+            messages: vec![
+                previous[0].clone(),
+                message(
+                    "msg_m_assistant",
+                    20,
+                    1,
+                    MessageRole::Agent,
+                    "restored answer",
+                ),
+                previous[1].clone(),
+            ],
+            source_id: "local".into(),
+            origin_host: None,
+        };
+        let planned = plan_native_snapshot(&previous, &incoming)?.context("v2 snapshot")?;
+        assert_eq!(planned.len(), 3);
+        assert_eq!(
+            planned
+                .iter()
+                .map(|message| message.idx)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(planned[0].id, Some(41));
+        assert_eq!(planned[1].id, None);
+        assert_eq!(planned[1].content, "restored answer");
+        assert_eq!(planned[2].id, Some(42));
+        assert_eq!(
+            serde_json::to_value(&previous)?,
+            before,
+            "planning is read-only"
+        );
+
+        // A partial later snapshot revises its native turn and retains omissions.
+        incoming.messages = vec![planned[1].clone()];
+        incoming.messages[0].content = "completed tool output".into();
+        let revised = plan_native_snapshot(&planned, &incoming)?.context("partial v2 snapshot")?;
+        assert_eq!(revised.len(), 3);
+        assert_eq!(revised[0].id, Some(41));
+        assert_eq!(revised[1].content, "completed tool output");
+        assert_eq!(revised[2].id, Some(42));
+
+        // Retrying an assistant turn can reset its source creation clock
+        // without changing its native ID or seq. Its archive time is stable.
+        incoming.messages[0].created_at = Some(1_700_000_050_000);
+        let retried = plan_native_snapshot(&revised, &incoming)?.context("retried v2 snapshot")?;
+        assert_eq!(retried[1].created_at, Some(1_700_000_000_000));
+        assert_eq!(retried[1].content, "completed tool output");
+
+        let mut duplicate = incoming.clone();
+        duplicate.messages.push(duplicate.messages[0].clone());
+        assert!(plan_native_snapshot(&planned, &duplicate).is_err());
+        let mut missing_id = incoming.clone();
+        missing_id.messages[0].extra_json["message_id"] = serde_json::Value::Null;
+        assert!(plan_native_snapshot(&planned, &missing_id).is_err());
+        let mut changed_identity = incoming.clone();
+        changed_identity.messages[0].extra_json["seq"] = serde_json::json!(999);
+        assert!(plan_native_snapshot(&planned, &changed_identity).is_err());
+        changed_identity = incoming.clone();
+        changed_identity.messages[0].role = MessageRole::User;
+        assert!(plan_native_snapshot(&planned, &changed_identity).is_err());
+
+        incoming.metadata_json = serde_json::json!({"opencode_schema": "v1"});
+        assert!(plan_native_snapshot(&previous, &incoming)?.is_none());
+        assert!(!native_messages_are_reconciled(&incoming));
+        Ok(())
+    }
+
+    #[test]
     #[serial]
     fn gh552_chatgpt_reimport_preserves_native_messages_order_and_revisions() {
         let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "0");
@@ -42381,7 +42929,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 attributed.messages[2].extra_json["update_time"] = serde_json::json!(revision);
                 assert!(
                     storage
-                        .chatgpt_message_revisions_needed(&attributed)
+                        .snapshot_message_revisions_needed(&attributed)
                         .unwrap()
                 );
                 let update = gh423_persist(&storage, agent, &attributed, route).unwrap();
@@ -42394,7 +42942,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 assert_eq!(saved[2].content, attributed.messages[2].content);
                 assert!(
                     !storage
-                        .chatgpt_message_revisions_needed(&attributed)
+                        .snapshot_message_revisions_needed(&attributed)
                         .unwrap()
                 );
                 let replay = gh423_persist(&storage, agent, &attributed, route).unwrap();
@@ -42420,7 +42968,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                         .unwrap()
                         .remove("metadata");
                 }
-                assert!(!storage.chatgpt_message_revisions_needed(&partial).unwrap());
+                assert!(!storage.snapshot_message_revisions_needed(&partial).unwrap());
                 let replay = gh423_persist(&storage, agent, &partial, route).unwrap();
                 assert!(replay.inserted_indices.is_empty() && replay.updated_indices.is_empty());
                 assert_eq!(
@@ -42487,7 +43035,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         current.messages[0].extra_json["chatgpt_message_id"] =
             serde_json::json!("mapping-node-without-raw-id");
         current.messages[0].content = "typedprefix spokentextneedle typedsuffix".into();
-        assert!(storage.chatgpt_message_revisions_needed(&current).unwrap());
+        assert!(storage.snapshot_message_revisions_needed(&current).unwrap());
         let revised = gh423_persist(&storage, agent, &current, 2).unwrap();
         assert!(revised.inserted_indices.is_empty());
         assert_eq!(revised.updated_indices, vec![0]);
@@ -42508,7 +43056,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         assert_eq!(model, None);
         assert_eq!(saved[0].extra_json["metadata"]["model_slug"], "gpt-4");
         assert_eq!(output, Some((current.messages[0].content.len() / 4) as i64));
-        assert!(!storage.chatgpt_message_revisions_needed(&current).unwrap());
+        assert!(!storage.snapshot_message_revisions_needed(&current).unwrap());
         let before = serde_json::to_value(&saved).unwrap();
         current.messages[0].extra_json["id"] = serde_json::json!("contradictory-id");
         assert!(gh423_persist(&storage, agent, &current, 2).is_err());
@@ -47379,43 +47927,51 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     }
 
     #[test]
-    fn a_codex_watermark_from_before_its_scan_contract_leaves_the_contract_pending()
+    fn a_watermark_from_before_its_connector_scan_contract_leaves_the_contract_pending()
     -> anyhow::Result<()> {
-        let dir = TempDir::new()?;
-        let storage = SqliteStorage::open(&dir.path().join("test.db"))?;
-        let pending = |storage: &SqliteStorage| -> anyhow::Result<bool> {
-            Ok(storage.connector_scan_states(&["codex"])?["codex"].scan_contract_pending)
-        };
-        assert!(pending(&storage)?, "a fresh archive has not recorded it");
+        for connector in ["codex", "opencode"] {
+            let dir = TempDir::new()?;
+            let storage = SqliteStorage::open(&dir.path().join("test.db"))?;
+            let pending = |storage: &SqliteStorage| -> anyhow::Result<bool> {
+                Ok(storage.connector_scan_states(&[connector])?[connector].scan_contract_pending)
+            };
+            assert!(pending(&storage)?, "a fresh archive has not recorded it");
 
-        // A watermark an older build wrote, without the contract.
-        storage.conn.execute_compat(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-            fparams!["last_scan_ts:connector:codex", "1700000000000"],
-        )?;
-        let state = storage.connector_scan_states(&["codex"])?["codex"];
-        assert_eq!(state.last_scan_ts, Some(1_700_000_000_000));
-        assert!(state.scan_contract_pending);
+            // A watermark an older build wrote, without the contract.
+            storage.conn.execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                fparams![
+                    format!("last_scan_ts:connector:{connector}"),
+                    "1700000000000"
+                ],
+            )?;
+            let state = storage.connector_scan_states(&[connector])?[connector];
+            assert_eq!(state.last_scan_ts, Some(1_700_000_000_000));
+            assert!(state.scan_contract_pending);
 
-        // Another contract's marker does not satisfy this one.
-        storage.conn.execute_compat(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-            fparams!["scan_contract:connector:codex", "some-older-contract"],
-        )?;
-        assert!(pending(&storage)?);
+            // Another contract's marker does not satisfy this one.
+            storage.conn.execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                fparams![
+                    format!("scan_contract:connector:{connector}"),
+                    "some-older-contract"
+                ],
+            )?;
+            assert!(pending(&storage)?);
 
-        storage.record_connector_scan_contract("codex")?;
-        assert!(!pending(&storage)?);
+            storage.record_connector_scan_contract(connector)?;
+            assert!(!pending(&storage)?);
 
-        // A watermark written by this build records the contract with it.
-        let other = TempDir::new()?;
-        let fresh = SqliteStorage::open(&other.path().join("test.db"))?;
-        fresh.set_connector_last_scan_ts("CODEX", 1_700_000_000_001)?;
-        assert!(!pending(&fresh)?);
+            // A watermark written by this build records the contract with it.
+            let other = TempDir::new()?;
+            let fresh = SqliteStorage::open(&other.path().join("test.db"))?;
+            fresh.set_connector_last_scan_ts(&connector.to_ascii_uppercase(), 1_700_000_000_001)?;
+            assert!(!pending(&fresh)?);
 
-        // A connector without a contract is never pending.
-        storage.record_connector_scan_contract("claude")?;
-        assert!(!storage.connector_scan_states(&["claude"])?["claude"].scan_contract_pending);
+            // A connector without a contract is never pending.
+            storage.record_connector_scan_contract("claude")?;
+            assert!(!storage.connector_scan_states(&["claude"])?["claude"].scan_contract_pending);
+        }
         Ok(())
     }
 
@@ -54182,6 +54738,192 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             })
             .unwrap();
         assert_eq!(metrics_after, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn gh590_opencode_revisions_replace_api_model_contributions_without_filling_deferred_tracks() {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        for mode in 0..4 {
+            let dir = TempDir::new().unwrap();
+            let storage = FrankenStorage::open(&dir.path().join("opencode-revisions.db")).unwrap();
+            let agent = storage
+                .ensure_agent(&Agent {
+                    id: None,
+                    slug: "opencode".into(),
+                    name: "OpenCode".into(),
+                    version: None,
+                    kind: AgentKind::Cli,
+                })
+                .unwrap();
+            let mut conv = Conversation {
+                id: None,
+                agent_slug: "opencode".into(),
+                workspace: None,
+                external_id: Some("ses-revision".into()),
+                title: Some("OpenCode native snapshot".into()),
+                source_path: PathBuf::from("/opencode/opencode.db/ses-revision"),
+                started_at: Some(1_767_225_622_759),
+                ended_at: Some(1_767_225_622_759),
+                approx_tokens: None,
+                metadata_json: serde_json::json!({"opencode_schema":"v2"}),
+                source_id: "local".into(),
+                origin_host: None,
+                messages: vec![Message {
+                    id: None,
+                    idx: 0,
+                    role: MessageRole::Agent,
+                    author: None,
+                    created_at: Some(1_767_225_622_759),
+                    content: "pending tool output".into(),
+                    extra_json: serde_json::json!({"message_id":"msg-native", "session_id":"ses-revision", "type":"assistant", "seq":1}),
+                    snippets: Vec::new(),
+                }],
+            };
+            let first = storage
+                .insert_conversation_tree_with_analytics(agent, None, &conv, mode >= 2)
+                .unwrap();
+            let original_id = storage.fetch_messages(first.conversation_id).unwrap()[0].id;
+            if mode == 1 {
+                for table in [
+                    "usage_hourly",
+                    "usage_daily",
+                    "usage_models_daily",
+                    "token_daily_stats",
+                ] {
+                    storage
+                        .raw()
+                        .execute(&format!("DELETE FROM {table}"))
+                        .unwrap();
+                }
+            } else if mode == 3 {
+                storage.rebuild_analytics().unwrap();
+            }
+
+            for (model, provider, family, input, output) in [
+                ("gpt-4o", "openai", "gpt", 100, 25),
+                ("claude-sonnet-4-latest", "anthropic", "claude", 140, 40),
+            ] {
+                let message = &mut conv.messages[0];
+                message.author = Some(model.into());
+                // A retried native turn reports a new creation time. Its
+                // canonical identity and original analytics day stay stable.
+                message.created_at = Some(1_767_225_622_759 + 2 * 86_400_000);
+                message.content = format!("completed tool output from {model}");
+                message.extra_json["modelID"] = serde_json::json!(model);
+                message.extra_json["providerID"] = serde_json::json!(provider);
+                message.extra_json["tokens"] = serde_json::json!({
+                    "input":input, "output":output, "reasoning":5, "cache":{"read":10,"write":2}
+                });
+                message.extra_json["cass"] = serde_json::json!({"tool_call_count":1});
+                let revision = storage
+                    .insert_conversation_tree_with_analytics(agent, None, &conv, true)
+                    .unwrap();
+                assert_eq!(revision.updated_indices, vec![0]);
+                assert!(revision.inserted_indices.is_empty());
+                let messages = storage.fetch_messages(first.conversation_id).unwrap();
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].id, original_id);
+                assert_eq!(messages[0].created_at, Some(1_767_225_622_759));
+                assert_eq!(messages[0].content, conv.messages[0].content);
+
+                if mode != 2 {
+                    let metrics: (String, String, String, i64, i64, i64) = storage.raw().query_row_map(
+                        "SELECT model_name, model_family, api_data_source, api_input_tokens, api_output_tokens, tool_call_count FROM message_metrics",
+                        fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?, row.get_typed(4)?, row.get_typed(5)?)),
+                    ).unwrap();
+                    assert_eq!(
+                        metrics,
+                        (model.into(), family.into(), "api".into(), input, output, 1)
+                    );
+                }
+                if mode <= 1 {
+                    let ledger: (String, String, String, i64, i64, i64, i64, i64, f64) = storage.raw().query_row_map(
+                        "SELECT model_name, model_family, data_source, input_tokens, output_tokens,
+                         cache_read_tokens, cache_creation_tokens, thinking_tokens, estimated_cost_usd FROM token_usage",
+                        fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?, row.get_typed(4)?, row.get_typed(5)?, row.get_typed(6)?, row.get_typed(7)?, row.get_typed(8)?)),
+                    ).unwrap();
+                    assert_eq!(
+                        (ledger.0.as_str(), ledger.1.as_str(), ledger.2.as_str()),
+                        (model, family, "api")
+                    );
+                    assert_eq!(
+                        (ledger.3, ledger.4, ledger.5, ledger.6, ledger.7),
+                        (input, output, 10, 2, 5)
+                    );
+                    assert!(ledger.8 > 0.0, "revised API usage retains pricing");
+                    let summary: (i64, i64, i64, i64) = storage.raw().query_row_map(
+                        "SELECT total_input_tokens, total_output_tokens, api_call_count, tool_call_count FROM conversations WHERE id = ?1",
+                        fparams![first.conversation_id], |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+                    ).unwrap();
+                    assert_eq!(summary, (input, output, 1, 1));
+                }
+                for table in ["usage_hourly", "usage_daily", "usage_models_daily"] {
+                    let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                        &format!("SELECT COALESCE(SUM(message_count),0), COALESCE(SUM(api_coverage_message_count),0), COALESCE(SUM(api_input_tokens_total),0) FROM {table}"),
+                        fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                    ).unwrap();
+                    assert_eq!(
+                        totals,
+                        if mode == 0 || mode == 3 {
+                            (1, 1, input)
+                        } else {
+                            (0, 0, 0)
+                        },
+                        "{table}, mode={mode}"
+                    );
+                }
+                if mode == 0 {
+                    for bucket in [family, "all"] {
+                        let totals: (i64, i64, i64, i64) = storage.raw().query_row_map(
+                            "SELECT api_call_count, assistant_message_count, total_input_tokens, total_output_tokens
+                             FROM token_daily_stats WHERE agent_slug='opencode' AND source_id='local' AND model_family=?1",
+                            fparams![bucket], |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+                        ).unwrap();
+                        assert_eq!(totals, (1, 1, input, output), "model bucket {bucket}");
+                    }
+                    let sessions: i64 = storage.raw().query_row_map(
+                        "SELECT SUM(session_count) FROM token_daily_stats WHERE agent_slug='all' AND source_id='all' AND model_family='all'",
+                        fparams![], |row| row.get_typed(0),
+                    ).unwrap();
+                    assert_eq!(sessions, 1, "a revision must not create another session");
+                    let stale: i64 = storage.raw().query_row_map(
+                        "SELECT COALESCE(SUM(api_call_count),0) FROM token_daily_stats
+                         WHERE agent_slug='opencode' AND source_id='local' AND model_family NOT IN (?1, 'all')",
+                        fparams![family], |row| row.get_typed(0),
+                    ).unwrap();
+                    assert_eq!(stale, 0, "old model contributions are removed");
+                } else {
+                    let count: i64 = storage
+                        .raw()
+                        .query_row_map(
+                            "SELECT COUNT(*) FROM token_daily_stats",
+                            fparams![],
+                            |row| row.get_typed(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, 0, "deferred buckets must not be synthesized");
+                }
+                for (table, absent) in [("message_metrics", mode == 2), ("token_usage", mode >= 2)]
+                {
+                    let count: i64 = storage
+                        .raw()
+                        .query_row_map(
+                            &format!("SELECT COUNT(*) FROM {table}"),
+                            fparams![],
+                            |row| row.get_typed(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, i64::from(!absent), "{table}, mode={mode}");
+                }
+                let snapshot = gh423_analytics_snapshot(&storage);
+                let replay = storage
+                    .insert_conversation_tree_with_analytics(agent, None, &conv, true)
+                    .unwrap();
+                assert!(replay.updated_indices.is_empty() && replay.inserted_indices.is_empty());
+                assert_eq!(gh423_analytics_snapshot(&storage), snapshot);
+            }
+        }
     }
 
     #[test]

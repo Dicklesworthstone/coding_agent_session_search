@@ -34,6 +34,16 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ## [Unreleased]
 
+- **Complete OpenCode 2.4 indexing (#590).** Read assistant text, reasoning,
+  and tool results from the ordered `session_part` table, retain structured
+  tool calls (including calls without output), and preserve message-level
+  model/provider and API token usage. Earlier 2.x inline content remains
+  supported. The next ordinary `cass index` revisits existing OpenCode
+  history to recover previously omitted assistant turns, preserving canonical
+  message IDs. Database/WAL changes refresh ongoing tool output and usage even
+  when the parent session timestamp stays unchanged; failed reads remain
+  retryable. Repeated indexing does not duplicate turns or token totals.
+
 - **Hermes named profiles (#588).** Index the root store and immediate
   `profiles/<name>/state.db` stores into one archive, including profile-only
   homes and custom `HERMES_HOME` paths. Preserve profile attribution and

@@ -18878,8 +18878,9 @@ fn connector_local_scan_since_ts_map<F>(
             } else if *name == "omp" && state.last_scan_ts.is_none() {
                 None
             } else if state.scan_contract_pending {
-                // A source form this build reads can predate any cutoff (GH
-                // #513: compressed Codex rollouts keep old modification times).
+                // A source form this build reads can predate any cutoff:
+                // compressed Codex rollouts (GH #513), or OpenCode assistant
+                // content moved to session_part (GH #590).
                 None
             } else {
                 connector_local_scan_since_ts_from_state(
@@ -45296,16 +45297,18 @@ pub mod persist {
         index_path: Option<&Path>,
         convs: &[NormalizedConversation],
     ) -> Result<()> {
-        for conv in convs
-            .iter()
-            .filter(|conv| matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt"))
-        {
+        for conv in convs.iter().filter(|conv| {
+            matches!(
+                conv.agent_slug.as_str(),
+                "codebuff" | "chatgpt" | "opencode"
+            )
+        }) {
             let (source_id, _) = extract_provenance(&conv.metadata);
             let internal = map_to_internal(conv);
-            let revision_needed = if conv.agent_slug == "chatgpt" {
-                storage.chatgpt_message_revisions_needed(&internal)?
-            } else {
+            let revision_needed = if conv.agent_slug == "codebuff" {
                 storage.codebuff_message_revisions_needed(&internal)?
+            } else {
+                storage.snapshot_message_revisions_needed(&internal)?
             };
             if !revision_needed
                 && !storage.provider_workspace_repair_needed(
@@ -45517,8 +45520,8 @@ pub mod persist {
     /// Slice only conversations whose later slices take the append path's
     /// bounded lookups. That needs a timestamp on every message: an untimed
     /// message makes that path read every stored row of the conversation,
-    /// once per slice (quadratic). Native-ID agents (grok_bot, codebuff, chatgpt)
-    /// reconcile a whole conversation at once and are never sliced.
+    /// once per slice (quadratic). Native-ID snapshots reconcile a whole
+    /// conversation at once and are never sliced.
     fn should_slice_conversation(
         conv: &NormalizedConversation,
         limits: PersistSliceLimits,
@@ -45526,10 +45529,11 @@ pub mod persist {
         !matches!(
             conv.agent_slug.as_str(),
             "grok_bot" | "codebuff" | "chatgpt"
-        ) && conv
-            .messages
-            .iter()
-            .all(|message| message.created_at.is_some())
+        ) && !(conv.agent_slug == "opencode" && conv.metadata["opencode_schema"] == "v2")
+            && conv
+                .messages
+                .iter()
+                .all(|message| message.created_at.is_some())
             && persist_slice_ranges(conv, limits).len() > 1
     }
 
@@ -45855,10 +45859,12 @@ pub mod persist {
         // transaction can change workspace associations. A crash or failed
         // publication is then recovered by the existing full canonical rebuild.
         prepare_cursor_workspace_repair(storage, raw_mirror_data_dir, convs)?;
-        if convs
-            .iter()
-            .any(|conv| matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt"))
-        {
+        if convs.iter().any(|conv| {
+            matches!(
+                conv.agent_slug.as_str(),
+                "codebuff" | "chatgpt" | "opencode"
+            )
+        }) {
             let canonical_index_path = raw_mirror_data_dir
                 .map(crate::search::tantivy::index_dir)
                 .transpose()?;
@@ -65948,37 +65954,38 @@ mod tests {
         Ok(())
     }
 
-    /// GH #513: compressed Codex rollouts keep old modification times, so an
-    /// archive whose Codex watermark predates the contract scans Codex
-    /// without a cutoff until a scan under the contract succeeds.
+    /// GH #513 / #590: newly supported source forms keep old timestamps, so
+    /// only the affected connector loses its cutoff until a successful scan.
     #[test]
-    fn a_pending_codex_scan_contract_lifts_only_the_codex_cutoff() -> Result<()> {
-        let tmp = TempDir::new()?;
-        let storage = FrankenStorage::open(&tmp.path().join("contract.sqlite"))?;
-        let watermark = 1_700_001_000_500;
-        storage.set_connector_last_scan_ts("claude", watermark)?;
-        // The Codex watermark an older build wrote, without the contract.
-        storage.raw().execute_compat(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-            &[
-                ParamValue::from("last_scan_ts:connector:codex"),
-                ParamValue::from(watermark.to_string()),
-            ],
-        )?;
-        let factories = get_connector_factories()
-            .into_iter()
-            .filter(|(name, _)| matches!(*name, "codex" | "claude"))
-            .collect::<Vec<_>>();
-        assert_eq!(factories.len(), 2);
+    fn a_pending_connector_scan_contract_lifts_only_that_connector_cutoff() -> Result<()> {
+        for connector in ["codex", "opencode"] {
+            let tmp = TempDir::new()?;
+            let storage = FrankenStorage::open(&tmp.path().join("contract.sqlite"))?;
+            let watermark = 1_700_001_000_500;
+            storage.set_connector_last_scan_ts("claude", watermark)?;
+            // A watermark an older build wrote, without the contract.
+            storage.raw().execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                &[
+                    ParamValue::from(format!("last_scan_ts:connector:{connector}")),
+                    ParamValue::from(watermark.to_string()),
+                ],
+            )?;
+            let factories = get_connector_factories()
+                .into_iter()
+                .filter(|(name, _)| *name == connector || *name == "claude")
+                .collect::<Vec<_>>();
+            assert_eq!(factories.len(), 2);
 
-        let cutoffs = connector_local_scan_since_ts_map(&storage, Some(watermark), &factories)?;
-        assert_eq!(cutoffs["codex"], None, "the backlog needs an uncut scan");
-        assert_eq!(cutoffs["claude"], Some(watermark - 1));
+            let cutoffs = connector_local_scan_since_ts_map(&storage, Some(watermark), &factories)?;
+            assert_eq!(cutoffs[connector], None, "the backlog needs an uncut scan");
+            assert_eq!(cutoffs["claude"], Some(watermark - 1));
 
-        // A succeeded scan whose watermark was held back still settles it.
-        record_scan_contract_with_watermark_held(&storage, "codex", false);
-        let cutoffs = connector_local_scan_since_ts_map(&storage, Some(watermark), &factories)?;
-        assert_eq!(cutoffs["codex"], Some(watermark - 1));
+            // A succeeded scan whose watermark was held back still settles it.
+            record_scan_contract_with_watermark_held(&storage, connector, false);
+            let cutoffs = connector_local_scan_since_ts_map(&storage, Some(watermark), &factories)?;
+            assert_eq!(cutoffs[connector], Some(watermark - 1));
+        }
         Ok(())
     }
 

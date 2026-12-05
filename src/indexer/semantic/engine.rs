@@ -848,16 +848,15 @@ fn semantic_doc_id_for_embedded(embedded: &EmbeddedMessage) -> String {
     .to_doc_id_string()
 }
 
-fn validated_semantic_index_ids(index: &FsVectorIndex) -> Result<HashSet<String>> {
+fn visit_compact_semantic_vectors(
+    index: &FsVectorIndex,
+    mut visit_id: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     if index.wal_record_count() != 0 || index.tombstone_count() != 0 {
         bail!("semantic publication requires a compact index without WAL records or tombstones");
     }
-    let mut ids = HashSet::with_capacity(index.record_count());
     for record in 0..index.record_count() {
-        let id = index.doc_id_at(record)?;
-        if !ids.insert(id.to_owned()) {
-            bail!("semantic publication contains duplicate document {id}");
-        }
+        visit_id(index.doc_id_at(record)?)?;
         if index
             .vector_at_f32(record)?
             .iter()
@@ -866,7 +865,35 @@ fn validated_semantic_index_ids(index: &FsVectorIndex) -> Result<HashSet<String>
             bail!("semantic publication contains a non-finite vector");
         }
     }
+    Ok(())
+}
+
+fn validated_semantic_index_ids(index: &FsVectorIndex) -> Result<HashSet<String>> {
+    let mut ids = HashSet::with_capacity(index.record_count());
+    visit_compact_semantic_vectors(index, |id| {
+        anyhow::ensure!(
+            ids.insert(id.to_owned()),
+            "semantic publication contains duplicate document {id}"
+        );
+        Ok(())
+    })?;
     Ok(ids)
+}
+
+/// Consume the expected IDs so a duplicate, unexpected or missing record fails
+/// without allocating another inventory while the published index is open.
+fn verify_semantic_index_ids(index: &FsVectorIndex, mut expected: HashSet<String>) -> Result<()> {
+    anyhow::ensure!(
+        index.record_count() == expected.len(),
+        "semantic publication document count differs from the validated candidate"
+    );
+    visit_compact_semantic_vectors(index, |id| {
+        anyhow::ensure!(
+            expected.remove(id),
+            "semantic publication has a duplicate or unexpected document {id}"
+        );
+        Ok(())
+    })
 }
 
 /// The destination WAL belongs to the prior live main file, not the staged
@@ -3311,7 +3338,7 @@ impl SemanticIndexer {
         self.reconcile_in_private_directory(
             embedded_messages,
             final_index_path,
-            current_doc_ids,
+            current_doc_ids.clone(),
             || {
                 let index_parent = index_path.parent().with_context(|| {
                     format!(
@@ -3356,7 +3383,7 @@ impl SemanticIndexer {
         &self,
         mut embedded_messages: Vec<EmbeddedMessage>,
         final_index_path: &Path,
-        current_doc_ids: &HashSet<String>,
+        current_doc_ids: HashSet<String>,
         prepare: impl FnOnce() -> Result<tempfile::TempDir>,
     ) -> Result<FsVectorIndex> {
         let mut replacement_doc_ids = HashSet::with_capacity(embedded_messages.len());
@@ -3372,16 +3399,19 @@ impl SemanticIndexer {
                 bail!("semantic reconciliation replacement contains a non-finite embedding");
             }
             let doc_id = semantic_doc_id_for_embedded(embedded);
-            if !current_doc_ids.contains(&doc_id) {
+            let Some(canonical_id) = current_doc_ids.get(&doc_id) else {
                 bail!(
                     "semantic reconciliation replacement is not present in the canonical DB: {doc_id}"
                 );
-            }
-            if !replacement_doc_ids.insert(doc_id.clone()) {
+            };
+            if !replacement_doc_ids.insert(canonical_id.as_str()) {
                 bail!("semantic reconciliation received duplicate replacement document: {doc_id}");
             }
         }
 
+        // Every replacement is distinct and was found in the canonical set.
+        let replace_all = replacement_doc_ids.len() == current_doc_ids.len();
+        drop(replacement_doc_ids);
         let staging_dir = prepare()?;
         let staging_path = staging_dir.path().join("candidate.fsvi");
         let live_wal_path = fsvi_wal_path_for(&staging_path);
@@ -3397,7 +3427,7 @@ impl SemanticIndexer {
         }
 
         let embedded_docs = embedded_messages.len();
-        let mut staged = if replacement_doc_ids.eq(current_doc_ids) {
+        let mut staged = if replace_all {
             // A complete, validated replacement needs no vectors from the old
             // input contract. Keep its snapshot/WAL private and build a fresh
             // generation; never relabel prefix vectors or truncate live data.
@@ -3479,39 +3509,9 @@ impl SemanticIndexer {
                 .vacuum()
                 .map_err(|err| anyhow::anyhow!("vacuum stale semantic vectors: {err}"))?;
         }
-        if staged.wal_record_count() > 0 {
-            bail!("reconciled semantic staging index unexpectedly contains WAL records");
-        }
-        if staged.tombstone_count() > 0 {
-            bail!("reconciled semantic staging index unexpectedly contains tombstones");
-        }
-        if staged.record_count() != current_doc_ids.len() {
-            bail!(
-                "reconciled semantic staging count mismatch: expected {}, observed {}",
-                current_doc_ids.len(),
-                staged.record_count()
-            );
-        }
-        let mut staged_doc_ids = HashSet::with_capacity(staged.record_count());
-        for record_index in 0..staged.record_count() {
-            let doc_id = staged.doc_id_at(record_index).map_err(|err| {
-                anyhow::anyhow!("validate reconciled semantic document id: {err}")
-            })?;
-            if !staged_doc_ids.insert(doc_id.to_owned()) {
-                bail!("reconciled semantic staging index contains duplicate document {doc_id}");
-            }
-            if staged
-                .vector_at_f32(record_index)
-                .map_err(|err| anyhow::anyhow!("validate reconciled semantic vector: {err}"))?
-                .iter()
-                .any(|value| !value.is_finite())
-            {
-                bail!("reconciled semantic staging index contains a non-finite vector");
-            }
-        }
-        if !staged_doc_ids.eq(current_doc_ids) {
-            bail!("reconciled semantic staging identities do not match the canonical DB");
-        }
+        let canonical_count = current_doc_ids.len();
+        verify_semantic_index_ids(&staged, current_doc_ids)
+            .context("validate reconciled semantic staging index against canonical documents")?;
         drop(staged);
 
         if live_wal_snapshot_path.exists() {
@@ -3542,7 +3542,7 @@ impl SemanticIndexer {
             bail!("published reconciled semantic index accepted a stale live WAL");
         }
         tracing::info!(
-            retained_docs = current_doc_ids.len().saturating_sub(embedded_docs),
+            retained_docs = canonical_count.saturating_sub(embedded_docs),
             initial_tombstones,
             removed_stale_records,
             embedded_docs,
@@ -3794,9 +3794,7 @@ impl SemanticIndexer {
             publish_reconciled_semantic_index(&staging_path, &final_path)?;
             let published_index = FsVectorIndex::open(&final_path)
                 .map_err(|err| anyhow::anyhow!("open published semantic index failed: {err}"))?;
-            if validated_semantic_index_ids(&published_index)? != staged_doc_ids {
-                bail!("published semantic identities differ from the validated candidate");
-            }
+            verify_semantic_index_ids(&published_index, staged_doc_ids)?;
             let size_bytes = fs::metadata(&final_path)
                 .with_context(|| format!("stat published semantic index {}", final_path.display()))?
                 .len();
@@ -4225,7 +4223,7 @@ impl SemanticIndexer {
             self.replay_cache
                 .select(self, storage, data_dir, &plan, &existing_ids, caps, sink)?;
         let replay_cache::ReconcileSelection {
-            current_ids,
+            current_ids: mut covered_ids,
             selected_ids,
             inputs,
             selected_conversations,
@@ -4234,10 +4232,11 @@ impl SemanticIndexer {
             last_message_id,
             ..
         } = selection;
-        let mut covered_ids: HashSet<String> =
-            existing_ids.intersection(&current_ids).cloned().collect();
-        covered_ids.extend(selected_ids);
-        let complete = covered_ids == current_ids;
+        let canonical_count = covered_ids.len();
+        covered_ids.retain(|id| existing_ids.contains(id) || selected_ids.contains(id));
+        drop(existing_ids);
+        drop(selected_ids);
+        let complete = covered_ids.len() == canonical_count;
         if complete && let Some(snapshot) = &mut coverage {
             snapshot.prepare_parents(storage, data_dir)?;
         }
@@ -4246,11 +4245,12 @@ impl SemanticIndexer {
             SemanticProgressFields {
                 conversations_in_batch: Some(saturating_u64_from_usize(selected_conversations)),
                 rows_processed: Some(saturating_u64_from_usize(covered_ids.len())),
-                rows_total: Some(saturating_u64_from_usize(current_ids.len())),
+                rows_total: Some(saturating_u64_from_usize(canonical_count)),
                 ..Default::default()
             },
         );
         let embeddings = self.embed_messages_with_sink(&inputs, sink)?;
+        drop(inputs);
         // Every descriptor-bound selection, cached or freshly replayed, remains
         // valid only while the canonical archive is unchanged, including across
         // a potentially long embedding batch.
@@ -4266,7 +4266,7 @@ impl SemanticIndexer {
         let staged_index = self.reconcile_in_private_directory(
             embeddings,
             &staging_path,
-            &covered_ids,
+            covered_ids,
             // Move the actual TempDir owner, not a reusable path flag. The
             // existing snapshot and its compacted vectors become the candidate.
             || Ok(snapshot_dir),
@@ -7214,6 +7214,25 @@ mod tests {
         assert!(complete.published);
         assert_eq!(complete.embedded_docs, 1);
         assert!(state().can_search);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_index_verification_checks_membership_even_when_counts_match() -> Result<()> {
+        let temp = tempdir()?;
+        let path = temp.path().join("candidate.fsvi");
+        let mut writer = FsVectorIndex::create_with_revision(
+            &path, "test", "test-v1", 2, FsQuantization::F16,
+        )?;
+        writer.write_record("second", &[0.0, 1.0])?;
+        writer.write_record("first", &[1.0, 0.0])?;
+        writer.finish()?;
+        let index = FsVectorIndex::open(&path)?;
+        verify_semantic_index_ids(&index, HashSet::from(["first".into(), "second".into()]))?;
+        let wrong = HashSet::from(["first".into(), "other".into()]);
+        assert!(verify_semantic_index_ids(&index, wrong).is_err());
+        let missing = HashSet::from(["second".into()]);
+        assert!(verify_semantic_index_ids(&index, missing).is_err());
         Ok(())
     }
 
