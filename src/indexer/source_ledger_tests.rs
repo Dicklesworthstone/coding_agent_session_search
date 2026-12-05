@@ -1702,7 +1702,13 @@ fn gh574_failed_local_scan_preserves_completed_ssh_source_reuse() -> Result<()> 
                 vec![ScanRoot::local(local_root.clone())],
                 None,
             );
-            let remote_ctx = ScanContext::with_roots(remote_root, vec![remote.clone()], None);
+            // Build the SSH context as the producer does (GH #574): the
+            // mirror path as data_dir made the reader discover it as local.
+            let remote_ctx = ScanContext::with_roots(
+                explicit_scan_data_dir(name, &remote_root, &data_dir),
+                vec![remote.clone()],
+                None,
+            );
             let connector = factory();
             let local_sources = connector.discover_source_files(&local_ctx)?;
             let remote_sources = connector.discover_source_files(&remote_ctx)?;

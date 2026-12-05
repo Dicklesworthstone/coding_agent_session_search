@@ -16653,7 +16653,7 @@ where
             let mut parser_root = root.clone();
             parser_root.path = parser_path.clone();
             let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                parser_path,
+                explicit_scan_data_dir(name, &parser_path, &config.data_dir),
                 vec![parser_root],
                 root_since_ts,
             ));
@@ -18380,7 +18380,7 @@ where
                         let mut parser_root = root.clone();
                         parser_root.path = parser_path.clone();
                         let ctx = with_scan_tick(crate::connectors::ScanContext::with_roots(
-                            parser_path,
+                            explicit_scan_data_dir(name, &parser_path, &data_dir),
                             vec![parser_root],
                             root_since_ts,
                         ));
@@ -18826,6 +18826,31 @@ fn explicit_scan_root_since_ts(
         fallback_since_ts
     } else {
         None
+    }
+}
+
+/// GH #574: a fixed child of the host data dir that never exists and has no
+/// Pi- or OMP-shaped name (no `pi`, `omp`, `.pi` or `sessions`).
+const EXPLICIT_SCAN_HOST_DIR: &str = "explicit-root-scan";
+
+/// GH #574: the `data_dir` of a connector's explicit-root scan context.
+///
+/// FAD documents `ScanContext::data_dir` as the host's own state directory,
+/// but explicit scans passed the scan root itself. The pinned Pi and OMP
+/// readers turn an explicit context's `data_dir` into a LOCAL home whenever it
+/// looks like a Pi/OMP store, ahead of the explicit roots, and keep only the
+/// first root per path. A mirrored `~/.pi/agent/sessions` therefore lost its
+/// remote origin: its sessions took local-only admission, and an empty mirror
+/// session never marked the root incomplete. The host data dir itself is not
+/// safe either: a custom one whose last component contains `pi` looks like a
+/// Pi home. So those readers get [`EXPLICIT_SCAN_HOST_DIR`], and only the
+/// explicit roots, with their own origin, are scanned. Other connectors keep
+/// the scan root.
+fn explicit_scan_data_dir(connector: &str, scan_path: &Path, host_data_dir: &Path) -> PathBuf {
+    if matches!(connector, "pi_agent" | "omp") {
+        host_data_dir.join(EXPLICIT_SCAN_HOST_DIR)
+    } else {
+        scan_path.to_path_buf()
     }
 }
 
@@ -37928,7 +37953,7 @@ fn reindex_paths_with_semantic_delta(
 
         // Use explicit root context
         let mut ctx = crate::connectors::ScanContext::with_roots(
-            root.path.clone(),
+            explicit_scan_data_dir(kind.slug(), &root.path, &opts.data_dir),
             vec![root.clone()],
             since_ts,
         );
@@ -40225,8 +40250,10 @@ mod mirror_scan_skip_tests {
             fs::create_dir_all(&sessions)?;
             fs::create_dir_all(&local)?;
             fs::create_dir_all(&data)?;
-            let healthy = sessions.join("healthy.jsonl");
-            let incomplete = sessions.join("header-only.jsonl");
+            // Pi session files are named `<timestamp>_<id>.jsonl`; the reader
+            // ignores a `.jsonl` without the `_` marker.
+            let healthy = sessions.join("2024-01-01T00-00-00_healthy.jsonl");
+            let incomplete = sessions.join("2024-01-01T00-00-00_header-only.jsonl");
             fs::write(&healthy, format!("{}{MESSAGE}", header("sync-healthy")))?;
             fs::write(&incomplete, header("sync-incomplete"))?;
             let db_path = data.join("archive.db");
@@ -40280,6 +40307,101 @@ mod mirror_scan_skip_tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Every explicit-root scan builds its context with
+    /// `explicit_scan_data_dir`. A Pi or OMP mirror must reach discovery with
+    /// the mirror's own remote origin, not as a local home.
+    #[test]
+    #[serial_test::serial]
+    fn gh574_explicit_pi_family_scans_keep_the_mirror_origin() -> Result<()> {
+        for (name, store) in [
+            ("pi_agent", ".pi/agent/sessions"),
+            ("omp", ".omp/agent/sessions"),
+        ] {
+            let factory = crate::connectors::get_connector_factories()
+                .into_iter()
+                .find_map(|(registered, factory)| (registered == name).then_some(factory))
+                .with_context(|| format!("{name} connector factory"))?;
+            let temp = TempDir::new()?;
+            let mirror = temp.path().join("remote").join(store);
+            let data = temp.path().join("data");
+            fs::create_dir_all(&mirror)?;
+            fs::create_dir_all(&data)?;
+            fs::write(
+                mirror.join("2024-01-01T00-00-00_mirrored.jsonl"),
+                "{\"type\":\"session\",\"id\":\"mirrored\",\"cwd\":\"/work\",\"timestamp\":\"2024-01-01T00:00:00Z\"}\n",
+            )?;
+            let root = ssh_root(&mirror, "mirror-host");
+            let ctx = ScanContext::with_roots(
+                explicit_scan_data_dir(name, &mirror, &data),
+                vec![root],
+                None,
+            );
+            let sources = factory().discover_source_files(&ctx)?;
+            assert_eq!(sources.len(), 1, "{name}: {sources:?}");
+            for source in &sources {
+                assert_eq!(source.origin.kind, SourceKind::Ssh, "{name}: {source:?}");
+                assert_eq!(source.origin.source_id, "mirror-host", "{name}: {source:?}");
+            }
+        }
+        // Other connectors keep the scan root they were given.
+        let mirror = Path::new("/mirror/root");
+        assert_eq!(
+            explicit_scan_data_dir("codex", mirror, Path::new("/data")),
+            mirror
+        );
+        Ok(())
+    }
+
+    /// The watch reindex path builds its own explicit-root context. A mirror
+    /// file synced moments ago is a complete copy: as a local source it would
+    /// be an active writer's prefix that owes a later census.
+    #[test]
+    #[serial_test::serial]
+    fn gh574_watch_reindex_admits_fresh_mirrored_pi_sessions_as_remote() -> Result<()> {
+        let temp = TempDir::new()?;
+        let sessions = temp.path().join("remote/.pi/agent/sessions");
+        let data = temp.path().join("data");
+        fs::create_dir_all(&sessions)?;
+        fs::create_dir_all(&data)?;
+        let session = sessions.join("2024-01-01T00-00-00_fresh.jsonl");
+        fs::write(
+            &session,
+            "{\"type\":\"session\",\"id\":\"watch-fresh\",\"cwd\":\"/work\",\"timestamp\":\"2024-01-01T00:00:00Z\"}\n\
+             {\"type\":\"message\",\"id\":\"user\",\"timestamp\":\"2024-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"fresh mirror probe\"}}\n",
+        )?;
+        let mut opts = base_opts(&data.join("archive.db"), &data);
+        opts.watch = true;
+        let storage = Mutex::new(FrankenStorage::open(&opts.db_path)?);
+        let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(Some(
+            Duration::from_secs(600),
+        ));
+        let outcome = reindex_paths_with_semantic_delta(
+            &opts,
+            vec![session.clone()],
+            &[(ConnectorKind::PiAgent, ssh_root(&sessions, "watch-mirror"))],
+            &Mutex::new(HashMap::new()),
+            &storage,
+            &Mutex::new(None),
+            &index_dir(&data)?,
+            false,
+            None,
+            &filter,
+        )?;
+        assert_eq!(filter.take_deferred_sources(), BTreeSet::new());
+        assert!(
+            outcome.retry_sources.is_empty(),
+            "{:?}",
+            outcome.retry_sources
+        );
+        assert_eq!(outcome.indexed, 1);
+        let storage = storage.lock().unwrap();
+        let conversations = storage.list_conversations(10, 0)?;
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(conversations[0].source_id, "watch-mirror");
+        assert_eq!(count_total_messages_exact(&storage)?, 1);
         Ok(())
     }
 
