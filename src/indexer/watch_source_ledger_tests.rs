@@ -1793,6 +1793,11 @@ fn exercise_uncacheable_watch_publication(
     let appended_hits = search_ids("uncacheableappendcanary")?;
     assert_eq!(appended_hits.len(), 1);
     assert!(load_watch_lexical_replay_debt(&storage.lock().unwrap())?.is_empty());
+    // Each message document carries the conversation title (the first user
+    // message, "keep the latest profile"), so the appended message matches
+    // "profile" too. Later checks compare against this post-append set.
+    let profile_hits = search_ids("profile")?;
+    assert!(profile_hits.is_superset(&first_hits));
 
     // A full source can grow after scan completion. Its proof must survive
     // the full-to-partial downgrade even though reuse is unavailable. Simulate
@@ -1867,7 +1872,7 @@ fn exercise_uncacheable_watch_publication(
         "restart must refuse changed committed source bytes"
     );
     assert_eq!(rows()?, appended);
-    assert_eq!(search_ids("profile")?, first_hits);
+    assert_eq!(search_ids("profile")?, profile_hits);
     assert_eq!(search_ids("uncacheableappendcanary")?, appended_hits);
     assert!(search_ids("rewritten")?.is_empty());
     assert_eq!(
