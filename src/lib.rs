@@ -118047,29 +118047,20 @@ mod resolve_data_dir_tests {
     }
 }
 
-/// Read session paths from a file or stdin (when path is "-").
-/// Returns a HashSet of session paths for filtering.
-fn read_session_paths(source: &str) -> Result<std::collections::HashSet<String>, std::io::Error> {
-    use std::collections::HashSet;
-    use std::io::{BufRead, BufReader};
+mod session_path_input;
 
-    let reader: Box<dyn BufRead> = if source == "-" {
-        Box::new(BufReader::new(std::io::stdin()))
+/// Read the entire admitted scope or fail without exposing a partial filter.
+fn read_session_paths(
+    source: &str,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<std::collections::HashSet<String>> {
+    use std::io::BufReader;
+
+    if source == "-" {
+        session_path_input::read_scope(BufReader::new(std::io::stdin()), deadline)
     } else {
-        Box::new(BufReader::new(std::fs::File::open(source)?))
-    };
-
-    let mut paths = HashSet::new();
-    for line_result in reader.lines() {
-        let line = line_result?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        paths.insert(trimmed.to_string());
+        session_path_input::read_scope(BufReader::new(std::fs::File::open(source)?), deadline)
     }
-
-    Ok(paths)
 }
 
 enum BoundedSessionPaths {
@@ -118094,7 +118085,7 @@ fn read_session_paths_bounded(
     remaining_ms: Option<u64>,
 ) -> CliResult<BoundedSessionPaths> {
     let Some(remaining_ms) = remaining_ms else {
-        return read_session_paths(source)
+        return read_session_paths(source, None)
             .map(BoundedSessionPaths::Complete)
             .map_err(sessions_from_error);
     };
@@ -118103,14 +118094,18 @@ fn read_session_paths_bounded(
     }
 
     let source = source.to_string();
+    let deadline = std::time::Instant::now().checked_add(Duration::from_millis(remaining_ms));
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("cass-bounded-session-paths".to_string())
         .spawn(move || {
-            let _ = sender.send(read_session_paths(&source));
+            let _ = sender.send(read_session_paths(&source, deadline));
         })
         .map_err(|error| sessions_from_error(format!("could not start reader: {error}")))?;
     match receiver.recv_timeout(Duration::from_millis(remaining_ms)) {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Ok(BoundedSessionPaths::TimedOut)
+        }
         Ok(result) => result
             .map(BoundedSessionPaths::Complete)
             .map_err(sessions_from_error),
