@@ -132781,7 +132781,6 @@ fn run_models_build_hnsw(
         maintain_hnsw_accelerator,
     };
     use crate::search::semantic_manifest::{HnswRecord, SemanticManifest, TierKind};
-    use crate::search::vector_index::VectorIndex as FsVectorIndex;
     use colored::Colorize;
 
     let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
@@ -132864,53 +132863,20 @@ fn run_models_build_hnsw(
         )),
         retryable: true,
     })?;
-    if !crate::search::semantic_manifest::semantic_shard_artifact_path_is_safe(&record.index_path) {
-        return Err(CliError {
-            code: 5,
-            kind: CliErrorKind::Storage.kind_str(),
-            message: format!(
-                "manifest {} artifact path is not a safe relative path: {:?}",
-                tier.as_str(),
-                record.index_path
-            ),
-            hint: Some(
-                "Run 'cass index --semantic --force-rebuild' to republish the artifact".into(),
-            ),
-            retryable: false,
-        });
-    }
-    let index_path = data_dir.join(&record.index_path);
-    let fs_index = FsVectorIndex::open_read_only(&index_path).map_err(|err| CliError {
+    let source = crate::search::model_manager::open_hnsw_maintenance_source(
+        &data_dir, &manifest, tier, &record,
+    )
+    .map_err(|error| CliError {
         code: 5,
         kind: CliErrorKind::Storage.kind_str(),
         message: format!(
-            "published {} artifact {} cannot be opened: {err}",
-            tier.as_str(),
-            index_path.display()
+            "Cannot admit published {} HNSW source: {error:#}",
+            tier.as_str()
         ),
         hint: Some("Run 'cass index --semantic --force-rebuild' to republish the artifact".into()),
         retryable: false,
     })?;
-    if fs_index
-        .embedder_id()
-        .cmp(record.embedder_id.as_str())
-        .is_ne()
-    {
-        return Err(CliError {
-            code: 5,
-            kind: CliErrorKind::Storage.kind_str(),
-            message: format!(
-                "published {} artifact reports embedder '{}' but the manifest records '{}'",
-                tier.as_str(),
-                fs_index.embedder_id(),
-                record.embedder_id
-            ),
-            hint: Some(
-                "Run 'cass index --semantic --force-rebuild' to republish the artifact".into(),
-            ),
-            retryable: false,
-        });
-    }
+    let fs_index = source.index();
     let vector_count = fs_index.record_count();
     let selected_ann = hnsw_maintenance_path(&data_dir, &db_path, &manifest, tier, &record)
         .map_err(|error| CliError {
@@ -132930,12 +132896,12 @@ fn run_models_build_hnsw(
     });
 
     let (before, action, after, manifest_published) = if check {
-        let before = inspect_hnsw_accelerator(&ann_path, &fs_index);
+        let before = inspect_hnsw_accelerator(&ann_path, fs_index);
         (before, "check_only", before, false)
     } else {
         let maintenance = maintain_hnsw_accelerator(
             &ann_path,
-            &fs_index,
+            fs_index,
             frankensearch::index::HnswConfig::default(),
             force,
         )

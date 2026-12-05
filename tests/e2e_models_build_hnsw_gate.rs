@@ -356,6 +356,61 @@ fn models_build_hnsw_builds_verifies_and_records_accelerator() -> Result<(), Str
     check()
 }
 
+#[cfg(unix)]
+#[test]
+fn models_hnsw_maintenance_refuses_unadmitted_vector_source() -> Result<(), String> {
+    let fixture = semantic_fixture()?;
+    declare_native_graph(&fixture, "vector_index/selected.chsw")?;
+    let manifest = load_manifest(&fixture.data_dir)?;
+    let vectors = fixture.data_dir.join(
+        &manifest
+            .fast_tier
+            .as_ref()
+            .ok_or("missing fast tier")?
+            .index_path,
+    );
+    let mut bytes = std::fs::read(&vectors).map_err(|e| e.to_string())?;
+    for damage in ["dimension", "revision", "certified_bytes"] {
+        let mut altered = manifest.clone();
+        let record = altered.fast_tier.as_mut().ok_or("missing fast tier")?;
+        match damage {
+            "dimension" => record.dimension += 1,
+            "revision" => record.model_revision.push_str("-stale"),
+            _ => {
+                // Preserve the header, producer, dimension and length.
+                *bytes.last_mut().ok_or("empty vector fixture")? ^= 1;
+                std::fs::write(&vectors, &bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        altered.save(&fixture.data_dir).map_err(|e| e.to_string())?;
+        let root = fixture.data_dir.join("vector_index");
+        let before = file_snapshot(&root)?;
+        for mode in ["--check", "--force"] {
+            let out = run(
+                &fixture,
+                "unadmitted_hnsw_source",
+                &["models", "build-hnsw", "--json", mode],
+                MODELS_TIMEOUT,
+            );
+            let output = format!("{}{}", text(&out.stderr), text(&out.stdout));
+            let reason = if damage == "certified_bytes" {
+                "semantic artifact digest mismatch"
+            } else {
+                "incompatible semantic producer contract"
+            };
+            if out.status.code() != Some(5)
+                || !output.contains(reason)
+                || file_snapshot(&root)? != before
+            {
+                return Err(format!(
+                    "HNSW {mode} failed to preserve {damage} source and graph: {output}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn models_hnsw_maintenance_honors_declared_graph_path() -> Result<(), String> {
     let fixture = semantic_fixture()?;

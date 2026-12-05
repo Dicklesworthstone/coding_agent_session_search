@@ -11112,7 +11112,7 @@ fn storage_semantic_identity_tier(tier: SemanticTierKind) -> SemanticIdentityTie
     }
 }
 
-fn semantic_model_revision_for_embedder_id(embedder_id: &str) -> String {
+pub(crate) fn semantic_model_revision_for_embedder_id(embedder_id: &str) -> String {
     if embedder_id == "fnv1a-384" {
         "hash".to_string()
     } else if crate::search::external_embedder::is_external_identity(embedder_id) {
@@ -11139,8 +11139,8 @@ fn semantic_vector_matches_current_contract(
 /// Resolve the local input contract without loading a model or constructing
 /// an external provider. Admission and delta publication must use the same
 /// metadata even when no inference is needed.
-fn semantic_local_embedder_metadata(requested_embedder: &str) -> Option<(String, usize)> {
-    if requested_embedder == "hash" {
+pub(crate) fn semantic_local_embedder_metadata(requested_embedder: &str) -> Option<(String, usize)> {
+    if matches!(requested_embedder, "hash" | "fnv1a-384") {
         return Some(("fnv1a-384".to_string(), 384));
     }
     let config = crate::search::fastembed_embedder::FastEmbedder::config_for(requested_embedder)?;
@@ -11209,10 +11209,6 @@ fn maintain_requested_hnsw(
         return Ok(0);
     };
     let expected_manifest = manifest.clone();
-    anyhow::ensure!(
-        semantic_index_has_current_contract(data_dir, requested_embedder),
-        "cannot build HNSW: the requested semantic artifact is not published under the current input contract; run 'cass index --semantic --force-rebuild'"
-    );
     let tier = if matches!(requested_embedder, "hash" | "fnv1a-384") {
         SemanticTierKind::Fast
     } else {
@@ -11220,21 +11216,26 @@ fn maintain_requested_hnsw(
     };
     let artifact = semantic_artifact_for_tier(&manifest, tier)
         .context("requested semantic tier is absent after publication")?;
-    let index_path = semantic_artifact_index_path(data_dir, artifact)?;
-    let index = FsVectorIndex::open_read_only(&index_path)
-        .context("opening the published semantic artifact for HNSW maintenance")?;
-    let vector_count = index.record_count();
     anyhow::ensure!(
-        u64::try_from(vector_count).ok() == Some(artifact.doc_count),
-        "cannot build HNSW: published vector count does not match the selected semantic artifact"
+        semantic_local_embedder_metadata(requested_embedder)
+            .is_some_and(|(id, _)| id == artifact.embedder_id)
+            && (manifest.coverage.contains_key(&artifact.embedder_id)
+                || data_dir.join(&artifact.index_path)
+                    == vector_index_path(data_dir, &artifact.embedder_id)),
+        "cannot build HNSW: the requested semantic artifact is not published under the current input contract; run 'cass index --semantic --force-rebuild'"
     );
+    let source = crate::search::model_manager::open_hnsw_maintenance_source(
+        data_dir, &manifest, tier, artifact,
+    )?;
+    let index = source.index();
+    let vector_count = index.record_count();
     let embedder_id = artifact.embedder_id.clone();
     let selected_ann = hnsw_maintenance_path(data_dir, db_path, &manifest, tier, artifact)?;
     let ann_path = selected_ann.path;
     let relative_ann_path = selected_ann.relative_path;
     let maintenance = maintain_hnsw_accelerator(
         &ann_path,
-        &index,
+        index,
         frankensearch::index::HnswConfig::default(),
         false,
     )?;

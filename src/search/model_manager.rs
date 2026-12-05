@@ -13,6 +13,7 @@ mod coverage;
 mod external;
 mod legacy;
 
+pub(crate) use legacy::open_hnsw_maintenance_source;
 pub(super) use legacy::{declared_ann_path, monolithic_record};
 
 pub use coverage::covered_semantic_record;
