@@ -928,6 +928,14 @@ fn zcode_watch_indexes_wal_only_custom_database_commits_with_old_timestamps() ->
     let path = home.path().join("arbitrary-history.sqlite3");
     let writer = database(&path)?;
     writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+    // Commit one no-op WAL transaction before the watcher's first read.
+    // FrankenSQLite (0.4.12) refuses another process's read-only open with
+    // BusyRecovery while a database it switched to WAL has no committed WAL
+    // transaction yet (a header-only WAL without the engine's WAL
+    // certificate). That state needs a FrankenSQLite writer, which ZCode is
+    // not. Once a WAL transaction commits, the store opens read-only, with
+    // the writer live or closed. The main file keeps the pre-WAL bytes.
+    writer.execute("UPDATE session SET title = title WHERE id = 'main'")?;
     let stdout = home.path().join("watch.stdout");
     let stderr = home.path().join("watch.stderr");
     let logs = || {
