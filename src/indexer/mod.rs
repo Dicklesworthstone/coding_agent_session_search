@@ -49803,7 +49803,9 @@ pub mod persist {
             let incremental_json_hit = json_hit(&incremental_client);
             drop(incremental_client);
 
-            let rebuild = crate::indexer::rebuild_tantivy_from_db(&db_path, &data_dir, 1, None)
+            // Two conversations were persisted above (`conv` and `json_conv`);
+            // the rebuild refuses to publish when this total disagrees.
+            let rebuild = crate::indexer::rebuild_tantivy_from_db(&db_path, &data_dir, 2, None)
                 .expect("canonical lexical rebuild should succeed");
             assert_eq!(rebuild.indexed_docs, 2);
 
