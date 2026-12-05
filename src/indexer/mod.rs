@@ -306,6 +306,63 @@ fn should_skip_foreign_zcode_source(provider: &str, source_path: &Path) -> bool 
     provider != "zcode" && crate::connectors::zcode::owns_path(source_path)
 }
 
+/// GH #573: within one connector's scan, a local session source has one
+/// owner. The default local scan runs first and claims every source it
+/// accounts for (discovered, delivered, reused or failed); each configured
+/// local source, in configuration order, skips what an earlier local scan
+/// claimed and then claims its own. Without this, a configured source whose
+/// path covers a default root (e.g. `paths = ["~"]`) indexed every such
+/// session a second time under its own source id. cass's own data dir is
+/// claimed up front: a configured root that covers it must not read cass's
+/// state, raw mirror or remote mirrors as local sources. Remote mirror roots
+/// never take part. One producer thread owns each set.
+#[derive(Clone, Debug, Default)]
+struct LocalSourceClaims {
+    paths: std::cell::RefCell<HashSet<PathBuf>>,
+}
+
+impl LocalSourceClaims {
+    fn claim_all<'p>(&self, paths: impl IntoIterator<Item = &'p Path>) {
+        let mut claimed = self.paths.borrow_mut();
+        for path in paths {
+            if claimed.insert(path.to_path_buf())
+                && let Some(canonical) = canonical_source_key(path)
+                && canonical != path
+            {
+                claimed.insert(canonical);
+            }
+        }
+    }
+
+    /// A source is claimed when it, or a container it lives in (the database
+    /// file behind a per-session path), was claimed. Paths compare as spelled
+    /// and then canonically, so a configured `~` matches the default roots
+    /// through symlinks and macOS `/var` aliases.
+    fn owns(&self, path: &Path) -> bool {
+        let claimed = self.paths.borrow();
+        !claimed.is_empty()
+            && (path.ancestors().any(|path| claimed.contains(path))
+                || canonical_source_key(path).is_some_and(|canonical| {
+                    canonical.ancestors().any(|path| claimed.contains(path))
+                }))
+    }
+}
+
+/// Canonicalize the deepest existing ancestor and re-append the rest, so a
+/// virtual per-session path under a database file still has a canonical key.
+fn canonical_source_key(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut canonical) = dunce::canonicalize(existing) {
+            canonical.extend(rest.iter().rev());
+            return Some(canonical);
+        }
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+}
+
 /// Prospective workspace exclusions (GH #537) are a completed ingest policy,
 /// unlike an unreadable or deferred source. They never hold scan watermarks.
 /// Bind the policy to reuse evidence so removing a glob revisits old sources.
@@ -15521,6 +15578,12 @@ struct StreamingBatchSender<'a> {
     /// The final Codex packet is provisional until its typed completion. A
     /// post-delivery mutation must not turn this buffer into an ordinary batch.
     pending_prefix_source: Option<PathBuf>,
+    /// GH #573: for a configured local root, the sources an earlier local
+    /// scan of this connector owns. They are skipped before parsing.
+    earlier_local_claims: Option<&'a LocalSourceClaims>,
+    /// Sources skipped because an earlier local scan owns them, for the
+    /// scope's ingest report.
+    claimed_sources: Vec<PathBuf>,
 }
 
 fn remember_discovered_connector(discovered_names: &mut Vec<String>, connector_name: &'static str) {
@@ -15970,6 +16033,19 @@ fn scan_with_durable_source_boundaries(
             filtered.set(true);
             return false;
         }
+        // GH #573: an earlier local scan owns and indexes this file. Skip it
+        // before parsing; it has no receipt here, so nothing is withheld.
+        let claimed = sender
+            .borrow()
+            .earlier_local_claims
+            .is_some_and(|claims| claims.owns(&source.source_path));
+        if claimed {
+            sender
+                .borrow_mut()
+                .claimed_sources
+                .push(source.source_path.clone());
+            return false;
+        }
         // Some connectors exclude complete source files before this hook. An
         // unrelated exclusion does not make an admitted transcript partial.
         // Keep conservative behavior for unknown/partial-source filters; the
@@ -16181,6 +16257,8 @@ impl<'a> StreamingBatchSender<'a> {
             reused_sources: Vec::new(),
             partial_sources_observed: false,
             pending_prefix_source: None,
+            earlier_local_claims: None,
+            claimed_sources: Vec::new(),
         }
     }
 
@@ -16450,6 +16528,15 @@ where
         let mut is_discovered = false;
         let mut scan_succeeded = true;
         let mut active_source_skipped = false;
+        // GH #573: claims are collected only when a configured local root
+        // follows; see LocalSourceClaims.
+        let local_claims = LocalSourceClaims::default();
+        let collect_local_claims = config.additional_scan_roots.iter().any(|root| {
+            root.origin.kind == SourceKind::Local && mirrored_root_may_hold(name, root)
+        });
+        if collect_local_claims {
+            local_claims.claim_all([config.data_dir.as_path()]);
+        }
 
         // #373 Variant A: give the connector a liveness tick so a long internal
         // scan (e.g. decoding a large opencode.db) advances the watchdog's
@@ -16624,6 +16711,9 @@ where
             active_source_skipped |= batch_sender.partial_sources_observed;
             ingest_diagnostics
                 .observe_reused_sources(std::mem::take(&mut batch_sender.reused_sources));
+            if collect_local_claims {
+                local_claims.claim_all(ingest_diagnostics.source_paths());
+            }
             record_connector_ingest_report(config.progress.as_ref(), ingest_diagnostics.finish());
         }
 
@@ -16633,6 +16723,7 @@ where
             if !mirrored_root_may_hold(name, root) {
                 continue;
             }
+            let configured_local = root.origin.kind == SourceKind::Local;
             let local_since_ts = config
                 .local_since_ts_by_connector
                 .get(name)
@@ -16659,8 +16750,11 @@ where
             ));
             let mut batch_sender =
                 StreamingBatchSender::new(&tx, config.flow_limiter.clone(), name, is_discovered);
+            if configured_local {
+                batch_sender.earlier_local_claims = Some(&local_claims);
+            }
             let (mut ingest_diagnostics, preparse_active_source_skipped) =
-                capture_connector_sources_before_parse(
+                capture_connector_sources_before_parse_except(
                     conn.as_ref(),
                     &ctx,
                     &config.data_dir,
@@ -16669,7 +16763,16 @@ where
                     root_since_ts,
                     config.active_source_filter.as_ref(),
                     &config.raw_source_exclusions,
+                    configured_local.then_some(&local_claims),
                 );
+            if configured_local {
+                let claimed: Vec<PathBuf> = ingest_diagnostics
+                    .source_paths()
+                    .filter(|path| local_claims.owns(path))
+                    .map(Path::to_path_buf)
+                    .collect();
+                ingest_diagnostics.observe_claimed_sources(claimed);
+            }
             active_source_skipped |= preparse_active_source_skipped;
             match scan_with_durable_source_boundaries(
                 conn.as_ref(),
@@ -16677,6 +16780,11 @@ where
                 &config,
                 &mut batch_sender,
                 |mut conversation| {
+                    if configured_local && local_claims.owns(&conversation.source_path) {
+                        ingest_diagnostics
+                            .observe_claimed_sources([conversation.source_path.clone()]);
+                        return Ok(None);
+                    }
                     if should_skip_active_session_source(
                         config.active_source_filter.as_ref(),
                         root.origin.kind,
@@ -16781,6 +16889,11 @@ where
             active_source_skipped |= batch_sender.partial_sources_observed;
             ingest_diagnostics
                 .observe_reused_sources(std::mem::take(&mut batch_sender.reused_sources));
+            ingest_diagnostics
+                .observe_claimed_sources(std::mem::take(&mut batch_sender.claimed_sources));
+            if configured_local {
+                local_claims.claim_all(ingest_diagnostics.source_paths());
+            }
             record_connector_ingest_report(config.progress.as_ref(), ingest_diagnostics.finish());
         }
 
@@ -18221,6 +18334,14 @@ where
                 let mut scan_succeeded = true;
                 let mut active_source_skipped = false;
                 let mut scan_errors = Vec::new();
+                // GH #573: see LocalSourceClaims (same rule as the streaming lane).
+                let local_claims = LocalSourceClaims::default();
+                let collect_local_claims = additional_scan_roots.iter().any(|root| {
+                    root.origin.kind == SourceKind::Local && mirrored_root_may_hold(name, root)
+                });
+                if collect_local_claims {
+                    local_claims.claim_all([data_dir.as_path()]);
+                }
                 let with_scan_tick = |ctx: crate::connectors::ScanContext| {
                     match &scan_progress_tick {
                         Some(tick) => ctx.with_progress_tick(Arc::clone(tick)),
@@ -18349,6 +18470,9 @@ where
                         scan_errors.push(format!("{e:#}"));
                         tracing::warn!("scan failed for {}: {}", name, e);
                     }
+                    if collect_local_claims {
+                        local_claims.claim_all(ingest_diagnostics.source_paths());
+                    }
                     record_connector_ingest_report(
                         progress_ref,
                         ingest_diagnostics.finish(),
@@ -18360,6 +18484,7 @@ where
                         if !mirrored_root_may_hold(name, root) {
                             continue;
                         }
+                        let configured_local = root.origin.kind == SourceKind::Local;
                         let local_since_ts = local_since_ts_by_connector
                             .get(name)
                             .copied()
@@ -18385,7 +18510,7 @@ where
                             root_since_ts,
                         ));
                         let (mut ingest_diagnostics, preparse_active_source_skipped) =
-                            capture_connector_sources_before_parse(
+                            capture_connector_sources_before_parse_except(
                             conn.as_ref(),
                             &ctx,
                             &data_dir,
@@ -18394,9 +18519,23 @@ where
                             root_since_ts,
                             active_source_filter.as_ref(),
                             &raw_source_exclusions,
+                            configured_local.then_some(&local_claims),
                         );
+                        if configured_local {
+                            let claimed: Vec<PathBuf> = ingest_diagnostics
+                                .source_paths()
+                                .filter(|path| local_claims.owns(path))
+                                .map(Path::to_path_buf)
+                                .collect();
+                            ingest_diagnostics.observe_claimed_sources(claimed);
+                        }
                         active_source_skipped |= preparse_active_source_skipped;
                         if let Err(e) = conn.scan_with_callback(&ctx, &mut |mut conversation| {
+                            if configured_local && local_claims.owns(&conversation.source_path) {
+                                ingest_diagnostics
+                                    .observe_claimed_sources([conversation.source_path.clone()]);
+                                return Ok(());
+                            }
                             if defer_partial_codex_source(
                                 active_source_filter.as_ref(),
                                 &conversation.source_path,
@@ -18447,6 +18586,9 @@ where
                                 root = %root.path.display(),
                                 "remote scan failed: {e}"
                             );
+                        }
+                        if configured_local {
+                            local_claims.claim_all(ingest_diagnostics.source_paths());
                         }
                         record_connector_ingest_report(
                             progress_ref,
@@ -37967,8 +38109,30 @@ fn reindex_paths_with_semantic_delta(
             ctx = ctx.with_progress_tick(Arc::new(move || progress.tick_activity()));
         }
 
+        // GH #573: as in a full scan, a configured local root does not index
+        // files the connector's default local roots own, nor cass's own data
+        // dir. A watch event has no default scan in the same pass, so
+        // ownership is the default watch roots themselves, which are the
+        // connector's detected roots.
+        let default_local_claims = (root.origin.kind == SourceKind::Local
+            && root.origin.source_id != LOCAL_SOURCE_ID)
+            .then(|| {
+                let claims = LocalSourceClaims::default();
+                claims.claim_all(
+                    roots
+                        .iter()
+                        .filter(|(owner, owner_root)| {
+                            *owner == kind
+                                && owner_root.origin.kind == SourceKind::Local
+                                && owner_root.origin.source_id == LOCAL_SOURCE_ID
+                        })
+                        .map(|(_, owner_root)| owner_root.path.as_path())
+                        .chain([opts.data_dir.as_path()]),
+                );
+                claims
+            });
         let (mut ingest_diagnostics, preparse_active_source_skipped) =
-            capture_connector_sources_before_parse(
+            capture_connector_sources_before_parse_except(
                 conn.as_ref(),
                 &ctx,
                 &opts.data_dir,
@@ -37977,7 +38141,16 @@ fn reindex_paths_with_semantic_delta(
                 since_ts,
                 active_source_filter,
                 &raw_source_exclusions,
+                default_local_claims.as_ref(),
             );
+        if let Some(claims) = &default_local_claims {
+            let claimed: Vec<PathBuf> = ingest_diagnostics
+                .source_paths()
+                .filter(|path| claims.owns(path))
+                .map(Path::to_path_buf)
+                .collect();
+            ingest_diagnostics.observe_claimed_sources(claimed);
+        }
         if let Some(progress) = &opts.progress {
             progress.check_stop()?;
         }
@@ -38004,6 +38177,9 @@ fn reindex_paths_with_semantic_delta(
             )?
         };
         let mut source_ledger = watch_source_ledger::WatchSourceLedger::default();
+        source_ledger
+            .earlier_local_claims
+            .clone_from(&default_local_claims);
         let scan_error = match source_ledger.scan_with_ledger_lookup(
             conn.as_ref(),
             kind.slug(),
@@ -38027,6 +38203,13 @@ fn reindex_paths_with_semantic_delta(
                 if let Some(progress) = &opts.progress {
                     progress.check_stop()?;
                     progress.tick_activity();
+                }
+                if default_local_claims
+                    .as_ref()
+                    .is_some_and(|claims| claims.owns(&conversation.source_path))
+                {
+                    ingest_diagnostics.observe_claimed_sources([conversation.source_path.clone()]);
+                    return Ok(false);
                 }
                 if should_skip_active_session_source(
                     active_source_filter,
@@ -42032,6 +42215,35 @@ fn capture_connector_sources_before_parse(
     active_source_filter: &ActiveSessionSourceFilter,
     raw_source_exclusions: &RawSourceExclusions,
 ) -> (ConnectorIngestRun, bool) {
+    capture_connector_sources_before_parse_except(
+        connector,
+        ctx,
+        data_dir,
+        provider,
+        fallback_roots,
+        since_ts,
+        active_source_filter,
+        raw_source_exclusions,
+        None,
+    )
+}
+
+/// [`capture_connector_sources_before_parse`] for a configured local root:
+/// sources in `owned_elsewhere` (GH #573) stay in the inventory, so the
+/// caller can report them skipped, but are neither captured nor checked for
+/// an active writer. Another scan owns them, or they are cass's own files.
+#[allow(clippy::too_many_arguments)]
+fn capture_connector_sources_before_parse_except(
+    connector: &(dyn crate::connectors::Connector + Send),
+    ctx: &crate::connectors::ScanContext,
+    data_dir: &Path,
+    provider: &str,
+    fallback_roots: &[ScanRoot],
+    since_ts: Option<i64>,
+    active_source_filter: &ActiveSessionSourceFilter,
+    raw_source_exclusions: &RawSourceExclusions,
+    owned_elsewhere: Option<&LocalSourceClaims>,
+) -> (ConnectorIngestRun, bool) {
     // f3grf: raw-mirror captures use the slug the parsed conversations carry
     // (the manifest id hashes the provider). Under the registry name, `claude`
     // sources got a second manifest that no DB link ever reached. Diagnostics
@@ -42069,6 +42281,10 @@ fn capture_connector_sources_before_parse(
             let mut observed_sources = Vec::with_capacity(sources.len());
             for source in sources {
                 if should_skip_foreign_zcode_source(provider, &source.source_path) {
+                    continue;
+                }
+                if owned_elsewhere.is_some_and(|claims| claims.owns(&source.source_path)) {
+                    observed_sources.push(source);
                     continue;
                 }
                 if should_skip_active_session_source_before_parse(
@@ -67093,6 +67309,224 @@ mod tests {
             CanonicalMutationCounts::default(),
             "batch configured local scan roots",
         )?;
+        Ok(())
+    }
+
+    /// GH #573 fixture: a home whose default Claude store holds one session,
+    /// whose `archive/` holds another that only a configured root reaches,
+    /// and which contains cass's data dir (as the default one is) with a
+    /// remote mirror of a third session.
+    struct Gh573Home {
+        home: PathBuf,
+        projects: PathBuf,
+        default_session: PathBuf,
+        archive_session: PathBuf,
+        data_dir: PathBuf,
+    }
+
+    fn gh573_overlapping_claude_home(tmp: &TempDir) -> Result<Gh573Home> {
+        let home = tmp.path().join("home");
+        let projects = home.join(".claude/projects");
+        let default_session = projects.join("-work/default-session.jsonl");
+        let archive_session = home.join("archive/claude/-work/archive-session.jsonl");
+        let data_dir = home.join(".local/share/coding-agent-search");
+        let mirrored_session =
+            data_dir.join("remotes/laptop/mirror/claude-projects/-work/mirrored-session.jsonl");
+        for (path, session, needle) in [
+            (&default_session, "gh573-default", "gh573defaultneedle"),
+            (&archive_session, "gh573-archive", "gh573archiveneedle"),
+            (&mirrored_session, "gh573-mirrored", "gh573mirroredneedle"),
+        ] {
+            std::fs::create_dir_all(path.parent().context("session parent")?)?;
+            let lines = [
+                serde_json::json!({
+                    "type": "user", "uuid": format!("{session}-u"), "sessionId": session,
+                    "cwd": "/work", "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": needle}
+                }),
+                serde_json::json!({
+                    "type": "assistant", "uuid": format!("{session}-a"), "sessionId": session,
+                    "parentUuid": format!("{session}-u"), "cwd": "/work",
+                    "timestamp": "2026-01-01T00:00:01Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+                }),
+            ];
+            let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(path, body)?;
+            std::fs::File::open(path)?
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))?;
+        }
+        Ok(Gh573Home {
+            home,
+            projects,
+            default_session,
+            archive_session,
+            data_dir,
+        })
+    }
+
+    fn gh573_sources_by_path(storage: &FrankenStorage) -> Result<Vec<(PathBuf, String)>> {
+        let mut rows: Vec<(PathBuf, String)> = storage
+            .list_conversations(100, 0)?
+            .into_iter()
+            .map(|conversation| (conversation.source_path, conversation.source_id))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// GH #573: a configured local source whose path covers a default root
+    /// (`paths = ["~"]`) indexes each session once. The default scan owns what
+    /// it reads, including on a later run that reuses its receipt or re-reads
+    /// an appended session; the configured source keeps sessions only it
+    /// reaches, and never reads cass's own data dir (the remote mirror inside
+    /// it stays out). Both indexing lanes.
+    #[test]
+    #[serial]
+    fn gh573_configured_local_root_over_a_default_root_indexes_each_session_once() -> Result<()> {
+        let (name, factory) = crate::connectors::get_connector_factories()
+            .into_iter()
+            .find(|(name, _)| *name == "claude")
+            .context("Claude connector factory")?;
+        for streaming in [true, false] {
+            let tmp = TempDir::new()?;
+            let Gh573Home {
+                home,
+                projects,
+                default_session,
+                archive_session,
+                data_dir,
+            } = gh573_overlapping_claude_home(&tmp)?;
+            let db_path = data_dir.join("db.sqlite");
+            let storage = FrankenStorage::open(&db_path)?;
+            ensure_fts_schema(&storage);
+            let opts = IndexOptions {
+                full: false,
+                force_rebuild: false,
+                watch: false,
+                watch_once_paths: None,
+                db_path,
+                data_dir: data_dir.clone(),
+                semantic: false,
+                build_hnsw: false,
+                embedder: String::from("fastembed"),
+                progress: None,
+                watch_interval_secs: 30,
+            };
+            let run = if streaming {
+                run_streaming_index_with_connector_factories::<ConnectorFactory>
+            } else {
+                run_batch_index_with_connector_factories::<ConnectorFactory>
+            };
+            // Sorted by path, as gh573_sources_by_path returns them.
+            let expected = vec![
+                (default_session.clone(), LOCAL_SOURCE_ID.to_string()),
+                (archive_session.clone(), "backup-local".to_string()),
+            ];
+            for pass in ["first", "unchanged", "appended"] {
+                if pass == "appended" {
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&default_session)?;
+                    writeln!(
+                        file,
+                        "{}",
+                        serde_json::json!({
+                            "type": "user", "uuid": "gh573-default-u2",
+                            "sessionId": "gh573-default", "parentUuid": "gh573-default-a",
+                            "cwd": "/work", "timestamp": "2026-01-01T00:00:02Z",
+                            "message": {"role": "user", "content": "gh573appendedneedle"}
+                        })
+                    )?;
+                    drop(file);
+                    std::fs::File::open(&default_session)?
+                        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))?;
+                }
+                run(
+                    &storage,
+                    None,
+                    &opts,
+                    None,
+                    LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                    vec![configured_local_scan_root(home.clone())],
+                    Some(Arc::new(HashMap::from([(
+                        name.to_owned(),
+                        vec![projects.clone()],
+                    )]))),
+                    vec![(name, factory)],
+                    Some(FrankenStorage::now_millis()),
+                    None,
+                    SourceReuse::Allowed,
+                )
+                .with_context(|| format!("streaming={streaming} pass={pass}"))?;
+                assert_eq!(
+                    gh573_sources_by_path(&storage)?,
+                    expected,
+                    "streaming={streaming} pass={pass}"
+                );
+            }
+            assert_eq!(
+                count_total_messages_exact(&storage)?,
+                5,
+                "streaming={streaming}: 3 default + 2 archive messages"
+            );
+        }
+        Ok(())
+    }
+
+    /// GH #573, watch lane: an event under a default root that a configured
+    /// local root also covers is indexed once, under the default source, and
+    /// the configured root's rescan leaves cass's own data dir alone.
+    #[test]
+    #[serial]
+    fn gh573_watch_event_under_a_default_root_indexes_once() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let Gh573Home {
+            home,
+            projects,
+            default_session,
+            archive_session,
+            data_dir,
+        } = gh573_overlapping_claude_home(&tmp)?;
+        let opts = IndexOptions {
+            full: false,
+            force_rebuild: false,
+            watch: true,
+            watch_once_paths: None,
+            db_path: data_dir.join("db.sqlite"),
+            data_dir: data_dir.clone(),
+            semantic: false,
+            build_hnsw: false,
+            embedder: String::from("fastembed"),
+            progress: None,
+            watch_interval_secs: 30,
+        };
+        let storage = FrankenStorage::open(&opts.db_path)?;
+        ensure_fts_schema(&storage);
+        let storage = Mutex::new(storage);
+        let roots = [
+            (ConnectorKind::Claude, ScanRoot::local(projects)),
+            (ConnectorKind::Claude, configured_local_scan_root(home)),
+        ];
+        for path in [default_session.clone(), archive_session.clone()] {
+            reindex_paths(
+                &opts,
+                vec![path],
+                &roots,
+                &Mutex::new(HashMap::new()),
+                &storage,
+                &Mutex::new(None),
+                &index_dir(&data_dir)?,
+                false,
+            )?;
+        }
+        assert_eq!(
+            gh573_sources_by_path(&storage.lock().unwrap())?,
+            vec![
+                (default_session, LOCAL_SOURCE_ID.to_string()),
+                (archive_session, "backup-local".to_string()),
+            ]
+        );
         Ok(())
     }
 

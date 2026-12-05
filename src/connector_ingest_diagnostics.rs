@@ -865,6 +865,30 @@ impl ConnectorIngestRun {
         }
     }
 
+    /// GH #573: sources another local scan of this run owns and indexes. This
+    /// scope skipped them unread, so they are neither inspected nor counted
+    /// as indexed here.
+    pub fn observe_claimed_sources(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        for path in paths {
+            let source = self.sources.entry(path).or_insert(ObservedSource {
+                disposition: SourceIngestDisposition::Discovered,
+                malformed: false,
+                failed: false,
+                pending_jsonl: false,
+            });
+            source.pending_jsonl = false;
+            if source.disposition == SourceIngestDisposition::Discovered {
+                source.disposition = SourceIngestDisposition::Skipped;
+            }
+        }
+    }
+
+    /// Every source this scope has accounted for so far: its discovery
+    /// inventory, plus sources delivered, reused, skipped or failed since.
+    pub fn source_paths(&self) -> impl Iterator<Item = &Path> {
+        self.sources.keys().map(PathBuf::as_path)
+    }
+
     /// Account for a parsed source rejected by the operator's path policy.
     /// Virtual database/session handles are distinct source identities here,
     /// just as they are in `observe_conversation`. Repeated callbacks must not

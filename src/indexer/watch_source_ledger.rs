@@ -51,6 +51,9 @@ pub(super) struct WatchSourceLedger {
     pub(super) reused_sources: Vec<PathBuf>,
     pub(super) active_sources_skipped: usize,
     pub(super) unstable_sources: bool,
+    /// GH #573: for a configured local root, the sources the connector's
+    /// default local roots own. They are skipped before parsing.
+    pub(super) earlier_local_claims: Option<LocalSourceClaims>,
 }
 
 impl WatchSourceLedger {
@@ -279,6 +282,15 @@ impl WatchSourceLedger {
             }
             if should_skip_foreign_zcode_source(connector_name, &source.source_path) {
                 filtered.set(true);
+                return false;
+            }
+            // GH #573: a default local root owns and indexes this file.
+            if ledger
+                .borrow()
+                .earlier_local_claims
+                .as_ref()
+                .is_some_and(|claims| claims.owns(&source.source_path))
+            {
                 return false;
             }
             filtered.set(
