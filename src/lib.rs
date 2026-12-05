@@ -34651,6 +34651,34 @@ fn execute_search_operation(
     Ok((result, mode_meta))
 }
 
+fn select_hash_search_tier(
+    mode: crate::search::query::SearchMode,
+    tier: crate::search::query::SemanticTierMode,
+    selected_hash: bool,
+) -> CliResult<bool> {
+    use crate::search::query::{SearchMode, SemanticTierMode};
+
+    if selected_hash
+        && mode == SearchMode::Semantic
+        && matches!(
+            tier,
+            SemanticTierMode::QualityOnly | SemanticTierMode::Progressive
+        )
+    {
+        return Err(CliError {
+            code: 15,
+            kind: CliErrorKind::SemanticUnavailable.kind_str(),
+            message: "The requested quality tier cannot use hash embeddings".to_string(),
+            hint: Some(
+                "Select a semantic model with a published quality index (for example --model minilm), or use --fast-only for hash search"
+                    .to_string(),
+            ),
+            retryable: false,
+        });
+    }
+    Ok(selected_hash || tier == SemanticTierMode::FastOnly)
+}
+
 fn configure_bounded_search_semantics(
     client: std::sync::Arc<crate::search::query::SearchClient>,
     data_dir: PathBuf,
@@ -34705,8 +34733,11 @@ fn configure_bounded_search_semantics(
     let daemon_embedder_id = embedder_info
         .filter(|entry| entry.is_semantic)
         .map(|entry| entry.id.to_string());
-    let prefer_hash = semantic_opts.tier_mode == crate::search::query::SemanticTierMode::FastOnly
-        || embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER);
+    let prefer_hash = select_hash_search_tier(
+        mode_meta.requested,
+        semantic_opts.tier_mode,
+        embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER),
+    )?;
     let setup = if prefer_hash {
         if no_maintenance {
             load_hash_semantic_context_strict(&data_dir, &db_path)
@@ -34734,6 +34765,7 @@ fn configure_bounded_search_semantics(
     };
 
     if let Some(context) = setup.context {
+        mode_meta.quality_tier_refined = context.embedder.is_semantic();
         let embedder = context.embedder;
         let artifacts = context.artifacts;
         let quality_artifact = context.quality_artifact;
@@ -35447,8 +35479,6 @@ fn run_cli_search(
     // If semantic assets are unavailable, hybrid searches fail open to lexical
     // while robot metadata reports the realized mode and fallback reason.
     let mut mode_meta = SearchModeMeta::new(mode.unwrap_or_default(), mode.is_none());
-    mode_meta.quality_tier_refined =
-        semantic_opts.tier_mode != crate::search::query::SemanticTierMode::FastOnly;
     let hybrid_fail_open = mode_meta.fail_open_on_semantic_unavailable();
     let semantic_requested = matches!(
         mode_meta.requested,
@@ -35593,9 +35623,11 @@ fn run_cli_search(
         // `--fast-only` is a request for the hash-vector space, not merely a
         // scoring toggle over a quality embedding. Feeding a MiniLM daemon
         // vector to the same-dimensional FNV index is silently wrong (#347).
-        let prefer_hash = semantic_opts.tier_mode
-            == crate::search::query::SemanticTierMode::FastOnly
-            || embedder_info.is_some_and(|e| e.name == HASH_EMBEDDER);
+        let prefer_hash = select_hash_search_tier(
+            mode_meta.requested,
+            semantic_opts.tier_mode,
+            embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER),
+        )?;
 
         let setup = if prefer_hash {
             if no_maintenance {
@@ -35624,6 +35656,7 @@ fn run_cli_search(
         };
 
         if let Some(context) = setup.context {
+            mode_meta.quality_tier_refined = context.embedder.is_semantic();
             let embedder = context.embedder;
             let artifacts = context.artifacts;
             let quality_artifact = context.quality_artifact;
@@ -39591,8 +39624,7 @@ impl SearchModeMeta {
 
     /// The realized refinement level for `--robot-meta` (bead .5.4): a precise
     /// `lexical_only` / `fully_hybrid_refined` instead of a bare bool. A
-    /// one-shot CLI search runs to completion, so the quality tier contributes
-    /// whenever semantic/hybrid did not fail open to lexical.
+    /// completed one-shot search reports the producer admitted during setup.
     fn realized_refinement(&self) -> crate::search::readiness::SearchRefinementLevel {
         if self.fell_back_to_lexical() {
             crate::search::readiness::SearchRefinementLevel::LexicalOnly
@@ -135642,6 +135674,44 @@ mod subcommand_robot_output_tests {
         assert_eq!(meta.realized, crate::search::query::SearchMode::Lexical);
         assert_eq!(meta.fallback_tier, Some("lexical"));
         assert!(!meta.semantic_refinement());
+    }
+
+    #[test]
+    fn hash_tier_selection_respects_quality_requests() {
+        use crate::search::query::{SearchMode, SemanticTierMode};
+
+        let tiers = [
+            SemanticTierMode::Single,
+            SemanticTierMode::FastOnly,
+            SemanticTierMode::QualityOnly,
+            SemanticTierMode::Progressive,
+        ];
+        for mode in [SearchMode::Lexical, SearchMode::Semantic, SearchMode::Hybrid] {
+            for (selected_hash, expected) in [
+                (false, [Some(false), Some(true), Some(false), Some(false)]),
+                (
+                    true,
+                    if mode == SearchMode::Semantic {
+                        [Some(true), Some(true), None, None]
+                    } else {
+                        [Some(true); 4]
+                    },
+                ),
+            ] {
+                for (tier, expected) in tiers.into_iter().zip(expected) {
+                    let result = select_hash_search_tier(mode, tier, selected_hash);
+                    match expected {
+                        Some(hash) => assert_eq!(result.expect("compatible tier"), hash),
+                        None => {
+                            let error = result.expect_err("hash cannot satisfy a quality request");
+                            assert_eq!(error.code, 15);
+                            assert_eq!(error.kind, CliErrorKind::SemanticUnavailable.kind_str());
+                            assert!(!error.retryable);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

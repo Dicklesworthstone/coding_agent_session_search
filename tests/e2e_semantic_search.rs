@@ -737,6 +737,7 @@ fn search_semantic_mode_returns_results() {
         .args([
             "search",
             "--robot",
+            "--robot-meta",
             "--mode",
             "semantic",
             "--model",
@@ -778,6 +779,35 @@ fn search_semantic_mode_returns_results() {
         Some("Verify semantic search returns hits"),
         ps,
     );
+
+    assert_eq!(
+        json.pointer("/_meta/refinement_level").and_then(|v| v.as_str()),
+        Some("fast_tier_refined"),
+        "explicit hash search must report the fast tier even without --fast-only"
+    );
+
+    // Exercise both the bounded robot worker and the synchronous human path,
+    // including the model selection inherited from the environment.
+    for (tier, robot) in [("--quality-only", true), ("--two-tier", false)] {
+        let mut command = command_env.cass_assert_command();
+        command.args(["search", "--mode", "semantic", tier]);
+        if robot {
+            command.args(["--robot", "--model", "hash"]);
+        } else {
+            command.env("CASS_SEMANTIC_EMBEDDER", "hash");
+        }
+        let refused = command
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("deep learning AI")
+            .output()
+            .expect("quality tier search process");
+        assert_eq!(refused.status.code(), Some(15), "{tier}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("quality tier cannot use hash"),
+            "{tier}: {refused:?}"
+        );
+    }
 
     tracker.complete();
 }
