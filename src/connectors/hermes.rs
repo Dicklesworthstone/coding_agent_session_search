@@ -4,7 +4,7 @@
 //! indexing, raw-source capture and watch/retry scans, and gives named profiles
 //! store-qualified identities before they reach the archive's uniqueness key.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,16 @@ impl HermesConnector {
     #[must_use]
     pub const fn new() -> Self {
         Self
+    }
+
+    /// A watcher observes the physical SQLite bundle but must scan the selected
+    /// spelling so profile metadata and virtual session paths match batch ingest.
+    pub(crate) fn watch_databases(root: &ScanRoot) -> Result<BTreeMap<PathBuf, PathBuf>> {
+        let ctx = ScanContext::with_roots(PathBuf::new(), vec![root.clone()], None);
+        Ok(Self::stores(&ctx, &ScanExclusions::from_env())?
+            .into_iter()
+            .map(|store| (store.physical_database, store.database))
+            .collect())
     }
 
     fn stores(ctx: &ScanContext, exclusions: &ScanExclusions) -> Result<Vec<HermesStore>> {
@@ -128,6 +138,14 @@ fn selected_database(path: &Path) -> Option<PathBuf> {
     // Do not reinterpret a selected history.sqlite file as a directory.
     if path.is_file() && nonempty_env_path("HERMES_SQLITE_DB").as_deref() == Some(path) {
         return Some(path.to_path_buf());
+    }
+    if let Some(database) = nonempty_env_path("HERMES_SQLITE_DB")
+        && database.is_file()
+        && ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .any(|suffix| path == sidecar_path(&database, suffix))
+    {
+        return Some(database);
     }
     let name = path.file_name()?.to_str()?;
     ["-wal", "-shm", "-journal"]
