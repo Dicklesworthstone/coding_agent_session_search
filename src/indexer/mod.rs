@@ -16183,6 +16183,21 @@ fn scan_with_durable_source_boundaries(
             observation["raw_capture_pending"] = serde_json::Value::Bool(true);
         }
         let Some(key) = source_ledger_key(&completion.source, &ctx) else {
+            // GH #538: an identity that cannot be encoded (for example a scan
+            // root whose path is not valid UTF-8) cannot be certified, so no
+            // receipt is recorded. Returning here used to leave the source's
+            // prefix packet pending, and the flush then dropped a parsed,
+            // complete transcript. Publish a complete prefix without a
+            // receipt, as for an uncacheable contract above; a partial one
+            // keeps its retry debt and publishes once its writer is idle.
+            if !partial {
+                let mut sender = sender.borrow_mut();
+                if sender.pending_prefix_source.as_deref()
+                    == Some(completion.source.source_path.as_path())
+                {
+                    sender.pending_prefix_source = None;
+                }
+            }
             return flush_source();
         };
         let entry = crate::storage::sqlite::SourceIngestLedgerEntry {

@@ -856,6 +856,9 @@ fn gh538_unencodable_ledger_identity_keeps_real_source_parsing_without_ack() -> 
             "\"message\":{\"role\":\"user\",\"content\":\"retained unencodable root\"}}\n",
         ),
     )?;
+    // A just-written Claude transcript is an active writer's partial prefix
+    // (90e68ceac) and keeps retry debt. This test is about a closed one.
+    File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
     let data_dir = temp.path().join("data");
     fs::create_dir(&data_dir)?;
     let mut ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path)], None);
