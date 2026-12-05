@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use frankensearch::index::{HnswConfig, HnswIndex, VectorIndex};
 
 use crate::search::semantic_manifest::{
-    ArtifactRecord, SemanticCurrentPointerV1, SemanticManifest, TierKind,
+    ArtifactRecord, SemanticCurrentPointerV1, SemanticManifest, SemanticShardManifest, TierKind,
     semantic_shard_artifact_path_is_safe,
 };
 use crate::search::vector_index::{VECTOR_INDEX_DIR, vector_index_path};
@@ -191,6 +191,10 @@ fn portable_path_key(path: &Path, cwd: &Path) -> Result<Vec<String>> {
 
 /// These stores have independent owners and admission contracts.
 pub(crate) fn in_protected_publication_namespace(path: &Path) -> bool {
+    in_vector_namespace(path, &["titles", "served", "generations"])
+}
+
+fn in_vector_namespace(path: &Path, namespaces: &[&str]) -> bool {
     let mut components = path.components();
     components.next().is_some_and(|component| {
         component
@@ -199,7 +203,7 @@ pub(crate) fn in_protected_publication_namespace(path: &Path) -> bool {
             .eq_ignore_ascii_case("vector_index")
     }) && components.next().is_some_and(|component| {
         let component = component.as_os_str().to_string_lossy();
-        ["titles", "served", "generations"]
+        namespaces
             .iter()
             .any(|namespace| component.eq_ignore_ascii_case(namespace))
     })
@@ -240,7 +244,8 @@ pub(crate) fn hnsw_maintenance_path(
     // Independent title and immutable semantic publications have their own
     // writers. Historical, unselected artifacts remain protected as well.
     anyhow::ensure!(
-        !in_protected_publication_namespace(Path::new(&relative_path)),
+        !in_protected_publication_namespace(Path::new(&relative_path))
+            && !in_vector_namespace(Path::new(&relative_path), &["shards"]),
         "HNSW accelerator path collides with a reserved semantic publication namespace: {}",
         path.display()
     );
@@ -259,7 +264,7 @@ pub(crate) fn hnsw_maintenance_path(
         SemanticManifest::path(data_dir),
         SemanticCurrentPointerV1::path(data_dir),
         data_dir.join("vector_index/semantic_manifest.json.lock"),
-        data_dir.join("vector_index/semantic_shards.json"),
+        SemanticShardManifest::path(data_dir),
         data_dir.join("vector_index/current.lock"),
         data_dir.join("index-run.lock"),
         data_dir.join("semantic-backfill-artifacts.lock"),
@@ -279,14 +284,50 @@ pub(crate) fn hnsw_maintenance_path(
             protected.push(PathBuf::from(sidecar));
         }
     }
+    let protect_vectors = |paths: &mut Vec<PathBuf>, vector: PathBuf| {
+        paths.push(frankensearch::index::wal_path_for(&vector));
+        paths.push(vector);
+    };
     for record in [manifest.fast_tier.as_ref(), manifest.quality_tier.as_ref()]
         .into_iter()
         .flatten()
     {
         if semantic_shard_artifact_path_is_safe(&record.index_path) {
-            protected.push(data_dir.join(&record.index_path));
+            protect_vectors(&mut protected, data_dir.join(&record.index_path));
         }
-        protected.push(vector_index_path(data_dir, &record.embedder_id));
+        protect_vectors(
+            &mut protected,
+            vector_index_path(data_dir, &record.embedder_id),
+        );
+    }
+    // Shard producers normally write under vector_index/shards, which is
+    // already reserved in its entirety. Retained ledgers may select other
+    // paths. Their graphs and vector WALs have independent publication owners.
+    let shard_ledger = SemanticShardManifest::path(data_dir);
+    anyhow::ensure!(
+        crate::search::semantic_manifest::selection::optional_ann_path_is_safe(
+            data_dir,
+            &shard_ledger
+        ),
+        "HNSW shard ownership ledger has an unsafe entry or parent: {}",
+        shard_ledger.display()
+    );
+    if let Some(shards) = SemanticShardManifest::load(data_dir)
+        .context("reading shard asset ownership for HNSW maintenance")?
+    {
+        for shard in shards.shards {
+            let custom_path = |relative: &str| {
+                (semantic_shard_artifact_path_is_safe(relative)
+                    && !in_vector_namespace(Path::new(relative), &["shards"]))
+                .then(|| data_dir.join(relative))
+            };
+            if let Some(path) = custom_path(&shard.index_path) {
+                protect_vectors(&mut protected, path);
+            }
+            if let Some(path) = shard.ann_index_path.as_deref().and_then(custom_path) {
+                protected.push(path);
+            }
+        }
     }
     for certificate in manifest.coverage.values() {
         for relative in [&certificate.artifact_path, &certificate.parent_path] {

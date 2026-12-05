@@ -686,6 +686,47 @@ fn models_hnsw_maintenance_refuses_unsafe_or_colliding_declarations() -> Result<
     HnswIndex::build_from_vector_index(&vectors, HnswConfig::default())
         .and_then(|graph| graph.save(&old_generation_path))
         .map_err(|error| error.to_string())?;
+    // The monolith and shard producers may maintain entirely different
+    // artifacts. A declaration must not take an existing shard graph or
+    // occupy its vector/WAL pathname before publication has written it.
+    use coding_agent_search::search::semantic_manifest::{
+        SemanticShardManifest, SemanticShardRecord,
+    };
+    let artifact = manifest.fast_tier.as_ref().ok_or("missing fast artifact")?;
+    let shard_vector = "vector_index/custom-shard.fsvi";
+    let shard_ann = "vector_index/custom-shard.chsw";
+    let mut shard_manifest = SemanticShardManifest::default();
+    shard_manifest.shards.push(SemanticShardRecord {
+        tier: artifact.tier,
+        embedder_id: artifact.embedder_id.clone(),
+        model_revision: artifact.model_revision.clone(),
+        schema_version: artifact.schema_version,
+        chunking_version: artifact.chunking_version,
+        dimension: artifact.dimension,
+        shard_index: 0,
+        shard_count: 1,
+        doc_count: artifact.doc_count,
+        total_conversations: artifact.conversation_count,
+        db_fingerprint: artifact.db_fingerprint.clone(),
+        index_path: shard_vector.to_owned(),
+        quantization: "f16".to_owned(),
+        mmap_ready: true,
+        ann_index_path: Some(shard_ann.to_owned()),
+        ann_size_bytes: 0,
+        ann_ready: false,
+        size_bytes: artifact.size_bytes,
+        started_at_ms: artifact.started_at_ms,
+        completed_at_ms: artifact.completed_at_ms,
+        ready: false,
+    });
+    shard_manifest
+        .save(&fixture.data_dir)
+        .map_err(|e| e.to_string())?;
+    std::fs::copy(&selected_path, fixture.data_dir.join(shard_ann)).map_err(|e| e.to_string())?;
+    let conventional_vector = coding_agent_search::search::vector_index::vector_index_path(
+        Path::new(""),
+        &artifact.embedder_id,
+    );
     let db_path = fixture.data_dir.join("agent_search.db");
     let archive_before = std::fs::read(&db_path).map_err(|error| error.to_string())?;
     let outside_before = file_snapshot(&outside)?;
@@ -693,6 +734,15 @@ fn models_hnsw_maintenance_refuses_unsafe_or_colliding_declarations() -> Result<
         "../outside-native/selected.chsw".to_string(),
         selected_path.to_string_lossy().into_owned(),
         vector_relative,
+        frankensearch::index::wal_path_for(&conventional_vector)
+            .to_string_lossy()
+            .into_owned(),
+        shard_ann.to_string(),
+        shard_vector.to_string(),
+        frankensearch::index::wal_path_for(Path::new(shard_vector))
+            .to_string_lossy()
+            .into_owned(),
+        "Vector_Index/ShArDs/retained/old.chsw".to_string(),
         certificate.parent_path.clone(),
         "agent_search.db".to_string(),
         "Agent_Search.DB".to_string(),
@@ -782,6 +832,48 @@ fn models_hnsw_maintenance_refuses_unsafe_or_colliding_declarations() -> Result<
                 "custom canonical archive must not become HNSW output: {} {}",
                 text(&out.stdout),
                 text(&out.stderr)
+            ));
+        }
+    }
+    // A top-level legacy vector and graph do not traverse vector_index
+    // themselves. Its shard ledger must still be checked against redirection.
+    let mut redirected = manifest;
+    let source_path = "top-level-body.fsvi";
+    std::fs::copy(&vector_path, fixture.data_dir.join(source_path)).map_err(|e| e.to_string())?;
+    redirected.coverage.clear();
+    redirected
+        .fast_tier
+        .as_mut()
+        .ok_or("missing fast artifact")?
+        .index_path = source_path.into();
+    redirected
+        .hnsw
+        .as_mut()
+        .ok_or("missing graph record")?
+        .index_path = "top-level.chsw".into();
+    redirected
+        .save(&fixture.data_dir)
+        .map_err(|e| e.to_string())?;
+    let original_dir = fixture.data_dir.join("vector_index");
+    let redirected_dir = fixture.home.join("relocated-vector-index");
+    std::fs::rename(&original_dir, &redirected_dir).map_err(|e| e.to_string())?;
+    std::os::unix::fs::symlink(&redirected_dir, &original_dir).map_err(|e| e.to_string())?;
+    let before = file_snapshot(&redirected_dir)?;
+    for mode in ["--check", "--force"] {
+        let out = run(
+            &fixture,
+            "redirected_shard_ledger",
+            &["models", "build-hnsw", "--json", mode],
+            MODELS_TIMEOUT,
+        );
+        let rendered = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        if out.status.code() != Some(5)
+            || !rendered.contains("HNSW shard ownership ledger has an unsafe entry or parent")
+            || fixture.data_dir.join("top-level.chsw").exists()
+            || file_snapshot(&redirected_dir)? != before
+        {
+            return Err(format!(
+                "redirected shard ownership must refuse {mode}: {rendered}"
             ));
         }
     }
