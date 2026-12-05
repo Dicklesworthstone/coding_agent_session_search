@@ -1,4 +1,4 @@
-//! Tests for the OpenCode connector (JSON file-based storage)
+//! Tests for the OpenCode connector's JSON and SQLite storage formats.
 
 use coding_agent_search::connectors::opencode::OpenCodeConnector;
 use coding_agent_search::connectors::{Connector, ScanContext};
@@ -137,6 +137,558 @@ fn create_drizzle_opencode_db(path: &Path) -> Connection {
     )
     .expect("create opencode drizzle tables");
     conn
+}
+
+const GH590_CREATED_AT: i64 = 1_700_000_000_000;
+
+/// Synthetic OpenCode 2.4 fixture following GH #590's published schema.
+/// Earlier inline content and newer split parts coexist during an upgrade.
+fn gh590_session_part_database(path: &Path) -> anyhow::Result<Connection> {
+    fs::create_dir_all(path.parent().expect("fixture database parent"))?;
+    let conn = create_drizzle_opencode_db(path);
+    conn.execute_batch(
+        "CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+            slug TEXT NOT NULL, directory TEXT NOT NULL, title TEXT,
+            version TEXT NOT NULL, time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );
+        CREATE TABLE session_message (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            type TEXT NOT NULL, seq INTEGER NOT NULL,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );
+        CREATE TABLE session_part (
+            message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+            time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (message_id, ordinal),
+            FOREIGN KEY (message_id) REFERENCES session_message(id) ON DELETE CASCADE,
+            FOREIGN KEY (session_id) REFERENCES session_v2(id) ON DELETE CASCADE
+        );",
+    )?;
+    conn.execute_compat(
+        "INSERT INTO session_v2 VALUES (
+            'ses_gh590', 'project', 'gh590', '/work/gh590',
+            'OpenCode split parts', '2.4.4', ?1, ?2
+        )",
+        params![GH590_CREATED_AT, GH590_CREATED_AT + 10_000],
+    )?;
+    // IDs deliberately disagree with sequence order. The synthetic message
+    // follows a missing assistant in affected archives, creating an idx gap.
+    let messages = [
+        (
+            "msg_z_user",
+            "user",
+            10,
+            serde_json::json!({"text":"gh590promptneedle"}),
+        ),
+        (
+            "msg_a_answer",
+            "assistant",
+            20,
+            serde_json::json!({
+                "time":{"created":GH590_CREATED_AT + 2_000,"completed":GH590_CREATED_AT + 3_000},
+                "agent":"build", "model":{"id":"provider/model-id","providerID":"openrouter","variant":"high"},
+                "content":[], "finish":"tool-calls", "cost":0.0015,
+                "tokens":{"input":15539,"output":62,"reasoning":7,"cache":{"read":2048,"write":3}}
+            }),
+        ),
+        (
+            "msg_y_synthetic",
+            "synthetic",
+            30,
+            serde_json::json!({"text":"gh590syntheticneedle"}),
+        ),
+        // Missing content, with a tool that has not produced output yet.
+        (
+            "msg_b_tool",
+            "assistant",
+            40,
+            serde_json::json!({
+                "model":{"id":"provider/model-id","providerID":"openrouter"},
+                "tokens":{"input":11,"output":3,"reasoning":0,"cache":{"read":0,"write":0}}
+            }),
+        ),
+        (
+            "msg_c_inline",
+            "assistant",
+            50,
+            serde_json::json!({
+                "model":{"id":"provider/model-id","providerID":"openrouter"},
+                "content":[{"type":"text","text":"gh590inlineneedle"}],
+                "tokens":{"input":5,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}
+            }),
+        ),
+    ];
+    for (id, kind, seq, data) in messages {
+        conn.execute_compat(
+            "INSERT INTO session_message VALUES (?1, 'ses_gh590', ?2, ?3, ?4, ?4, ?5)",
+            params![
+                id,
+                kind,
+                seq,
+                GH590_CREATED_AT + seq * 100,
+                data.to_string()
+            ],
+        )?;
+    }
+    // Reverse insertion order and multi-digit ordinals distinguish numeric
+    // part ordering from rowid, lexical ordering and timestamp ordering.
+    for (message, ordinal, data) in [
+        (
+            "msg_a_answer",
+            12,
+            serde_json::json!({"type":"text","text":"gh590answerneedle"}),
+        ),
+        (
+            "msg_a_answer",
+            7,
+            serde_json::json!({
+                "type":"tool", "id":"call_execute", "name":"execute", "executed":false,
+                "state":{"status":"completed", "input":{"command":"printf gh590inputneedle"},
+                    "content":[{"type":"text","text":"gh590outputneedle"}]}
+            }),
+        ),
+        (
+            "msg_a_answer",
+            3,
+            serde_json::json!({"type":"reasoning","text":"gh590reasoningneedle"}),
+        ),
+        (
+            "msg_a_answer",
+            1,
+            serde_json::json!({"type":"text","text":"first segment"}),
+        ),
+        (
+            "msg_b_tool",
+            0,
+            serde_json::json!({
+                "type":"tool", "id":"call_inspect", "name":"inspect",
+                "state":{"status":"running", "input":{"path":"src/main.rs"}}
+            }),
+        ),
+        // Existing nonempty inline content is authoritative, not duplicated
+        // or replaced by a leftover split part for that same message.
+        (
+            "msg_c_inline",
+            0,
+            serde_json::json!({"type":"text","text":"gh590stalesplitneedle"}),
+        ),
+    ] {
+        conn.execute_compat(
+            "INSERT INTO session_part VALUES (?1, 'ses_gh590', ?2, ?3, ?4, ?5, ?5, ?6)",
+            params![
+                message,
+                ordinal,
+                data["type"].as_str(),
+                data["id"].as_str(),
+                GH590_CREATED_AT + 100 - ordinal,
+                data.to_string()
+            ],
+        )?;
+    }
+    Ok(conn)
+}
+
+fn gh590_scan(
+    path: &Path,
+) -> anyhow::Result<coding_agent_search::connectors::NormalizedConversation> {
+    use coding_agent_search::connectors::{Origin, ScanRoot};
+
+    // Older connectors consult the ambient home even for an explicit local
+    // root. A remote-origin fixture root disables that fallback without
+    // mutating process-global environment while other tests are running.
+    let mut root = ScanRoot::local(path.to_path_buf());
+    root.origin = Origin::remote("gh590-fixture");
+    let ctx = ScanContext::with_roots(
+        path.parent()
+            .expect("fixture database parent")
+            .to_path_buf(),
+        vec![root],
+        None,
+    );
+    let mut conversations = OpenCodeConnector::new().scan(&ctx)?;
+    assert_eq!(conversations.len(), 1);
+    Ok(conversations.remove(0))
+}
+
+#[test]
+fn gh590_split_parts_preserve_assistant_order_invocations_and_api_usage() -> anyhow::Result<()> {
+    use coding_agent_search::connectors::{TokenDataSource, extract_tokens_for_agent};
+
+    let dir = TempDir::new()?;
+    let path = dir.path().join("opencode.db");
+    gh590_session_part_database(&path)?.close()?;
+    let conversation = gh590_scan(&path)?;
+    assert_eq!(conversation.metadata["opencode_schema"], "v2");
+    assert_eq!(conversation.source_path, path.join("ses_gh590"));
+    assert_eq!(conversation.messages.len(), 5);
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .map(|m| m.idx)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4]
+    );
+    assert_eq!(conversation.messages[0].content, "gh590promptneedle");
+    assert_eq!(conversation.messages[2].role, "user");
+    assert_eq!(conversation.messages[2].content, "gh590syntheticneedle");
+    let answer = &conversation.messages[1];
+    assert_eq!(answer.role, "assistant");
+    assert_eq!(answer.author.as_deref(), Some("provider/model-id"));
+    assert_eq!(answer.created_at, Some(GH590_CREATED_AT + 2_000));
+    assert_eq!(
+        answer.content,
+        "first segment\n\n[Reasoning]\ngh590reasoningneedle\n\n[Tool Output]\ngh590outputneedle\n\ngh590answerneedle"
+    );
+    assert_eq!(answer.invocations.len(), 1);
+    assert_eq!(answer.invocations[0].name, "execute");
+    assert_eq!(
+        answer.invocations[0].call_id.as_deref(),
+        Some("call_execute")
+    );
+    assert_eq!(
+        answer.invocations[0].arguments,
+        Some(serde_json::json!({"command":"printf gh590inputneedle"}))
+    );
+    let usage = extract_tokens_for_agent("opencode", &answer.extra, &answer.content, &answer.role);
+    assert_eq!(usage.data_source, TokenDataSource::Api);
+    assert_eq!(usage.model_name.as_deref(), Some("provider/model-id"));
+    assert_eq!(usage.provider.as_deref(), Some("openrouter"));
+    assert_eq!(usage.input_tokens, Some(15539));
+    assert_eq!(usage.output_tokens, Some(62));
+    assert_eq!(usage.thinking_tokens, Some(7));
+    assert_eq!(usage.cache_read_tokens, Some(2048));
+    assert_eq!(usage.cache_creation_tokens, Some(3));
+    assert!(usage.has_tool_calls);
+    assert_eq!(usage.tool_call_count, 1);
+    let tool = &conversation.messages[3];
+    assert_eq!(tool.role, "assistant");
+    assert_eq!(tool.content, "[Tool: inspect]");
+    assert_eq!(tool.invocations.len(), 1);
+    assert_eq!(tool.invocations[0].call_id.as_deref(), Some("call_inspect"));
+    assert_eq!(
+        tool.invocations[0].arguments,
+        Some(serde_json::json!({"path":"src/main.rs"}))
+    );
+    assert_eq!(conversation.messages[4].content, "gh590inlineneedle");
+    Ok(())
+}
+
+fn gh590_cass(home: &Path, data: &Path, streaming: &str) -> assert_cmd::Command {
+    let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env(
+            "OPENCODE_SQLITE_DB",
+            home.join(".local/share/opencode/opencode.db"),
+        )
+        .env("CASS_DATA_DIR", data)
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_DEFER_ANALYTICS_UPDATES", "0")
+        .env("CASS_STREAMING_INDEX", streaming)
+        .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+        .env("RUST_MIN_STACK", "134217728")
+        .env("RAYON_NUM_THREADS", "2")
+        .current_dir(home)
+        .timeout(std::time::Duration::from_secs(180));
+    if let Ok(system_root) = dotenvy::var("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    command
+}
+
+fn gh590_hits(
+    home: &Path,
+    data: &Path,
+    streaming: &str,
+    needle: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let output = gh590_cass(home, data, streaming)
+        .args([
+            "search",
+            needle,
+            "--agent",
+            "opencode",
+            "--mode",
+            "lexical",
+            "--json",
+            "--no-maintenance",
+            "--timeout",
+            "10000",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output)?;
+    Ok(result["hits"].as_array().expect("search results").clone())
+}
+
+/// Affected archives contain compacted message indices: the synthetic turn
+/// occupies the missing assistant's future slot. A rescan must repair those
+/// positions, retain native identities, and restore both search and analytics.
+#[test]
+fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyhow::Result<()> {
+    use coding_agent_search::franken_sync::compat::RowExt;
+    use coding_agent_search::model::types::{Agent, AgentKind};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let api_usage = |storage: &FrankenStorage| -> anyhow::Result<Vec<i64>> {
+        let rows = storage.raw().query(
+            "SELECT SUM(input_tokens), SUM(output_tokens), SUM(thinking_tokens),
+                SUM(cache_read_tokens), SUM(cache_creation_tokens), COUNT(*)
+             FROM token_usage WHERE data_source = 'api'",
+        )?;
+        Ok((0..6)
+            .map(|column| rows[0].get_typed(column))
+            .collect::<Result<_, _>>()?)
+    };
+    for streaming in ["0", "1"] {
+        let dir = TempDir::new()?;
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data)?;
+        let source = home.join(".local/share/opencode/opencode.db");
+        gh590_session_part_database(&source)?.close()?;
+        fs::File::options()
+            .write(true)
+            .open(&source)?
+            .set_modified(UNIX_EPOCH + Duration::from_millis(GH590_CREATED_AT as u64))?;
+        let original_source = (fs::read(&source)?, fs::metadata(&source)?.modified()?);
+
+        // Seed exactly the messages an old connector retained, through the
+        // production canonical insertion API. The native database already
+        // contains all parts and remains unchanged throughout recovery.
+        let mut partial = gh590_scan(&source)?;
+        partial.messages.retain(|message| {
+            message.role == "user" || message.extra["message_id"] == "msg_c_inline"
+        });
+        // The formerly pinned connector retained native identity but not
+        // model/API usage metadata, including for its surviving inline turn.
+        for message in &mut partial.messages {
+            message
+                .extra
+                .as_object_mut()
+                .expect("message metadata")
+                .retain(|key, _| {
+                    matches!(key.as_str(), "message_id" | "session_id" | "type" | "seq")
+                });
+        }
+        coding_agent_search::connectors::reindex_messages(&mut partial.messages);
+        assert_eq!(partial.messages.len(), 3);
+        let partial = coding_agent_search::indexer::persist::map_to_internal(&partial);
+        let archive = data.join("agent_search.db");
+        let storage = FrankenStorage::open(&archive)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "opencode".into(),
+            name: "OpenCode".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let workspace = storage.ensure_workspace(Path::new("/work/gh590"), None)?;
+        let initial = storage.insert_conversation_tree(agent, Some(workspace), &partial)?;
+        let conversation_id = initial.conversation_id;
+        let previous_ids: BTreeMap<_, _> = storage
+            .fetch_messages(conversation_id)?
+            .into_iter()
+            .map(|message| {
+                (
+                    message.extra_json["message_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    message.id,
+                )
+            })
+            .collect();
+        let watermark = GH590_CREATED_AT + 86_400_000;
+        storage.set_last_scan_ts(watermark)?;
+        storage.set_connector_last_scan_ts("opencode", watermark)?;
+        storage.raw().execute(
+            "UPDATE meta SET value = 'inline-session-message-v2' WHERE key = 'scan_contract:connector:opencode'",
+        )?;
+        assert!(storage.connector_scan_states(&["opencode"])?["opencode"].scan_contract_pending);
+        storage.close()?;
+
+        gh590_cass(&home, &data, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .assert()
+            .success();
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        assert_eq!(storage.list_conversations(10, 0)?.len(), 1);
+        let restored = storage.fetch_messages(conversation_id)?;
+        assert_eq!(restored.len(), 5, "streaming={streaming}: {restored:?}");
+        assert_eq!(
+            restored
+                .iter()
+                .map(|message| message.extra_json["message_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                "msg_z_user",
+                "msg_a_answer",
+                "msg_y_synthetic",
+                "msg_b_tool",
+                "msg_c_inline"
+            ],
+            "the repaired transcript retains provider sequence order"
+        );
+        assert_eq!(
+            restored
+                .iter()
+                .map(|message| message.idx)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        for message in &restored {
+            if let Some(previous_id) =
+                previous_ids.get(message.extra_json["message_id"].as_str().unwrap())
+            {
+                assert_eq!(
+                    &message.id, previous_id,
+                    "existing native identities stay stable"
+                );
+            }
+        }
+        assert_eq!(restored[1].extra_json["cass"]["tool_call_count"], 1);
+        assert_eq!(restored[3].extra_json["cass"]["tool_call_count"], 1);
+        assert_eq!(restored[3].content, "[Tool: inspect]");
+        assert!(!storage.connector_scan_states(&["opencode"])?["opencode"].scan_contract_pending);
+        assert_eq!(
+            api_usage(&storage)?,
+            vec![15555, 67, 7, 2048, 3, 3],
+            "each assistant's API usage is indexed once"
+        );
+        drop(storage);
+
+        for needle in [
+            "gh590promptneedle",
+            "gh590syntheticneedle",
+            "gh590answerneedle",
+            "gh590reasoningneedle",
+            "gh590outputneedle",
+            "gh590inlineneedle",
+        ] {
+            let hits = gh590_hits(&home, &data, streaming, needle)?;
+            assert_eq!(hits.len(), 1, "streaming={streaming}, {needle}: {hits:?}");
+            assert_eq!(hits[0]["conversation_id"], conversation_id);
+            assert_eq!(hits[0]["agent"], "opencode");
+        }
+        // Both the next incremental pass and an explicit full reindex are
+        // idempotent after the one-time repair.
+        for args in [vec!["index", "--json"], vec!["index", "--full", "--json"]] {
+            gh590_cass(&home, &data, streaming)
+                .args(args)
+                .assert()
+                .success();
+            let storage = FrankenStorage::open_readonly(&archive)?;
+            assert_eq!(
+                serde_json::to_value(storage.fetch_messages(conversation_id)?)?,
+                serde_json::to_value(&restored)?,
+                "repeat indexing preserves canonical identities and content"
+            );
+            assert_eq!(
+                api_usage(&storage)?,
+                vec![15555, 67, 7, 2048, 3, 3],
+                "repeat indexing must not duplicate API usage"
+            );
+        }
+        assert_eq!(
+            (fs::read(&source)?, fs::metadata(&source)?.modified()?),
+            original_source
+        );
+
+        // OpenCode completes the pending tool in place, keeping the same
+        // native message ID, sequence and creation time. This revises both
+        // searchable text and API usage without allocating another message.
+        let writer = Connection::open(source.to_string_lossy().as_ref())?;
+        writer.execute_compat(
+            "UPDATE session_part SET data = ?1, time_updated = ?2
+             WHERE message_id = 'msg_b_tool' AND ordinal = 0",
+            params![
+                serde_json::json!({
+                    "type":"tool", "id":"call_inspect", "name":"inspect",
+                    "state":{"status":"completed", "input":{"path":"src/main.rs"},
+                        "content":[{"type":"text","text":"gh590completedneedle"}]}
+                })
+                .to_string(),
+                GH590_CREATED_AT + 11_000
+            ],
+        )?;
+        writer.execute_compat(
+            "UPDATE session_message SET data = ?1, time_updated = ?2 WHERE id = 'msg_b_tool'",
+            params![
+                serde_json::json!({
+                    "content":[], "finish":"stop",
+                    "time":{"created":GH590_CREATED_AT + 4_000,"completed":GH590_CREATED_AT + 11_000},
+                    "model":{"id":"provider/model-id","providerID":"openrouter"},
+                    "tokens":{"input":31,"output":8,"reasoning":2,"cache":{"read":4,"write":1}}
+                }).to_string(),
+                GH590_CREATED_AT + 11_000
+            ],
+        )?;
+        writer.close()?;
+        let completed_source = (fs::read(&source)?, fs::metadata(&source)?.modified()?);
+        gh590_cass(&home, &data, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .assert()
+            .success();
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        let completed = storage.fetch_messages(conversation_id)?;
+        assert_eq!(completed.len(), restored.len());
+        assert_eq!(
+            completed
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            restored
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(completed[3].content, "[Tool Output]\ngh590completedneedle");
+        assert_eq!(completed[3].extra_json["cass"]["tool_call_count"], 1);
+        assert_eq!(api_usage(&storage)?, vec![15575, 72, 9, 2052, 4, 3]);
+        drop(storage);
+        let hits = gh590_hits(&home, &data, streaming, "gh590completedneedle")?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["content"], completed[3].content);
+        assert_eq!(hits[0]["conversation_id"], conversation_id);
+        assert!(
+            gh590_hits(&home, &data, streaming, "inspect")?.is_empty(),
+            "the prior tool-only placeholder must leave the lexical index"
+        );
+        gh590_cass(&home, &data, streaming)
+            .args(["index", "--json"])
+            .assert()
+            .success();
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        assert_eq!(
+            serde_json::to_value(storage.fetch_messages(conversation_id)?)?,
+            serde_json::to_value(completed)?
+        );
+        assert_eq!(api_usage(&storage)?, vec![15575, 72, 9, 2052, 4, 3]);
+        assert_eq!(
+            (fs::read(&source)?, fs::metadata(&source)?.modified()?),
+            completed_source
+        );
+    }
+    Ok(())
 }
 
 // The child owns its OpenCode environment. Changing the parent environment
@@ -314,7 +866,14 @@ fn explicit_opencode_wal_watch_indexes_a_commit_with_unchanged_main_file() -> an
     };
     let hits = |needle: &str| -> anyhow::Result<Vec<serde_json::Value>> {
         let out = command()
-            .args(["search", needle, "--mode", "lexical", "--json", "--no-maintenance"])
+            .args([
+                "search",
+                needle,
+                "--mode",
+                "lexical",
+                "--json",
+                "--no-maintenance",
+            ])
             .output()?;
         anyhow::ensure!(out.status.success(), "search failed: {out:?}");
         let body: serde_json::Value = serde_json::from_slice(&out.stdout)?;
@@ -322,14 +881,20 @@ fn explicit_opencode_wal_watch_indexes_a_commit_with_unchanged_main_file() -> an
     };
 
     append_session("firstopencodewalneedle")?;
-    command().args(["index", "--full", "--json"]).assert().success();
+    command()
+        .args(["index", "--full", "--json"])
+        .assert()
+        .success();
     assert_eq!(hits("firstopencodewalneedle")?.len(), 1);
 
     let main_before = (fs::read(&database)?, fs::metadata(&database)?.modified()?);
     let wal = store.join("opencode.db-wal");
     append_session("secondopencodewalneedle")?;
     assert!(fs::metadata(&wal)?.len() > 32);
-    assert_eq!((fs::read(&database)?, fs::metadata(&database)?.modified()?), main_before);
+    assert_eq!(
+        (fs::read(&database)?, fs::metadata(&database)?.modified()?),
+        main_before
+    );
     assert!(hits("secondopencodewalneedle")?.is_empty());
     command()
         .args(["index", "--watch-once"])
