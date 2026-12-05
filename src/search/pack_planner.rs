@@ -4346,6 +4346,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("rollout-citation.jsonl");
         let raw = serde_json::json!({
+            "timestamp": "2026-01-02T03:04:05Z",
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -4362,10 +4363,16 @@ mod tests {
         item.message_index = Some(1);
         let base = plan_answer_pack(request(vec![item])).unwrap();
 
+        let recovered = format!("torn-prefix {raw}");
+        let bom = format!("\u{feff}{raw}");
         for (contents, expected_line) in [
             (source.clone(), Some(4)),
             (source.replace('\n', "\r\n"), Some(4)),
+            (format!("{bom}\n"), Some(1)),
+            (format!("\r\n{recovered}\r\n"), Some(2)),
             (format!("{raw}\n{raw}\n"), None),
+            (format!("{raw}\n{recovered}\n"), None),
+            (format!("{recovered}{raw}\n"), None),
             (source.replace("verifiedneedle", "changed source"), None),
             (String::new(), None),
         ] {
@@ -4382,10 +4389,11 @@ mod tests {
             assert_eq!(citation.line_end, expected_line);
             assert_eq!(citation.citation_verified, expected_line.is_some());
             assert_eq!(citation.message_index, Some(1));
-            if expected_line.is_some() {
+            if let Some(line) = expected_line {
+                let physical_line = contents.lines().nth(line - 1).unwrap();
                 assert_eq!(
                     citation.span_hash,
-                    blake3::hash(raw.as_bytes()).to_hex().to_string()
+                    blake3::hash(physical_line.as_bytes()).to_hex().to_string()
                 );
             }
             assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);

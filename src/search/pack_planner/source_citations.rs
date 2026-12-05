@@ -49,29 +49,25 @@ impl SourceFormat {
         line: &[u8],
         mut visit: impl FnMut(SourceMessage<'_>) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        match self {
-            Self::Codex => {
-                let Ok(raw) = serde_json::from_slice(line) else {
-                    return ControlFlow::Continue(());
-                };
-                if let Some(message) = crate::connectors::codex::modern_codex_message(&raw) {
-                    visit(SourceMessage {
-                        role: &message.role,
-                        created_at: message.created_at,
-                        content: &message.content,
-                    })?;
+        let Ok(line) = std::str::from_utf8(line) else {
+            return ControlFlow::Continue(());
+        };
+        // Feed the full physical line to the same bounded suffix recovery used
+        // by ingestion. Every recovered occurrence counts, including multiple
+        // identical records on one line; dropping one could falsely certify
+        // another occurrence as unique.
+        for raw in franken_agent_detection::connectors::jsonl::parse_jsonl_line(line) {
+            match self {
+                Self::Codex => {
+                    if let Some(message) = crate::connectors::codex::modern_codex_message(&raw) {
+                        visit(SourceMessage {
+                            role: &message.role,
+                            created_at: message.created_at,
+                            content: &message.content,
+                        })?;
+                    }
                 }
-            }
-            Self::ClaudeCode => {
-                let Ok(line) = std::str::from_utf8(line) else {
-                    return ControlFlow::Continue(());
-                };
-                // Enumerate original byte lines in the caller: FAD's line
-                // reader skips invalid UTF-8 and cannot supply physical offsets.
-                // Multiple recovered records still belong to this one line.
-                for raw in franken_agent_detection::connectors::jsonl::parse_jsonl_line(line) {
-                    visit_claude_record(&raw, &mut visit)?;
-                }
+                Self::ClaudeCode => visit_claude_record(&raw, &mut visit)?,
             }
         }
         ControlFlow::Continue(())
