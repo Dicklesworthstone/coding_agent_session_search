@@ -1456,9 +1456,9 @@ fn gh574_index_uncacheable_pi_family_policy_publishes_sources() -> Result<()> {
 
 fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
     use crate::indexer::{
-        IndexMessage, RawSourceExclusions, STREAMING_CHANNEL_SIZE, STREAMING_MAX_BYTES_IN_FLIGHT,
-        StreamingBatchSender, StreamingByteLimiter, StreamingProducerConfig,
-        scan_with_durable_source_boundaries,
+        IndexMessage, LexicalPopulationStrategy, RawSourceExclusions, STREAMING_CHANNEL_SIZE,
+        STREAMING_MAX_BYTES_IN_FLIGHT, StreamingBatchSender, StreamingByteLimiter,
+        StreamingProducerConfig, run_streaming_consumer, scan_with_durable_source_boundaries,
     };
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1487,7 +1487,7 @@ fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
             ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
         ),
     };
-    let ctx = ScanContext::with_roots(data_dir, vec![root], None);
+    let ctx = ScanContext::with_roots(data_dir.clone(), vec![root], None);
     let (tx, rx) = crossbeam_channel::bounded(STREAMING_CHANNEL_SIZE);
     let mut sender = StreamingBatchSender::new(&tx, config.flow_limiter.clone(), "omp", true);
     scan_with_durable_source_boundaries(
@@ -1500,16 +1500,12 @@ fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
     sender.flush()?;
     drop(sender);
     drop(tx);
+    let messages: Vec<IndexMessage> = rx.iter().collect();
     let mut published = Vec::new();
-    for message in rx {
+    for message in &messages {
         match message {
-            IndexMessage::Batch {
-                conversations,
-                byte_reservation,
-                ..
-            } => {
-                config.flow_limiter.release(byte_reservation);
-                published.extend(conversations.into_iter().map(|c| c.source_path));
+            IndexMessage::Batch { conversations, .. } => {
+                published.extend(conversations.iter().map(|c| c.source_path.clone()));
             }
             IndexMessage::SourceComplete { .. } => {
                 anyhow::bail!("an uncacheable contract must not record a source receipt")
@@ -1519,7 +1515,7 @@ fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
     }
     assert_eq!(
         published,
-        vec![path],
+        vec![path.clone()],
         "the complete transcript must be published"
     );
     assert!(
@@ -1529,6 +1525,59 @@ fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
             .is_empty(),
         "a complete transcript leaves nothing to retry"
     );
+
+    // The producer's packet must also pass canonical admission. Feed it to
+    // the real streaming consumer: a packet that is emitted but refused there
+    // would still leave the transcript unindexed (the watcher's equivalent
+    // packet was once delivered and then refused by prefix alignment).
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for message in messages {
+        tx.send(message)
+            .map_err(|_| anyhow::anyhow!("the consumer channel must accept the packet"))?;
+    }
+    tx.send(IndexMessage::Done {
+        connector_name: "omp",
+        scan_ms: 0,
+        is_discovered: true,
+        scan_succeeded: true,
+        active_source_skipped: false,
+    })
+    .map_err(|_| anyhow::anyhow!("the consumer channel must accept Done"))?;
+    drop(tx);
+    fs::create_dir_all(&data_dir)?;
+    let storage = FrankenStorage::open(&data_dir.join("archive.db"))?;
+    let (_, outcome) = run_streaming_consumer(
+        rx,
+        1,
+        &storage,
+        &data_dir,
+        None,
+        config.flow_limiter.clone(),
+        &None,
+        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+        None,
+        None,
+    )?;
+    let rows: Vec<(String, String)> = storage.raw().query_map_collect(
+        "SELECT c.source_path, m.content FROM messages m \
+         JOIN conversations c ON c.id = m.conversation_id ORDER BY m.id",
+        &[],
+        |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+    )?;
+    assert_eq!(
+        rows,
+        vec![(
+            path.to_string_lossy().into_owned(),
+            "keep the latest profile".to_string()
+        )],
+        "the complete transcript must reach canonical storage"
+    );
+    assert!(
+        storage.source_ingest_ledger_entries()?.is_empty(),
+        "an uncacheable contract must not persist a source receipt"
+    );
+    assert!(outcome.deferred_sources.is_empty());
+    assert!(!outcome.scan_had_errors);
     println!("watch-pi-family-contract-ok");
     Ok(())
 }
