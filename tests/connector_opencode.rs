@@ -475,7 +475,10 @@ fn gh590_cass(home: &Path, data: &Path, streaming: &str) -> assert_cmd::Command 
         .env("CASS_DATA_DIR", data)
         .env("CASS_IGNORE_SOURCES_CONFIG", "1")
         .env("CASS_AUTO_REFRESH", "0")
-        .env("CASS_DEFER_ANALYTICS_UPDATES", "0")
+        // `cass index` defers analytics writes unless they are requested
+        // inline (c56e245d1); CASS_DEFER_ANALYTICS_UPDATES=0 only declines an
+        // explicit deferral. The API usage assertions need the inline writes.
+        .env("CASS_INLINE_ANALYTICS_UPDATES", "1")
         .env("CASS_STREAMING_INDEX", streaming)
         .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
         .env("RUST_MIN_STACK", "134217728")
