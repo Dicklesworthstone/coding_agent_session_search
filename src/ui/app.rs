@@ -4516,12 +4516,27 @@ impl DoctorHudSummary {
         if self.fallback_mode == "lexical" {
             return "lexical fallback".to_string();
         }
-        if self.archive_coverage_state == "not_checked"
-            || self.coverage_source_status == "not_checked"
-        {
-            return "check needed".to_string();
+        if self.coverage_unchecked() {
+            return if self.fast_health_ok() {
+                "healthy"
+            } else {
+                "check needed"
+            }
+            .to_string();
         }
         "ok".to_string()
+    }
+
+    /// The TUI builds this summary from the fast cached health state and never
+    /// runs the coverage scan, so coverage is unchecked on every launch and no
+    /// `cass doctor check` run can change that. A healthy archive must not sit
+    /// in a permanent "check needed" warning; it shows the fast verdict.
+    fn coverage_unchecked(&self) -> bool {
+        self.archive_coverage_state == "not_checked" || self.coverage_source_status == "not_checked"
+    }
+
+    fn fast_health_ok(&self) -> bool {
+        self.health_class == "healthy"
     }
 
     fn severity(&self) -> u8 {
@@ -4536,8 +4551,7 @@ impl DoctorHudSummary {
             || self.risk_level == "medium"
             || self.risk_level == "low"
             || self.fallback_mode == "lexical"
-            || self.archive_coverage_state == "not_checked"
-            || self.coverage_source_status == "not_checked"
+            || (self.coverage_unchecked() && !self.fast_health_ok())
             || self.remote_source_state.as_deref().is_some_and(|state| {
                 !matches!(
                     state,
@@ -49759,6 +49773,33 @@ See also: [RFC-2847](https://internal/rfc/2847) for the full design doc.
         }
     }
 
+    /// What `doctor_hud_summary_from_cached_state` produces: the fast health
+    /// path never checks coverage (`coverage_checked: false`).
+    fn unchecked_fast_health_summary(health_class: &str) -> DoctorHudSummary {
+        DoctorHudSummary {
+            status: "skipped".to_string(),
+            health_class: health_class.to_string(),
+            risk_level: "unknown".to_string(),
+            archive_coverage_state: "not_checked".to_string(),
+            source_mirror_state: "not_checked".to_string(),
+            coverage_source_status: "not_checked".to_string(),
+            recommended_action: Some(
+                "Run 'cass doctor check --json' to refresh archive coverage and repair readiness."
+                    .to_string(),
+            ),
+            ..doctor_hud_summary_fixture()
+        }
+    }
+
+    #[test]
+    fn doctor_hud_unchecked_coverage_is_neutral_only_on_a_healthy_archive() {
+        assert_eq!(unchecked_fast_health_summary("healthy").severity(), 0);
+        assert_eq!(
+            unchecked_fast_health_summary("degraded-derived-assets").severity(),
+            1
+        );
+    }
+
     #[test]
     fn doctor_hud_footer_renders_cached_state_matrix_without_recovery_recipes() {
         use ftui::render::budget::DegradationLevel;
@@ -49801,6 +49842,16 @@ See also: [RFC-2847](https://internal/rfc/2847) for the full design doc.
                     ..doctor_hud_summary_fixture()
                 },
                 "doctor sole-copy 3",
+            ),
+            (
+                "fast_health_coverage_unchecked",
+                unchecked_fast_health_summary("healthy"),
+                "doctor healthy",
+            ),
+            (
+                "unhealthy_coverage_unchecked",
+                unchecked_fast_health_summary("degraded-derived-assets"),
+                "doctor check needed",
             ),
         ];
 

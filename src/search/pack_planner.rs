@@ -2205,7 +2205,8 @@ fn rendered_answer_pack_with_correlation(
         // ubs:ignore — compares a public omission enum, not secret material.
         .filter(|omitted| omitted.reason == PackOmittedReason::RedactedToEmpty)
         .count();
-    let (omitted_items, omitted_redactions) = rendered_omitted_items(&plan.omitted);
+    let (omitted_items, omitted_redactions) =
+        rendered_omitted_items(&plan.omitted, plan.diagnostics.budget.omitted_tokens);
     let semantic_readiness = effective_semantic_readiness(request);
     let health_is_healthy = health_is_healthy(request, &source_readiness);
     // GH #507: the executor's own cause for its fallback, redacted like the
@@ -2998,21 +2999,35 @@ fn newer_timestamp(left: Option<i64>, right: Option<i64>) -> Option<i64> {
     }
 }
 
+/// Renders omitted candidates, in plan order, until the planner's omitted
+/// share of the budget (`PackPlannerBudget::omitted_tokens`) is spent.
+/// `omitted.count` still reports every omission. Without this bound a hybrid
+/// query with many near misses listed every one of them (170 items, about
+/// 15k tokens, on a 54-session archive) and `--max-tokens 4000` could never be
+/// met, because the output-budget loop only trims evidence.
 fn rendered_omitted_items(
     omitted: &[OmittedPackCandidate],
+    token_budget: usize,
 ) -> (Vec<OmittedPackCandidate>, Vec<RenderedRedaction>) {
     let mut redactions = Vec::new();
-    let items = omitted
-        .iter()
-        .map(|item| {
-            let mut rendered = item.clone();
-            rendered.candidate_id =
-                rendered_omitted_candidate_id(&rendered.candidate_id, &mut redactions);
-            rendered.source_path = redact_pack_output_text(&rendered.source_path, &mut redactions);
-            rendered.agent = redact_pack_output_text(&rendered.agent, &mut redactions);
-            rendered
-        })
-        .collect();
+    let mut items = Vec::new();
+    let mut spent = 0usize;
+    for item in omitted {
+        let mut item_redactions = Vec::new();
+        let mut rendered = item.clone();
+        rendered.candidate_id =
+            rendered_omitted_candidate_id(&rendered.candidate_id, &mut item_redactions);
+        rendered.source_path = redact_pack_output_text(&rendered.source_path, &mut item_redactions);
+        rendered.agent = redact_pack_output_text(&rendered.agent, &mut item_redactions);
+        let cost = serde_json::to_string(&rendered)
+            .map_or(usize::MAX, |encoded| estimated_tokens(&encoded));
+        if spent.saturating_add(cost) > token_budget {
+            break;
+        }
+        spent += cost;
+        items.push(rendered);
+        redactions.append(&mut item_redactions);
+    }
     (items, redactions)
 }
 
@@ -3188,6 +3203,13 @@ fn render_answer_pack_markdown(envelope: &RenderedAnswerPack) -> String {
                 out.push_str(&line_start.to_string());
             }
             out.push('\n');
+        }
+        let unlisted = envelope
+            .omitted
+            .count
+            .saturating_sub(envelope.omitted.items.len());
+        if unlisted > 0 {
+            out.push_str(&format!("- and {unlisted} more\n"));
         }
     }
     out
@@ -5847,6 +5869,57 @@ mod tests {
             assert_eq!(plan.estimated_tokens, emitted_total);
             assert!(emitted_total <= plan.diagnostics.budget.evidence_tokens);
         }
+    }
+
+    #[test]
+    fn render_pack_lists_omitted_candidates_within_the_omitted_budget() {
+        // Twelve sessions against max_sessions 8: four or more are omitted.
+        // A 300-token budget leaves 30 tokens for the omitted list, room for
+        // none of these long-path items, while count still reports them all.
+        let long = "/work/a/very/long/session/path/that/costs/tokens/to/list";
+        let candidates = (0..12)
+            .map(|i| {
+                let mut item = candidate(
+                    &format!("c{i}"),
+                    "local",
+                    &format!("{long}/{i}.jsonl"),
+                    1.0 - f64::from(i) / 100.0,
+                );
+                item.content_hash = format!("hash{i}");
+                item.span_hash = format!("span{i}");
+                item
+            })
+            .collect();
+        let mut plan_request = request(candidates);
+        plan_request.limits.max_tokens = 300;
+        let plan = plan_answer_pack(plan_request).unwrap();
+        assert!(plan.omitted.len() >= 4, "{:?}", plan.omitted);
+        let budget = plan.diagnostics.budget.omitted_tokens;
+
+        let mut render = render_request(PackRenderFormat::Json);
+        render.limits.max_tokens = 300;
+        let value: serde_json::Value =
+            serde_json::from_str(&render_answer_pack(&plan, &render).unwrap()).unwrap();
+        let items = value["omitted"]["items"].as_array().unwrap();
+        assert_eq!(value["omitted"]["count"], plan.omitted.len());
+        assert!(items.len() < plan.omitted.len());
+        let listed: usize = items
+            .iter()
+            .map(|item| estimated_tokens(&serde_json::to_string(item).unwrap()))
+            .sum();
+        assert!(listed <= budget, "{listed} > {budget}");
+
+        let markdown =
+            render_answer_pack(&plan, &render_request(PackRenderFormat::Markdown)).unwrap();
+        let unlisted = plan.omitted.len() - items.len();
+        assert!(
+            markdown.contains(&format!("- and {unlisted} more")),
+            "{markdown}"
+        );
+
+        // The same plan at the default 12k budget lists every omission.
+        let (all, _) = rendered_omitted_items(&plan.omitted, 1_200);
+        assert_eq!(all.len(), plan.omitted.len());
     }
 
     #[test]

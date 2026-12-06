@@ -48,6 +48,11 @@ pub use franken_agent_detection::{
 ///
 /// OMP and Pi Agent share the pi-family wire schema, so they intentionally use
 /// the same token-extraction branch while retaining distinct archive slugs.
+///
+/// cass stores assistant turns as `MessageRole::Agent` ("agent"), while the
+/// extractors read usage only on the providers' wire role "assistant" (Amp,
+/// Gemini, Qwen, Copilot, Cline's SDK store and Continue check for exactly
+/// that), so the canonical role is translated back before extraction.
 #[must_use]
 pub fn extract_tokens_for_agent(
     agent_slug: &str,
@@ -60,8 +65,13 @@ pub fn extract_tokens_for_agent(
     } else {
         agent_slug
     };
-    let mut usage =
-        franken_agent_detection::extract_tokens_for_agent(extraction_slug, extra, content, role);
+    let wire_role = if role == "agent" { "assistant" } else { role };
+    let mut usage = franken_agent_detection::extract_tokens_for_agent(
+        extraction_slug,
+        extra,
+        content,
+        wire_role,
+    );
     if agent_slug == "omp"
         && usage
             .provider
@@ -438,3 +448,55 @@ pub(crate) fn archive_provider_slug(connector_name: &str) -> &str {
 
 #[cfg(test)]
 mod preflight_tests;
+
+#[cfg(test)]
+mod token_role_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Usage blocks in each provider's stored shape, on an assistant turn.
+    fn samples() -> Vec<(&'static str, serde_json::Value)> {
+        vec![
+            (
+                "amp",
+                json!({"usage": {"model": "claude-sonnet-4-5", "inputTokens": 1200, "outputTokens": 340, "cacheReadInputTokens": 800}}),
+            ),
+            (
+                "gemini",
+                json!({"model": "gemini-2.5-pro", "tokens": {"input": 2100, "output": 410, "cached": 600, "thoughts": 90}}),
+            ),
+            (
+                "qwen",
+                json!({"model": "qwen3-coder-plus", "usageMetadata": {"promptTokenCount": 1500, "candidatesTokenCount": 220}}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn canonical_agent_role_reads_the_same_api_usage_as_the_wire_role() {
+        for (slug, extra) in samples() {
+            let wire = extract_tokens_for_agent(slug, &extra, "answer", "assistant");
+            assert_eq!(
+                wire.data_source,
+                TokenDataSource::Api,
+                "{slug}: sample must carry API usage"
+            );
+            let stored = extract_tokens_for_agent(slug, &extra, "answer", "agent");
+            assert_eq!(stored.data_source, TokenDataSource::Api, "{slug}");
+            assert_eq!(stored.input_tokens, wire.input_tokens, "{slug}");
+            assert_eq!(stored.output_tokens, wire.output_tokens, "{slug}");
+            assert_eq!(stored.cache_read_tokens, wire.cache_read_tokens, "{slug}");
+            assert_eq!(stored.thinking_tokens, wire.thinking_tokens, "{slug}");
+        }
+    }
+
+    #[test]
+    fn user_and_tool_turns_still_carry_no_api_usage() {
+        for (slug, extra) in samples() {
+            for role in ["user", "tool"] {
+                let usage = extract_tokens_for_agent(slug, &extra, "prompt", role);
+                assert_ne!(usage.data_source, TokenDataSource::Api, "{slug} {role}");
+            }
+        }
+    }
+}
