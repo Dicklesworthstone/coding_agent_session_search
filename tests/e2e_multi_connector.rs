@@ -921,6 +921,10 @@ fn gh513_an_older_codex_watermark_does_not_hide_old_compressed_sessions() {
             gh513_rollout_text("gh513plainneedle"),
         )
         .unwrap();
+        // A finished session: a rollout written within the active-session
+        // recent-write window (f9d7a0a80) keeps the run from recording the
+        // Codex watermark this test starts from.
+        age_closed_sessions(&[&plain_day]);
         gh511_cass(&home, &data)
             .env("CASS_STREAMING_INDEX", streaming)
             .args(["index", "--full", "--json", "--no-progress-events"])

@@ -2,7 +2,12 @@
 use coding_agent_search::franken_sync::SqliteValue;
 use coding_agent_search::storage::sqlite::SqliteStorage;
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    path::Path,
+    process::Command,
+    time::{Duration, SystemTime},
+};
 // Only the signal tests below are unix-only users of these.
 #[cfg(unix)]
 use std::{
@@ -25,12 +30,20 @@ fn seed(home: &Path, count: usize) {
             "uuid":format!("resume-{source}-{message}"),"timestamp":"2026-08-01T10:00:00Z","cwd":"/work/resume",
             "message":{"role":"user","content":format!("{term} exactresume{source}message{message} message {message}")}}).to_string())
             .collect::<Vec<_>>().join("\n");
-        fs::write(
-            root.join(format!("session-{source}.jsonl")),
-            format!("{rows}\n"),
-        )
-        .unwrap();
+        let path = root.join(format!("session-{source}.jsonl"));
+        fs::write(&path, format!("{rows}\n")).unwrap();
+        age_closed_session(&path);
     }
+}
+
+/// Every seeded log and rewrite here is a finished write. Since stable-prefix
+/// admission (90e68ceac, for Claude Code JSONL), a source written within the
+/// active-session recent-write window (120 s by default) keeps its trailing
+/// record pending, so the reuse counts below would describe an open session.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
 }
 
 fn command(home: &Path, streaming: &str) -> Command {
@@ -303,6 +316,7 @@ fn gh426_bounded_stop_resumes_only_uncommitted_sources_in_both_modes() {
         let mut rows = fs::read_to_string(&changed).unwrap();
         rows.push('\n');
         fs::write(&changed, rows).unwrap();
+        age_closed_session(&changed);
         let replay_trace = home.path().join("replay-trace.jsonl");
         let replay =
             assert_cmd::Command::from_std(index_command(home.path(), streaming, &replay_trace))
