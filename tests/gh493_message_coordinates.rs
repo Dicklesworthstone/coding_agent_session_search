@@ -1306,6 +1306,70 @@ fn physical_context_keeps_file_numbers_while_expand_skips_non_records() {
 }
 
 #[test]
+fn physical_expand_recovers_all_target_records_and_projects_codex_events() {
+    let fixture = Fixture::new(&[0, 1]);
+    let timestamp = "2026-01-02T03:04:05Z";
+    let codex = |kind: &str, payload: Value| json!({"type": kind, "timestamp": timestamp, "payload": payload});
+    let user = codex(
+        "event_msg",
+        json!({"type":"user_message","message":"  question?  "}),
+    );
+    let answer = codex(
+        "event_msg",
+        json!({"type":"agent_message","text":"the answer"}),
+    );
+    let tool = codex(
+        "response_item",
+        json!({"type":"function_call_output","output":"  output\n"}),
+    );
+    let after = codex(
+        "event_msg",
+        json!({"type":"tool_result","result":"next tool"}),
+    );
+    let extra = json!({"role":"assistant","content":"outside context"});
+    let source = format!("\u{feff}{user}\r\n\r\ntorn {answer}{tool}\r\ntorn {after}{extra}\n");
+    std::fs::write(&fixture.path, &source).unwrap();
+    let expand = |line: &str, context: &str| {
+        decode(
+            fixture
+                .command("expand")
+                .arg(&fixture.path)
+                .args(["--line", line, "-C", context, "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    let rows = expand("3", "1");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, (line, role, content, target)) in rows.iter().zip([
+        (1, "user", "  question?  ", false),
+        (3, "assistant", "the answer", true),
+        (3, "tool", "  output\n", true),
+        (4, "tool", "next tool", false),
+    ]) {
+        assert_eq!(row["file_line"], line);
+        assert_eq!(row["line"], line);
+        assert_eq!(row["role"], role);
+        assert_eq!(row["content"], content);
+        assert_eq!(row["is_target"], target);
+        assert_eq!(row["coordinate_space"], "file_line");
+    }
+    assert_eq!(expand("3", "0").as_array().unwrap().len(), 2);
+    assert_eq!(expand("1", "0")[0]["content"], "  question?  ");
+    let view = decode(
+        fixture
+            .command("view")
+            .arg(&fixture.path)
+            .args(["--line", "3", "-C", "0", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(view["lines"][0]["content"], format!("torn {answer}{tool}"));
+    assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), source);
+}
+
+#[test]
 fn unanchored_archive_browsing_remains_available_without_a_physical_target() {
     let fixture = Fixture::new(&[0, 7, 12]);
     std::fs::rename(&fixture.path, fixture.path.with_extension("retained")).unwrap();

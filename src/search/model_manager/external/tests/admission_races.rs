@@ -1133,6 +1133,47 @@ fn unchanged_preflight_retains_the_reader_without_extra_http() -> AnyResult<()> 
 }
 
 #[test]
+fn legacy_external_accelerator_must_remain_selected_across_preflight() -> AnyResult<()> {
+    use crate::search::semantic_manifest::HnswRecord;
+    use frankensearch::index::{HnswConfig, HnswIndex};
+
+    for revoke in [false, true] {
+        let fixture = Fixture::new()?;
+        let root = fixture.dir.path();
+        let source = VectorIndex::open_read_only(&root.join(&fixture.record.index_path))?;
+        let relative = "vector_index/endpoint-selected.chsw";
+        let path = root.join(relative);
+        HnswIndex::build_from_vector_index(&source, HnswConfig::default())?.save(&path)?;
+        let mut manifest = SemanticManifest::load(root)?.context("external publication")?;
+        manifest.publish_hnsw(HnswRecord {
+            base_tier: TierKind::Quality,
+            embedder_id: fixture.record.embedder_id.clone(),
+            ef_search: frankensearch::index::HNSW_DEFAULT_EF_SEARCH,
+            index_path: relative.to_owned(),
+            size_bytes: fs::metadata(&path)?.len(),
+            built_at_ms: 3,
+            ready: true,
+        });
+        manifest.save(root)?;
+        if revoke {
+            fixture.mutate_manifest(|manifest| manifest.hnsw.as_mut().unwrap().ready = false);
+        }
+        let setup = fixture.load(true);
+        fixture.endpoint.assert_only_public_preflight();
+        let context = setup.context.context("exact source remains admitted")?;
+        let artifact = &context.artifacts[0];
+        if revoke {
+            assert!(artifact.ann_path().is_none());
+        } else {
+            assert_eq!(artifact.ann_path(), Some(path.as_path()));
+            assert!(HnswIndex::try_load_native(&path, artifact.index())?.is_some());
+        }
+        assert_eq!(artifact.index().record_count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn backfill_started_during_preflight_cannot_become_ready() -> AnyResult<()> {
     let fixture = Fixture::new()?;
     let record = fixture.record.clone();

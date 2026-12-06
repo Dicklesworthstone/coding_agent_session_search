@@ -229,6 +229,65 @@ fn cross_scan_overlap_and_message_projection_must_both_extend() -> Result<()> {
 }
 
 #[test]
+fn append_verifies_overlap_at_and_across_copy_buffer_edges() -> Result<()> {
+    for boundary in [
+        COPY_BUFFER_BYTES - 1,
+        COPY_BUFFER_BYTES,
+        COPY_BUFFER_BYTES + 1,
+    ] {
+        let mut bytes = vec![b' '; boundary - 3];
+        bytes.extend_from_slice(b"{}\n");
+        // The receipt covers only the complete record. The following byte
+        // is part of the old admission, but may become a complete new record.
+        bytes.push(b'{');
+        let (_directory, path) = fixture(&bytes)?;
+        let prior = snapshot(&path)?.receipt;
+        assert_eq!(prior.committed_bytes, boundary as u64);
+        let suffix = b"}\n{}\n";
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(suffix)?;
+        bytes.extend_from_slice(suffix);
+        let next = StablePrefixSnapshot::capture(&path, 1024 * 1024, Some(&prior), None)?
+            .context("completed append")?;
+        assert_eq!(fs::read(next.path())?, bytes);
+        assert_eq!(next.receipt.blake3, blake3::hash(&bytes).to_hex().as_str());
+    }
+    Ok(())
+}
+
+#[test]
+fn append_cannot_certify_a_rewrite_between_overlap_check_and_copy() -> Result<()> {
+    // Mutate non-message metadata of the already published record. Checking
+    // only the parsed message projection cannot catch this rewrite.
+    let original = b"{\"metadata\":\"a\"}\n";
+    let (_directory, path) = fixture(original)?;
+    let prior = snapshot(&path)?.receipt;
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{\"more\":true}\n")?;
+
+    let ticks = AtomicUsize::new(0);
+    let edit = || {
+        if ticks.fetch_add(1, Ordering::Relaxed) == 0 {
+            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(b"{\"metadata\":\"b\"}\n").unwrap();
+        }
+    };
+    let error = match StablePrefixSnapshot::capture(&path, 1024, Some(&prior), Some(&edit)) {
+        Err(error) => error,
+        Ok(_) => anyhow::bail!("new receipt accepted bytes that diverge from the durable prefix"),
+    };
+    assert_eq!(
+        error.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::Interrupted)
+    );
+    Ok(())
+}
+
+#[test]
 fn publication_invalidation_retains_overlap_without_delivery_authority() -> Result<()> {
     let (_directory, path) = fixture(b"{\"first\":true}\n")?;
     let captured = snapshot(&path)?;

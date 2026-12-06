@@ -538,46 +538,54 @@ fn resolve_physical(
             continue;
         };
         check_deadline(budget)?;
-        let mut entry = if expand {
-            let Ok(record) = serde_json::from_str::<Value>(&raw) else {
-                if total_lines == line {
-                    break;
-                }
-                continue;
+        let entries = if expand {
+            // Ingestion and pack citations can recover several complete
+            // records on one physical line. All share the same file coordinate.
+            let limit = if total_lines > line {
+                context.saturating_sub(following)
+            } else {
+                usize::MAX
             };
-            json!({
-                "role": crate::extract_role(&record),
-                "content": crate::extract_text_content(&record),
-            })
+            itertools::Either::Left(
+                franken_agent_detection::connectors::jsonl::parse_jsonl_line(&raw)
+                    .take(limit)
+                    .map(|record| physical_expanded_record(&record)),
+            )
         } else {
-            json!({"content": raw})
+            itertools::Either::Right(std::iter::once(json!({"content": raw})))
         };
-        entry["line"] = json!(total_lines);
-        entry["file_line"] = json!(total_lines);
-        entry["coordinate_space"] = json!("file_line");
-        entry["content_source"] = json!("file");
-        entry["is_target"] = json!(total_lines == line);
-        entry["highlighted"] = json!(total_lines == line);
-        let entry_bytes = physical_entry_bytes(&entry);
-        if total_lines < line {
-            if context > 0 {
-                if preceding.len() == context
-                    && let Some(old) = preceding.pop_front()
-                {
-                    retained.release(physical_entry_bytes(&old));
+        for mut entry in entries {
+            check_deadline(budget)?;
+            entry["line"] = json!(total_lines);
+            entry["file_line"] = json!(total_lines);
+            entry["coordinate_space"] = json!("file_line");
+            entry["content_source"] = json!("file");
+            entry["is_target"] = json!(total_lines == line);
+            entry["highlighted"] = json!(total_lines == line);
+            let entry_bytes = physical_entry_bytes(&entry);
+            if total_lines < line {
+                if context > 0 {
+                    if preceding.len() == context
+                        && let Some(old) = preceding.pop_front()
+                    {
+                        retained.release(physical_entry_bytes(&old));
+                    }
+                    retained.admit(entry_bytes).map_err(resource_limit)?;
+                    preceding.push_back(entry);
                 }
+            } else if total_lines == line {
                 retained.admit(entry_bytes).map_err(resource_limit)?;
-                preceding.push_back(entry);
+                found = true;
+                selected.extend(preceding.drain(..));
+                selected.push(entry);
+            } else if found && following < context {
+                retained.admit(entry_bytes).map_err(resource_limit)?;
+                selected.push(entry);
+                following += 1;
             }
-        } else if total_lines == line {
-            retained.admit(entry_bytes).map_err(resource_limit)?;
-            found = true;
-            selected.extend(preceding.drain(..));
-            selected.push(entry);
-        } else if found && following < context {
-            retained.admit(entry_bytes).map_err(resource_limit)?;
-            selected.push(entry);
-            following += 1;
+        }
+        if expand && total_lines == line && !found {
+            break;
         }
         // Expand exposes only a context array, not the total file length. Once
         // that window is complete no tail scan or tail payload decoding is needed.
@@ -624,6 +632,35 @@ fn resolve_physical(
         "source_exists": true,
         "archive_only": false,
     }))
+}
+
+fn physical_expanded_record(record: &Value) -> Value {
+    // Codex event envelopes store prompts and responses outside the content
+    // field. Read the original strings, including whitespace and long tool
+    // outputs, from the selected physical record.
+    let payload = &record["payload"];
+    let text = match (record["type"].as_str(), payload["type"].as_str()) {
+        (Some("event_msg"), Some("user_message")) => {
+            payload["message"].as_str().map(|text| ("user", text))
+        }
+        (Some("event_msg"), Some("agent_message")) => payload["message"]
+            .as_str()
+            .or_else(|| payload["text"].as_str())
+            .map(|text| ("assistant", text)),
+        (Some("event_msg"), Some("tool_result")) => payload["output"]
+            .as_str()
+            .or_else(|| payload["result"].as_str())
+            .map(|text| ("tool", text)),
+        (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+            payload["output"].as_str().map(|text| ("tool", text))
+        }
+        _ => None,
+    };
+    if let Some((role, content)) = text {
+        json!({"role": role, "content": content})
+    } else {
+        json!({"role": crate::extract_role(record), "content": crate::extract_text_content(record)})
+    }
 }
 
 fn physical_entry_bytes(entry: &Value) -> usize {

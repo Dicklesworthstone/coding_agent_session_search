@@ -124,8 +124,13 @@ CASS does not write API keys into generated unit files.
 
 ## Search scope
 
-The supported external query surface is exact semantic search over the matching
-completed monolithic artifact. Both explicit `--model external` and the opt-in
+External semantic search uses the matching completed monolithic artifact.
+Exact search is the default. For approximate CLI search, build the quality
+graph with `cass models build-hnsw --tier quality` and pass `--approximate`
+to `cass search`. The reader verifies the declared graph against the retained
+vectors. If the graph is missing, revoked or invalid, the same vectors serve
+exact results. Use `--robot --robot-meta` to inspect ANN statistics or the
+fallback reason. Both explicit `--model external` and the opt-in
 policy above are supported, including the bounded JSON/robot search worker.
 External vectors do not enter the local inference daemon or local query cache
 namespace. Missing or mismatched artifacts and unfinished first publications

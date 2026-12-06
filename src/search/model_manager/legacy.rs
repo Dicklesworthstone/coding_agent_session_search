@@ -49,10 +49,7 @@ impl Monolith {
             return Err(SemanticAvailability::IndexMissing { index_path });
         }
         let ann_path = match record {
-            Some(record) => declared_ann(&manifest, record)
-                .filter(|ann| ann.ready)
-                .map(|ann| checked_monolithic_path(data_dir, &ann.index_path))
-                .transpose(),
+            Some(record) => serving_ann_path(&manifest, record, data_dir),
             None => Ok(select_existing_ann_candidate(hnsw_index_path(
                 data_dir, embedder_id,
             ))),
@@ -145,6 +142,19 @@ pub(crate) fn open_hnsw_maintenance_source(
         "published vector count does not match the selected semantic artifact"
     );
     Ok(artifact)
+}
+
+/// A query may load only the ready accelerator bound to this vector's tier
+/// and producer. An invalid optional path leaves exact retrieval available.
+pub(super) fn serving_ann_path(
+    manifest: &SemanticManifest,
+    record: &ArtifactRecord,
+    data_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    declared_ann(manifest, record)
+        .filter(|ann| ann.ready)
+        .map(|ann| checked_monolithic_path(data_dir, &ann.index_path))
+        .transpose()
 }
 
 /// Presence probes can stat a rejected final entry without crossing a redirected
