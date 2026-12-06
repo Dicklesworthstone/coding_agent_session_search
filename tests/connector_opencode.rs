@@ -139,6 +139,53 @@ fn create_drizzle_opencode_db(path: &Path) -> Connection {
     conn
 }
 
+fn sqlite_sidecar(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Since FAD 224184d (pinned by e3455ac81 for #590), discovery reports each
+/// OpenCode database followed by its existing `-wal` and `-shm` files, which
+/// sit beside the resolved database and carry the database's origin. Check
+/// exactly that shape, and return the databases in discovery order.
+fn discovered_opencode_databases(
+    sources: &[coding_agent_search::connectors::DiscoveredSourceFile],
+) -> anyhow::Result<Vec<&coding_agent_search::connectors::DiscoveredSourceFile>> {
+    use coding_agent_search::connectors::DiscoveredSourceRole;
+
+    let mut databases = Vec::new();
+    let mut rest = sources;
+    while let Some((database, tail)) = rest.split_first() {
+        anyhow::ensure!(
+            database.role == DiscoveredSourceRole::SqliteDatabase,
+            "a store must start with its database: {database:?}"
+        );
+        let resolved = fs::canonicalize(&database.source_path)?;
+        let sidecars: Vec<PathBuf> = ["-wal", "-shm"]
+            .into_iter()
+            .map(|suffix| sqlite_sidecar(&resolved, suffix))
+            .filter(|path| path.is_file())
+            .collect();
+        anyhow::ensure!(
+            tail.len() >= sidecars.len(),
+            "{database:?} lacks its sidecars {sidecars:?}"
+        );
+        let (own, tail) = tail.split_at(sidecars.len());
+        for (source, expected) in own.iter().zip(&sidecars) {
+            anyhow::ensure!(
+                source.role == DiscoveredSourceRole::MetadataSidecar
+                    && &source.source_path == expected
+                    && source.origin == database.origin,
+                "{source:?} is not the sidecar {expected:?} of {database:?}"
+            );
+        }
+        databases.push(database);
+        rest = tail;
+    }
+    Ok(databases)
+}
+
 const GH590_CREATED_AT: i64 = 1_700_000_000_000;
 
 /// Synthetic OpenCode 2.4 fixture following GH #590's published schema.
@@ -1031,9 +1078,10 @@ fn named_local_opencode_source_is_scoped_to_its_configured_roots() -> anyhow::Re
         None,
     );
     let files = connector.discover_source_files(&explicit)?;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].source_path, selected_db);
-    assert_eq!(files[0].origin, explicit.scan_roots[0].origin);
+    let databases = discovered_opencode_databases(&files)?;
+    assert_eq!(databases.len(), 1);
+    assert_eq!(databases[0].source_path, selected_db);
+    assert_eq!(databases[0].origin, explicit.scan_roots[0].origin);
     let conversations = connector.scan(&explicit)?;
     assert_eq!(conversations.len(), 1);
     assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
@@ -1048,9 +1096,10 @@ fn named_local_opencode_source_is_scoped_to_its_configured_roots() -> anyhow::Re
             assert!(sources.is_empty());
             assert!(conversations.is_empty());
         } else {
-            assert_eq!(sources.len(), 1);
-            assert_eq!(sources[0].source_path, selected_db);
-            assert_eq!(sources[0].origin, root.origin);
+            let databases = discovered_opencode_databases(&sources)?;
+            assert_eq!(databases.len(), 1);
+            assert_eq!(databases[0].source_path, selected_db);
+            assert_eq!(databases[0].origin, root.origin);
             assert_eq!(conversations.len(), 1);
             assert_eq!(conversations[0].external_id.as_deref(), Some("selected"));
         }
@@ -1067,14 +1116,71 @@ fn named_local_opencode_source_is_scoped_to_its_configured_roots() -> anyhow::Re
         other.origin = origin;
         let ctx = ScanContext::with_roots(empty.clone(), vec![named.clone(), other], None);
         let sources = connector.discover_source_files(&ctx)?;
-        assert_eq!(sources.len(), expected);
+        let databases = discovered_opencode_databases(&sources)?;
+        assert_eq!(databases.len(), expected);
         assert!(
-            sources
+            databases
                 .iter()
                 .any(|source| source.source_path == selected_db && source.origin == named.origin)
         );
         assert_eq!(connector.scan(&ctx)?.len(), expected);
     }
+    Ok(())
+}
+
+/// A named root owns its database's WAL and shared-memory files. The reader
+/// reports them beside the resolved database, also when the configured path
+/// is the database file itself or reaches it through a symlink.
+#[cfg(unix)]
+#[test]
+fn named_local_opencode_root_owns_its_database_sidecars() -> anyhow::Result<()> {
+    use coding_agent_search::connectors::{DiscoveredSourceRole, ScanRoot};
+
+    let dir = TempDir::new()?;
+    let store = dir.path().join("store");
+    fs::create_dir(&store)?;
+    let database = store.join("opencode.db");
+    let writer = create_drizzle_opencode_db(&database);
+    writer.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         INSERT INTO session VALUES ('linked', 'project', 'slug', '/work', 'title', 'v1', 1234, 1234);
+         INSERT INTO message VALUES ('msg', 'linked', 1234, 1234, '{\"role\":\"user\"}');
+         INSERT INTO part VALUES ('part', 'msg', 'linked', 1234, 1234, '{\"type\":\"text\",\"text\":\"marker\"}');",
+    )?;
+    let wal = sqlite_sidecar(&fs::canonicalize(&database)?, "-wal");
+    assert!(
+        fs::metadata(&wal)?.len() > 32,
+        "the open writer keeps a WAL"
+    );
+    let linked = dir.path().join("linked");
+    fs::create_dir(&linked)?;
+    let alias = linked.join("opencode.db");
+    std::os::unix::fs::symlink(&database, &alias)?;
+
+    let connector = OpenCodeConnector::new();
+    for (path, expected) in [
+        (database.clone(), database.clone()),
+        (alias.clone(), alias.clone()),
+        (linked.clone(), alias.clone()),
+    ] {
+        let mut root = ScanRoot::local(path.clone());
+        root.origin.source_id = "local-backup".into();
+        let ctx = ScanContext::with_roots(path.clone(), vec![root.clone()], None);
+        let sources = connector.discover_source_files(&ctx)?;
+        let databases = discovered_opencode_databases(&sources)?;
+        assert_eq!(databases.len(), 1, "{path:?}: {sources:?}");
+        assert_eq!(databases[0].source_path, expected);
+        assert_eq!(databases[0].origin, root.origin);
+        assert!(
+            sources.iter().any(|source| source.source_path == wal
+                && source.role == DiscoveredSourceRole::MetadataSidecar),
+            "{path:?}: {sources:?}"
+        );
+        let conversations = connector.scan(&ctx)?;
+        assert_eq!(conversations.len(), 1, "{path:?}");
+        assert_eq!(conversations[0].external_id.as_deref(), Some("linked"));
+    }
+    drop(writer);
     Ok(())
 }
 

@@ -3,11 +3,13 @@
 //! Implementation lives in `franken_agent_detection::connectors::opencode`.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use franken_agent_detection::{
-    Connector, DetectionResult, DiscoveredSourceFile, LOCAL_SOURCE_ID, NormalizedConversation,
-    OpenCodeConnector as UpstreamOpenCode, ScanContext, SourceKind,
+    Connector, DetectionResult, DiscoveredSourceFile, DiscoveredSourceRole, LOCAL_SOURCE_ID,
+    NormalizedConversation, OpenCodeConnector as UpstreamOpenCode, ScanContext, ScanRoot,
+    SourceKind,
 };
 
 #[derive(Default)]
@@ -51,6 +53,37 @@ fn parser_context(ctx: &ScanContext) -> Cow<'_, ScanContext> {
     Cow::Owned(scoped)
 }
 
+/// Whether a discovered file belongs to a configured root of the same source.
+fn source_in_root(source: &DiscoveredSourceFile, root: &ScanRoot) -> bool {
+    root.origin.source_id == source.origin.source_id
+        && (source.source_path.starts_with(&root.path) || is_root_database_sidecar(source, root))
+}
+
+/// The reader reports a database's `-wal` and `-shm` files beside the
+/// resolved database file, so a root reached through a symlink can put them
+/// outside the configured path, and `Path::starts_with` never matches
+/// `opencode.db-wal` against a root that names `opencode.db` itself. Accept
+/// exactly the sidecars of a database under the root: the reader records
+/// that database as the sidecar's scan root.
+fn is_root_database_sidecar(source: &DiscoveredSourceFile, root: &ScanRoot) -> bool {
+    let database = source.scan_root.as_path();
+    if source.role != DiscoveredSourceRole::MetadataSidecar || !database.starts_with(&root.path) {
+        return false;
+    }
+    let resolved = std::fs::canonicalize(database).ok();
+    let sidecar_of = |base: &Path, suffix: &str| {
+        let mut sidecar = base.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        sidecar.as_os_str() == source.source_path.as_os_str()
+    };
+    ["-wal", "-shm"].into_iter().any(|suffix| {
+        sidecar_of(database, suffix)
+            || resolved
+                .as_deref()
+                .is_some_and(|resolved| sidecar_of(resolved, suffix))
+    })
+}
+
 impl Connector for OpenCodeConnector {
     fn detect(&self) -> DetectionResult {
         UpstreamOpenCode::new().detect()
@@ -64,10 +97,7 @@ impl Connector for OpenCodeConnector {
                 let root = ctx
                     .scan_roots
                     .iter()
-                    .find(|root| {
-                        root.origin.source_id == source.origin.source_id
-                            && source.source_path.starts_with(&root.path)
-                    })
+                    .find(|root| source_in_root(source, root))
                     .context("OpenCode discovered a source outside its configured roots")?;
                 source.origin = root.origin.clone();
             }
