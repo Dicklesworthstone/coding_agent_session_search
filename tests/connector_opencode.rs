@@ -270,12 +270,12 @@ fn gh590_session_part_database(path: &Path) -> anyhow::Result<Connection> {
                 "state":{"status":"running", "input":{"path":"src/main.rs"}}
             }),
         ),
-        // Existing nonempty inline content is authoritative, not duplicated
-        // or replaced by a leftover split part for that same message.
+        // Downgrade/re-upgrade histories can keep both storage forms. The
+        // provider orders split parts before the surviving inline suffix.
         (
             "msg_c_inline",
             0,
-            serde_json::json!({"type":"text","text":"gh590stalesplitneedle"}),
+            serde_json::json!({"type":"text","text":"gh590splitprefixneedle"}),
         ),
     ] {
         conn.execute_compat(
@@ -313,6 +313,25 @@ fn gh590_scan(
     let mut conversations = OpenCodeConnector::new().scan(&ctx)?;
     assert_eq!(conversations.len(), 1);
     Ok(conversations.remove(0))
+}
+
+fn gh590_fail_pending_tool(conn: &Connection) -> anyhow::Result<()> {
+    // OpenCode writes an error without requiring state.content. Parent
+    // session and message timestamps can remain unchanged for part updates.
+    conn.execute_compat(
+        "UPDATE session_part SET data = ?1, time_updated = ?2
+         WHERE message_id = 'msg_b_tool' AND ordinal = 0",
+        params![
+            serde_json::json!({
+                "type":"tool", "id":"call_inspect", "name":"inspect",
+                "state":{"status":"error", "input":{"path":"src/main.rs"},
+                    "error":{"type":"tool_execution", "message":"gh590errorneedle"}}
+            })
+            .to_string(),
+            GH590_CREATED_AT + 10_500
+        ],
+    )?;
+    Ok(())
 }
 
 #[test]
@@ -375,7 +394,20 @@ fn gh590_split_parts_preserve_assistant_order_invocations_and_api_usage() -> any
         tool.invocations[0].arguments,
         Some(serde_json::json!({"path":"src/main.rs"}))
     );
-    assert_eq!(conversation.messages[4].content, "gh590inlineneedle");
+    assert_eq!(
+        conversation.messages[4].content,
+        "gh590splitprefixneedle\n\ngh590inlineneedle"
+    );
+    let writer = Connection::open(path.to_string_lossy().as_ref())?;
+    gh590_fail_pending_tool(&writer)?;
+    writer.close()?;
+    let failed = gh590_scan(&path)?;
+    assert_eq!(failed.messages[3].content, "[Tool Error]\ngh590errorneedle");
+    assert_eq!(failed.messages[3].invocations.len(), 1);
+    assert_eq!(
+        failed.messages[3].invocations[0].arguments,
+        Some(serde_json::json!({"path":"src/main.rs"}))
+    );
     Ok(())
 }
 
@@ -481,6 +513,9 @@ fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyho
         // The formerly pinned connector retained native identity but not
         // model/API usage metadata, including for its surviving inline turn.
         for message in &mut partial.messages {
+            if message.extra["message_id"] == "msg_c_inline" {
+                message.content = "gh590inlineneedle".to_owned();
+            }
             message
                 .extra
                 .as_object_mut()
@@ -582,6 +617,7 @@ fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyho
             "gh590answerneedle",
             "gh590reasoningneedle",
             "gh590outputneedle",
+            "gh590splitprefixneedle",
             "gh590inlineneedle",
         ] {
             let hits = gh590_hits(&home, &data, streaming, needle)?;
@@ -613,7 +649,35 @@ fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyho
             original_source
         );
 
-        // OpenCode completes the pending tool in place, keeping the same
+        // A tool failure can change only its split part. Its diagnostic
+        // must replace the pending placeholder in the same canonical row.
+        let writer = Connection::open(source.to_string_lossy().as_ref())?;
+        gh590_fail_pending_tool(&writer)?;
+        writer.close()?;
+        let failed_source = (fs::read(&source)?, fs::metadata(&source)?.modified()?);
+        gh590_cass(&home, &data, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .assert()
+            .success();
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        let failed = storage.fetch_messages(conversation_id)?;
+        assert_eq!(failed.len(), restored.len());
+        assert_eq!(failed[3].id, restored[3].id);
+        assert_eq!(failed[3].created_at, restored[3].created_at);
+        assert_eq!(failed[3].content, "[Tool Error]\ngh590errorneedle");
+        assert_eq!(failed[3].extra_json["cass"]["tool_call_count"], 1);
+        assert_eq!(api_usage(&storage)?, vec![15555, 67, 7, 2048, 3, 3]);
+        drop(storage);
+        let hits = gh590_hits(&home, &data, streaming, "gh590errorneedle")?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["content"], failed[3].content);
+        assert_eq!(hits[0]["conversation_id"], conversation_id);
+        assert_eq!(
+            (fs::read(&source)?, fs::metadata(&source)?.modified()?),
+            failed_source
+        );
+
+        // OpenCode then completes the retried tool in place, keeping the same
         // native message ID, sequence and creation time. This revises both
         // searchable text and API usage without allocating another message.
         let writer = Connection::open(source.to_string_lossy().as_ref())?;
@@ -673,6 +737,10 @@ fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyho
             gh590_hits(&home, &data, streaming, "inspect")?.is_empty(),
             "the prior tool-only placeholder must leave the lexical index"
         );
+        assert!(
+            gh590_hits(&home, &data, streaming, "gh590errorneedle")?.is_empty(),
+            "the replaced failure diagnostic must leave the lexical index"
+        );
         gh590_cass(&home, &data, streaming)
             .args(["index", "--json"])
             .assert()
@@ -687,6 +755,202 @@ fn gh590_plain_index_repairs_old_archives_without_changing_the_source() -> anyho
             (fs::read(&source)?, fs::metadata(&source)?.modified()?),
             completed_source
         );
+    }
+    Ok(())
+}
+
+/// A completed v2 scan can still have omitted hybrid content and error-only
+/// tool results. Repair those archived rows even when another store fails,
+/// then retry the unreadable store without requiring a new source timestamp.
+#[test]
+fn gh590_plain_index_repairs_v2_content_despite_an_unreadable_store() -> anyhow::Result<()> {
+    use coding_agent_search::model::types::{Agent, AgentKind};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    for streaming in ["0", "1"] {
+        let dir = TempDir::new()?;
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data)?;
+        let source = home.join(".local/share/opencode/opencode.db");
+        let good = gh590_session_part_database(&source)?;
+        gh590_fail_pending_tool(&good)?;
+        good.close()?;
+
+        // The secondary store includes stale copies plus one distinct
+        // session with an unreadable split part. Healthy native ownership
+        // must survive this later error without reviving the stale copies.
+        let broken_source = home.join(".config/opencode/opencode.db");
+        let broken = gh590_session_part_database(&broken_source)?;
+        broken.execute_compat(
+            "INSERT INTO session_v2 VALUES (
+                'ses_gh590_broken', 'project', 'broken', '/work/gh590',
+                'Unreadable split part', '2.4.4', ?1, ?1
+            )",
+            params![GH590_CREATED_AT],
+        )?;
+        broken.execute_compat(
+            "INSERT INTO session_message VALUES (
+                'msg_gh590_broken', 'ses_gh590_broken', 'assistant', 1, ?1, ?1, ?2
+            )",
+            params![
+                GH590_CREATED_AT,
+                serde_json::json!({"content":[]}).to_string()
+            ],
+        )?;
+        broken.execute_compat(
+            "INSERT INTO session_part VALUES (
+                'msg_gh590_broken', 'ses_gh590_broken', 0, 'text', NULL, ?1, ?1, X'80'
+            )",
+            params![GH590_CREATED_AT],
+        )?;
+        broken.close()?;
+        let old_mtime = UNIX_EPOCH + Duration::from_millis(GH590_CREATED_AT as u64);
+        let mut originals = Vec::new();
+        for path in [&source, &broken_source] {
+            fs::File::options()
+                .write(true)
+                .open(path)?
+                .set_modified(old_mtime)?;
+            originals.push((
+                path.clone(),
+                fs::read(path)?,
+                fs::metadata(path)?.modified()?,
+            ));
+        }
+
+        // Seed the exact omissions left by the first session_part reader,
+        // with its successful scan contract and all canonical IDs in place.
+        let mut previous = gh590_scan(&source)?;
+        for message in &mut previous.messages {
+            match message.extra["message_id"].as_str() {
+                Some("msg_b_tool") => message.content = "[Tool: inspect]".to_owned(),
+                Some("msg_c_inline") => message.content = "gh590inlineneedle".to_owned(),
+                _ => {}
+            }
+        }
+        let previous = coding_agent_search::indexer::persist::map_to_internal(&previous);
+        let archive = data.join("agent_search.db");
+        let storage = FrankenStorage::open(&archive)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "opencode".into(),
+            name: "OpenCode".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let workspace = storage.ensure_workspace(Path::new("/work/gh590"), None)?;
+        let conversation_id = storage
+            .insert_conversation_tree(agent, Some(workspace), &previous)?
+            .conversation_id;
+        let previous_ids = storage
+            .fetch_messages(conversation_id)?
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>();
+        let watermark = GH590_CREATED_AT + 86_400_000;
+        storage.set_last_scan_ts(watermark)?;
+        storage.set_connector_last_scan_ts("opencode", watermark)?;
+        storage.raw().execute(
+            "UPDATE meta SET value = 'session-part-v2' WHERE key = 'scan_contract:connector:opencode'",
+        )?;
+        assert!(storage.connector_scan_states(&["opencode"])?["opencode"].scan_contract_pending);
+        storage.close()?;
+
+        let output = gh590_cass(&home, &data, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(9),
+            "streaming={streaming}: {output:?}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let connector = report["indexing_stats"]["connectors"]
+            .as_array()
+            .expect("connector summaries")
+            .iter()
+            .find(|connector| connector["name"] == "opencode")
+            .expect("OpenCode scan report");
+        assert!(
+            connector["error"]
+                .as_str()
+                .expect("store read error")
+                .contains(broken_source.to_string_lossy().as_ref()),
+            "streaming={streaming}: {connector}"
+        );
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        let state = storage.connector_scan_states(&["opencode"])?["opencode"];
+        assert_eq!(state.last_scan_ts, Some(watermark));
+        assert!(
+            state.scan_contract_pending,
+            "the failed store remains retryable"
+        );
+        assert_eq!(storage.list_conversations(10, 0)?.len(), 1);
+        let restored = storage.fetch_messages(conversation_id)?;
+        assert_eq!(
+            restored
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
+            previous_ids
+        );
+        assert_eq!(restored[3].content, "[Tool Error]\ngh590errorneedle");
+        assert_eq!(
+            restored[4].content,
+            "gh590splitprefixneedle\n\ngh590inlineneedle"
+        );
+        drop(storage);
+        for needle in [
+            "gh590errorneedle",
+            "gh590splitprefixneedle",
+            "gh590inlineneedle",
+        ] {
+            let hits = gh590_hits(&home, &data, streaming, needle)?;
+            assert_eq!(hits.len(), 1, "streaming={streaming}, {needle}: {hits:?}");
+            assert_eq!(hits[0]["conversation_id"], conversation_id);
+        }
+        for (path, bytes, mtime) in &originals {
+            assert_eq!(&fs::read(path)?, bytes);
+            assert_eq!(&fs::metadata(path)?.modified()?, mtime);
+        }
+
+        let writer = Connection::open(broken_source.to_string_lossy().as_ref())?;
+        writer.execute_compat(
+            "UPDATE session_part SET data = ?1 WHERE message_id = 'msg_gh590_broken'",
+            params![serde_json::json!({"type":"text","text":"gh590recoveredneedle"}).to_string()],
+        )?;
+        writer.close()?;
+        fs::File::options()
+            .write(true)
+            .open(&broken_source)?
+            .set_modified(old_mtime)?;
+        gh590_cass(&home, &data, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .assert()
+            .success();
+        let storage = FrankenStorage::open_readonly(&archive)?;
+        let state = storage.connector_scan_states(&["opencode"])?["opencode"];
+        assert!(!state.scan_contract_pending);
+        assert!(
+            state
+                .last_scan_ts
+                .is_some_and(|timestamp| timestamp > watermark)
+        );
+        assert_eq!(storage.list_conversations(10, 0)?.len(), 2);
+        assert_eq!(
+            serde_json::to_value(storage.fetch_messages(conversation_id)?)?,
+            serde_json::to_value(&restored)?,
+            "retry keeps the already repaired canonical rows unchanged"
+        );
+        drop(storage);
+        let hits = gh590_hits(&home, &data, streaming, "gh590recoveredneedle")?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["content"], "gh590recoveredneedle");
+        assert_ne!(hits[0]["conversation_id"], conversation_id);
+        assert_eq!(fs::read(&source)?, originals[0].1);
+        assert_eq!(fs::metadata(&source)?.modified()?, originals[0].2);
     }
     Ok(())
 }

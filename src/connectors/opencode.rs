@@ -78,6 +78,20 @@ impl Connector for OpenCodeConnector {
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
         UpstreamOpenCode::new().scan(&parser_context(ctx))
     }
+
+    fn supports_streaming_scan(&self) -> bool {
+        UpstreamOpenCode::new().supports_streaming_scan()
+    }
+
+    fn scan_with_callback(
+        &self,
+        ctx: &ScanContext,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        // Preserve healthy stores emitted before another store's read error.
+        // The trait's Vec-based default would discard those conversations.
+        UpstreamOpenCode::new().scan_with_callback(&parser_context(ctx), on_conversation)
+    }
 }
 
 #[cfg(test)]
