@@ -392,8 +392,19 @@ fn external_cli_search_admits_published_native_graph_and_falls_back_on_revocatio
     let search = || -> Result<Value> {
         let mut command = process(&server, dir.path(), &db);
         command.args([
-            "search", query, "--mode", "semantic", "--model", "external", "--no-daemon",
-            "--no-maintenance", "--approximate", "--robot", "--robot-meta", "--limit", "2",
+            "search",
+            query,
+            "--mode",
+            "semantic",
+            "--model",
+            "external",
+            "--no-daemon",
+            "--no-maintenance",
+            "--approximate",
+            "--robot",
+            "--robot-meta",
+            "--limit",
+            "2",
         ]);
         let result = success(run(command)?)?;
         assert!(!result["hits"].as_array().context("search hits")?.is_empty());
@@ -401,15 +412,29 @@ fn external_cli_search_admits_published_native_graph_and_falls_back_on_revocatio
         Ok(result)
     };
     let native = search()?;
-    assert!(native.pointer("/_meta/ann_stats").is_some_and(Value::is_object), "{native}");
-    assert!(native.pointer("/_meta/ann_unavailable_reason").is_none(), "{native}");
+    assert!(
+        native
+            .pointer("/_meta/ann_stats")
+            .is_some_and(Value::is_object),
+        "{native}"
+    );
+    assert!(
+        native.pointer("/_meta/ann_unavailable_reason").is_none(),
+        "{native}"
+    );
 
     let mut manifest = SemanticManifest::load(dir.path())?.context("published manifest")?;
     manifest.hnsw.as_mut().context("published graph")?.ready = false;
     manifest.save(dir.path())?;
     let exact = search()?;
-    assert!(exact.pointer("/_meta/ann_stats").is_none_or(Value::is_null), "{exact}");
-    assert_eq!(exact["_meta"]["ann_unavailable_reason"], "ann_sidecar_missing");
+    assert!(
+        exact.pointer("/_meta/ann_stats").is_none_or(Value::is_null),
+        "{exact}"
+    );
+    assert_eq!(
+        exact["_meta"]["ann_unavailable_reason"],
+        "ann_sidecar_missing"
+    );
     Ok(())
 }
 

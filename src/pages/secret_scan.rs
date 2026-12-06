@@ -873,8 +873,11 @@ fn scan_database_snapshot(
                     // Some older archives store a single plain attachment
                     // reference. Structured references carry arbitrary metadata.
                     if attachment_refs.trim_start().starts_with(['{', '[']) {
-                        let refs =
-                            parse_json_metadata(attachment_refs, "messages.attachment_refs", msg_id)?;
+                        let refs = parse_json_metadata(
+                            attachment_refs,
+                            "messages.attachment_refs",
+                            msg_id,
+                        )?;
                         scan_structured_metadata(
                             &refs,
                             SecretLocation::MessageMetadata,

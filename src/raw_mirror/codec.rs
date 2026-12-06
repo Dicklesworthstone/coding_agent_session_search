@@ -106,10 +106,7 @@ mod tests {
                 .repeat(4096);
         let encoded = compress_chunk(&transcript)?;
         assert!(encoded.len() * 10 < transcript.len());
-        assert_eq!(
-            decode_chunk(&encoded, transcript.len() as u64)?,
-            transcript
-        );
+        assert_eq!(decode_chunk(&encoded, transcript.len() as u64)?, transcript);
         Ok(())
     }
 
@@ -124,7 +121,10 @@ mod tests {
             bytes.push((state >> 32) as u8);
         }
         let encoded = compress_chunk(&bytes)?;
-        assert!(encoded.len() > bytes.len(), "fixture must be incompressible");
+        assert!(
+            encoded.len() > bytes.len(),
+            "fixture must be incompressible"
+        );
         assert!(encoded.len() <= MAX_ENCODED_CHUNK_BYTES);
         assert_eq!(decode_chunk(&encoded, bytes.len() as u64)?, bytes);
         Ok(())
@@ -230,10 +230,9 @@ mod tests {
         let error = decode_chunk(&encoded, MAX_DECODED_CHUNK_BYTES as u64)
             .expect_err("oversized logical payload must be refused");
         assert!(
-            error.to_string().contains(&format!(
-                "decoded {} bytes",
-                MAX_DECODED_CHUNK_BYTES + 1
-            )),
+            error
+                .to_string()
+                .contains(&format!("decoded {} bytes", MAX_DECODED_CHUNK_BYTES + 1)),
             "decoder must stop at the sentinel instead of expanding the entire frame: {error:#}"
         );
         Ok(())

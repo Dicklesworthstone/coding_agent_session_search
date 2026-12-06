@@ -465,7 +465,10 @@ mod tests {
             .env("HOME", root.join("home"))
             .env("USERPROFILE", root.join("home"))
             .env("APPDATA", root.join("home").join("AppData").join("Roaming"))
-            .env("LOCALAPPDATA", root.join("home").join("AppData").join("Local"))
+            .env(
+                "LOCALAPPDATA",
+                root.join("home").join("AppData").join("Local"),
+            )
             .env("RUST_MIN_STACK", "134217728")
             .env("CASS_EXCLUDE_PATHS", "")
             .env(NATIVE_PROBE_ROOT, root)
@@ -611,7 +614,13 @@ mod tests {
         let temp = native_fixture()?;
         let native = temp.path().join("relocated Freebuff");
         let host = temp.path().join("host-override").join("projects");
-        run_native_probe(temp.path(), Some(&native), Some(&host), Some(&host), "default")?;
+        run_native_probe(
+            temp.path(),
+            Some(&native),
+            Some(&host),
+            Some(&host),
+            "default",
+        )?;
         run_native_probe(
             temp.path(),
             Some(&native),

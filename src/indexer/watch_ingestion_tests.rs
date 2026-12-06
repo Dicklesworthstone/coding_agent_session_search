@@ -958,7 +958,11 @@ fn gh538_watch_verified_receipts_clear_replay_debt_without_republication() -> Re
         assert_eq!(handles.scan(&fixture, true)?.0.published_conversations, 2);
         let rows = canonical_rows(&handles)?;
         let published = published_state(&fixture, &handles)?;
-        let receipts = handles.storage.lock().unwrap().source_ingest_ledger_entries()?;
+        let receipts = handles
+            .storage
+            .lock()
+            .unwrap()
+            .source_ingest_ledger_entries()?;
         assert_publication_receipts(&handles, 2)?;
         persist_watch_lexical_replay_debt(
             &handles.storage.lock().unwrap(),
@@ -966,7 +970,10 @@ fn gh538_watch_verified_receipts_clear_replay_debt_without_republication() -> Re
         )?;
 
         let (outcome, deferred) = handles.scan(&fixture, false)?;
-        assert_eq!(outcome.indexed, 0, "verified sources must not be parsed again");
+        assert_eq!(
+            outcome.indexed, 0,
+            "verified sources must not be parsed again"
+        );
         assert_eq!(outcome.published_conversations, 0);
         assert!(deferred.is_empty());
         assert!(outcome.retry_sources.is_empty());
@@ -974,7 +981,11 @@ fn gh538_watch_verified_receipts_clear_replay_debt_without_republication() -> Re
         assert_eq!(canonical_rows(&handles)?, rows);
         assert_eq!(published_state(&fixture, &handles)?, published);
         assert_eq!(
-            handles.storage.lock().unwrap().source_ingest_ledger_entries()?,
+            handles
+                .storage
+                .lock()
+                .unwrap()
+                .source_ingest_ledger_entries()?,
             receipts,
             "the coverage census must not mint replacement source receipts"
         );
@@ -1002,7 +1013,14 @@ fn gh538_watch_empty_census_cannot_certify_publication() -> Result<()> {
     assert_eq!(outcome.published_conversations, 0);
     assert!(deferred.is_empty());
     assert!(canonical_rows(&handles)?.is_empty());
-    assert!(handles.storage.lock().unwrap().source_ingest_ledger_entries()?.is_empty());
+    assert!(
+        handles
+            .storage
+            .lock()
+            .unwrap()
+            .source_ingest_ledger_entries()?
+            .is_empty()
+    );
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
     assert_eq!(published_state(&fixture, &handles)?, published);
     handles.close()?;

@@ -128,7 +128,10 @@ fn open_recorded(
             return Err(SemanticAvailability::IndexMissing { index_path: path });
         }
         let artifact = open_validated_semantic_artifact(
-            &path, ann_path, &config.identity(), config.dimension(),
+            &path,
+            ann_path,
+            &config.identity(),
+            config.dimension(),
         )
         .map_err(failed)?;
         let index = artifact.index();
@@ -230,11 +233,13 @@ fn revalidate_after_preflight(
     // The graph is optional. If it was revoked, redirected or replaced while
     // preflight ran, keep the admitted vector owner for exact retrieval. A
     // graph first declared during preflight is eligible on the next load.
-    Ok(if artifact.ann_path().is_some() && current.ann_path != publication.ann_path {
-        artifact.with_rejected_ann_path()
-    } else {
-        artifact
-    })
+    Ok(
+        if artifact.ann_path().is_some() && current.ann_path != publication.ann_path {
+            artifact.with_rejected_ann_path()
+        } else {
+            artifact
+        },
+    )
 }
 
 pub(super) fn probe(data_dir: &Path) -> SemanticAvailability {

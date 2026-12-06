@@ -150,7 +150,10 @@ impl SourceOrder {
                     } else {
                         None
                     };
-                    return Ok(Observation { index, primary: true });
+                    return Ok(Observation {
+                        index,
+                        primary: true,
+                    });
                 }
                 self.finish_prompt(previous);
             }
@@ -162,7 +165,10 @@ impl SourceOrder {
                 None
             };
             self.pending_prompt = Some(prompt);
-            return Ok(Observation { index, primary: true });
+            return Ok(Observation {
+                index,
+                primary: true,
+            });
         }
 
         // Any other native message makes FAD's message-index adjacency
@@ -234,8 +240,7 @@ impl SourceOrder {
     }
 
     pub(super) fn note(&mut self, index: usize, ordinal: usize) {
-        self.positions[index] =
-            Some(self.positions[index].map_or(ordinal, |old| old.min(ordinal)));
+        self.positions[index] = Some(self.positions[index].map_or(ordinal, |old| old.min(ordinal)));
     }
 
     pub(super) fn push(&mut self, ordinal: usize) {
@@ -253,9 +258,8 @@ impl SourceOrder {
             "Codex enrichment lost occurrence provenance"
         );
         for (message, position) in messages.iter_mut().zip(self.positions) {
-            message.idx = i64::try_from(
-                position.context("Codex primary message has no source occurrence")?,
-            )?;
+            message.idx =
+                i64::try_from(position.context("Codex primary message has no source occurrence")?)?;
         }
         // Stable sorting retains both rows when a single physical record has
         // both an existing primary and an enrichment representation.
@@ -324,7 +328,10 @@ fn primary_record(raw: &Value) -> Option<NativeRecord> {
                     None,
                     Cow::Owned(format!(
                         "[Tool: {}]",
-                        payload.get("name").and_then(Value::as_str).unwrap_or("unknown")
+                        payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
                     )),
                     None,
                     false,
@@ -333,7 +340,10 @@ fn primary_record(raw: &Value) -> Option<NativeRecord> {
                     ("tool", None, tool_output(payload)?, None, true)
                 }
                 _ => {
-                    let role = payload.get("role").and_then(Value::as_str).unwrap_or("agent");
+                    let role = payload
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent");
                     (
                         role,
                         None,
@@ -363,7 +373,10 @@ fn primary_record(raw: &Value) -> Option<NativeRecord> {
                     None,
                     Cow::Owned(format!(
                         "[Tool: {}]",
-                        payload.get("name").and_then(Value::as_str).unwrap_or("unknown")
+                        payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
                     )),
                     None,
                     false,
@@ -372,7 +385,11 @@ fn primary_record(raw: &Value) -> Option<NativeRecord> {
             },
             _ => return None,
         };
-    if if trim_empty { content.trim().is_empty() } else { content.is_empty() } {
+    if if trim_empty {
+        content.trim().is_empty()
+    } else {
+        content.is_empty()
+    } {
         return None;
     }
     let prompt = stream.map(|stream| {
@@ -402,13 +419,12 @@ fn primary_record(raw: &Value) -> Option<NativeRecord> {
 /// FAD adds token-usage annotations under the top-level "cass" member of the
 /// raw extra. Exclude only that producer-owned annotation from occurrence
 /// matching; all source bytes remain covered by the independent byte receipt.
-fn raw_provenance(
-    writer: &mut BufWriter<blake3::Hasher>,
-    raw: &Value,
-) -> Result<[u8; 32]> {
+fn raw_provenance(writer: &mut BufWriter<blake3::Hasher>, raw: &Value) -> Result<[u8; 32]> {
     if let Some(object) = raw.as_object() {
-        let fields: BTreeMap<_, _> =
-            object.iter().filter(|(key, _)| key.as_str() != "cass").collect();
+        let fields: BTreeMap<_, _> = object
+            .iter()
+            .filter(|(key, _)| key.as_str() != "cass")
+            .collect();
         serde_json::to_writer(&mut *writer, &fields)?;
     } else {
         serde_json::to_writer(&mut *writer, raw)?;

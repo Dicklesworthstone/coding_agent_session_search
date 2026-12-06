@@ -158,14 +158,11 @@ fn prefix_watch_advisory_lock_defers_without_discarding_overlap() -> Result<()> 
 
             let mut unlocked = WatchSourceLedger::default();
             let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
-            let error =
-                scan(&mut unlocked, &filter).expect_err("changed prior proof must refuse");
+            let error = scan(&mut unlocked, &filter).expect_err("changed prior proof must refuse");
             assert!(
                 error
                     .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::Interrupted
-                    }),
+                    .is_some_and(|error| { error.kind() == std::io::ErrorKind::Interrupted }),
                 "{error:#}"
             );
             assert!(!delivered.get());
@@ -798,11 +795,13 @@ fn codex_prefix_watch_missing_integrity_cache_entry_defers_without_invalidation(
 #[cfg(unix)]
 #[test]
 #[serial]
-fn codex_prefix_watch_exact_lookup_admits_new_source_despite_unrelated_cache_omission() -> Result<()> {
+fn codex_prefix_watch_exact_lookup_admits_new_source_despite_unrelated_cache_omission() -> Result<()>
+{
     let temp = TempDir::new()?;
     let (path, ctx) = codex_watch_prefix_fixture(&temp)?;
     let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
-    let unrelated = "x".repeat(super::super::watch_source_cache::MAX_WATCH_SOURCE_LEDGER_VALUE_BYTES + 1);
+    let unrelated =
+        "x".repeat(super::super::watch_source_cache::MAX_WATCH_SOURCE_LEDGER_VALUE_BYTES + 1);
     storage.raw().execute_compat(
         "INSERT INTO meta(key, value) VALUES('source_ingest_v1:unrelated', ?1)",
         &[ParamValue::from(unrelated.as_str())],
@@ -814,13 +813,22 @@ fn codex_prefix_watch_exact_lookup_admits_new_source_despite_unrelated_cache_omi
     let mut lookups = 0;
     let mut delivered = Vec::new();
     ledger.scan_with_ledger_lookup(
-        &crate::connectors::codex::CodexConnector::new(), "codex", &ctx, &cache,
-        true, false, &filter, None,
+        &crate::connectors::codex::CodexConnector::new(),
+        "codex",
+        &ctx,
+        &cache,
+        true,
+        false,
+        &filter,
+        None,
         &mut |key| {
             lookups += 1;
             super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None)
         },
-        &mut |conversation| { delivered.push(conversation); Ok(true) },
+        &mut |conversation| {
+            delivered.push(conversation);
+            Ok(true)
+        },
     )?;
     assert_eq!(lookups, 1);
     assert_eq!(delivered.len(), 1);
@@ -828,7 +836,11 @@ fn codex_prefix_watch_exact_lookup_admits_new_source_despite_unrelated_cache_omi
     assert_eq!(delivered[0].messages[0].content, "first");
     assert!(ledger.completions[&path].certified);
     assert_eq!(cache.len(), 1, "point lookups must not grow the cache");
-    assert_eq!(storage.source_ingest_ledger_entries()?.len(), 1, "lookup is read-only");
+    assert_eq!(
+        storage.source_ingest_ledger_entries()?.len(),
+        1,
+        "lookup is read-only"
+    );
     Ok(())
 }
 
@@ -843,7 +855,14 @@ fn codex_prefix_watch_exact_lookup_preserves_omitted_overlap_and_discovers_appen
     let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
     let mut initial = WatchSourceLedger::default();
     initial.scan_with_ledger_lookup(
-        &connector, "codex", &ctx, &HashMap::new(), true, false, &filter, None,
+        &connector,
+        "codex",
+        &ctx,
+        &HashMap::new(),
+        true,
+        false,
+        &filter,
+        None,
         &mut |_| panic!("a complete empty cache needs no database fallback"),
         &mut |_| Ok(true),
     )?;
@@ -851,33 +870,71 @@ fn codex_prefix_watch_exact_lookup_preserves_omitted_overlap_and_discovers_appen
     let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
     storage.raw().execute_compat(
         "INSERT INTO meta(key, value) VALUES(?1, ?2)",
-        &[ParamValue::from(entry.key.as_str()), ParamValue::from(entry.observation.as_str())],
+        &[
+            ParamValue::from(entry.key.as_str()),
+            ParamValue::from(entry.observation.as_str()),
+        ],
     )?;
     let original = storage.source_ingest_ledger_entries()?;
     let cache = HashMap::from([(
-        super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(), String::new(),
+        super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(),
+        String::new(),
     )]);
     writer.write_all(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"second\"}}\n")?;
     let mut next = WatchSourceLedger::default();
     let mut delivered = Vec::new();
     next.scan_with_ledger_lookup(
-        &connector, "codex", &ctx, &cache, true, false, &filter, None,
-        &mut |key| super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None),
-        &mut |conversation| { delivered.push(conversation); Ok(true) },
+        &connector,
+        "codex",
+        &ctx,
+        &cache,
+        true,
+        false,
+        &filter,
+        None,
+        &mut |key| {
+            super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None)
+        },
+        &mut |conversation| {
+            delivered.push(conversation);
+            Ok(true)
+        },
     )?;
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].messages.len(), 2);
-    assert_eq!(next.prefix_invalidations[&entry.key], invalidated_prefix_observation(&entry.observation)?.unwrap());
+    assert_eq!(
+        next.prefix_invalidations[&entry.key],
+        invalidated_prefix_observation(&entry.observation)?.unwrap()
+    );
     assert_eq!(storage.source_ingest_ledger_entries()?, original);
     fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
     let mut refused = WatchSourceLedger::default();
     let mut called = false;
-    assert!(refused.scan_with_ledger_lookup(
-        &connector, "codex", &ctx, &cache, true, false, &filter, None,
-        &mut |key| super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None),
-        &mut |_| { called = true; Ok(true) },
-    ).is_err());
-    assert!(!called, "an omitted proof must still reject changed admitted bytes");
+    assert!(
+        refused
+            .scan_with_ledger_lookup(
+                &connector,
+                "codex",
+                &ctx,
+                &cache,
+                true,
+                false,
+                &filter,
+                None,
+                &mut |key| super::super::watch_source_cache::lookup_watch_source_observation(
+                    &storage, key, None
+                ),
+                &mut |_| {
+                    called = true;
+                    Ok(true)
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        !called,
+        "an omitted proof must still reject changed admitted bytes"
+    );
     assert!(refused.admitted_keys.is_empty());
     assert_eq!(storage.source_ingest_ledger_entries()?, original);
     Ok(())
@@ -892,27 +949,49 @@ fn codex_prefix_watch_exact_lookup_refuses_only_the_oversized_source_receipt() -
     let healthy = temp.path().join("rollout-z-healthy.jsonl");
     fs::write(&healthy, fs::read(&refused)?)?;
     let ctx = ScanContext::with_roots(
-        temp.path().to_path_buf(), vec![ScanRoot::local(temp.path().to_path_buf())], None,
+        temp.path().to_path_buf(),
+        vec![ScanRoot::local(temp.path().to_path_buf())],
+        None,
     );
     let connector = crate::connectors::codex::CodexConnector::new();
-    let source = connector.discover_source_files(&ctx)?.into_iter()
-        .find(|source| source.source_path == refused).context("refused fixture source")?;
+    let source = connector
+        .discover_source_files(&ctx)?
+        .into_iter()
+        .find(|source| source.source_path == refused)
+        .context("refused fixture source")?;
     let key = source_ledger_key(&source, &ctx).context("refused fixture key")?;
     let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
     storage.raw().execute_compat(
         "INSERT INTO meta(key, value) VALUES(?1, ?2)",
-        &[ParamValue::from(key.as_str()), ParamValue::from("x".repeat(
-            super::super::watch_source_cache::MAX_WATCH_SOURCE_LEDGER_VALUE_BYTES + 1,
-        ))],
+        &[
+            ParamValue::from(key.as_str()),
+            ParamValue::from(
+                "x".repeat(
+                    super::super::watch_source_cache::MAX_WATCH_SOURCE_LEDGER_VALUE_BYTES + 1,
+                ),
+            ),
+        ],
     )?;
     let cache = super::super::watch_source_cache::load_bounded_watch_source_ledger(&storage, None)?;
     let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
     let mut ledger = WatchSourceLedger::default();
     let mut delivered = Vec::new();
     ledger.scan_with_ledger_lookup(
-        &connector, "codex", &ctx, &cache, true, false, &filter, None,
-        &mut |key| super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None),
-        &mut |conversation| { delivered.push(conversation.source_path); Ok(true) },
+        &connector,
+        "codex",
+        &ctx,
+        &cache,
+        true,
+        false,
+        &filter,
+        None,
+        &mut |key| {
+            super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None)
+        },
+        &mut |conversation| {
+            delivered.push(conversation.source_path);
+            Ok(true)
+        },
     )?;
     assert_eq!(delivered, vec![healthy]);
     assert!(ledger.unstable_sources);
@@ -929,17 +1008,30 @@ fn codex_prefix_watch_exact_lookup_database_failure_preserves_unadmitted_source(
     let temp = TempDir::new()?;
     let (path, ctx) = codex_watch_prefix_fixture(&temp)?;
     let cache = HashMap::from([(
-        super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(), String::new(),
+        super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(),
+        String::new(),
     )]);
     let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
     let mut ledger = WatchSourceLedger::default();
     let mut called = false;
-    let error = ledger.scan_with_ledger_lookup(
-        &crate::connectors::codex::CodexConnector::new(), "codex", &ctx, &cache,
-        true, false, &filter, None,
-        &mut |_| anyhow::bail!("fixture database lookup failure"),
-        &mut |_| { called = true; Ok(true) },
-    ).err().context("database failure was treated as absent evidence")?;
+    let error = ledger
+        .scan_with_ledger_lookup(
+            &crate::connectors::codex::CodexConnector::new(),
+            "codex",
+            &ctx,
+            &cache,
+            true,
+            false,
+            &filter,
+            None,
+            &mut |_| anyhow::bail!("fixture database lookup failure"),
+            &mut |_| {
+                called = true;
+                Ok(true)
+            },
+        )
+        .err()
+        .context("database failure was treated as absent evidence")?;
     assert!(format!("{error:#}").contains("fixture database lookup failure"));
     assert!(!called);
     assert!(ledger.admitted_keys.is_empty());
@@ -956,28 +1048,50 @@ fn codex_prefix_watch_refused_proof_does_not_starve_later_siblings() -> Result<(
         for omitted in [false, true] {
             let temp = TempDir::new()?;
             let (refused, _) = codex_watch_prefix_fixture(&temp)?;
-            let ctx = ScanContext::with_roots(temp.path().to_path_buf(),
-                vec![ScanRoot::local(temp.path().to_path_buf())], None);
+            let ctx = ScanContext::with_roots(
+                temp.path().to_path_buf(),
+                vec![ScanRoot::local(temp.path().to_path_buf())],
+                None,
+            );
             let connector = crate::connectors::codex::CodexConnector::new();
             let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
             let mut initial = WatchSourceLedger::default();
-            initial.scan(&connector, "codex", &ctx, &HashMap::new(), true, false,
-                &filter, None, &mut |_| Ok(true))?;
+            initial.scan(
+                &connector,
+                "codex",
+                &ctx,
+                &HashMap::new(),
+                true,
+                false,
+                &filter,
+                None,
+                &mut |_| Ok(true),
+            )?;
             let entry = &initial.completions[&refused].entry;
             let key = entry.key.clone();
             let observation = if malformed {
                 serde_json::json!({"codex_prefix": "malformed"}).to_string()
             } else {
-                fs::write(&refused, fs::read_to_string(&refused)?.replace("first", "other"))?;
+                fs::write(
+                    &refused,
+                    fs::read_to_string(&refused)?.replace("first", "other"),
+                )?;
                 entry.observation.clone()
             };
             let healthy = temp.path().join("rollout-z-healthy.jsonl");
             fs::write(&healthy, fs::read(&refused)?)?;
-            assert_eq!(connector.discover_source_files(&ctx)?[0].source_path, refused);
+            assert_eq!(
+                connector.discover_source_files(&ctx)?[0].source_path,
+                refused
+            );
             let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
-            storage.raw().execute_compat("INSERT INTO meta(key, value) VALUES(?1, ?2)", &[
-                ParamValue::from(key.as_str()), ParamValue::from(observation.as_str()),
-            ])?;
+            storage.raw().execute_compat(
+                "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+                &[
+                    ParamValue::from(key.as_str()),
+                    ParamValue::from(observation.as_str()),
+                ],
+            )?;
             let saved = if omitted {
                 HashMap::from([(
                     super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(),
@@ -989,26 +1103,56 @@ fn codex_prefix_watch_refused_proof_does_not_starve_later_siblings() -> Result<(
             filter.take_deferred_sources();
             let mut ledger = WatchSourceLedger::default();
             let mut delivered = Vec::new();
-            let error = ledger.scan_with_ledger_lookup(&connector, "codex", &ctx, &saved,
-                true, false, &filter, None,
-                &mut |key| super::super::watch_source_cache::lookup_watch_source_observation(&storage, key, None),
-                &mut |conversation| { delivered.push(conversation); Ok(true) },
-            ).err().context("refused proof certified complete coverage")?;
-            assert_eq!(delivered.len(), 1, "malformed={malformed}, omitted={omitted}");
+            let error = ledger
+                .scan_with_ledger_lookup(
+                    &connector,
+                    "codex",
+                    &ctx,
+                    &saved,
+                    true,
+                    false,
+                    &filter,
+                    None,
+                    &mut |key| {
+                        super::super::watch_source_cache::lookup_watch_source_observation(
+                            &storage, key, None,
+                        )
+                    },
+                    &mut |conversation| {
+                        delivered.push(conversation);
+                        Ok(true)
+                    },
+                )
+                .err()
+                .context("refused proof certified complete coverage")?;
+            assert_eq!(
+                delivered.len(),
+                1,
+                "malformed={malformed}, omitted={omitted}"
+            );
             assert_eq!(delivered[0].source_path, healthy);
             assert!(ledger.completions[&healthy].certified);
             assert!(!ledger.admitted_keys.contains(&key));
             assert!(ledger.unstable_sources);
             assert!(filter.take_deferred_sources().contains(&refused));
             let mut failures = Vec::new();
-            assert!(crate::connectors::codex::for_each_source_failure(&error, |path, reason| {
-                failures.push((path.to_path_buf(), reason));
-            }));
-            assert_eq!(failures, vec![(refused.clone(), if malformed {
-                crate::connectors::codex::SourceFailureReason::InvalidSourceData
-            } else {
-                crate::connectors::codex::SourceFailureReason::SourceChanged
-            })]);
+            assert!(crate::connectors::codex::for_each_source_failure(
+                &error,
+                |path, reason| {
+                    failures.push((path.to_path_buf(), reason));
+                }
+            ));
+            assert_eq!(
+                failures,
+                vec![(
+                    refused.clone(),
+                    if malformed {
+                        crate::connectors::codex::SourceFailureReason::InvalidSourceData
+                    } else {
+                        crate::connectors::codex::SourceFailureReason::SourceChanged
+                    }
+                )]
+            );
             // Real watch publication can proceed for the certified sibling,
             // but must neither invalidate nor replace the rejected proof.
             let debt = WatchLexicalReplayDebt::for_root(ConnectorKind::Codex, &ctx.scan_roots[0]);
@@ -1032,48 +1176,83 @@ fn codex_prefix_watch_terminal_failures_still_stop_after_source_refusal() -> Res
         for path in [&first, &later] {
             fs::write(path, fs::read(&refused)?)?;
         }
-        let ctx = ScanContext::with_roots(temp.path().to_path_buf(),
-            vec![ScanRoot::local(temp.path().to_path_buf())], None);
+        let ctx = ScanContext::with_roots(
+            temp.path().to_path_buf(),
+            vec![ScanRoot::local(temp.path().to_path_buf())],
+            None,
+        );
         let connector = crate::connectors::codex::CodexConnector::new();
-        let source = connector.discover_source_files(&ctx)?.into_iter()
-            .find(|source| source.source_path == refused).context("refused source")?;
+        let source = connector
+            .discover_source_files(&ctx)?
+            .into_iter()
+            .find(|source| source.source_path == refused)
+            .context("refused source")?;
         let key = source_ledger_key(&source, &ctx).context("refused source key")?;
         let saved = HashMap::from([
-            (key.clone(), serde_json::json!({"codex_prefix": "malformed"}).to_string()),
-            (super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(), String::new()),
+            (
+                key.clone(),
+                serde_json::json!({"codex_prefix": "malformed"}).to_string(),
+            ),
+            (
+                super::super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY.to_string(),
+                String::new(),
+            ),
         ]);
         let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
         let mut ledger = WatchSourceLedger::default();
         let mut lookups = 0;
         let mut delivered = Vec::new();
-        let error = ledger.scan_with_ledger_lookup(&connector, "codex", &ctx, &saved,
-            true, false, &filter, None,
-            &mut |_| {
-                lookups += 1;
-                anyhow::ensure!(!database_failure, "terminal metadata database failure");
-                Ok(SourceObservationLookup::Absent)
-            },
-            &mut |conversation| {
-                delivered.push(conversation.source_path);
-                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "terminal spool failure").into())
-            },
-        ).err().context("terminal failure was hidden")?;
-        assert_eq!(lookups, 1, "a terminal error must stop later source admission");
+        let error = ledger
+            .scan_with_ledger_lookup(
+                &connector,
+                "codex",
+                &ctx,
+                &saved,
+                true,
+                false,
+                &filter,
+                None,
+                &mut |_| {
+                    lookups += 1;
+                    anyhow::ensure!(!database_failure, "terminal metadata database failure");
+                    Ok(SourceObservationLookup::Absent)
+                },
+                &mut |conversation| {
+                    delivered.push(conversation.source_path);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "terminal spool failure",
+                    )
+                    .into())
+                },
+            )
+            .err()
+            .context("terminal failure was hidden")?;
+        assert_eq!(
+            lookups, 1,
+            "a terminal error must stop later source admission"
+        );
         if database_failure {
             assert!(delivered.is_empty());
             assert!(ledger.admitted_keys.is_empty());
             assert!(format!("{error:#}").contains("terminal metadata database failure"));
         } else {
             assert_eq!(delivered, vec![first]);
-            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::BrokenPipe
+            );
         }
         assert!(!ledger.admitted_keys.contains(&key));
         assert!(ledger.unstable_sources);
         assert!(filter.take_deferred_sources().contains(&refused));
         let mut refused_paths = Vec::new();
-        assert!(crate::connectors::codex::for_each_source_failure(&error, |path, _| {
-            refused_paths.push(path.to_path_buf());
-        }));
+        assert!(crate::connectors::codex::for_each_source_failure(
+            &error,
+            |path, _| {
+                refused_paths.push(path.to_path_buf());
+            }
+        ));
         assert_eq!(refused_paths, vec![refused]);
     }
     Ok(())

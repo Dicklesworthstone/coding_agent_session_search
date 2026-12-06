@@ -220,7 +220,11 @@ fn codex_prefix_startup_refused_proof_does_not_starve_later_siblings() -> Result
             let temp = TempDir::new()?;
             let (refused, _, mut config) = codex_prefix_fixture(&temp)?;
             let root = if remote {
-                ScanRoot::remote(temp.path().to_path_buf(), Origin::remote("proof-test"), None)
+                ScanRoot::remote(
+                    temp.path().to_path_buf(),
+                    Origin::remote("proof-test"),
+                    None,
+                )
             } else {
                 ScanRoot::local(temp.path().to_path_buf())
             };
@@ -236,30 +240,45 @@ fn codex_prefix_startup_refused_proof_does_not_starve_later_siblings() -> Result
                     fs::rename(&refused, refused.with_extension("retained"))?;
                     fs::write(&refused, &original)?;
                 }
-                "malformed" => entry.observation = serde_json::json!({
-                    "codex_prefix": {"schema_version": 0},
-                }).to_string(),
+                "malformed" => {
+                    entry.observation = serde_json::json!({
+                        "codex_prefix": {"schema_version": 0},
+                    })
+                    .to_string()
+                }
                 _ => unreachable!(),
             }
             let healthy = temp.path().join("rollout-z-healthy.jsonl");
             fs::write(&healthy, &original)?;
             File::open(&healthy)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
             let inventory = connector.discover_source_files(&ctx)?;
-            assert_eq!(inventory[0].source_path, refused, "bad source must precede its sibling");
+            assert_eq!(
+                inventory[0].source_path, refused,
+                "bad source must precede its sibling"
+            );
             let saved = HashMap::from([(entry.key.clone(), entry.observation.clone())]);
             config.source_ledger = Arc::new(saved.clone());
-            config.incomplete_remote_sources.store(false, Ordering::Relaxed);
+            config
+                .incomplete_remote_sources
+                .store(false, Ordering::Relaxed);
             config.active_source_filter.take_deferred_sources();
-            let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
-            let error = scan.scan_error.as_ref().context("refused proof certified a complete scan")?;
+            let scan =
+                collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
+            let error = scan
+                .scan_error
+                .as_ref()
+                .context("refused proof certified a complete scan")?;
             assert_eq!(scan.conversations.len(), 1, "{refusal}, remote={remote}");
             assert_eq!(scan.conversations[0].source_path, healthy);
             assert_eq!(scan.entries.len(), 1);
             assert_ne!(scan.entries[0].key, entry.key);
             let mut failed_paths = Vec::new();
-            assert!(crate::connectors::codex::for_each_source_failure(error, |path, _| {
-                failed_paths.push(path.to_path_buf());
-            }));
+            assert!(crate::connectors::codex::for_each_source_failure(
+                error,
+                |path, _| {
+                    failed_paths.push(path.to_path_buf());
+                }
+            ));
             assert_eq!(failed_paths, vec![refused.clone()]);
             let expected = if refusal == "malformed" {
                 IngestFailureKind::UnparseableSource
@@ -272,9 +291,20 @@ fn codex_prefix_startup_refused_proof_does_not_starve_later_siblings() -> Result
             }));
             assert_eq!(scan.report.summary.total(), 2);
             assert_eq!(scan.report.summary.with_content(), 1);
-            assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
-            assert_eq!(config.incomplete_remote_sources.load(Ordering::Relaxed), remote);
-            assert_eq!(*config.source_ledger, saved, "refusal must preserve prior evidence");
+            assert!(
+                config
+                    .active_source_filter
+                    .take_deferred_sources()
+                    .contains(&refused)
+            );
+            assert_eq!(
+                config.incomplete_remote_sources.load(Ordering::Relaxed),
+                remote
+            );
+            assert_eq!(
+                *config.source_ledger, saved,
+                "refusal must preserve prior evidence"
+            );
         }
     }
     Ok(())
@@ -291,11 +321,17 @@ fn codex_prefix_startup_reports_admission_and_parser_failures_at_their_sources()
     let healthy = temp.path().join("rollout-z-healthy.jsonl");
     fs::write(&parser_failed, b"\xff\n")?;
     fs::write(&healthy, fs::read(&refused)?)?;
-    let ctx = ScanContext::with_roots(config.data_dir.clone(),
-        vec![ScanRoot::local(temp.path().to_path_buf())], None);
+    let ctx = ScanContext::with_roots(
+        config.data_dir.clone(),
+        vec![ScanRoot::local(temp.path().to_path_buf())],
+        None,
+    );
     let connector = crate::connectors::codex::CodexConnector::new();
-    let source = connector.discover_source_files(&ctx)?.into_iter()
-        .find(|source| source.source_path == refused).context("refused source")?;
+    let source = connector
+        .discover_source_files(&ctx)?
+        .into_iter()
+        .find(|source| source.source_path == refused)
+        .context("refused source")?;
     config.source_ledger = Arc::new(HashMap::from([(
         source_ledger_key(&source, &ctx).context("source key")?,
         serde_json::json!({"codex_prefix": "malformed"}).to_string(),
@@ -303,17 +339,24 @@ fn codex_prefix_startup_reports_admission_and_parser_failures_at_their_sources()
     let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
     assert_eq!(scan.conversations.len(), 1);
     assert_eq!(scan.conversations[0].source_path, healthy);
-    let error = scan.scan_error.as_ref().context("mixed failures were lost")?;
+    let error = scan
+        .scan_error
+        .as_ref()
+        .context("mixed failures were lost")?;
     let mut failures = Vec::new();
-    assert!(crate::connectors::codex::for_each_source_failure(error, |path, reason| {
-        failures.push((path.to_path_buf(), reason));
-    }));
+    assert!(crate::connectors::codex::for_each_source_failure(
+        error,
+        |path, reason| {
+            failures.push((path.to_path_buf(), reason));
+        }
+    ));
     assert_eq!(failures.len(), 2);
     for path in [refused, parser_failed] {
         assert!(failures.contains(&(path.clone(), SourceFailureReason::InvalidSourceData)));
         assert!(scan.report.diagnostics.iter().any(|diagnostic| {
             diagnostic.source_path == path.display().to_string()
-                && diagnostic.failure_kind == crate::connector_ingest_diagnostics::IngestFailureKind::UnparseableSource
+                && diagnostic.failure_kind
+                    == crate::connector_ingest_diagnostics::IngestFailureKind::UnparseableSource
         }));
     }
     assert_eq!(scan.report.summary.total(), 3);
@@ -332,26 +375,46 @@ fn codex_prefix_startup_consumer_failure_remains_terminal_after_source_refusal()
     for path in [&first, &later] {
         fs::write(path, fs::read(&refused)?)?;
     }
-    let ctx = ScanContext::with_roots(config.data_dir.clone(),
-        vec![ScanRoot::local(temp.path().to_path_buf())], None);
+    let ctx = ScanContext::with_roots(
+        config.data_dir.clone(),
+        vec![ScanRoot::local(temp.path().to_path_buf())],
+        None,
+    );
     let connector = crate::connectors::codex::CodexConnector::new();
-    let source = connector.discover_source_files(&ctx)?.into_iter()
-        .find(|source| source.source_path == refused).context("refused source")?;
+    let source = connector
+        .discover_source_files(&ctx)?
+        .into_iter()
+        .find(|source| source.source_path == refused)
+        .context("refused source")?;
     config.source_ledger = Arc::new(HashMap::from([(
         source_ledger_key(&source, &ctx).context("source key")?,
         serde_json::json!({"codex_prefix": "malformed"}).to_string(),
     )]));
     let (tx, rx) = bounded(8);
     drop(rx);
-    let mut sender = StreamingBatchSender::new(&tx, Arc::clone(&config.flow_limiter), "codex", true);
+    let mut sender =
+        StreamingBatchSender::new(&tx, Arc::clone(&config.flow_limiter), "codex", true);
     let mut prepared = Vec::new();
-    let error = scan_with_durable_source_boundaries(&connector, &ctx, &config, &mut sender, |conversation| {
-        prepared.push(conversation.source_path.clone());
-        Ok(Some(conversation))
-    }).err().context("disconnected consumer was hidden")?;
+    let error = scan_with_durable_source_boundaries(
+        &connector,
+        &ctx,
+        &config,
+        &mut sender,
+        |conversation| {
+            prepared.push(conversation.source_path.clone());
+            Ok(Some(conversation))
+        },
+    )
+    .err()
+    .context("disconnected consumer was hidden")?;
     assert!(is_streaming_consumer_disconnected(&error));
     assert_eq!(prepared, vec![first]);
-    assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&refused)
+    );
     Ok(())
 }
 #[cfg(unix)]
@@ -426,7 +489,15 @@ fn codex_prefix_rebuild_keeps_unusable_integrity_keys_fail_closed() -> Result<()
     assert_eq!(preserved["codex_prefix"], valid["codex_prefix"]);
     assert_eq!(preserved["publication_invalidated"], true);
     assert_eq!(preserved["watch_published"], false);
-    for key in ["malformed", "oversized", "grows_past_bound", "null", "boolean", "string", "array"] {
+    for key in [
+        "malformed",
+        "oversized",
+        "grows_past_bound",
+        "null",
+        "boolean",
+        "string",
+        "array",
+    ] {
         let marker = &rebuilt[key];
         assert!(marker.len() < 128, "unusable evidence must remain bounded");
         assert!(
@@ -456,7 +527,11 @@ fn codex_prefix_full_rebuild_unusable_receipt_does_not_starve_siblings() -> Resu
             fs::write(&healthy, fs::read(&refused)?)?;
             File::open(&healthy)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
             let root = if remote {
-                ScanRoot::remote(temp.path().to_path_buf(), Origin::remote("rebuild-proof"), None)
+                ScanRoot::remote(
+                    temp.path().to_path_buf(),
+                    Origin::remote("rebuild-proof"),
+                    None,
+                )
             } else {
                 ScanRoot::local(temp.path().to_path_buf())
             };
@@ -465,33 +540,58 @@ fn codex_prefix_full_rebuild_unusable_receipt_does_not_starve_siblings() -> Resu
             let sources = connector.discover_source_files(&ctx)?;
             assert_eq!(sources[0].source_path, refused);
             let refused_key = source_ledger_key(&sources[0], &ctx).context("refused key")?;
-            let healthy_source = sources.iter().find(|source| source.source_path == healthy)
+            let healthy_source = sources
+                .iter()
+                .find(|source| source.source_path == healthy)
                 .context("healthy source")?;
             let healthy_key = source_ledger_key(healthy_source, &ctx).context("healthy key")?;
             let invalid = if malformed {
                 "{\"codex_prefix\":".to_owned()
             } else {
-                serde_json::json!({"codex_prefix": {}, "padding": "x".repeat(256 * 1024)}).to_string()
+                serde_json::json!({"codex_prefix": {}, "padding": "x".repeat(256 * 1024)})
+                    .to_string()
             };
             config.source_ledger = Arc::new(prefix_integrity_observations(HashMap::from([
                 (refused_key.clone(), invalid),
                 (healthy_key.clone(), saved_row(healthy_source, Vec::new())),
             ])));
-            let scan = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
-            let error = scan.scan_error.as_ref().context("unusable proof was forgotten")?;
-            assert_eq!(scan.conversations.len(), 1, "malformed={malformed}, remote={remote}");
+            let scan =
+                collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
+            let error = scan
+                .scan_error
+                .as_ref()
+                .context("unusable proof was forgotten")?;
+            assert_eq!(
+                scan.conversations.len(),
+                1,
+                "malformed={malformed}, remote={remote}"
+            );
             assert_eq!(scan.conversations[0].source_path, healthy);
             assert_eq!(scan.entries.len(), 1);
             assert_eq!(scan.entries[0].key, healthy_key);
             let mut failed_paths = Vec::new();
-            assert!(crate::connectors::codex::for_each_source_failure(error, |path, _| {
-                failed_paths.push(path.to_path_buf());
-            }));
+            assert!(crate::connectors::codex::for_each_source_failure(
+                error,
+                |path, _| {
+                    failed_paths.push(path.to_path_buf());
+                }
+            ));
             assert_eq!(failed_paths, vec![refused.clone()]);
-            assert!(config.active_source_filter.take_deferred_sources().contains(&refused));
-            assert_eq!(config.incomplete_remote_sources.load(Ordering::Relaxed), remote);
+            assert!(
+                config
+                    .active_source_filter
+                    .take_deferred_sources()
+                    .contains(&refused)
+            );
+            assert_eq!(
+                config.incomplete_remote_sources.load(Ordering::Relaxed),
+                remote
+            );
             assert!(config.source_ledger.contains_key(&refused_key));
-            assert!(!config.source_ledger.contains_key(&healthy_key), "rebuild must disable reuse");
+            assert!(
+                !config.source_ledger.contains_key(&healthy_key),
+                "rebuild must disable reuse"
+            );
             assert!(scan.entries.iter().all(|entry| entry.key != refused_key));
         }
     }
@@ -2281,7 +2381,9 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
     // before parsing. The next source retains its indexed prefix and appends
     // a new contribution; only the rejected sibling withholds its receipt.
     fs::write(&paths[1], b"\xff\n")?;
-    OpenOptions::new().append(true).open(&paths[2])?
+    OpenOptions::new()
+        .append(true)
+        .open(&paths[2])?
         .write_all(message("new contribution").as_bytes())?;
     let next = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "codex", || Ok(()))?;
     assert!(next.scan_error.is_some());
@@ -2291,7 +2393,10 @@ fn gh555_failed_sibling_preserves_reuse_and_later_source_diagnostics() -> Result
     assert!(
         next.conversations.iter().any(|conversation| {
             conversation.source_path == paths[2]
-                && conversation.messages.iter().any(|message| message.content == "new contribution")
+                && conversation
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "new contribution")
         }),
         "a failed source must not starve the later admitted rollout"
     );
@@ -2675,7 +2780,10 @@ fn codex_canonical_refusal_stop_counts_only_the_later_successful_source() -> Res
     let (healthy, healthy_receipt) =
         canonical_refusal_packet(temp.path(), &config, "healthy-stop", 1, false)?;
     let mut legacy = refused.clone();
-    legacy.metadata["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.metadata["cass"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codex_stable_prefix");
     legacy.messages[0].content = "retained legacy variant before interruption".to_owned();
     persist::persist_conversation(&storage, &mut index, &legacy)?;
     index.commit()?;
@@ -2690,18 +2798,34 @@ fn codex_canonical_refusal_stop_counts_only_the_later_successful_source() -> Res
     drop(tx);
     let progress = Arc::new(IndexingProgress::default());
     let error = run_streaming_consumer(
-        rx, 1, &storage, &data_dir, Some(&mut index),
-        Arc::clone(&config.flow_limiter), &Some(progress),
-        LexicalPopulationStrategy::IncrementalInline, Some(123_456), None,
-    ).err().context("source-commit stop did not interrupt")?;
+        rx,
+        1,
+        &storage,
+        &data_dir,
+        Some(&mut index),
+        Arc::clone(&config.flow_limiter),
+        &Some(progress),
+        LexicalPopulationStrategy::IncrementalInline,
+        Some(123_456),
+        None,
+    )
+    .err()
+    .context("source-commit stop did not interrupt")?;
     assert!(error.downcast_ref::<IndexInterrupted>().is_some());
     assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
     let saved = storage.source_ingest_ledger_entries()?;
     assert_eq!(saved.get(&refused_key), Some(&invalidated));
-    assert_eq!(saved.get(&healthy_key), Some(&healthy_observation),
-        "the refused attempt must not consume the one-successful-source limit");
+    assert_eq!(
+        saved.get(&healthy_key),
+        Some(&healthy_observation),
+        "the refused attempt must not consume the one-successful-source limit"
+    );
     assert_canonical_refusal_repair_pending(&data_dir)?;
-    assert_eq!(index.doc_count()?, 1, "interruption must not commit the detached writer");
+    assert_eq!(
+        index.doc_count()?,
+        1,
+        "interruption must not commit the detached writer"
+    );
     Ok(())
 }
 
@@ -2718,7 +2842,10 @@ fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> 
     let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
     let (packet, receipt) = canonical_refusal_packet(temp.path(), &config, "late-slice", 4, false)?;
     let mut legacy = packet.clone();
-    legacy.metadata["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.metadata["cass"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codex_stable_prefix");
     legacy.messages = vec![legacy.messages[0].clone(), legacy.messages[3].clone()];
     legacy.messages[1].content = "canonical conflict in a later slice".to_owned();
     persist::persist_conversation(&storage, &mut index, &legacy)?;
@@ -2726,28 +2853,56 @@ fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> 
     let invalidated = invalidated_prefix_observation(&receipt.observation)?.unwrap();
     storage.raw().execute_compat(
         "INSERT INTO meta(key, value) VALUES(?1, ?2)",
-        &[ParamValue::from(receipt.key.as_str()), ParamValue::from(invalidated.as_str())],
+        &[
+            ParamValue::from(receipt.key.as_str()),
+            ParamValue::from(invalidated.as_str()),
+        ],
     )?;
     let error = persist::persist_conversations_batched_sliced(
-        &storage, Some(&mut index), std::slice::from_ref(&packet),
-        LexicalPopulationStrategy::IncrementalInline, true, false, Some(&data_dir),
-        persist::PersistHeartbeat::NONE, Some(&receipt),
-        persist::PersistSliceLimits { messages: 2, content_bytes: usize::MAX },
-    ).err().context("late divergent slice was accepted")?;
-    let refusal = source_exclusive_codex_canonical_refusal(&error, "codex", std::slice::from_ref(&packet))
-        .context("late conflict lost its typed source identity")?;
-    assert_eq!(count_total_messages_exact(&storage)?, 3,
-        "the first slice committed idx 1; the failing second transaction rolled back idx 2");
+        &storage,
+        Some(&mut index),
+        std::slice::from_ref(&packet),
+        LexicalPopulationStrategy::IncrementalInline,
+        true,
+        false,
+        Some(&data_dir),
+        persist::PersistHeartbeat::NONE,
+        Some(&receipt),
+        persist::PersistSliceLimits {
+            messages: 2,
+            content_bytes: usize::MAX,
+        },
+    )
+    .err()
+    .context("late divergent slice was accepted")?;
+    let refusal =
+        source_exclusive_codex_canonical_refusal(&error, "codex", std::slice::from_ref(&packet))
+            .context("late conflict lost its typed source identity")?;
+    assert_eq!(
+        count_total_messages_exact(&storage)?,
+        3,
+        "the first slice committed idx 1; the failing second transaction rolled back idx 2"
+    );
     let outcome = defer_startup_codex_canonical_refusal(&storage, &data_dir, refusal)?;
     assert!(outcome.lexical_update_deferred);
     assert!(outcome.scan_had_errors);
-    assert_eq!(outcome.deferred_sources, BTreeSet::from([packet.source_path]));
-    assert_eq!(storage.source_ingest_ledger_entries()?.get(&receipt.key), Some(&invalidated));
+    assert_eq!(
+        outcome.deferred_sources,
+        BTreeSet::from([packet.source_path])
+    );
+    assert_eq!(
+        storage.source_ingest_ledger_entries()?.get(&receipt.key),
+        Some(&invalidated)
+    );
     assert_canonical_refusal_repair_pending(&data_dir)?;
     drop(index);
     rebuild_tantivy_from_db_deferred_startup(&db_path, &data_dir, 1, None)?;
     let index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
-    assert_eq!(index.doc_count()?, 3, "authoritative repair retains the actual earlier commit");
+    assert_eq!(
+        index.doc_count()?,
+        3,
+        "authoritative repair retains the actual earlier commit"
+    );
     Ok(())
 }
 
@@ -2762,11 +2917,17 @@ fn codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes()
     let storage = FrankenStorage::open(&data_dir.join("archive.db"))?;
     let (packet, receipt) = canonical_refusal_packet(temp.path(), &config, "marker-io", 1, false)?;
     let mut legacy = persist::map_to_internal(&packet);
-    legacy.metadata_json["cass"].as_object_mut().unwrap().remove("codex_stable_prefix");
+    legacy.metadata_json["cass"]
+        .as_object_mut()
+        .unwrap()
+        .remove("codex_stable_prefix");
     legacy.messages[0].content = "retained canonical marker failure variant".to_owned();
     let agent = storage.ensure_agent(&crate::model::types::Agent {
-        id: None, slug: "codex".to_owned(), name: "Codex".to_owned(),
-        version: None, kind: crate::model::types::AgentKind::Cli,
+        id: None,
+        slug: "codex".to_owned(),
+        name: "Codex".to_owned(),
+        version: None,
+        kind: crate::model::types::AgentKind::Cli,
     })?;
     storage.insert_conversation_tree_with_analytics(agent, None, &legacy, false)?;
     // A directory at the file destination makes the atomic checkpoint rename
@@ -2777,10 +2938,24 @@ fn codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes()
     send_canonical_refusal_done(&tx)?;
     drop(tx);
     let error = run_streaming_consumer(
-        rx, 1, &storage, &data_dir, None, Arc::clone(&config.flow_limiter), &None,
-        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild, Some(123_456), None,
-    ).err().context("checkpoint I/O failure was swallowed")?;
-    assert!(error.downcast_ref::<crate::storage::sqlite::CodexCanonicalRefusal>().is_none());
+        rx,
+        1,
+        &storage,
+        &data_dir,
+        None,
+        Arc::clone(&config.flow_limiter),
+        &None,
+        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+        Some(123_456),
+        None,
+    )
+    .err()
+    .context("checkpoint I/O failure was swallowed")?;
+    assert!(
+        error
+            .downcast_ref::<crate::storage::sqlite::CodexCanonicalRefusal>()
+            .is_none()
+    );
     assert!(error.downcast_ref::<std::io::Error>().is_some());
     assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
     assert_eq!(storage.get_connector_last_scan_ts("codex")?, None);
@@ -2795,23 +2970,34 @@ fn codex_canonical_refusal_classification_is_typed_and_source_exclusive() -> Res
     let temp = TempDir::new()?;
     let (_, ctx, config) = codex_prefix_fixture(&temp)?;
     let (packets, _) = collect_ledger_scan(
-        &crate::connectors::codex::CodexConnector::new(), &ctx, &config, "codex",
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
     )?;
     let packet = &packets[0];
-    let refusal = || anyhow::Error::new(CodexCanonicalRefusal {
-        provider: crate::connectors::codex::StablePrefixProvider::Codex,
-        source_path: packet.source_path.clone(),
-        external_id: packet.external_id.clone(),
-        conversation_id: 42,
-        reason: CodexCanonicalRefusalReason::ProjectionMismatch(0),
-    }).context("canonical transaction");
+    let refusal = || {
+        anyhow::Error::new(CodexCanonicalRefusal {
+            provider: crate::connectors::codex::StablePrefixProvider::Codex,
+            source_path: packet.source_path.clone(),
+            external_id: packet.external_id.clone(),
+            conversation_id: 42,
+            reason: CodexCanonicalRefusalReason::ProjectionMismatch(0),
+        })
+        .context("canonical transaction")
+    };
     let error = refusal();
     assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &packets).is_some());
     assert!(source_exclusive_codex_canonical_refusal(&error, "claude_code", &packets).is_none());
     assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &[]).is_none());
-    assert!(source_exclusive_codex_canonical_refusal(
-        &error, "codex", &[packet.clone(), packet.clone()],
-    ).is_none());
+    assert!(
+        source_exclusive_codex_canonical_refusal(
+            &error,
+            "codex",
+            &[packet.clone(), packet.clone()],
+        )
+        .is_none()
+    );
     for field in ["path", "external_id", "provider"] {
         let mut changed = packet.clone();
         match field {
@@ -2823,18 +3009,29 @@ fn codex_canonical_refusal_classification_is_typed_and_source_exclusive() -> Res
         assert!(source_exclusive_codex_canonical_refusal(&error, "codex", &[changed]).is_none());
     }
     let invalid_data = anyhow::Error::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidData, error.to_string(),
+        std::io::ErrorKind::InvalidData,
+        error.to_string(),
     ));
     assert!(source_exclusive_codex_canonical_refusal(&invalid_data, "codex", &packets).is_none());
     let database_error = anyhow::Error::new(crate::franken_sync::FrankenError::Busy);
     assert!(source_exclusive_codex_canonical_refusal(&database_error, "codex", &packets).is_none());
     let close_error = persist::error_after_writer_close_failure(
-        refusal(), anyhow::Error::new(crate::franken_sync::FrankenError::Busy),
+        refusal(),
+        anyhow::Error::new(crate::franken_sync::FrankenError::Busy),
     );
-    assert!(close_error.downcast_ref::<CodexCanonicalRefusal>().is_none());
-    assert!(close_error.downcast_ref::<crate::franken_sync::FrankenError>().is_some());
+    assert!(
+        close_error
+            .downcast_ref::<CodexCanonicalRefusal>()
+            .is_none()
+    );
+    assert!(
+        close_error
+            .downcast_ref::<crate::franken_sync::FrankenError>()
+            .is_some()
+    );
     let historical_error = persist::error_after_writer_close_failure(
-        anyhow::anyhow!("ordinary write failure"), anyhow::anyhow!("ordinary close failure"),
+        anyhow::anyhow!("ordinary write failure"),
+        anyhow::anyhow!("ordinary close failure"),
     );
     assert_eq!(historical_error.to_string(), "ordinary write failure");
     Ok(())

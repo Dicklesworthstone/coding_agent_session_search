@@ -3222,18 +3222,22 @@ mod tests {
     fn test_compute_fingerprint() {
         // Shared with the browser reporter. UTF-16 sorting swaps the last
         // two filenames relative to Rust's UTF-8 path ordering.
-        let files = [("z.txt", "1"), ("\u{10000}.txt", "2"), ("\u{e000}.txt", "3")]
-            .into_iter()
-            .map(|(path, digit)| {
-                (
-                    path.to_owned(),
-                    IntegrityEntry {
-                        sha256: digit.repeat(64),
-                        size: 1,
-                    },
-                )
-            })
-            .collect();
+        let files = [
+            ("z.txt", "1"),
+            ("\u{10000}.txt", "2"),
+            ("\u{e000}.txt", "3"),
+        ]
+        .into_iter()
+        .map(|(path, digit)| {
+            (
+                path.to_owned(),
+                IntegrityEntry {
+                    sha256: digit.repeat(64),
+                    size: 1,
+                },
+            )
+        })
+        .collect();
 
         let manifest = IntegrityManifest {
             version: 1,

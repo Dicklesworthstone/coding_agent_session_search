@@ -23,10 +23,10 @@ mod source_ledger_tests;
 mod source_writer_probe;
 pub(crate) mod staging_reclaim;
 mod sync_archive;
-#[cfg(test)]
-mod watch_ingestion_tests;
 #[cfg(all(test, unix))]
 mod watch_codex_preflight_tests;
+#[cfg(test)]
+mod watch_ingestion_tests;
 mod watch_source_cache;
 mod watch_source_ledger;
 mod watch_source_stability;
@@ -11139,7 +11139,9 @@ fn semantic_vector_matches_current_contract(
 /// Resolve the local input contract without loading a model or constructing
 /// an external provider. Admission and delta publication must use the same
 /// metadata even when no inference is needed.
-pub(crate) fn semantic_local_embedder_metadata(requested_embedder: &str) -> Option<(String, usize)> {
+pub(crate) fn semantic_local_embedder_metadata(
+    requested_embedder: &str,
+) -> Option<(String, usize)> {
     if matches!(requested_embedder, "hash" | "fnv1a-384") {
         return Some(("fnv1a-384".to_string(), 384));
     }
@@ -15868,9 +15870,7 @@ fn bounded_rebuild_prefix_observation(observation: &str) -> Result<Option<String
     invalidated_prefix_observation(observation)
 }
 
-fn prefix_integrity_observations(
-    observations: HashMap<String, String>,
-) -> HashMap<String, String> {
+fn prefix_integrity_observations(observations: HashMap<String, String>) -> HashMap<String, String> {
     let mut integrity = HashMap::new();
     for (key, observation) in observations {
         match bounded_rebuild_prefix_observation(&observation) {
@@ -16005,9 +16005,8 @@ fn scan_with_durable_source_boundaries(
         Default::default()
     };
     let flush_error = std::cell::RefCell::new(None);
-    let source_failures = std::cell::RefCell::new(
-        crate::connectors::codex::SourceAdmissionFailures::default(),
-    );
+    let source_failures =
+        std::cell::RefCell::new(crate::connectors::codex::SourceAdmissionFailures::default());
     let flush_source = || {
         let mut sender = sender.borrow_mut();
         if let Some(path) = &sender.pending_prefix_source {
@@ -16083,10 +16082,14 @@ fn scan_with_durable_source_boundaries(
             // A prior proof belongs to this source alone. Preserve its retry
             // debt and report the refusal after scanning healthy siblings;
             // only a failed sender/flush may latch the entire producer off.
-            config.active_source_filter.defer_source(&source.source_path);
+            config
+                .active_source_filter
+                .defer_source(&source.source_path);
             sender.borrow_mut().partial_sources_observed = true;
             if source.origin.is_remote() {
-                config.incomplete_remote_sources.store(true, Ordering::Relaxed);
+                config
+                    .incomplete_remote_sources
+                    .store(true, Ordering::Relaxed);
             }
             source_failures.borrow_mut().record(source, error);
             return false;
@@ -17501,7 +17504,8 @@ fn run_streaming_consumer(
                                 name: connector_name.to_string(),
                                 ..Default::default()
                             });
-                        stats.error = Some(format!("source prefix publication deferred: {error:#}"));
+                        stats.error =
+                            Some(format!("source prefix publication deferred: {error:#}"));
                         tracing::warn!(connector = connector_name, error = %error,
                             "source prefix changed before canonical publication; retaining retry");
                         drop(conversations);
@@ -17600,9 +17604,8 @@ fn run_streaming_consumer(
                             t_index = None;
                             lexical_strategy =
                                 LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild;
-                            let deferred = defer_startup_codex_canonical_refusal(
-                                storage, data_dir, refusal,
-                            );
+                            let deferred =
+                                defer_startup_codex_canonical_refusal(storage, data_dir, refusal);
                             if deferred.is_ok() {
                                 canonically_refused_connectors.insert(connector_name.to_string());
                                 connector_stats
@@ -18191,7 +18194,10 @@ where
         // source-local canonical refusal. The fallback must preserve that
         // transition until run_index discards the owner and rebuilds.
         let (remaining_index, remaining_strategy) = if completed.lexical_update_deferred {
-            (None, LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild)
+            (
+                None,
+                LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+            )
         } else {
             (t_index, lexical_strategy)
         };
@@ -20956,7 +20962,10 @@ fn run_index_with_storage_ownership(
                     for (source_id, fingerprint) in &mirror_fingerprints_to_store {
                         // A matching whole-root receipt would bypass per-source
                         // retry markers. Replace even an older matching receipt.
-                        let fingerprint = if crate::raw_mirror::capture_refused_for_origin(&opts.data_dir, source_id) {
+                        let fingerprint = if crate::raw_mirror::capture_refused_for_origin(
+                            &opts.data_dir,
+                            source_id,
+                        ) {
                             "raw_capture_pending"
                         } else {
                             fingerprint.as_str()
@@ -23467,10 +23476,7 @@ struct BackgroundSemanticProgress<'a> {
 }
 
 impl<'a> BackgroundSemanticProgress<'a> {
-    fn new(
-        progress: Option<&'a Arc<IndexingProgress>>,
-        progress_bump: &'a Arc<AtomicI64>,
-    ) -> Self {
+    fn new(progress: Option<&'a Arc<IndexingProgress>>, progress_bump: &'a Arc<AtomicI64>) -> Self {
         let prior = progress.map(|progress| {
             (
                 progress.phase.load(Ordering::Relaxed),
@@ -35717,9 +35723,12 @@ fn opencode_watch_candidates(root: &ScanRoot) -> Vec<PathBuf> {
 }
 
 fn selected_opencode_database(root: &ScanRoot, database: &Path) -> Option<PathBuf> {
-    opencode_watch_candidates(root).into_iter().find(|configured| {
-        configured == database || dunce::canonicalize(configured).is_ok_and(|path| path == database)
-    })
+    opencode_watch_candidates(root)
+        .into_iter()
+        .find(|configured| {
+            configured == database
+                || dunce::canonicalize(configured).is_ok_and(|path| path == database)
+        })
 }
 
 /// Share Hermes's shallow profile discovery with watch registration. The
@@ -38209,10 +38218,13 @@ fn reindex_paths_with_semantic_delta(
                 // Only incomplete-cache misses reach this indexed read. Keep
                 // the lock scoped to the bounded metadata query, never source
                 // verification, parsing, raw capture, or spool delivery.
-                let storage = storage.lock()
+                let storage = storage
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
                 watch_source_cache::lookup_watch_source_observation(
-                    &storage, key, opts.progress.as_deref(),
+                    &storage,
+                    key,
+                    opts.progress.as_deref(),
                 )
             },
             &mut |mut conversation| {
@@ -38550,10 +38562,8 @@ fn reindex_paths_with_semantic_delta(
             // bounded chunk is admitted, finish its canonical and lexical
             // writes before observing a later stop. The shared latch remains
             // set for the shutdown watchdog and other threads throughout.
-            let mut admitted_batch = watch_stop::AdmittedBatch::enter(
-                opts.progress.as_deref(),
-                explicit_watch_once,
-            )?;
+            let mut admitted_batch =
+                watch_stop::AdmittedBatch::enter(opts.progress.as_deref(), explicit_watch_once)?;
             if explicit_watch_once && remaining_conversations == conv_count {
                 tracing::warn!(
                     ?kind,
@@ -38573,15 +38583,17 @@ fn reindex_paths_with_semantic_delta(
                     .lock()
                     .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
                 preflight_watch_codex_sources(
-                    &storage, &mut source_ledger, &mut chunk, &opts.progress,
+                    &storage,
+                    &mut source_ledger,
+                    &mut chunk,
+                    &opts.progress,
                 )?
             };
-            deferred_conversations = deferred_conversations
-                .saturating_add(preflight.deferred_conversations);
+            deferred_conversations =
+                deferred_conversations.saturating_add(preflight.deferred_conversations);
             if let Some(refusal) = preflight.first_refusal {
-                canonical_preflight_error.get_or_insert_with(|| {
-                    format!("Codex canonical source deferred: {refusal}")
-                });
+                canonical_preflight_error
+                    .get_or_insert_with(|| format!("Codex canonical source deferred: {refusal}"));
                 if let Some(progress) = &opts.progress
                     && let Ok(mut stats) = progress.stats.lock()
                 {
@@ -38826,11 +38838,7 @@ fn reindex_paths_with_semantic_delta(
                     } else {
                         Vec::new()
                     };
-                    source_ledger.publish_batch(
-                        &storage,
-                        &chunk,
-                        &completed_debts,
-                    )?;
+                    source_ledger.publish_batch(&storage, &chunk, &completed_debts)?;
                 }
             }
 
@@ -45614,9 +45622,8 @@ pub mod persist {
                 conv
             };
             let mut redactor = super::redact_secrets::MemoizingRedactor::new();
-            let internal = map_to_internal_with_redactor_and_heartbeat(
-                input, Some(&mut redactor), heartbeat,
-            );
+            let internal =
+                map_to_internal_with_redactor_and_heartbeat(input, Some(&mut redactor), heartbeat);
             if let Some(progress) = heartbeat.progress {
                 progress.check_stop()?;
             }
@@ -77638,9 +77645,14 @@ c.close()
                 fs::remove_file(&sidecar).unwrap();
                 let after_checkpoint = classify_paths(vec![sidecar.clone()], &roots, false);
                 let checkpointed = classify_paths(vec![sidecar.clone()], &roots, true);
-                let shm = sidecar.extension().is_some_and(|extension| extension == "db-shm");
+                let shm = sidecar
+                    .extension()
+                    .is_some_and(|extension| extension == "db-shm");
                 if shm {
-                    assert!(after_checkpoint.is_empty(), "a live SHM unlink is not a commit");
+                    assert!(
+                        after_checkpoint.is_empty(),
+                        "a live SHM unlink is not a commit"
+                    );
                 } else {
                     assert_eq!(after_checkpoint.len(), 1);
                     assert_eq!(after_checkpoint[0].1.path, database);
@@ -78287,7 +78299,10 @@ c.close()
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
-                .env("HERMES_SQLITE_DB", tmp.path().join("overrides/history.sqlite"))
+                .env(
+                    "HERMES_SQLITE_DB",
+                    tmp.path().join("overrides/history.sqlite"),
+                )
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -79260,8 +79275,14 @@ c.close()
                 tracing::subscriber::with_default(subscriber, || run_index(opts.clone(), None));
             assert!(observed.load(Ordering::SeqCst), "no batch was admitted");
             let error = result.expect_err("stop must remain an interrupted result");
-            assert!(error.downcast_ref::<IndexInterrupted>().is_some(), "{error:#}");
-            assert!(progress.stop_requested(), "the shared stop must remain latched");
+            assert!(
+                error.downcast_ref::<IndexInterrupted>().is_some(),
+                "{error:#}"
+            );
+            assert!(
+                progress.stop_requested(),
+                "the shared stop must remain latched"
+            );
 
             let storage = FrankenStorage::open(&opts.db_path)?;
             let committed = watch_lexical_canonical_rows(&storage);
@@ -79289,7 +79310,11 @@ c.close()
             run_index(opts.clone(), None)?;
             let recovered = FrankenStorage::open(&opts.db_path)?;
             let final_rows = watch_lexical_canonical_rows(&recovered);
-            assert_eq!(final_rows.len(), 12, "resume must finish without duplicate rows");
+            assert_eq!(
+                final_rows.len(),
+                12,
+                "resume must finish without duplicate rows"
+            );
             assert!(committed.iter().all(|row| final_rows.contains(row)));
             assert_eq!(
                 recovered.raw().query_row_map(
@@ -79301,12 +79326,19 @@ c.close()
                 "complete retry must discharge the original replay debt"
             );
             assert_eq!(
-                recovered.raw().query_row_map("PRAGMA integrity_check", &[], |row| {
-                    row.get_typed::<String>(0)
-                })?,
+                recovered
+                    .raw()
+                    .query_row_map("PRAGMA integrity_check", &[], |row| {
+                        row.get_typed::<String>(0)
+                    })?,
                 "ok"
             );
-            assert!(recovered.raw().query("PRAGMA foreign_key_check")?.is_empty());
+            assert!(
+                recovered
+                    .raw()
+                    .query("PRAGMA foreign_key_check")?
+                    .is_empty()
+            );
             recovered.close()?;
             assert_eq!(watch_lexical_search_ids(&index_path, marker).len(), 6);
             assert!(fs::read(data_dir.join("index-run.lock"))?.is_empty());
@@ -79412,7 +79444,9 @@ c.close()
             assert!(!progress.total_is_final.load(Ordering::Relaxed));
             assert!(progress.is_rebuilding.load(Ordering::Relaxed));
             assert_eq!(
-                progress.rebuild_pipeline_queue_depth.load(Ordering::Relaxed),
+                progress
+                    .rebuild_pipeline_queue_depth
+                    .load(Ordering::Relaxed),
                 3,
                 "semantic maintenance must preserve the lexical pipeline evidence"
             );

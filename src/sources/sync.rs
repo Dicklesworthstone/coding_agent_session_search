@@ -1277,24 +1277,28 @@ impl SyncEngine {
                 continue;
             }
 
-            let result = sync_transcript_layout(&mirror_dir, remote_path, |destination| match method {
-                SyncMethod::Rsync => self.sync_path_rsync(
-                    host,
-                    remote_path,
-                    destination,
-                    remote_home.as_deref(),
-                    remote_is_openrsync,
-                ),
-                SyncMethod::WslRsync => {
-                    self.sync_path_wsl_rsync(host, remote_path, destination, remote_home.as_deref())
-                }
-                SyncMethod::Scp => {
-                    self.sync_path_scp(host, remote_path, destination, remote_home.as_deref())
-                }
-                SyncMethod::Sftp => {
-                    self.sync_path_sftp(host, remote_path, destination, remote_home.as_deref())
-                }
-            });
+            let result =
+                sync_transcript_layout(&mirror_dir, remote_path, |destination| match method {
+                    SyncMethod::Rsync => self.sync_path_rsync(
+                        host,
+                        remote_path,
+                        destination,
+                        remote_home.as_deref(),
+                        remote_is_openrsync,
+                    ),
+                    SyncMethod::WslRsync => self.sync_path_wsl_rsync(
+                        host,
+                        remote_path,
+                        destination,
+                        remote_home.as_deref(),
+                    ),
+                    SyncMethod::Scp => {
+                        self.sync_path_scp(host, remote_path, destination, remote_home.as_deref())
+                    }
+                    SyncMethod::Sftp => {
+                        self.sync_path_sftp(host, remote_path, destination, remote_home.as_deref())
+                    }
+                });
             report.add_path_result(result);
         }
 
@@ -3156,9 +3160,7 @@ impl SyncIndexJournal {
                     ));
                 }
                 let state: SyncIndexJournalState = serde_json::from_str(&encoded)
-                    .map_err(|error| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
-                    })?;
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
                 if !(1..=2).contains(&state.version) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -3221,18 +3223,12 @@ impl SyncIndexJournal {
         Ok(needs_index)
     }
 
-    fn source_context(
-        source: &SourceDefinition,
-        contract: &str,
-    ) -> Result<String, std::io::Error> {
+    fn source_context(source: &SourceDefinition, contract: &str) -> Result<String, std::io::Error> {
         let encoded = serde_json::to_vec(&(contract, source)).map_err(std::io::Error::other)?;
         Ok(blake3::hash(&encoded).to_hex().to_string())
     }
 
-    pub fn pending_sources<'a>(
-        &self,
-        sources: impl IntoIterator<Item = &'a str>,
-    ) -> Vec<String> {
+    pub fn pending_sources<'a>(&self, sources: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         sources
             .into_iter()
             .filter(|source| self.pending.contains(*source))
@@ -3796,7 +3792,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn sync_index_journal_survives_interruption_and_transport_status_saves() {
         let temp = TempDir::new().unwrap();
@@ -3805,7 +3800,11 @@ mod tests {
         let other = SourceDefinition::ssh("other-host", "user@other");
         {
             let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-            assert!(journal.mark_pending(&source, Some("ingest-contract")).unwrap());
+            assert!(
+                journal
+                    .mark_pending(&source, Some("ingest-contract"))
+                    .unwrap()
+            );
             let persisted: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(persisted["pending"], serde_json::json!(["workstation"]));
@@ -3815,10 +3814,18 @@ mod tests {
         }
 
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-        assert!(journal.mark_pending(&source, Some("ingest-contract")).unwrap());
+        assert!(
+            journal
+                .mark_pending(&source, Some("ingest-contract"))
+                .unwrap()
+        );
         assert_eq!(journal.pending_sources(["workstation"]), ["workstation"]);
-        journal.mark_pending(&other, Some("ingest-contract")).unwrap();
-        journal.clear_sources([&source], Some("ingest-contract")).unwrap();
+        journal
+            .mark_pending(&other, Some("ingest-contract"))
+            .unwrap();
+        journal
+            .clear_sources([&source], Some("ingest-contract"))
+            .unwrap();
         drop(journal);
 
         let journal = SyncIndexJournal::acquire(temp.path()).unwrap();
@@ -3831,12 +3838,16 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let source = SourceDefinition::ssh("workstation", "user@workstation");
         let mut owner = SyncIndexJournal::acquire(temp.path()).unwrap();
-        owner.mark_pending(&source, Some("ingest-contract")).unwrap();
+        owner
+            .mark_pending(&source, Some("ingest-contract"))
+            .unwrap();
         let busy = SyncIndexJournal::acquire(temp.path())
             .err()
             .expect("second sync must not overlap transfer/index");
         assert_eq!(busy.kind(), std::io::ErrorKind::WouldBlock);
-        owner.clear_sources([&source], Some("ingest-contract")).unwrap();
+        owner
+            .clear_sources([&source], Some("ingest-contract"))
+            .unwrap();
         let busy = SyncIndexJournal::acquire(temp.path())
             .err()
             .expect("clearing debt does not release the invocation lease");
@@ -3854,25 +3865,43 @@ mod tests {
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
         assert!(journal.pending_sources(["workstation"]).is_empty());
         assert!(!temp.path().join("sync_index_pending.json").exists());
-        assert!(journal.mark_pending(&source, Some("ingest-contract")).unwrap());
-        journal.clear_sources([&source], Some("ingest-contract")).unwrap();
+        assert!(
+            journal
+                .mark_pending(&source, Some("ingest-contract"))
+                .unwrap()
+        );
+        journal
+            .clear_sources([&source], Some("ingest-contract"))
+            .unwrap();
         drop(journal);
 
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
         assert!(
-            !journal.mark_pending(&source, Some("ingest-contract")).unwrap(),
+            !journal
+                .mark_pending(&source, Some("ingest-contract"))
+                .unwrap(),
             "a proven unchanged source may avoid another index"
         );
-        journal.clear_sources([&source], Some("ingest-contract")).unwrap();
+        journal
+            .clear_sources([&source], Some("ingest-contract"))
+            .unwrap();
         let mut moved = source.clone();
         moved.host = Some("user@replacement".to_string());
         assert!(
-            journal.mark_pending(&moved, Some("ingest-contract")).unwrap(),
+            journal
+                .mark_pending(&moved, Some("ingest-contract"))
+                .unwrap(),
             "a reused name must not inherit another source's completion"
         );
-        journal.clear_sources([&moved], Some("ingest-contract")).unwrap();
+        journal
+            .clear_sources([&moved], Some("ingest-contract"))
+            .unwrap();
         moved.paths.push("/different/.codex/sessions".to_string());
-        assert!(journal.mark_pending(&moved, Some("ingest-contract")).unwrap());
+        assert!(
+            journal
+                .mark_pending(&moved, Some("ingest-contract"))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3880,13 +3909,17 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let source = SourceDefinition::ssh("workstation", "user@workstation");
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-        journal.clear_sources([&source], Some("old-contract")).unwrap();
+        journal
+            .clear_sources([&source], Some("old-contract"))
+            .unwrap();
         assert!(journal.mark_pending(&source, Some("new-contract")).unwrap());
         journal.clear_sources([&source], None).unwrap();
         assert!(journal.pending_sources(["workstation"]).is_empty());
         assert!(!journal.completed.contains_key("workstation"));
         assert!(journal.mark_pending(&source, None).unwrap());
-        journal.clear_sources([&source], Some("new-contract")).unwrap();
+        journal
+            .clear_sources([&source], Some("new-contract"))
+            .unwrap();
         assert!(journal.mark_pending(&source, None).unwrap());
     }
 
@@ -3896,20 +3929,40 @@ mod tests {
         let source = SourceDefinition::ssh("workstation", "user@workstation");
         let other = SourceDefinition::ssh("other-host", "user@other");
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-        journal.clear_sources([&source, &other], Some("ingest-contract")).unwrap();
+        journal
+            .clear_sources([&source, &other], Some("ingest-contract"))
+            .unwrap();
         journal.invalidate_sources(["workstation"]).unwrap();
         drop(journal);
 
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-        assert!(journal.mark_pending(&source, Some("ingest-contract")).unwrap());
-        assert!(!journal.mark_pending(&other, Some("ingest-contract")).unwrap());
-        journal.clear_sources([&source, &other], Some("ingest-contract")).unwrap();
+        assert!(
+            journal
+                .mark_pending(&source, Some("ingest-contract"))
+                .unwrap()
+        );
+        assert!(
+            !journal
+                .mark_pending(&other, Some("ingest-contract"))
+                .unwrap()
+        );
+        journal
+            .clear_sources([&source, &other], Some("ingest-contract"))
+            .unwrap();
         journal.invalidate_all_completed().unwrap();
         drop(journal);
 
         let mut journal = SyncIndexJournal::acquire(temp.path()).unwrap();
-        assert!(journal.mark_pending(&source, Some("ingest-contract")).unwrap());
-        assert!(journal.mark_pending(&other, Some("ingest-contract")).unwrap());
+        assert!(
+            journal
+                .mark_pending(&source, Some("ingest-contract"))
+                .unwrap()
+        );
+        assert!(
+            journal
+                .mark_pending(&other, Some("ingest-contract"))
+                .unwrap()
+        );
     }
 
     #[test]
@@ -3944,8 +3997,7 @@ mod tests {
         let target = temp.path().join("unrelated.json");
         let encoded = r#"{"version":1,"pending":["workstation"]}"#;
         std::fs::write(&target, encoded).unwrap();
-        std::os::unix::fs::symlink(&target, temp.path().join("sync_index_pending.json"))
-            .unwrap();
+        std::os::unix::fs::symlink(&target, temp.path().join("sync_index_pending.json")).unwrap();
         assert!(SyncIndexJournal::acquire(temp.path()).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), encoded);
     }

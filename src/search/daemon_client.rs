@@ -99,7 +99,8 @@ impl IdentityCheckedLocalEmbedder {
         // default bound implementation catches malformed vectors first.
         outcome.map_err(|error| match error {
             SearchError::InvalidConfig { ref field, .. }
-                if field == "identity_bound_embedding.values" || field == "embedder.batch_length" =>
+                if field == "identity_bound_embedding.values"
+                    || field == "embedder.batch_length" =>
             {
                 Self::invalid_output()
             }
@@ -379,7 +380,10 @@ mod tests {
             Ok(IdentityBoundEmbedding { values, identity })
         }
 
-        fn embed_batch_bound_sync(&self, texts: &[&str]) -> SearchResult<Vec<IdentityBoundEmbedding>> {
+        fn embed_batch_bound_sync(
+            &self,
+            texts: &[&str],
+        ) -> SearchResult<Vec<IdentityBoundEmbedding>> {
             let vectors = self.embed_batch_sync(texts)?;
             let mut batch: Vec<_> = vectors
                 .into_iter()
@@ -505,7 +509,10 @@ mod tests {
                 fallback.embed_sync("private query").map(drop),
                 fallback.embed_batch_sync(&["one", "two"]).map(drop),
             ] {
-                assert!(matches!(result, Err(SearchError::UnverifiableRemoteSpace { .. })));
+                assert!(matches!(
+                    result,
+                    Err(SearchError::UnverifiableRemoteSpace { .. })
+                ));
             }
             // Fail at the first foreign single, or discard the full native
             // batch when only its final response carries a foreign identity.

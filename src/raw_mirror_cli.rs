@@ -305,10 +305,14 @@ fn capture_identity(provider: &str, source_id: &str, path: &Path) -> [u8; 32] {
 /// but must still allow the refused recovery bytes to be captured later.
 pub(crate) fn capture_refused_for_origin(data_dir: &Path, source_id: &str) -> bool {
     active_capture_run(data_dir).is_some_and(|state| {
-        let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.pending_overflowed
             || !state.receipt.skipped_sources_exact
-            || state.refused_remote_origins.contains(&blake3::hash(source_id.as_bytes()))
+            || state
+                .refused_remote_origins
+                .contains(&blake3::hash(source_id.as_bytes()))
     })
 }
 
@@ -319,12 +323,16 @@ pub(crate) fn capture_refused_for_source(
     path: &Path,
 ) -> bool {
     active_capture_run(data_dir).is_some_and(|state| {
-        let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.pending_overflowed || !state.receipt.skipped_sources_exact {
             return true;
         }
         !state.pending.is_empty()
-            && state.pending.contains(&capture_identity(provider, source_id, path))
+            && state
+                .pending
+                .contains(&capture_identity(provider, source_id, path))
     })
 }
 
@@ -335,14 +343,18 @@ pub(super) fn observe_capture_result(
     let Some(state) = active_capture_run(input.data_dir) else {
         return;
     };
-    let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.receipt.completed {
         return;
     }
     let Some(error) = error else {
         if !state.pending.is_empty() {
             state.pending.remove(&capture_identity(
-                input.provider, input.source_id, input.source_path,
+                input.provider,
+                input.source_id,
+                input.source_path,
             ));
         }
         return;
@@ -647,9 +659,24 @@ mod tests {
             &source,
             7,
         );
-        assert!(capture_refused_for_source(data.path(), "private-provider", "private-origin", &source));
-        assert!(!capture_refused_for_source(data.path(), "other-provider", "private-origin", &source));
-        assert!(!capture_refused_for_source(data.path(), "private-provider", "other-origin", &source));
+        assert!(capture_refused_for_source(
+            data.path(),
+            "private-provider",
+            "private-origin",
+            &source
+        ));
+        assert!(!capture_refused_for_source(
+            data.path(),
+            "other-provider",
+            "private-origin",
+            &source
+        ));
+        assert!(!capture_refused_for_source(
+            data.path(),
+            "private-provider",
+            "other-origin",
+            &source
+        ));
         assert!(!capture_refused_for_origin(data.path(), "private-origin"));
         let first = read_capture_receipt(data.path()).unwrap();
         assert_eq!(
@@ -763,7 +790,10 @@ mod tests {
         assert_eq!(read_capture_receipt(data.path()).unwrap().pause_attempts, 0);
         observe_capture_result(&input, None);
         assert!(!pending());
-        observe_capture_result(&input, Some(&anyhow::anyhow!("source deliberately omitted")));
+        observe_capture_result(
+            &input,
+            Some(&anyhow::anyhow!("source deliberately omitted")),
+        );
         assert!(!pending());
     }
 

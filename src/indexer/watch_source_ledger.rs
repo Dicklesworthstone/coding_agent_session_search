@@ -74,8 +74,7 @@ impl WatchSourceLedger {
     pub(super) fn may_publish_source(&self, path: &Path) -> bool {
         !self.canonical_refused_paths.contains(path)
             && self.completions.get(path).is_none_or(|completion| {
-                completion.certified
-                    && !self.canonical_refused_keys.contains(&completion.entry.key)
+                completion.certified && !self.canonical_refused_keys.contains(&completion.entry.key)
             })
     }
 
@@ -87,9 +86,14 @@ impl WatchSourceLedger {
         let key = self.completions.get(path).map(|entry| &entry.entry.key);
         let new_path = !self.canonical_refused_paths.contains(path);
         let new_key = key.is_some_and(|key| !self.canonical_refused_keys.contains(key));
-        let bytes = self.canonical_refusal_bytes
+        let bytes = self
+            .canonical_refusal_bytes
             .saturating_add(if new_path { path.as_os_str().len() } else { 0 })
-            .saturating_add(if new_key { key.map_or(0, String::len) } else { 0 });
+            .saturating_add(if new_key {
+                key.map_or(0, String::len)
+            } else {
+                0
+            });
         anyhow::ensure!(
             (!new_path || self.canonical_refused_paths.len() < MAX_RECEIPT_ENTRIES)
                 && (!new_key || self.canonical_refused_keys.len() < MAX_RECEIPT_ENTRIES)
@@ -198,8 +202,16 @@ impl WatchSourceLedger {
         deliver: &mut dyn FnMut(NormalizedConversation) -> Result<bool>,
     ) -> Result<()> {
         self.scan_with_ledger_lookup(
-            connector, connector_name, ctx, saved, allow_reuse, replay_canonical,
-            active_filter, progress, &mut |_| Ok(SourceObservationLookup::Unusable), deliver,
+            connector,
+            connector_name,
+            ctx,
+            saved,
+            allow_reuse,
+            replay_canonical,
+            active_filter,
+            progress,
+            &mut |_| Ok(SourceObservationLookup::Unusable),
+            deliver,
         )
     }
 
@@ -253,9 +265,8 @@ impl WatchSourceLedger {
         let filtered = Cell::new(false);
         let ledger = RefCell::new(self);
         let terminal_admission_error = RefCell::new(None);
-        let source_failures = RefCell::new(
-            crate::connectors::codex::SourceAdmissionFailures::default(),
-        );
+        let source_failures =
+            RefCell::new(crate::connectors::codex::SourceAdmissionFailures::default());
         let mut should_scan = |source: &DiscoveredSourceFile| {
             if terminal_admission_error.borrow().is_some() {
                 return false;
@@ -301,7 +312,9 @@ impl WatchSourceLedger {
                     ),
             );
             let key = source_ledger_key(source, &ctx);
-            let mut saved_observation = key.as_ref().and_then(|key| saved.get(key))
+            let mut saved_observation = key
+                .as_ref()
+                .and_then(|key| saved.get(key))
                 .map(|observation| Cow::Borrowed(observation.as_str()));
             let prefix_provider =
                 crate::connectors::codex::StablePrefixProvider::from_slug(&source.provider_slug);
@@ -309,9 +322,9 @@ impl WatchSourceLedger {
                 && saved_observation.is_none()
                 && saved.contains_key(super::watch_source_cache::INCOMPLETE_SOURCE_LEDGER_KEY)
             {
-                let resolved = key.as_deref().map_or(
-                    Ok(SourceObservationLookup::Unusable), &mut *lookup,
-                );
+                let resolved = key
+                    .as_deref()
+                    .map_or(Ok(SourceObservationLookup::Unusable), &mut *lookup);
                 match resolved {
                     Ok(SourceObservationLookup::Absent) => {}
                     Ok(SourceObservationLookup::Observation(observation)) => {
@@ -330,9 +343,8 @@ impl WatchSourceLedger {
                     Err(error) => {
                         ledger.borrow_mut().unstable_sources = true;
                         active_filter.defer_source(&source.source_path);
-                        *terminal_admission_error.borrow_mut() = Some(error.context(
-                            "reading omitted watch source observation",
-                        ));
+                        *terminal_admission_error.borrow_mut() =
+                            Some(error.context("reading omitted watch source observation"));
                         return false;
                     }
                 }
@@ -846,7 +858,8 @@ mod canonical_refusal_tests {
     }
 
     #[test]
-    fn canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets() -> Result<()> {
+    fn canonical_refusal_shared_key_aliases_cannot_publish_or_consume_remaining_packets()
+    -> Result<()> {
         let temp = tempfile::tempdir()?;
         let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
         let path = temp.path().join("rollout.jsonl");
@@ -866,23 +879,45 @@ mod canonical_refusal_tests {
         assert_eq!(ledger.completed_source_paths().count(), 0);
         let charged = ledger.canonical_refusal_bytes;
         ledger.defer_canonical_source(&path)?;
-        assert_eq!(ledger.canonical_refusal_bytes, charged, "duplicate deferral is idempotent");
-        ledger.publish_batch(&storage, &[packet(&path), packet(&path), packet(&alias)], &[])?;
+        assert_eq!(
+            ledger.canonical_refusal_bytes, charged,
+            "duplicate deferral is idempotent"
+        );
+        ledger.publish_batch(
+            &storage,
+            &[packet(&path), packet(&path), packet(&alias)],
+            &[],
+        )?;
         assert_eq!(ledger.completions[&path].remaining, 2);
         assert_eq!(ledger.completions[&alias].remaining, 1);
-        assert_eq!(storage.source_ingest_ledger_entries()?.get(key).map(String::as_str), Some(proof));
+        assert_eq!(
+            storage
+                .source_ingest_ledger_entries()?
+                .get(key)
+                .map(String::as_str),
+            Some(proof)
+        );
         Ok(())
     }
 
     #[test]
-    fn canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic() -> Result<()> {
+    fn canonical_refusal_without_completion_stays_explicit_and_budget_failure_is_atomic()
+    -> Result<()> {
         let path = PathBuf::from("/source/without-completion.jsonl");
         let mut ledger = WatchSourceLedger::default();
         assert!(ledger.may_publish_source(&path));
         ledger.defer_canonical_source(&path)?;
-        assert!(!ledger.may_publish_source(&path), "missing completion must not restore authority");
-        ledger.completions.insert(path.clone(), completion("source_ingest_v1:late", 1));
-        assert!(!ledger.may_publish_source(&path), "a later completion must not erase a refusal");
+        assert!(
+            !ledger.may_publish_source(&path),
+            "missing completion must not restore authority"
+        );
+        ledger
+            .completions
+            .insert(path.clone(), completion("source_ingest_v1:late", 1));
+        assert!(
+            !ledger.may_publish_source(&path),
+            "a later completion must not erase a refusal"
+        );
         ledger.canonical_refusal_bytes = MAX_CANONICAL_REFUSAL_BYTES;
         let other = PathBuf::from("/source/over-budget.jsonl");
         let error = ledger.defer_canonical_source(&other).unwrap_err();

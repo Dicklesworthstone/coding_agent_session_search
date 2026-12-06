@@ -2503,9 +2503,8 @@ fn gh565_forget_retries_with_retired_fallback_and_publishes_lexical_index() -> T
         )?;
         writer.execute("PRAGMA journal_mode=WAL")?;
         writer.execute("PRAGMA wal_autocheckpoint=0")?;
-        writer.execute(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('gh565_wal_fixture','old')",
-        )?;
+        writer
+            .execute("INSERT OR REPLACE INTO meta(key,value) VALUES('gh565_wal_fixture','old')")?;
         let old = fs::read(sidecar("-shm"))?;
         let checkpoint = writer.query("PRAGMA wal_checkpoint(TRUNCATE)")?;
         assert_eq!(checkpoint[0].get_typed::<i64>(0)?, 0);
@@ -2668,8 +2667,7 @@ fn gh565_forget_retries_with_retired_fallback_and_publishes_lexical_index() -> T
                 .ok_or("missing forget failure envelope")?,
         )?;
         assert_eq!(
-            envelope["error"]["kind"],
-            "lexical-rebuild",
+            envelope["error"]["kind"], "lexical-rebuild",
             "same-selector retry must pass WAL admission and attempt pending repair: {stderr}"
         );
 
@@ -2681,9 +2679,7 @@ fn gh565_forget_retries_with_retired_fallback_and_publishes_lexical_index() -> T
         assert_eq!(
             storage
                 .raw()
-                .query(
-                    "SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'"
-                )?
+                .query("SELECT value FROM meta WHERE key = 'forget_derived_rebuild_pending'")?
                 .len(),
             1,
             "SQL repair marker must survive each failed publication"

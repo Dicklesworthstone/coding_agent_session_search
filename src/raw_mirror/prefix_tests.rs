@@ -537,10 +537,16 @@ fn append_after_raw_admission_keeps_the_admitted_prefix() -> Result<()> {
         assert!(fs::metadata(&source)?.len() > proof.admitted_bytes);
         assert_eq!(captured.source_size_bytes, proof.committed_bytes);
         assert_eq!(captured.source_content_blake3, proof.blake3);
-        assert_eq!(super::append_tests::read_capture(&data, &captured), complete);
+        assert_eq!(
+            super::append_tests::read_capture(&data, &captured),
+            complete
+        );
         let full = capture_source_file(input(&data, &source))?;
         assert_ne!(full.manifest_id, captured.manifest_id);
-        assert_eq!(super::append_tests::read_capture(&data, &full), fs::read(&source)?);
+        assert_eq!(
+            super::append_tests::read_capture(&data, &full),
+            fs::read(&source)?
+        );
         assert_eq!(storage_summary(&data).manifest_count, 2);
     }
     Ok(())

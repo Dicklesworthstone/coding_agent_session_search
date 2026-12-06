@@ -37,8 +37,8 @@ use crate::search::model_download::{
 use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
 use crate::search::privacy::PrivacySnapshot;
 use crate::search::semantic_manifest::{
-    SemanticCurrentPointerV1, SemanticManifest, SemanticShardManifest, SemanticShardRecord, TierKind,
-    checked_semantic_shard_path, semantic_shard_artifact_path_is_safe,
+    SemanticCurrentPointerV1, SemanticManifest, SemanticShardManifest, SemanticShardRecord,
+    TierKind, checked_semantic_shard_path, semantic_shard_artifact_path_is_safe,
 };
 use crate::search::vector_index::{
     ROLE_ASSISTANT, ROLE_USER, SemanticFilterMaps, SemanticIndexArtifact,
@@ -2076,11 +2076,19 @@ mod tests {
             }
             manifest.fast_tier = (change != "withdrawn").then_some(record);
             manifest.save(root)?;
-            assert!(matches!(
-                probe_hash_semantic_availability(root),
-                SemanticAvailability::IndexStale { .. }
-            ), "{change}");
-            assert!(load_hash_semantic_context_strict(root, &db).context.is_none(), "{change}");
+            assert!(
+                matches!(
+                    probe_hash_semantic_availability(root),
+                    SemanticAvailability::IndexStale { .. }
+                ),
+                "{change}"
+            );
+            assert!(
+                load_hash_semantic_context_strict(root, &db)
+                    .context
+                    .is_none(),
+                "{change}"
+            );
         }
         manifest.fast_tier = Some(published);
         // An uncertified declaration cannot borrow the read policy of a

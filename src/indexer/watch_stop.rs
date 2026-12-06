@@ -84,8 +84,8 @@ mod tests {
     }
 
     #[test]
-    fn admitted_watch_batch_keeps_stop_latched_and_restores_sql_cancellation()
-    -> anyhow::Result<()> {
+    fn admitted_watch_batch_keeps_stop_latched_and_restores_sql_cancellation() -> anyhow::Result<()>
+    {
         let progress = Arc::new(IndexingProgress::default());
         let unrelated = IndexingProgress::default();
         let connection = Connection::open(":memory:")?;
@@ -120,7 +120,10 @@ mod tests {
             Err(FrankenError::Abort)
         ));
         drop(original_sql_scope);
-        assert_eq!(connection.query("SELECT value FROM committed_batch")?.len(), 1);
+        assert_eq!(
+            connection.query("SELECT value FROM committed_batch")?.len(),
+            1
+        );
         connection.close()?;
         Ok(())
     }

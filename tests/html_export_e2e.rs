@@ -159,13 +159,21 @@ fn export_output_preserves_sources_and_replaces_an_ordinary_destination()
     #[cfg(target_os = "linux")]
     {
         let result = export(Path::new("/dev/stdout"))?;
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         assert!(String::from_utf8_lossy(&result.stdout).contains("exportprivacycanary"));
     }
 
     fs::write(root.path().join("saved.md"), b"prior export")?;
     let result = export(Path::new("saved.md"))?;
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let saved = fs::read_to_string(root.path().join("saved.md"))?;
     assert!(saved.contains("exportprivacycanary"));
     assert!(!saved.contains(EXPORT_PRIVACY_SECRET));
@@ -695,7 +703,8 @@ fn browser_capture_credentials_require_explicit_export_opt_in()
             "cookies": [{"name":"sid","value":"fixture-cookie-material","path":"/public"}]
         },
         "response": {"headers": [{"name":"Set-Cookie","value":"sid=fixture-cookie-material"}]}
-    }]}}).to_string();
+    }]}})
+    .to_string();
     let records = [
         serde_json::json!({"type":"user","message":{"role":"user","content":"Inspect capture"}}),
         serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[{

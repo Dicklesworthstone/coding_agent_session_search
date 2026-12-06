@@ -1918,8 +1918,9 @@ mod tests {
             "/cookies/0/value",
             "/env/0/value",
         ] {
-            *expected.pointer_mut(pointer).ok_or("missing fixture field")? =
-                serde_json::json!("[REDACTED]");
+            *expected
+                .pointer_mut(pointer)
+                .ok_or("missing fixture field")? = serde_json::json!("[REDACTED]");
         }
         assert_eq!(redact_json(&input), expected);
         assert_eq!(redact_json(&expected), expected);

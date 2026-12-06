@@ -430,8 +430,8 @@ fn ssh_sources_sync_rsync() {
 #[ignore = "requires Docker, OpenSSH and rsync"]
 fn ssh_sources_sync_retries_index_after_zero_transfer() {
     use fs2::FileExt;
-    use std::io::Write;
     use serde_json::{Value, json};
+    use std::io::Write;
 
     assert!(docker_available(), "explicit retry test requires Docker");
     assert!(
@@ -621,8 +621,15 @@ fn ssh_sources_sync_retries_index_after_zero_transfer() {
     let search = |marker: &str| {
         let output = command()
             .args([
-                "search", marker, "--robot", "--mode", "lexical", "--source",
-                "retry-source", "--no-maintenance", "--no-daemon",
+                "search",
+                marker,
+                "--robot",
+                "--mode",
+                "lexical",
+                "--source",
+                "retry-source",
+                "--no-maintenance",
+                "--no-daemon",
             ])
             .output()
             .unwrap();

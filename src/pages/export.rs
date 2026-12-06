@@ -168,7 +168,10 @@ impl ExportEngine {
                     for (key, new_key) in renames {
                         if let Some(item) = map.remove(&key) {
                             crate::indexer::redact_secrets::insert_redacted_json_entry(
-                                map, &mut suffixes, new_key, item,
+                                map,
+                                &mut suffixes,
+                                new_key,
+                                item,
                             );
                         }
                     }

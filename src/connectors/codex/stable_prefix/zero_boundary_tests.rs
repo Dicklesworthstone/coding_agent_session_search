@@ -1,10 +1,8 @@
 //! The active prefix router must not delegate a nonempty zero-boundary source
 //! to the legacy EOF parser. Exercise real connector delivery and completion.
 
+use super::super::{CodexConnector, Connector, DiscoveredSourceFile, ScanContext, ScanRoot};
 use super::*;
-use super::super::{
-    CodexConnector, Connector, DiscoveredSourceFile, ScanContext, ScanRoot,
-};
 use franken_agent_detection::{SourceCompletion, SourceScanHooks};
 use serde_json::json;
 use std::time::{Duration, SystemTime};
@@ -146,7 +144,9 @@ fn first_prompt_waits_for_lf_and_neighbor_then_preserves_the_response_projection
     assert_eq!(conversation.messages[1].idx, 1);
     assert_eq!(conversation.messages[1].content, "after prompt");
     assert_eq!(attempt.completions.len(), 1);
-    let receipt = attempt.completions[0].as_ref().context("typed prefix completion")?;
+    let receipt = attempt.completions[0]
+        .as_ref()
+        .context("typed prefix completion")?;
     assert!(receipt.partial);
     assert!(!receipt.inactive_eof);
     assert_eq!(receipt.message_count, 2);
@@ -157,7 +157,9 @@ fn first_prompt_waits_for_lf_and_neighbor_then_preserves_the_response_projection
     assert_eq!(replay.conversations.len(), 1);
     assert_eq!(replay.conversations[0].messages.len(), 2);
     assert_eq!(replay.completions.len(), 1);
-    let repeated = replay.completions[0].as_ref().context("typed replay completion")?;
+    let repeated = replay.completions[0]
+        .as_ref()
+        .context("typed replay completion")?;
     assert_eq!(repeated.messages_blake3, receipt.messages_blake3);
     assert_eq!(repeated.committed_bytes, receipt.committed_bytes);
     assert_eq!(fs::read_to_string(&path)?, format!("{event}\n{appended}"));
@@ -177,7 +179,9 @@ fn inactive_complete_eof_and_abandoned_suffix_keep_the_existing_recovery_policy(
         assert_eq!(attempt.conversations[0].messages.len(), 1);
         assert_eq!(attempt.conversations[0].messages[0].content, "kept");
         assert_eq!(attempt.completions.len(), 1);
-        let receipt = attempt.completions[0].as_ref().context("typed inactive completion")?;
+        let receipt = attempt.completions[0]
+            .as_ref()
+            .context("typed inactive completion")?;
         assert!(receipt.inactive_eof);
         assert!(!receipt.partial);
         assert_eq!(receipt.admitted_bytes, body.len() as u64);

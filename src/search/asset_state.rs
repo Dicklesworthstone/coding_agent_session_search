@@ -1127,7 +1127,9 @@ fn semantic_state_from_availability_inner(
     };
     let base_hnsw_path = match base_record {
         Some(record) => crate::search::model_manager::declared_ann_path(manifest, record, data_dir),
-        None => base_embedder_id.as_deref().map(|id| hnsw_index_path(data_dir, id)),
+        None => base_embedder_id
+            .as_deref()
+            .map(|id| hnsw_index_path(data_dir, id)),
     };
     let mut runtime = semantic_runtime_surface(SemanticRuntimeInputs {
         manifest,
@@ -1322,7 +1324,9 @@ fn semantic_runtime_surface(inputs: SemanticRuntimeInputs<'_>) -> SemanticRuntim
     {
         crate::search::model_manager::declared_ann_path(manifest, record, data_dir)
     } else {
-        effective_embedder_id.as_deref().map(|id| hnsw_index_path(data_dir, id))
+        effective_embedder_id
+            .as_deref()
+            .map(|id| hnsw_index_path(data_dir, id))
     };
 
     if quality_queryable || fast_queryable {

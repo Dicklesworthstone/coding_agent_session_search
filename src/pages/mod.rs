@@ -58,8 +58,7 @@ fn is_injected_json(value: &serde_json::Value) -> bool {
     }
 
     let mut possible_hook = false;
-    visit(value, &mut possible_hook)
-        || (possible_hook && is_skill_injection(&value.to_string()))
+    visit(value, &mut possible_hook) || (possible_hook && is_skill_injection(&value.to_string()))
 }
 
 /// A nonempty archive MessagePack column supersedes its legacy JSON shadow.

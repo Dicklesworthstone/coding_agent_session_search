@@ -758,8 +758,7 @@ mod tests {
             |conversation| augment_modern_codex_messages(conversation, None),
         )?;
         assert_eq!(
-            delivered,
-            1,
+            delivered, 1,
             "ordinary enrichment still follows regular symlinks"
         );
 

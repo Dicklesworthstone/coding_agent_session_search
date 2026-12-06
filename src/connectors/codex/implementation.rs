@@ -219,12 +219,11 @@ fn augment_modern_codex_reader(
     // The primary parser keeps exact output text but compacts raw extras on
     // large rollouts. Match source occurrences against this initial inventory;
     // newly enriched rows must never replenish it.
-    let mut source_order =
-        if super::stable_prefix::guarded_parser_view(&conversation.source_path) {
-            Some(message_order::SourceOrder::new(&conversation.messages)?)
-        } else {
-            None
-        };
+    let mut source_order = if super::stable_prefix::guarded_parser_view(&conversation.source_path) {
+        Some(message_order::SourceOrder::new(&conversation.messages)?)
+    } else {
+        None
+    };
     let mut record_ordinal = 0_usize;
     let mut signature_writer = BufWriter::new(blake3::Hasher::new());
     let mut message_indices_by_signature = HashMap::new();
@@ -238,7 +237,10 @@ fn augment_modern_codex_reader(
         let signature = modern_codex_message_signature(message);
         let raw_signature = modern_codex_raw_signature(&mut signature_writer, &message.extra)?;
         if native_web_search(message)
-            && message.invocations.first().is_some_and(|call| call.call_id.is_none())
+            && message
+                .invocations
+                .first()
+                .is_some_and(|call| call.call_id.is_none())
         {
             *remaining_idless_web_searches
                 .entry(raw_signature)
@@ -378,9 +380,8 @@ fn augment_modern_codex_reader(
                     created_at: raw.get("timestamp").and_then(parse_timestamp),
                     content_hash: *blake3::hash(output.as_bytes()).as_bytes(),
                 };
-                if consume_initial_occurrence(
-                    remaining_compacted_tool_outputs.get_mut(&signature),
-                ) {
+                if consume_initial_occurrence(remaining_compacted_tool_outputs.get_mut(&signature))
+                {
                     continue;
                 }
                 true
@@ -398,12 +399,13 @@ fn augment_modern_codex_reader(
                 None => modern_codex_raw_signature(&mut signature_writer, &message.extra)?,
             };
             let web = native_web_search(&message);
-            let idless_web =
-                web && message.invocations.first().is_some_and(|call| call.call_id.is_none());
+            let idless_web = web
+                && message
+                    .invocations
+                    .first()
+                    .is_some_and(|call| call.call_id.is_none());
             if idless_web
-                && consume_initial_occurrence(
-                    remaining_idless_web_searches.get_mut(&raw_signature),
-                )
+                && consume_initial_occurrence(remaining_idless_web_searches.get_mut(&raw_signature))
             {
                 continue;
             }
@@ -425,7 +427,9 @@ fn augment_modern_codex_reader(
                 // a learned raw, call-ID, or text alias from a different row.
                 None
             } else if source_order.is_some() && message_order::is_enrichment_event(&raw) {
-                source_order.as_mut().and_then(|order| order.match_event(&message))
+                source_order
+                    .as_mut()
+                    .and_then(|order| order.match_event(&message))
             } else {
                 message_indices_by_raw_entry
                     .get(&raw_signature)
@@ -488,10 +492,16 @@ fn augment_modern_codex_reader(
             .iter()
             .filter_map(|message| message.created_at)
         {
-            conversation.started_at =
-                Some(conversation.started_at.map_or(timestamp, |old| old.min(timestamp)));
-            conversation.ended_at =
-                Some(conversation.ended_at.map_or(timestamp, |old| old.max(timestamp)));
+            conversation.started_at = Some(
+                conversation
+                    .started_at
+                    .map_or(timestamp, |old| old.min(timestamp)),
+            );
+            conversation.ended_at = Some(
+                conversation
+                    .ended_at
+                    .map_or(timestamp, |old| old.max(timestamp)),
+            );
         }
     } else if added {
         conversation.messages.sort_by(|left, right| {

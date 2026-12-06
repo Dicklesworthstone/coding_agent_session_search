@@ -1317,10 +1317,8 @@ fn exported_database_serves_ordered_viewer_queries_without_temporary_sorts() -> 
     };
     ExportEngine::new(&source, &output, filter).execute(|_, _| {}, None)?;
 
-    let viewer = rusqlite::Connection::open_with_flags(
-        &output,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let viewer =
+        rusqlite::Connection::open_with_flags(&output, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let window = "SELECT id FROM messages WHERE conversation_id = 1
                   ORDER BY idx, id LIMIT 50 OFFSET 0";
     let recent = "SELECT id FROM conversations ORDER BY started_at DESC, id DESC LIMIT 2";

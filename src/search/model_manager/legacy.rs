@@ -42,7 +42,9 @@ impl Monolith {
             });
         }
         let index_path = match record {
-            Some(record) => checked_monolithic_path(data_dir, &record.index_path).map_err(failed)?,
+            Some(record) => {
+                checked_monolithic_path(data_dir, &record.index_path).map_err(failed)?
+            }
             None => vector_index_path(data_dir, embedder_id),
         };
         if !semantic_artifact_candidate_exists(&index_path).map_err(failed)? {
@@ -51,7 +53,8 @@ impl Monolith {
         let ann_path = match record {
             Some(record) => serving_ann_path(&manifest, record, data_dir),
             None => Ok(select_existing_ann_candidate(hnsw_index_path(
-                data_dir, embedder_id,
+                data_dir,
+                embedder_id,
             ))),
         };
         Ok(Self {
@@ -72,7 +75,9 @@ impl Monolith {
                 || record.chunking_version != crate::search::policy::CHUNKING_STRATEGY_VERSION
                 || record.tier != producer_tier(embedder_id))
         {
-            return Err("semantic artifact ledger has an incompatible producer contract".to_owned());
+            return Err(
+                "semantic artifact ledger has an incompatible producer contract".to_owned(),
+            );
         }
         let ann_path = self.ann_path.as_ref().ok().cloned().flatten();
         let artifact =

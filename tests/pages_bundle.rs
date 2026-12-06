@@ -2613,8 +2613,9 @@ mod tests {
                 && crypto_worker_js
                     .contains("await inflateInto(compressedChunk, destination, controller.signal)")
                 && crypto_worker_js.contains("payload.chunk_size")
-                && crypto_worker_js
-                    .contains("dbBytes.subarray(totalDecrypted, totalDecrypted + payload.chunk_size)")
+                && crypto_worker_js.contains(
+                    "dbBytes.subarray(totalDecrypted, totalDecrypted + payload.chunk_size)"
+                )
                 && crypto_worker_js.contains("destination.set(block, written);")
                 && crypto_worker_js.contains("block.fill(0);")
                 && !crypto_worker_js.contains("const plaintextChunks = [];")

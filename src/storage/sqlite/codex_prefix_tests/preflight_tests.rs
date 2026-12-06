@@ -53,15 +53,19 @@ fn codex_preflight_preserves_legacy_metadata_and_missing_derived_lookup() -> Res
                 let fixture = Fixture::new(3, false, true)?;
                 let id = fixture.seed(&fixture.legacy(if append { 2 } else { 3 }))?;
                 if missing_lookup {
-                    fixture.storage.raw().execute(
-                        "DELETE FROM conversation_external_tail_lookup",
-                    )?;
+                    fixture
+                        .storage
+                        .raw()
+                        .execute("DELETE FROM conversation_external_tail_lookup")?;
                 }
                 let metadata = fixture.metadata_columns(id)?;
                 assert!(read_only_probe(&fixture, &fixture.conversation)?.is_none());
                 assert_eq!(fixture.metadata_columns(id)?, metadata);
                 assert!(
-                    fixture.metadata(id)?.pointer("/cass/codex_prefix_required").is_none(),
+                    fixture
+                        .metadata(id)?
+                        .pointer("/cass/codex_prefix_required")
+                        .is_none(),
                     "a read-only compatible result cannot perform a legacy upgrade"
                 );
                 let lookup_count: i64 = fixture.storage.raw().query_row_map(
@@ -109,15 +113,15 @@ fn codex_preflight_returns_only_typed_exact_history_refusals() -> Result<()> {
                 legacy.messages.push(extra);
                 (fixture.seed(&legacy)?, fixture.conversation.clone())
             }
-            "protocol" => (
-                fixture.seed(&fixture.conversation)?,
-                fixture.legacy(3),
-            ),
+            "protocol" => (fixture.seed(&fixture.conversation)?, fixture.legacy(3)),
             _ => unreachable!(),
         };
         // Known legacy conflicts must also be discoverable without the
         // derived cache; the probe must not populate it as a side effect.
-        fixture.storage.raw().execute("DELETE FROM conversation_external_tail_lookup")?;
+        fixture
+            .storage
+            .raw()
+            .execute("DELETE FROM conversation_external_tail_lookup")?;
         let refusal = read_only_probe(&fixture, &incoming)?
             .with_context(|| format!("{case}: expected a known canonical refusal"))?;
         assert_eq!(refusal.provider, StablePrefixProvider::Codex);
@@ -126,13 +130,16 @@ fn codex_preflight_returns_only_typed_exact_history_refusals() -> Result<()> {
         assert_eq!(refusal.external_id, incoming.external_id);
         match case {
             "projection" => assert!(matches!(
-                refusal.reason, CodexCanonicalRefusalReason::ProjectionMismatch(0)
+                refusal.reason,
+                CodexCanonicalRefusalReason::ProjectionMismatch(0)
             )),
             "boundary" => assert!(matches!(
-                refusal.reason, CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                refusal.reason,
+                CodexCanonicalRefusalReason::HistoryBeyondPrefix
             )),
             "protocol" => assert!(matches!(
-                refusal.reason, CodexCanonicalRefusalReason::PrefixRequired
+                refusal.reason,
+                CodexCanonicalRefusalReason::PrefixRequired
             )),
             _ => unreachable!(),
         }
@@ -187,13 +194,19 @@ fn codex_preflight_uses_exact_external_identity_and_allows_path_aliases() -> Res
 }
 
 #[test]
-fn codex_preflight_preserves_ordinary_packets_and_rejects_malformed_unknown_prefixes() -> Result<()> {
+fn codex_preflight_preserves_ordinary_packets_and_rejects_malformed_unknown_prefixes() -> Result<()>
+{
     let fixture = Fixture::new(3, false, true)?;
     fixture.seed(&fixture.legacy(2))?;
     assert!(read_only_probe(&fixture, &fixture.legacy(3))?.is_none());
     for case in [
-        "proof", "schema", "provider", "path", "ambiguous-providers",
-        "repeated-index", "outside-index",
+        "proof",
+        "schema",
+        "provider",
+        "path",
+        "ambiguous-providers",
+        "repeated-index",
+        "outside-index",
     ] {
         for unknown_identity in [false, true] {
             let mut malformed = fixture.conversation.clone();
@@ -228,8 +241,12 @@ fn codex_preflight_preserves_ordinary_packets_and_rejects_malformed_unknown_pref
                 _ => unreachable!(),
             }
             let error = read_only_probe(&fixture, &malformed)
-                .err().context("malformed prefix became a no-known-conflict result")?;
-            assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none(), "{case}");
+                .err()
+                .context("malformed prefix became a no-known-conflict result")?;
+            assert!(
+                error.downcast_ref::<CodexCanonicalRefusal>().is_none(),
+                "{case}"
+            );
         }
     }
     Ok(())
@@ -244,7 +261,11 @@ fn codex_preflight_metadata_checks_keep_binary_precedence_and_output_budget() ->
     let at_limit = at_limit.to_string();
     assert_eq!(at_limit.len(), MAX_SOURCE_PREFIX_METADATA_BYTES);
     let cases = [
-        ("json-invalid", Some("INVALID_CANONICAL_JSON".to_owned()), None),
+        (
+            "json-invalid",
+            Some("INVALID_CANONICAL_JSON".to_owned()),
+            None,
+        ),
         (
             "binary-invalid",
             Some("{\"legacy_archive\":true}".to_owned()),
@@ -268,8 +289,12 @@ fn codex_preflight_metadata_checks_keep_binary_precedence_and_output_budget() ->
             let id = fixture.seed(&legacy)?;
             fixture.replace_metadata(id, json.as_deref(), binary.as_deref())?;
             let error = read_only_probe(&fixture, &fixture.conversation)
-                .err().with_context(|| format!("{case}: invalid metadata became compatible"))?;
-            assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none(), "{case}");
+                .err()
+                .with_context(|| format!("{case}: invalid metadata became compatible"))?;
+            assert!(
+                error.downcast_ref::<CodexCanonicalRefusal>().is_none(),
+                "{case}"
+            );
             let expected = match case {
                 "json-invalid" => "JSON metadata",
                 "binary-invalid" => "MessagePack metadata",
@@ -300,10 +325,14 @@ fn codex_preflight_success_cannot_bypass_a_later_canonical_conflict() -> Result<
             fparams![id],
         )?;
         let before = persisted_snapshot(&fixture.storage)?;
-        let error = fixture.ingest(&fixture.conversation, batched)
-            .err().context("an earlier compatible probe bypassed the write guard")?;
+        let error = fixture
+            .ingest(&fixture.conversation, batched)
+            .err()
+            .context("an earlier compatible probe bypassed the write guard")?;
         assert!(matches!(
-            error.downcast_ref::<CodexCanonicalRefusal>().map(|refusal| &refusal.reason),
+            error
+                .downcast_ref::<CodexCanonicalRefusal>()
+                .map(|refusal| &refusal.reason),
             Some(CodexCanonicalRefusalReason::ProjectionMismatch(0))
         ));
         assert_eq!(persisted_snapshot(&fixture.storage)?, before);
@@ -347,9 +376,10 @@ fn codex_preflight_and_writers_reject_a_raced_foreign_derived_lookup() -> Result
                     }
                     _ => unreachable!(),
                 }
-                let foreign_id = fixture.storage.insert_conversation_tree_with_analytics(
-                    foreign_agent, None, &foreign, false,
-                )?.conversation_id;
+                let foreign_id = fixture
+                    .storage
+                    .insert_conversation_tree_with_analytics(foreign_agent, None, &foreign, false)?
+                    .conversation_id;
                 assert_ne!(foreign_id, id);
                 assert!(read_only_probe(&fixture, &fixture.conversation)?.is_none());
                 let lookup_key = conversation_external_lookup_key(
@@ -372,17 +402,26 @@ fn codex_preflight_and_writers_reject_a_raced_foreign_derived_lookup() -> Result
                 let before = persisted_snapshot(&fixture.storage)?;
                 // The last preflight succeeded. The actual writer must still
                 // reject an ID that no longer represents the exact canonical key.
-                let error = fixture.ingest(&fixture.conversation, batched)
-                    .err().context("a stale preflight admitted a foreign canonical target")?;
+                let error = fixture
+                    .ingest(&fixture.conversation, batched)
+                    .err()
+                    .context("a stale preflight admitted a foreign canonical target")?;
                 assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none());
-                assert!(error.to_string().contains("exact external identity"), "{error:#}");
+                assert!(
+                    error.to_string().contains("exact external identity"),
+                    "{error:#}"
+                );
                 assert_eq!(persisted_snapshot(&fixture.storage)?, before);
 
                 if provider == StablePrefixProvider::Codex {
                     let error = read_only_probe(&fixture, &fixture.conversation)
-                        .err().context("a misbound cache became an isolatable history conflict")?;
+                        .err()
+                        .context("a misbound cache became an isolatable history conflict")?;
                     assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none());
-                    assert!(error.to_string().contains("exact canonical identity"), "{error:#}");
+                    assert!(
+                        error.to_string().contains("exact canonical identity"),
+                        "{error:#}"
+                    );
                 } else {
                     // This Codex-only probe makes no conclusion for other providers,
                     // including after its generalized write guard rejected.
@@ -402,8 +441,11 @@ fn codex_preflight_query_failure_is_terminal_and_ends_the_snapshot() -> Result<(
     fixture.storage.raw().execute(
         "ALTER TABLE conversation_external_tail_lookup RENAME TO preflight_missing_lookup",
     )?;
-    let error = fixture.storage.codex_canonical_preflight_refusal(&fixture.conversation)
-        .err().context("a missing canonical lookup table was silently ignored")?;
+    let error = fixture
+        .storage
+        .codex_canonical_preflight_refusal(&fixture.conversation)
+        .err()
+        .context("a missing canonical lookup table was silently ignored")?;
     assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none());
     let mut next = fixture.storage.raw().transaction()?;
     next.rollback()?;
@@ -433,14 +475,23 @@ fn codex_preflight_preserves_foreign_provider_error_precedence() -> Result<()> {
                 fixture.legacy(3)
             };
             let error = read_only_probe(&fixture, &incoming)
-                .err().context("foreign canonical provider became a known refusal")?;
+                .err()
+                .context("foreign canonical provider became a known refusal")?;
             assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none());
-            assert!(error.to_string().contains("prefix provider differs"), "{error:#}");
+            assert!(
+                error.to_string().contains("prefix provider differs"),
+                "{error:#}"
+            );
             let before = persisted_snapshot(&fixture.storage)?;
-            let error = fixture.ingest(&incoming, batched)
-                .err().context("writer accepted another provider's canonical requirement")?;
+            let error = fixture
+                .ingest(&incoming, batched)
+                .err()
+                .context("writer accepted another provider's canonical requirement")?;
             assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none());
-            assert!(error.to_string().contains("prefix provider differs"), "{error:#}");
+            assert!(
+                error.to_string().contains("prefix provider differs"),
+                "{error:#}"
+            );
             assert_eq!(persisted_snapshot(&fixture.storage)?, before);
         }
     }
@@ -453,7 +504,10 @@ fn codex_preflight_does_not_certify_claude_or_weaken_its_write_guard() -> Result
         let fixture = Fixture::for_provider(3, false, true, StablePrefixProvider::ClaudeCode)?;
         let id = fixture.seed(&fixture.legacy(2))?;
         let mut alias = fixture.conversation.clone();
-        alias.source_path = fixture._directory.path().join("same-claude-session-alias.jsonl");
+        alias.source_path = fixture
+            ._directory
+            .path()
+            .join("same-claude-session-alias.jsonl");
         alias.metadata_json["cass"]["claude_stable_prefix"]["source_path"] =
             serde_json::to_value(&alias.source_path)?;
         assert!(read_only_probe(&fixture, &alias)?.is_none());
@@ -485,25 +539,33 @@ fn codex_preflight_does_not_certify_claude_or_weaken_its_write_guard() -> Result
             // another agent, even when the authoritative writer will reject.
             assert!(read_only_probe(&fixture, &incoming)?.is_none(), "{case}");
             let before = persisted_snapshot(&fixture.storage)?;
-            let error = fixture.ingest(&incoming, batched)
-                .err().with_context(|| format!("{case}: Claude write guard was bypassed"))?;
+            let error = fixture
+                .ingest(&incoming, batched)
+                .err()
+                .with_context(|| format!("{case}: Claude write guard was bypassed"))?;
             if case == "divergent" || case == "ordinary" {
-                let refusal = error.downcast_ref::<CodexCanonicalRefusal>()
+                let refusal = error
+                    .downcast_ref::<CodexCanonicalRefusal>()
                     .context("Claude canonical refusal lost its provider")?;
                 assert_eq!(refusal.provider, StablePrefixProvider::ClaudeCode);
                 assert_eq!(refusal.conversation_id, id);
                 assert_eq!(refusal.source_path, incoming.source_path);
                 match case {
                     "divergent" => assert!(matches!(
-                        refusal.reason, CodexCanonicalRefusalReason::ProjectionMismatch(0)
+                        refusal.reason,
+                        CodexCanonicalRefusalReason::ProjectionMismatch(0)
                     )),
                     "ordinary" => assert!(matches!(
-                        refusal.reason, CodexCanonicalRefusalReason::PrefixRequired
+                        refusal.reason,
+                        CodexCanonicalRefusalReason::PrefixRequired
                     )),
                     _ => unreachable!(),
                 }
             } else {
-                assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_none(), "{case}");
+                assert!(
+                    error.downcast_ref::<CodexCanonicalRefusal>().is_none(),
+                    "{case}"
+                );
             }
             assert_eq!(persisted_snapshot(&fixture.storage)?, before, "{case}");
         }

@@ -16,13 +16,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 // Indexer/raw-mirror consumers are absent from the standalone Codex harness.
+#[cfg(test)]
+pub(crate) use stable_prefix::set_previous_prefix_receipt;
 #[allow(unused_imports)]
 pub(crate) use stable_prefix::{
     StablePrefixProvider, StablePrefixReceipt, current_prefix_receipt, metadata_receipt,
     observation_receipt, set_previous_prefix_receipt_for,
 };
-#[cfg(test)]
-pub(crate) use stable_prefix::set_previous_prefix_receipt;
 
 use super::{
     Connector, DetectionResult, DiscoveredSourceFile, NormalizedConversation, NormalizedMessage,

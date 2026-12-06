@@ -99,8 +99,7 @@ impl RawSourceExclusions {
             // Recognize the protected container's identity beneath virtual
             // session paths and newly created SQLite sidecars as well.
             let matched = matches_source(candidate)
-                || sqlite_sidecar_source(candidate)
-                    .is_some_and(|source| matches_source(&source));
+                || sqlite_sidecar_source(candidate).is_some_and(|source| matches_source(&source));
             // A missing virtual ancestor may later return as an ordinary
             // directory. Its other files are not part of a shared container.
             matched && !candidate.is_dir()

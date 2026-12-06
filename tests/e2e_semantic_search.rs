@@ -781,7 +781,8 @@ fn search_semantic_mode_returns_results() {
     );
 
     assert_eq!(
-        json.pointer("/_meta/refinement_level").and_then(|v| v.as_str()),
+        json.pointer("/_meta/refinement_level")
+            .and_then(|v| v.as_str()),
         Some("fast_tier_refined"),
         "explicit hash search must report the fast tier even without --fast-only"
     );

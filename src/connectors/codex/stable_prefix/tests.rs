@@ -471,7 +471,9 @@ fn retained_descriptor_receipt_allows_appends_and_rejects_object_substitution() 
     let foreign = directory.path().join("rollout-foreign.jsonl");
     fs::write(&foreign, fs::read(&path)?)?;
     assert!(
-        receipt.validate_opened_source(&File::open(&foreign)?).is_err(),
+        receipt
+            .validate_opened_source(&File::open(&foreign)?)
+            .is_err(),
         "identical bytes in another opened object are not the admitted descriptor"
     );
     let retained = path.with_extension("retained");

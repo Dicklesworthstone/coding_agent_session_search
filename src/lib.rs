@@ -22089,10 +22089,7 @@ fn publish_file_snapshot(
     write_staged: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "snapshot path has no parent",
-        )
+        io::Error::new(io::ErrorKind::InvalidInput, "snapshot path has no parent")
     })?;
     let mut staged = tempfile::Builder::new()
         .prefix(".cass-snapshot-")
@@ -22178,9 +22175,7 @@ mod chatgpt_import_file_stem_tests {
 
 #[cfg(test)]
 mod chatgpt_import_refresh_tests {
-    use super::{
-        ChatGptImportChange, publish_file_snapshot, store_chatgpt_import_conversation,
-    };
+    use super::{ChatGptImportChange, publish_file_snapshot, store_chatgpt_import_conversation};
     use serde_json::{Value, json};
     use std::io::{self, Write};
     use std::path::Path;
@@ -37535,12 +37530,12 @@ fn run_cli_pack(
             _ => PackEvidenceRole::Unknown,
         };
         if matches!(stored_role.as_str(), "assistant" | "agent") {
-            candidate.answer_context_anchors.push(
-                crate::search::pack_planner::PackContextAnchor {
+            candidate
+                .answer_context_anchors
+                .push(crate::search::pack_planner::PackContextAnchor {
                     message_index: context.anchor_message_index,
                     content_hash: format!("{:016x}", context.anchor_content_hash),
-                },
-            );
+                });
         }
         if let Some(existing) = candidates
             .iter_mut()
@@ -101117,8 +101112,7 @@ impl SessionIdSelector {
         }
         let token_eq = |value: &str| {
             value == self.token
-                || (looks_like_session_uuid(&self.token)
-                    && value.eq_ignore_ascii_case(&self.token))
+                || (looks_like_session_uuid(&self.token) && value.eq_ignore_ascii_case(&self.token))
         };
         let file_stem_matches = |value: &str| {
             let stem = value
@@ -101143,17 +101137,14 @@ impl SessionIdSelector {
         let kind = if external_id.is_some_and(|id| {
             id == self.requested
                 || id == self.exact
-                || (looks_like_session_uuid(&self.exact)
-                    && id.eq_ignore_ascii_case(&self.exact))
+                || (looks_like_session_uuid(&self.exact) && id.eq_ignore_ascii_case(&self.exact))
         }) {
             SessionIdMatchKind::ExactExternalId
         } else if external_id.is_some_and(|id| {
             token_eq(id) || id.rsplit(['/', '\\']).next().is_some_and(file_stem_matches)
         }) {
             SessionIdMatchKind::ExternalIdSuffix
-        } else if source_path == self.requested
-            || source_path.split(['/', '\\']).any(token_eq)
-        {
+        } else if source_path == self.requested || source_path.split(['/', '\\']).any(token_eq) {
             SessionIdMatchKind::SourcePathComponent
         } else if source_path
             .rsplit(['/', '\\'])
@@ -101439,7 +101430,8 @@ fn run_sessions(
             let source_path = PathBuf::from(source_path);
             let normalized_origin_kind =
                 normalized_provenance_origin_kind(source_id.as_str(), origin_kind.as_deref());
-            let metadata = if normalized_origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID {
+            let metadata = if normalized_origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID
+            {
                 std::fs::metadata(&source_path).ok()
             } else {
                 None
@@ -111634,7 +111626,11 @@ fn try_load_indexed_conversation_from_db_with_source(
             return Ok(Some(view));
         }
         if let Some(source_id) = source_id.as_deref() {
-            return crate::ui::data::load_conversation_for_source(&storage, source_id, &source_path);
+            return crate::ui::data::load_conversation_for_source(
+                &storage,
+                source_id,
+                &source_path,
+            );
         }
         if let Some(local_view) = crate::ui::data::load_conversation_for_source(
             &storage,
@@ -116087,9 +116083,9 @@ mod stall_diagnostics_tests {
             let progress = IndexingProgress::default();
             progress.set_phase_progress(phase, 100, 100);
             assert!(progress.rebuild_pipeline_is_quiescent());
-            let report = watchdog
-                .observe(&progress, 100)
-                .ok_or_else(|| anyhow::anyhow!("background semantic phase {phase} did not report"))?;
+            let report = watchdog.observe(&progress, 100).ok_or_else(|| {
+                anyhow::anyhow!("background semantic phase {phase} did not report")
+            })?;
             assert_eq!(report["event"], serde_json::json!("stall_detected"));
             assert_eq!(
                 report["phase"],
@@ -116129,13 +116125,13 @@ mod stall_diagnostics_tests {
 
             let progress = IndexingProgress::default();
             progress.set_phase_progress(phase, 100, 100);
-            let report = watchdog
-                .observe(&progress, 100)
-                .ok_or_else(|| anyhow::anyhow!("background semantic phase {phase} did not report"))?;
+            let report = watchdog.observe(&progress, 100).ok_or_else(|| {
+                anyhow::anyhow!("background semantic phase {phase} did not report")
+            })?;
             assert_eq!(report["event"], serde_json::json!("stall_detected"));
-            let abort = watchdog
-                .observe(&progress, 200)
-                .ok_or_else(|| anyhow::anyhow!("all-phases override did not abort phase {phase}"))?;
+            let abort = watchdog.observe(&progress, 200).ok_or_else(|| {
+                anyhow::anyhow!("all-phases override did not abort phase {phase}")
+            })?;
             assert_eq!(abort["event"], serde_json::json!("stall_aborting"));
             assert_eq!(abort["abort_process"], serde_json::json!(true));
             assert_eq!(abort["exit_code"], serde_json::json!(70));
@@ -116183,7 +116179,10 @@ mod stall_diagnostics_tests {
             let semantic_report = watchdog
                 .observe(&progress, 100)
                 .ok_or_else(|| anyhow::anyhow!("background semantic stall did not report"))?;
-            assert_eq!(semantic_report["event"], serde_json::json!("stall_detected"));
+            assert_eq!(
+                semantic_report["event"],
+                serde_json::json!("stall_detected")
+            );
             assert!(watchdog.observe(&progress, 200).is_none());
 
             // The scope restores the lexical counters and phase before final
@@ -119753,7 +119752,8 @@ fn write_conversation_export(
         Err(e) => return Err(e),
     };
 
-    let conflict = || io::Error::other("export destination overlaps the source session or database");
+    let conflict =
+        || io::Error::other("export destination overlaps the source session or database");
     let mut protected = Vec::new();
     let mut databases = vec![database];
     if let Some(session) = local_session {
@@ -119771,7 +119771,9 @@ fn write_conversation_export(
         if let Some(name) = database.file_name()
             && destination.parent() == database.parent()
             && destination.file_name().is_some_and(|candidate| {
-                candidate.to_string_lossy().starts_with(&format!("{}-wal-seg-", name.to_string_lossy()))
+                candidate
+                    .to_string_lossy()
+                    .starts_with(&format!("{}-wal-seg-", name.to_string_lossy()))
             })
         {
             return Err(conflict());
@@ -120099,7 +120101,10 @@ fn run_export(
         .map_err(|error| CliError {
             code: 9,
             kind: CliErrorKind::FileWrite.kind_str(),
-            message: format!("Failed to publish export at {}: {error}", out_path.display()),
+            message: format!(
+                "Failed to publish export at {}: {error}",
+                out_path.display()
+            ),
             hint: None,
             retryable: false,
         })?;
@@ -120338,7 +120343,9 @@ mod conversation_export_output_tests {
             root.path().join("opencode.db-wal-seg-1"),
             archive.clone(),
         ] {
-            assert!(write_conversation_export(&protected, &archive, Some(&session), b"export").is_err());
+            assert!(
+                write_conversation_export(&protected, &archive, Some(&session), b"export").is_err()
+            );
         }
         assert_eq!(std::fs::read(&provider)?, b"provider history");
         assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
@@ -129686,10 +129693,7 @@ fn platform_from_uname(uname_s: &str) -> crate::fleet_doctor_schema::Platform {
 
 /// Archive DB last-modified time in epoch milliseconds, when the DB exists.
 fn archive_db_mtime_ms(db_path: &Path) -> Option<i64> {
-    let modified = std::fs::metadata(db_path)
-        .ok()?
-        .modified()
-        .ok()?;
+    let modified = std::fs::metadata(db_path).ok()?.modified().ok()?;
     let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(dur.as_millis()).ok()
 }
@@ -129725,10 +129729,7 @@ fn gather_source_sync_evidence(
             crate::sources::SyncResult::PartialFailure(_) | crate::sources::SyncResult::Failed(_)
         )
     });
-    let index_behind_sync = match (
-        info.and_then(|i| i.last_sync),
-        archive_db_mtime_ms(db_path),
-    ) {
+    let index_behind_sync = match (info.and_then(|i| i.last_sync), archive_db_mtime_ms(db_path)) {
         (Some(sync_ms), Some(db_ms)) => sync_ms > db_ms,
         _ => false,
     };
@@ -129804,7 +129805,10 @@ fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
     let Some(payload) = payload else {
         return false;
     };
-    let Some(stats) = payload.get("indexing_stats").and_then(serde_json::Value::as_object) else {
+    let Some(stats) = payload
+        .get("indexing_stats")
+        .and_then(serde_json::Value::as_object)
+    else {
         return false;
     };
     payload.get("success").and_then(serde_json::Value::as_bool) == Some(true)
@@ -129816,7 +129820,10 @@ fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
             .get("quarantined_conversations")
             .and_then(serde_json::Value::as_u64)
             == Some(0)
-        && stats.get("scan_had_errors").and_then(serde_json::Value::as_bool) == Some(false)
+        && stats
+            .get("scan_had_errors")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
         && stats
             .get("incomplete_remote_sources")
             .and_then(serde_json::Value::as_bool)
@@ -129839,7 +129846,9 @@ fn sources_sync_indexing_complete(payload: Option<&serde_json::Value>) -> bool {
             .is_some_and(|connectors| {
                 connectors.iter().all(|connector| {
                     connector.as_object().is_some_and(|connector| {
-                        connector.get("error").is_none_or(serde_json::Value::is_null)
+                        connector
+                            .get("error")
+                            .is_none_or(serde_json::Value::is_null)
                     })
                 })
             })
@@ -129937,10 +129946,18 @@ mod sources_sync_reindex_tests {
             (0, 16, false),
             (0, 0, true),
         ] {
-            assert!(sources_sync_will_reindex(false, false, files, bytes, pending));
-            assert!(!sources_sync_will_reindex(true, false, files, bytes, pending));
-            assert!(!sources_sync_will_reindex(false, true, files, bytes, pending));
-            assert!(!sources_sync_will_reindex(true, true, files, bytes, pending));
+            assert!(sources_sync_will_reindex(
+                false, false, files, bytes, pending
+            ));
+            assert!(!sources_sync_will_reindex(
+                true, false, files, bytes, pending
+            ));
+            assert!(!sources_sync_will_reindex(
+                false, true, files, bytes, pending
+            ));
+            assert!(!sources_sync_will_reindex(
+                true, true, files, bytes, pending
+            ));
         }
         for (no_index, dry_run) in [(false, false), (true, false), (false, true), (true, true)] {
             assert!(!sources_sync_will_reindex(no_index, dry_run, 0, 0, false));
@@ -129987,9 +130004,13 @@ mod sources_sync_reindex_tests {
 
     #[test]
     fn durable_debt_requires_explicit_complete_diagnostics() {
-        assert!(sources_sync_indexing_complete(Some(&complete_index_result())));
+        assert!(sources_sync_indexing_complete(Some(
+            &complete_index_result()
+        )));
         assert!(!sources_sync_indexing_complete(None));
-        assert!(!sources_sync_indexing_complete(Some(&json!({"success": true}))));
+        assert!(!sources_sync_indexing_complete(Some(
+            &json!({"success": true})
+        )));
 
         for (pointer, incomplete) in [
             ("/success", json!(false)),
@@ -130000,7 +130021,10 @@ mod sources_sync_reindex_tests {
             ("/indexing_stats/lexical_update_deferred", json!(true)),
             ("/indexing_stats/quarantined_conversations", json!(1)),
             ("/indexing_stats/deferred_active_sources", json!(1)),
-            ("/indexing_stats/connectors", json!([{"error": "scan failed"}])),
+            (
+                "/indexing_stats/connectors",
+                json!([{"error": "scan failed"}]),
+            ),
             ("/indexing_stats/connectors", json!([null])),
         ] {
             let mut result = complete_index_result();
@@ -130020,7 +130044,10 @@ mod sources_sync_reindex_tests {
             "connectors",
         ] {
             let mut result = complete_index_result();
-            result["indexing_stats"].as_object_mut().unwrap().remove(field);
+            result["indexing_stats"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
             assert!(!sources_sync_indexing_complete(Some(&result)), "{field}");
         }
     }
@@ -130457,13 +130484,8 @@ fn run_sources_sync(
         &pending_sources,
         successful_sources.iter().map(|source| source.name.as_str()),
     );
-    let will_reindex = sources_sync_will_reindex(
-        no_index,
-        dry_run,
-        total_files,
-        total_bytes,
-        retry_pending,
-    );
+    let will_reindex =
+        sources_sync_will_reindex(no_index, dry_run, total_files, total_bytes, retry_pending);
     let mut indexing_result = None;
     let indexing = if will_reindex {
         if !is_robot {
@@ -130485,16 +130507,16 @@ fn run_sources_sync(
         };
 
         run_index_with_data(
-            Some(db_path.to_path_buf()), // selected canonical archive
-            false,                       // full
-            false,                       // force_rebuild
-            false,                       // watch
-            None,                        // watch_once
-            30,                          // watch_interval (default)
+            Some(db_path.to_path_buf()),  // selected canonical archive
+            false,                        // full
+            false,                        // force_rebuild
+            false,                        // watch
+            None,                         // watch_once
+            30,                           // watch_interval (default)
             Some(data_dir.to_path_buf()), // selected mirrors, assets and locks
-            false,                       // semantic
-            false,                       // build_hnsw
-            None,                        // embedder follows semantic policy
+            false,                        // semantic
+            false,                        // build_hnsw
+            None,                         // embedder follows semantic policy
             progress,
             output_format,
             None,  // idempotency_key
@@ -130521,19 +130543,19 @@ fn run_sources_sync(
             crate::indexer::remote_sync_index_contract_for_archive(db_path, contract)
         });
         if current_contract == ingest_contract
-            && let Some(reusable_archive) = sources_sync_archive_completion(
-                archive_before.as_ref(),
-                current_archive.as_ref(),
-            )
+            && let Some(reusable_archive) =
+                sources_sync_archive_completion(archive_before.as_ref(), current_archive.as_ref())
             && let Ok(current_config) = SourcesConfig::load()
         {
             let unchanged_sources = successful_sources.iter().copied().filter(|source| {
-                current_config.find_source(&source.name).is_some_and(|current| {
-                    serde_json::to_vec(source)
-                        .ok()
-                        .zip(serde_json::to_vec(current).ok())
-                        .is_some_and(|(before, after)| before == after)
-                })
+                current_config
+                    .find_source(&source.name)
+                    .is_some_and(|current| {
+                        serde_json::to_vec(source)
+                            .ok()
+                            .zip(serde_json::to_vec(current).ok())
+                            .is_some_and(|(before, after)| before == after)
+                    })
             });
             journal
                 .clear_sources_for_archive(unchanged_sources, reusable_archive)
@@ -130770,15 +130792,15 @@ fn run_sources_reingest(
     let mut indexing_result = None;
     let indexing = run_index_with_data(
         Some(db_path.to_path_buf()),  // selected canonical archive
-        full,                        // full rebuild if requested
-        false,                       // force_rebuild
-        false,                       // watch
-        None,                        // watch_once
-        30,                          // watch_interval (default)
+        full,                         // full rebuild if requested
+        false,                        // force_rebuild
+        false,                        // watch
+        None,                         // watch_once
+        30,                           // watch_interval (default)
         Some(data_dir.to_path_buf()), // selected existing mirror roots
-        false,                       // semantic
-        false,                       // build_hnsw
-        None,                        // embedder follows semantic policy
+        false,                        // semantic
+        false,                        // build_hnsw
+        None,                         // embedder follows semantic policy
         progress,
         output_format,
         None,  // idempotency_key
@@ -135792,7 +135814,11 @@ mod subcommand_robot_output_tests {
             SemanticTierMode::QualityOnly,
             SemanticTierMode::Progressive,
         ];
-        for mode in [SearchMode::Lexical, SearchMode::Semantic, SearchMode::Hybrid] {
+        for mode in [
+            SearchMode::Lexical,
+            SearchMode::Semantic,
+            SearchMode::Hybrid,
+        ] {
             for (selected_hash, expected) in [
                 (false, [Some(false), Some(true), Some(false), Some(false)]),
                 (

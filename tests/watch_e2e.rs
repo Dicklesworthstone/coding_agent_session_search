@@ -306,8 +306,8 @@ mod deferred_watch_sources {
 
     #[cfg(unix)]
     fn assert_openclaw_watch_preserves_historical_activity(state_override: bool) {
-        use coding_agent_search::franken_sync::{Connection, FrankenError};
         use coding_agent_search::franken_sync::compat::ParamValue;
+        use coding_agent_search::franken_sync::{Connection, FrankenError};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         const OLD: i64 = 1_780_000_000_000;
@@ -345,10 +345,9 @@ mod deferred_watch_sources {
                     name.push(suffix);
                     let path = std::path::PathBuf::from(name);
                     match fs::read(&path) {
-                        Ok(bytes) => Some((
-                            bytes,
-                            fs::metadata(&path).unwrap().modified().unwrap(),
-                        )),
+                        Ok(bytes) => {
+                            Some((bytes, fs::metadata(&path).unwrap().modified().unwrap()))
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                         Err(error) => panic!("cannot snapshot {}: {error}", path.display()),
                     }
@@ -390,7 +389,11 @@ mod deferred_watch_sources {
             loop {
                 let logs = fs::read_to_string(log).expect("read database poll enrollment");
                 assert!(
-                    child.0.try_wait().expect("watch status during enrollment").is_none(),
+                    child
+                        .0
+                        .try_wait()
+                        .expect("watch status during enrollment")
+                        .is_none(),
                     "watcher exited before database poll enrollment: {logs}"
                 );
                 if logs.contains(&expected) {
@@ -445,7 +448,10 @@ mod deferred_watch_sources {
         wait_for_database_polling(&mut child, &log, &database);
         let before_commit = provider_bundle(&database);
         let fresh_at = i64::try_from(
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
         )
         .unwrap();
         assert!(OLD + 3_000 < fresh_at - 10_000);
@@ -456,7 +462,11 @@ mod deferred_watch_sources {
         let checkpoint_deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(
-                child.0.try_wait().expect("watcher status during checkpoint").is_none(),
+                child
+                    .0
+                    .try_wait()
+                    .expect("watcher status during checkpoint")
+                    .is_none(),
                 "watcher exited before provider checkpoint completed"
             );
             let checkpoint: Result<Vec<(i64, i64, i64)>, FrankenError> =
@@ -487,7 +497,13 @@ mod deferred_watch_sources {
             .unwrap();
         let checkpointed = provider_bundle(&database);
         assert_ne!(checkpointed[0], before_commit[0]);
-        wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, "openclawwatchfreshclock");
+        wait_for_hit(
+            &mut child,
+            canonical_home.as_path(),
+            &data,
+            &log,
+            "openclawwatchfreshclock",
+        );
         wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, APPEND);
         assert_eq!(provider_bundle(&database), checkpointed);
 
@@ -498,10 +514,16 @@ mod deferred_watch_sources {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
                 Err(error) => panic!("cannot read watch state: {error}"),
             };
-            if state["m"]["ow"].as_i64().is_some_and(|value| value >= fresh_at) {
+            if state["m"]["ow"]
+                .as_i64()
+                .is_some_and(|value| value >= fresh_at)
+            {
                 break;
             }
-            assert!(Instant::now() < watermark_deadline, "watch watermark: {state}");
+            assert!(
+                Instant::now() < watermark_deadline,
+                "watch watermark: {state}"
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
         insert(&writer, "historical", 3, OLD + 3_000, WAL_APPEND);
@@ -509,7 +531,13 @@ mod deferred_watch_sources {
         assert_eq!(wal_committed[0], checkpointed[0], "main DB must not change");
         assert_ne!(wal_committed[1], checkpointed[1]);
         assert!(wal_committed[1].as_ref().unwrap().0.len() > 32);
-        wait_for_hit(&mut child, canonical_home.as_path(), &data, &log, WAL_APPEND);
+        wait_for_hit(
+            &mut child,
+            canonical_home.as_path(),
+            &data,
+            &log,
+            WAL_APPEND,
+        );
         assert_eq!(provider_bundle(&database), wal_committed);
 
         let late_provider = if state_override {
@@ -521,7 +549,9 @@ mod deferred_watch_sources {
             fs::create_dir_all(staged_database.parent().unwrap()).unwrap();
             let late_seed_writer =
                 Connection::open(staged_database.to_string_lossy().into_owned()).unwrap();
-            late_seed_writer.execute("PRAGMA journal_mode = DELETE").unwrap();
+            late_seed_writer
+                .execute("PRAGMA journal_mode = DELETE")
+                .unwrap();
             late_seed_writer
                 .execute(
                     "CREATE TABLE transcript_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL, \
@@ -530,14 +560,18 @@ mod deferred_watch_sources {
                 .unwrap();
             insert(&late_seed_writer, "historical", 1, OLD - 60_000, LATE_SEED);
             // Persist WAL mode before any watcher can contend with the change.
-            late_seed_writer.execute("PRAGMA journal_mode = WAL").unwrap();
+            late_seed_writer
+                .execute("PRAGMA journal_mode = WAL")
+                .unwrap();
             late_seed_writer.close().unwrap();
             let late_agent = state_dir.join("agents/late");
             fs::rename(&staged_agent, &late_agent).unwrap();
             let late_database = late_agent.join("agent/openclaw-agent.sqlite");
             let late_writer =
                 Connection::open(late_database.to_string_lossy().into_owned()).unwrap();
-            late_writer.execute("PRAGMA wal_autocheckpoint = 0").unwrap();
+            late_writer
+                .execute("PRAGMA wal_autocheckpoint = 0")
+                .unwrap();
             let late_seeded = provider_bundle(&late_database);
 
             wait_for_database_polling(&mut child, &log, &late_database);
@@ -558,7 +592,10 @@ mod deferred_watch_sources {
             let late_before = provider_bundle(&late_database);
             insert(&late_writer, "historical", 2, OLD - 59_000, LATE_APPEND);
             let late_committed = provider_bundle(&late_database);
-            assert_eq!(late_committed[0], late_before[0], "late commit must remain WAL-only");
+            assert_eq!(
+                late_committed[0], late_before[0],
+                "late commit must remain WAL-only"
+            );
             assert_ne!(late_committed[1], late_before[1]);
             assert!(late_committed[1].as_ref().unwrap().0.len() > 32);
             wait_for_hit(
@@ -595,7 +632,10 @@ mod deferred_watch_sources {
                 "each historical or new message must remain searchable once: {needle}"
             );
         }
-        child.0.kill().expect("stop watcher before canonical inspection");
+        child
+            .0
+            .kill()
+            .expect("stop watcher before canonical inspection");
         child.0.wait().expect("reap watcher");
 
         let after = canonical_rows(&data);
@@ -606,7 +646,11 @@ mod deferred_watch_sources {
         );
         assert!(initial.iter().all(|row| after.contains(row)));
         assert_eq!(
-            after.iter().map(|row| row.0).collect::<std::collections::BTreeSet<_>>().len(),
+            after
+                .iter()
+                .map(|row| row.0)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
             if state_override { 4 } else { 3 }
         );
         let canonical_source = fs::canonicalize(&database).unwrap();
@@ -628,7 +672,11 @@ mod deferred_watch_sources {
             .collect();
         assert_eq!(
             historical,
-            [(0, SEED, OLD + 1_000), (1, APPEND, OLD + 2_000), (2, WAL_APPEND, OLD + 3_000)]
+            [
+                (0, SEED, OLD + 1_000),
+                (1, APPEND, OLD + 2_000),
+                (2, WAL_APPEND, OLD + 3_000)
+            ]
         );
         if state_override {
             let late_history: Vec<_> = after
@@ -651,8 +699,15 @@ mod deferred_watch_sources {
                 .timeout(Duration::from_secs(120))
                 .assert()
                 .success();
-            assert_eq!(canonical_rows(&data), after, "unchanged refresh is idempotent");
-            assert_eq!(fs::read(data.join("watch_state.json")).unwrap(), watch_state);
+            assert_eq!(
+                canonical_rows(&data),
+                after,
+                "unchanged refresh is idempotent"
+            );
+            assert_eq!(
+                fs::read(data.join("watch_state.json")).unwrap(),
+                watch_state
+            );
             assert_eq!(provider_bundle(&database), wal_committed);
             if let Some((_, late_database, late_snapshot)) = &late_provider {
                 assert_eq!(provider_bundle(late_database), *late_snapshot);

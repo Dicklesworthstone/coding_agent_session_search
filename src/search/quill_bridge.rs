@@ -2592,9 +2592,8 @@ mod tests {
         pool.install(|| {
             sessions
                 .map(|session| {
-                    let mut writer =
-                        QuillCassIndex::open_or_create_with_config(directory, config)
-                            .expect("open incremental writer");
+                    let mut writer = QuillCassIndex::open_or_create_with_config(directory, config)
+                        .expect("open incremental writer");
                     for batch in 0..3_u64 {
                         let documents: Vec<_> = (0..2)
                             .map(|offset| {
@@ -2693,7 +2692,10 @@ mod tests {
                 "control must reproduce unused doc-id lease tails"
             );
             assert_eq!(
-                old.hits.iter().map(|hit| (&hit.0, hit.2)).collect::<Vec<_>>(),
+                old.hits
+                    .iter()
+                    .map(|hit| (&hit.0, hit.2))
+                    .collect::<Vec<_>>(),
                 fixed
                     .hits
                     .iter()
@@ -2714,7 +2716,10 @@ mod tests {
         };
         let history = incremental_ingest_witnesses(directory.path(), 8, &incumbent, 0..2);
         let before = history.last().expect("published sparse history");
-        assert!(before.high_watermark > 12, "control must contain lease holes");
+        assert!(
+            before.high_watermark > 12,
+            "control must contain lease holes"
+        );
 
         let appended = incremental_ingest_witnesses(directory.path(), 8, &config, 2..4);
         for (session, after) in appended.iter().enumerate() {
@@ -3321,7 +3326,11 @@ mod tests {
             };
             let expected = hits(&index);
             assert!(!index.concat_merge_planned(&planned[1]).expect("size check"));
-            assert_eq!(manifest_segments(&index), before, "refusal must not publish");
+            assert_eq!(
+                manifest_segments(&index),
+                before,
+                "refusal must not publish"
+            );
             index
                 .publish_fold_runs(&planned, concurrency)
                 .expect("fold both sides of the refused run and its neighbors");

@@ -1218,9 +1218,9 @@ mod tests {
             let error = SemanticIndexArtifact::open(PathBuf::from(path), None)
                 .expect_err("special files must not be admitted as semantic artifacts");
             assert!(
-                error.to_string().contains(&format!(
-                    "semantic {role} artifact must be a regular file"
-                )),
+                error
+                    .to_string()
+                    .contains(&format!("semantic {role} artifact must be a regular file")),
                 "special-file refusal must identify the rejected role: {error:#}"
             );
             return Ok(());
@@ -1234,7 +1234,9 @@ mod tests {
             .tempdir_in("/tmp")?;
         for role in ["FSVI", "FSVI WAL"] {
             for kind in ["fifo", "socket", "directory"] {
-                let fsvi_path = dir.path().join(format!("{}-{kind}.fsvi", role.replace(' ', "-")));
+                let fsvi_path = dir
+                    .path()
+                    .join(format!("{}-{kind}.fsvi", role.replace(' ', "-")));
                 let selected_path = if role == "FSVI WAL" {
                     VectorIndex::create_with_revision(
                         &fsvi_path,

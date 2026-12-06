@@ -882,10 +882,7 @@ sync_schedule = "manual"
         .open(data_dir.join("sync-index.lock"))
         .unwrap();
     sync_lock.lock_exclusive().unwrap();
-    let refused_sync = run(
-        &["sources", "sync", "--source", "workstation", "--json"],
-        7,
-    );
+    let refused_sync = run(&["sources", "sync", "--source", "workstation", "--json"], 7);
     assert!(
         String::from_utf8_lossy(&refused_sync.stderr)
             .contains("Cannot acquire or persist source sync indexing state"),
@@ -905,12 +902,9 @@ sync_schedule = "manual"
         .open(data_dir.join("index-run.lock"))
         .unwrap();
     index_lock.lock_exclusive().unwrap();
-    let refused = run(
-        &["sources", "reingest", "--from-mirror", "--json"],
-        7,
-    );
-    let refused: Value =
-        serde_json::from_slice(&refused.stdout).expect("one JSON document on selected index refusal");
+    let refused = run(&["sources", "reingest", "--from-mirror", "--json"], 7);
+    let refused: Value = serde_json::from_slice(&refused.stdout)
+        .expect("one JSON document on selected index refusal");
     assert_eq!(refused["status"], "index_failed", "{refused}");
     assert_eq!(refused["indexing"]["code"], 7, "{refused}");
     assert_eq!(refused["data_dir"], data_dir.display().to_string());
@@ -918,21 +912,25 @@ sync_schedule = "manual"
     assert!(!data_dir.join("agent_search.db").exists());
     FileExt::unlock(&index_lock).unwrap();
 
-    let ingested = run(
-        &["sources", "reingest", "--from-mirror", "--json"],
-        0,
-    );
-    let ingested: Value =
-        serde_json::from_slice(&ingested.stdout).expect("one JSON document after selected ingestion");
+    let ingested = run(&["sources", "reingest", "--from-mirror", "--json"], 0);
+    let ingested: Value = serde_json::from_slice(&ingested.stdout)
+        .expect("one JSON document after selected ingestion");
     assert_eq!(ingested["status"], "complete", "{ingested}");
     assert_eq!(ingested["indexing"]["success"], true, "{ingested}");
     assert_eq!(ingested["indexing"]["messages"], 1, "{ingested}");
     assert_eq!(ingested["data_dir"], data_dir.display().to_string());
     assert_eq!(
         ingested["mirror_roots"],
-        serde_json::json!([mirror_path(&data_dir).parent().unwrap().display().to_string()])
+        serde_json::json!([mirror_path(&data_dir)
+            .parent()
+            .unwrap()
+            .display()
+            .to_string()])
     );
-    assert!(db_path.is_file(), "the exact selected database was not created");
+    assert!(
+        db_path.is_file(),
+        "the exact selected database was not created"
+    );
     assert!(
         !data_dir.join("agent_search.db").exists(),
         "nested indexing silently discarded the nonstandard selected DB name"
@@ -1010,12 +1008,12 @@ sync_schedule = "manual"
             String::from_utf8_lossy(&diagnosed.stderr)
         );
         let diagnosed: Value = serde_json::from_slice(&diagnosed.stdout).unwrap();
-        assert_eq!(diagnosed["sources"][0]["state"], "stale_index", "{diagnosed}");
-
-        run(
-            &["sources", "remove", "workstation", "--purge", "--yes"],
-            0,
+        assert_eq!(
+            diagnosed["sources"][0]["state"], "stale_index",
+            "{diagnosed}"
         );
+
+        run(&["sources", "remove", "workstation", "--purge", "--yes"], 0);
         assert!(!data_dir.join("remotes/workstation").exists());
     }
     assert_eq!(fs::read(&default_db).unwrap(), default_db_before);
@@ -1551,7 +1549,9 @@ fn sources_agents_exclude_openclaw_purges_named_agents_and_preserves_other_histo
         ("open-claw", true),
         ("open_claw", false),
     ] {
-        let tracker = tracker_for(&format!("sources_agents_exclude_openclaw_family_{selector}"));
+        let tracker = tracker_for(&format!(
+            "sources_agents_exclude_openclaw_family_{selector}"
+        ));
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         let config = root.path().join("config");
@@ -1635,7 +1635,8 @@ fn sources_agents_exclude_openclaw_purges_named_agents_and_preserves_other_histo
                 "--limit",
                 "10",
             ]));
-            let response: Value = serde_json::from_slice(&output.stdout).expect("valid search JSON");
+            let response: Value =
+                serde_json::from_slice(&output.stdout).expect("valid search JSON");
             let hits = response
                 .get("hits")
                 .and_then(Value::as_array)
@@ -1936,8 +1937,12 @@ mod agent_exclusion_writer_admission {
         }
 
         fn command(&self) -> assert_cmd::Command {
-            let mut command =
-                isolated_agent_exclusion_command(&self.tracker, &self.home, &self.config, &self.data);
+            let mut command = isolated_agent_exclusion_command(
+                &self.tracker,
+                &self.home,
+                &self.config,
+                &self.data,
+            );
             if let Some(db) = &self.db_override {
                 command.arg("--db").arg(db);
             }
@@ -1978,7 +1983,8 @@ mod agent_exclusion_writer_admission {
                 "--limit",
                 "10",
             ]));
-            let response: Value = serde_json::from_slice(&output.stdout).expect("valid search JSON");
+            let response: Value =
+                serde_json::from_slice(&output.stdout).expect("valid search JSON");
             assert_ne!(response["budget"]["timed_out"], Value::Bool(true));
             serde_json::from_value(Value::Array(
                 response
@@ -2054,17 +2060,19 @@ mod agent_exclusion_writer_admission {
         }
 
         fn purge_and_assert_no_reimport(&self, expected_messages: usize, retained: &[Hit]) {
-            let kept_rows = self.rows()
+            let kept_rows = self
+                .rows()
                 .into_iter()
                 .filter(|row| row.1 == "codex")
                 .collect::<Vec<_>>();
             assert_eq!(kept_rows.len(), 1);
-            let output =
-                self.success(self.command().args(["sources", "agents", "exclude", "openclaw"]));
-            assert!(
-                String::from_utf8_lossy(&output.stdout)
-                    .contains(&format!("Purged 1 conversations and {expected_messages} messages"))
+            let output = self.success(
+                self.command()
+                    .args(["sources", "agents", "exclude", "openclaw"]),
             );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&format!(
+                "Purged 1 conversations and {expected_messages} messages"
+            )));
             assert_eq!(self.rows(), kept_rows);
             assert!(self.hits(SELECTED).is_empty());
             assert_eq!(self.hits(RETAINED), retained);
@@ -2175,10 +2183,7 @@ mod agent_exclusion_writer_admission {
 
     #[test]
     fn sources_agents_exclude_with_bare_relative_db_uses_the_index_data_directory() {
-        let fixture = Fixture::new_with_db(
-            "agent_exclusion_bare_relative_db",
-            Some("archive.db"),
-        );
+        let fixture = Fixture::new_with_db("agent_exclusion_bare_relative_db", Some("archive.db"));
         assert_eq!(fixture.db, fixture.home.join("archive.db"));
         assert!(fixture.db.is_file());
         assert!(!fixture.data.join("agent_search.db").exists());
@@ -2187,7 +2192,12 @@ mod agent_exclusion_writer_admission {
             "the real index command must publish into CASS_DATA_DIR"
         );
         let assert_no_stray_assets = || {
-            for name in ["index", "raw-mirror", "index-run.lock", "index-run.lock.meta"] {
+            for name in [
+                "index",
+                "raw-mirror",
+                "index-run.lock",
+                "index-run.lock.meta",
+            ] {
                 assert!(
                     !fixture.home.join(name).exists(),
                     "a bare --db filename must not redirect search assets into the current directory: {name}"

@@ -2539,7 +2539,10 @@ fn gh584_export_resolves_live_hermes_database_handles_from_the_archive() -> anyh
         native_db.with_file_name("state.db-wal"),
         native_db.with_file_name("state.db-shm"),
     ];
-    let native_before: Vec<_> = native_paths.iter().map(|path| fs::read(path).ok()).collect();
+    let native_before: Vec<_> = native_paths
+        .iter()
+        .map(|path| fs::read(path).ok())
+        .collect();
     for source in [None, Some("local"), Some("remote-584")] {
         let expected = if source == Some("remote-584") {
             "GH584 remote archived answer"
@@ -2589,8 +2592,14 @@ fn gh584_export_resolves_live_hermes_database_handles_from_the_archive() -> anyh
         assert!(html.contains(expected));
         assert!(!html.contains("GH584 native source"));
     }
-    let native_after: Vec<_> = native_paths.iter().map(|path| fs::read(path).ok()).collect();
-    assert_eq!(native_after, native_before, "export mutated the provider database");
+    let native_after: Vec<_> = native_paths
+        .iter()
+        .map(|path| fs::read(path).ok())
+        .collect();
+    assert_eq!(
+        native_after, native_before,
+        "export mutated the provider database"
+    );
     Ok(())
 }
 
@@ -2613,7 +2622,10 @@ fn gh584_export_reports_archive_failures_without_trying_another_provider() -> an
         }
         let output = cmd.output()?;
         assert_eq!(output.status.code(), Some(5), "{output:?}");
-        assert!(!output_path.exists(), "failed export must not publish output");
+        assert!(
+            !output_path.exists(),
+            "failed export must not publish output"
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains("OpenCode"), "{stderr}");
         let envelope = if command == "export-html" {
@@ -2678,7 +2690,10 @@ fn gh584_direct_exports_do_not_open_an_unrelated_broken_archive() -> anyhow::Res
     gh519_assert_messages(&output.stdout);
 
     let jsonl = root.path().join("direct.jsonl");
-    fs::write(&jsonl, "{\"role\":\"user\",\"content\":\"GH584 direct JSONL\"}\n")?;
+    fs::write(
+        &jsonl,
+        "{\"role\":\"user\",\"content\":\"GH584 direct JSONL\"}\n",
+    )?;
     let output = gh584_export_command(root.path(), &archive)
         .arg("export")
         .arg(jsonl)
@@ -4292,7 +4307,11 @@ fn sessions_id_resolves_native_uri_and_cross_platform_identity_shapes() {
             "source_file_stem",
         ),
         ("literal%_id", "hermes", "exact_external_id"),
-        ("conversation://literal%25_id", "hermes", "exact_external_id"),
+        (
+            "conversation://literal%25_id",
+            "hermes",
+            "exact_external_id",
+        ),
     ];
     for (query, agent, kind) in cases {
         let result = session_lookup_results(tmp.path(), &data_dir, &["--id", query]);
@@ -4368,7 +4387,9 @@ fn sessions_id_exposes_ambiguity_and_ranks_exact_matches_before_limits() {
     let workspace = tmp.path().join("project");
     fs::create_dir_all(&workspace).unwrap();
     let workspace_id = storage.ensure_workspace(&workspace, None).unwrap();
-    let agent_id = storage.ensure_agent(&sample_agent("hermes", "Hermes")).unwrap();
+    let agent_id = storage
+        .ensure_agent(&sample_agent("hermes", "Hermes"))
+        .unwrap();
     storage
         .upsert_source(&coding_agent_search::sources::provenance::Source::remote(
             "work-laptop",
@@ -4446,7 +4467,9 @@ fn sessions_id_paging_reaches_matches_after_nonmatching_pages() {
     .unwrap();
     let workspace = tmp.path().join("project");
     let workspace_id = storage.ensure_workspace(&workspace, None).unwrap();
-    let agent_id = storage.ensure_agent(&sample_agent("hermes", "Hermes")).unwrap();
+    let agent_id = storage
+        .ensure_agent(&sample_agent("hermes", "Hermes"))
+        .unwrap();
     for index in 0..260 {
         let external_id = if index == 259 {
             "page-two-needle".to_string()
@@ -4486,9 +4509,7 @@ fn sessions_id_rejects_empty_uri_before_opening_archive() {
     for id in ["", " ", "codex://threads/", "conversation://", "main/"] {
         let mut cmd = base_cmd(tmp.path());
         cmd.args(["sessions", "--id", id, "--json"]);
-        cmd.assert()
-            .code(2)
-            .stderr(contains("nonempty session ID"));
+        cmd.assert().code(2).stderr(contains("nonempty session ID"));
     }
     for id in ["conversation://broken%", "codex://threads/%ff"] {
         let mut cmd = base_cmd(tmp.path());

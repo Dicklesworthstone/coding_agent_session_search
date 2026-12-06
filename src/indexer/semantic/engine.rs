@@ -7221,9 +7221,8 @@ mod tests {
     fn compact_index_verification_checks_membership_even_when_counts_match() -> Result<()> {
         let temp = tempdir()?;
         let path = temp.path().join("candidate.fsvi");
-        let mut writer = FsVectorIndex::create_with_revision(
-            &path, "test", "test-v1", 2, FsQuantization::F16,
-        )?;
+        let mut writer =
+            FsVectorIndex::create_with_revision(&path, "test", "test-v1", 2, FsQuantization::F16)?;
         writer.write_record("second", &[0.0, 1.0])?;
         writer.write_record("first", &[1.0, 0.0])?;
         writer.finish()?;

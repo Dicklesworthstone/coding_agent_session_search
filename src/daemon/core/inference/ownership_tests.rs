@@ -354,7 +354,10 @@ fn attested_batches_preserve_bound_single_dispatch_and_stop_on_foreign_identity(
         let mut producer = Producer::new(HashAlgorithm::FnvModular);
         producer.native_batch = false;
         producer.fault = fault;
-        let expected: Vec<_> = input.iter().map(|text| producer.hash.embed_sync(text)).collect();
+        let expected: Vec<_> = input
+            .iter()
+            .map(|text| producer.hash.embed_sync(text))
+            .collect();
         let calls = Arc::clone(&producer.calls);
         daemon.models.install_test_embedder(Arc::new(producer));
         let request = attested_request(&daemon, dir.path(), input);
@@ -366,7 +369,9 @@ fn attested_batches_preserve_bound_single_dispatch_and_stop_on_foreign_identity(
             assert_eq!(output.vectors, expected);
             assert_eq!(calls.single.load(Ordering::SeqCst), 2);
         } else {
-            assert!(matches!(response, Response::Error(error) if error.code == ErrorCode::ModelLoadFailed));
+            assert!(
+                matches!(response, Response::Error(error) if error.code == ErrorCode::ModelLoadFailed)
+            );
             assert_eq!(calls.single.load(Ordering::SeqCst), 1);
         }
         assert_eq!(calls.raw.load(Ordering::SeqCst), 0);

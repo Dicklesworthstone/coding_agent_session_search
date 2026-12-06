@@ -6186,10 +6186,7 @@ impl FrankenStorage {
         )
     }
 
-    fn open_applied_forget_inspection_with_timeout(
-        path: &Path,
-        timeout: Duration,
-    ) -> Result<Self> {
+    fn open_applied_forget_inspection_with_timeout(path: &Path, timeout: Duration) -> Result<Self> {
         let path_str = path.to_string_lossy().to_string();
         let deadline = Instant::now() + timeout;
         // Waiting for an existing doctor owner remains part of the same
@@ -6227,10 +6224,7 @@ impl FrankenStorage {
                         );
                     } else {
                         return Err(err).with_context(|| {
-                            format!(
-                                "opening applied-forget inspection at {}",
-                                path.display()
-                            )
+                            format!("opening applied-forget inspection at {}", path.display())
                         });
                     }
                 }
@@ -9856,7 +9850,8 @@ fn franken_reconcile_snapshot_messages<'a>(
         revisions.push(NativeMessageRevision {
             agent_slug: conv.agent_slug.clone(),
             projection_needed: !chatgpt_payload_matches(&before, &after),
-            conversation_id: existing_id.context("Native snapshot canonical row lacks conversation")?,
+            conversation_id: existing_id
+                .context("Native snapshot canonical row lacks conversation")?,
             started_at: reconciled.started_at,
             source_id: conv.source_id.clone(),
             previous_content_chars: i64::try_from(old.content.len())
@@ -11704,7 +11699,6 @@ impl FrankenStorage {
             },
         }
     }
-
 
     /// Compare the normalized, redacted packet before the indexer admits a
     /// canonical write. Revisions need a durable lexical repair checkpoint:
@@ -21351,7 +21345,10 @@ fn franken_reconcile_hermes_profile_metadata(
         "cannot promote Hermes profile metadata for conversation {conversation_id}: native session ID contradicts its source handle"
     );
     if metadata.get("profile").and_then(serde_json::Value::as_str) == Some(profile)
-        && metadata.get("session_id").and_then(serde_json::Value::as_str) == Some(session_id)
+        && metadata
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(session_id)
     {
         return Ok(false);
     }
@@ -22516,7 +22513,9 @@ pub(crate) struct CodexCanonicalRefusal {
 
 #[derive(Debug, Error)]
 pub(crate) enum CodexCanonicalRefusalReason {
-    #[error("source canonical history requires prefix admission; parser-mode reconciliation is required")]
+    #[error(
+        "source canonical history requires prefix admission; parser-mode reconciliation is required"
+    )]
     PrefixRequired,
     #[error("source prefix is shorter than canonical history; reconciliation is required")]
     HistoryBeyondPrefix,
@@ -22610,10 +22609,12 @@ fn set_source_prefix_requirement(
     if metadata.is_null() {
         *metadata = serde_json::json!({});
     }
-    let object = metadata.as_object_mut().context(
-        "cannot preserve non-object source metadata while requiring prefix admission",
-    )?;
-    let cass = object.entry("cass").or_insert_with(|| serde_json::json!({}));
+    let object = metadata
+        .as_object_mut()
+        .context("cannot preserve non-object source metadata while requiring prefix admission")?;
+    let cass = object
+        .entry("cass")
+        .or_insert_with(|| serde_json::json!({}));
     if cass.is_null() {
         *cass = serde_json::json!({});
     }
@@ -22854,8 +22855,7 @@ fn franken_validate_source_prefix_overlap<'a>(
     } else {
         None
     };
-    let plan =
-        franken_plan_source_prefix_overlap(tx, conversation_id, conv, &canonical_metadata)?;
+    let plan = franken_plan_source_prefix_overlap(tx, conversation_id, conv, &canonical_metadata)?;
     if let Some((json, binary)) = metadata_update {
         let updated = tx.execute_compat(
             "UPDATE conversations SET metadata_json = ?1, metadata_bin = ?2 WHERE id = ?3",
@@ -24373,7 +24373,9 @@ impl FrankenStorage {
                         (Some(lower), upper, count)
                     }
                     (None, None, 0) => (None, i64::MIN, 0),
-                    _ => bail!("inconsistent token_usage bounds for conversation {conversation_id}"),
+                    _ => {
+                        bail!("inconsistent token_usage bounds for conversation {conversation_id}")
+                    }
                 };
                 let mut session_model_family = String::from("unknown");
                 while let Some(lower) = next_usage_id {
@@ -24408,7 +24410,9 @@ impl FrankenStorage {
                         "token_usage changed during bounded forget repair for conversation {conversation_id}: expected {requested_rows} rows, got {}",
                         usage_rows.len()
                     );
-                    let last = usage_rows.last().context("missing bounded token_usage page")?;
+                    let last = usage_rows
+                        .last()
+                        .context("missing bounded token_usage page")?;
                     anyhow::ensure!(
                         last.0 >= lower && last.0 <= upper_usage_id,
                         "token_usage page left its indexed bounds for conversation {conversation_id}"
@@ -33738,10 +33742,9 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         let dir = TempDir::new()?;
         let storage = FrankenStorage::open(&dir.path().join("forget-token-page-plan.db"))?;
         let explain = |sql: &str, parameters: &[ParamValue]| -> Result<Vec<Opcode>> {
-            Ok(storage.raw().query_map_collect(
-                &format!("EXPLAIN {sql}"),
-                parameters,
-                |row| {
+            Ok(storage
+                .raw()
+                .query_map_collect(&format!("EXPLAIN {sql}"), parameters, |row| {
                     Ok((
                         row.get_typed(0)?,
                         row.get_typed(1)?,
@@ -33749,8 +33752,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                         row.get_typed(3)?,
                         row.get_typed(4)?,
                     ))
-                },
-            )?)
+                })?)
         };
         let rootpage: i64 = storage.raw().query_row_map(
             "SELECT rootpage FROM sqlite_master WHERE name = 'token_usage'",
@@ -33758,23 +33760,24 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             |row| row.get_typed(0),
         )?;
         let cursor_for = |program: &[Opcode], root: i64| {
-            program.iter().find_map(|(_, op, p1, p2, _)| {
-                (op == "OpenRead" && *p2 == root).then_some(*p1)
-            })
+            program
+                .iter()
+                .find_map(|(_, op, p1, p2, _)| (op == "OpenRead" && *p2 == root).then_some(*p1))
         };
         let starts_at_lower_bound = |program: &[Opcode]| {
             let Some(cursor) = cursor_for(program, rootpage) else {
                 return false;
             };
-            !program.iter().any(|(_, op, p1, _, _)| {
-                matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor
-            }) && program.iter().any(|(_, op, p1, _, p3)| {
-                op == "SeekGE"
-                    && *p1 == cursor
-                    && program.iter().any(|(_, op, parameter, register, _)| {
-                        op == "Variable" && *parameter == 2 && register == p3
-                    })
-            })
+            !program
+                .iter()
+                .any(|(_, op, p1, _, _)| matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor)
+                && program.iter().any(|(_, op, p1, _, p3)| {
+                    op == "SeekGE"
+                        && *p1 == cursor
+                        && program.iter().any(|(_, op, parameter, register, _)| {
+                            op == "Variable" && *parameter == 2 && register == p3
+                        })
+                })
         };
         let stops_at_counted_limit = |program: &[Opcode]| {
             let Some(cursor) = cursor_for(program, rootpage) else {
@@ -33786,8 +33789,10 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                         op == "Variable" && *parameter == 4 && target == register
                     })
                     && program.iter().any(|(next_address, op, p1, _, _)| {
-                        op == "Next" && *p1 == cursor
-                            && next_address > address && next_address < exit
+                        op == "Next"
+                            && *p1 == cursor
+                            && next_address > address
+                            && next_address < exit
                     })
             })
         };
@@ -33833,7 +33838,9 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         let cursor = cursor_for(&bounds, index_root)
             .expect("scalar token bounds must use the conversation index");
         assert!(
-            bounds.iter().any(|(_, op, p1, _, _)| op == "SeekGE" && *p1 == cursor)
+            bounds
+                .iter()
+                .any(|(_, op, p1, _, _)| op == "SeekGE" && *p1 == cursor)
                 && !bounds.iter().any(|(_, op, p1, _, _)| {
                     matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor
                 }),
@@ -33843,7 +33850,11 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             assert!(
                 !program.iter().any(|(_, op, _, _, _)| matches!(
                     op.as_str(),
-                    "SorterOpen" | "SorterInsert" | "SorterSort" | "OpenEphemeral" | "OpenAutoindex"
+                    "SorterOpen"
+                        | "SorterInsert"
+                        | "SorterSort"
+                        | "OpenEphemeral"
+                        | "OpenAutoindex"
                 )),
                 "token bounds and pages must not materialize a sorter or temporary table: {program:?}"
             );

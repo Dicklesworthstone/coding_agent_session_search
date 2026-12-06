@@ -1701,10 +1701,16 @@ fn structured_pack_compacts_json_before_discarding_short_cited_evidence() {
             .unwrap()
             .remove("freshness_age_seconds");
         if let Some(expected) = &reference {
-            assert_eq!(&stable, expected, "budgeting must preserve the full evidence");
+            assert_eq!(
+                &stable, expected,
+                "budgeting must preserve the full evidence"
+            );
             assert_eq!(text.lines().count(), 1, "tight JSON uses compact encoding");
         } else {
-            assert!(text.lines().count() > 1, "ample JSON remains pretty-printed");
+            assert!(
+                text.lines().count() > 1,
+                "ample JSON remains pretty-printed"
+            );
             assert!(text.chars().count().div_ceil(4) > 1_200 + 1_200 / 20);
             reference = Some(stable);
         }
@@ -2971,7 +2977,10 @@ fn pack_semantic_timeouts_never_emit_lexical_or_partial_evidence() {
     }
 
     let hybrid = semantic_pack_command(home, &data_dir, "hybrid")
-        .env("CASS_TEST_SEARCH_SEMANTIC_SETUP_SLOW_MS", stall_ms.to_string())
+        .env(
+            "CASS_TEST_SEARCH_SEMANTIC_SETUP_SLOW_MS",
+            stall_ms.to_string(),
+        )
         .arg("--timeout")
         .arg(budget_ms.to_string())
         .timeout(Duration::from_millis(stall_ms + budget_ms))
@@ -2982,7 +2991,10 @@ fn pack_semantic_timeouts_never_emit_lexical_or_partial_evidence() {
     assert!(hybrid["evidence"].as_array().unwrap().is_empty());
     assert_eq!(hybrid["budget"]["timed_out"], true);
     assert_eq!(hybrid["realized"]["semantic_joined"], false);
-    assert_eq!(hybrid["realized"]["fallback_reason"], "semantic_budget_limited");
+    assert_eq!(
+        hybrid["realized"]["fallback_reason"],
+        "semantic_budget_limited"
+    );
     assert!(
         hybrid["budget"]["skipped_sections"]
             .as_array()
@@ -3015,7 +3027,10 @@ fn pack_output_refuses_privacy_epoch_changes_during_rendering() {
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             while !ready.exists() {
-                assert!(!worker.is_finished(), "{mode}: pack never reached rendering");
+                assert!(
+                    !worker.is_finished(),
+                    "{mode}: pack never reached rendering"
+                );
                 assert!(
                     std::time::Instant::now() < deadline,
                     "{mode}: renderer never started"

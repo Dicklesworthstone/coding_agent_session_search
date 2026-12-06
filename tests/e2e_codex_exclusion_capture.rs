@@ -656,11 +656,16 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
                 .source_ingest_ledger_entries()
                 .unwrap()
                 .values()
-                .filter(|raw| serde_json::from_str::<Value>(raw).unwrap()["raw_capture_pending"] == true)
+                .filter(|raw| {
+                    serde_json::from_str::<Value>(raw).unwrap()["raw_capture_pending"] == true
+                })
                 .count()
         };
         if streaming == "1" && env!("CASS_SOURCE_INGEST_REUSE") == "true" {
-            assert!(pending_captures() >= 2, "both prefix sources must remain retryable");
+            assert!(
+                pending_captures() >= 2,
+                "both prefix sources must remain retryable"
+            );
         }
         // Streaming receipts for the two prefix transcripts must still allow
         // retry, even though indexing succeeded and their mtimes predate the

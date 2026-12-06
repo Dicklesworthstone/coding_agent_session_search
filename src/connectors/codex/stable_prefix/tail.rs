@@ -18,7 +18,10 @@ use super::super::implementation::physical_line_ends_in_user_event;
 
 pub(super) fn needs_next_record(file: &File, start: u64, end: u64) -> Result<bool> {
     let length = end.checked_sub(start).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid Codex physical-line boundary")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Codex physical-line boundary",
+        )
     })?;
     let mut source = file;
     source.seek(SeekFrom::Start(start))?;
@@ -37,7 +40,9 @@ pub(super) fn needs_next_record(file: &File, start: u64, end: u64) -> Result<boo
     let parsed: serde_json::Result<Value> =
         serde_json::from_reader(BufReader::new(source.take(end - parse_start)));
     match parsed {
-        Ok(record) => Ok(physical_line_ends_in_user_event(std::slice::from_ref(&record))),
+        Ok(record) => Ok(physical_line_ends_in_user_event(std::slice::from_ref(
+            &record,
+        ))),
         Err(error) if error.is_io() => Err(error.into()),
         Err(_) => {
             // Recovery already has a byte budget. Do not allocate another
@@ -59,7 +64,9 @@ pub(super) fn needs_next_record(file: &File, start: u64, end: u64) -> Result<boo
             if let Ok(record) =
                 serde_json::from_str::<Value>(physical.trim_start_matches('\u{feff}').trim())
             {
-                return Ok(physical_line_ends_in_user_event(std::slice::from_ref(&record)));
+                return Ok(physical_line_ends_in_user_event(std::slice::from_ref(
+                    &record,
+                )));
             }
             let recovered = recover_jsonl_suffix(physical);
             Ok(physical_line_ends_in_user_event(&recovered.records))

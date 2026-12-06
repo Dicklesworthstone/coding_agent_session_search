@@ -36,7 +36,9 @@ pub(super) fn lookup_watch_source_observation(
 ) -> Result<SourceObservationLookup> {
     anyhow::ensure!(
         key.len() <= MAX_WATCH_SOURCE_LEDGER_KEY_BYTES
-            && key.strip_prefix(SOURCE_LEDGER_PREFIX).is_some_and(|suffix| !suffix.is_empty()),
+            && key
+                .strip_prefix(SOURCE_LEDGER_PREFIX)
+                .is_some_and(|suffix| !suffix.is_empty()),
         "invalid watch source observation key"
     );
     if let Some(progress) = progress {
@@ -267,11 +269,17 @@ mod tests {
         assert_eq!(retained_bytes as usize, oversized.len());
         assert!(lookup_watch_source_observation(&storage, "unrelated:key", None).is_err());
         assert!(lookup_watch_source_observation(&storage, SOURCE_LEDGER_PREFIX, None).is_err());
-        assert!(lookup_watch_source_observation(
-            &storage,
-            &format!("{SOURCE_LEDGER_PREFIX}{}", "x".repeat(MAX_WATCH_SOURCE_LEDGER_KEY_BYTES)),
-            None,
-        ).is_err());
+        assert!(
+            lookup_watch_source_observation(
+                &storage,
+                &format!(
+                    "{SOURCE_LEDGER_PREFIX}{}",
+                    "x".repeat(MAX_WATCH_SOURCE_LEDGER_KEY_BYTES)
+                ),
+                None,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

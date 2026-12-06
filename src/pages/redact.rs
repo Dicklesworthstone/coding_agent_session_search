@@ -579,16 +579,14 @@ fn redact_swarm_plain_scalar_with_engine(engine: &RedactionEngine, input: &str) 
 
 fn redact_swarm_structured_scalar(engine: &RedactionEngine, input: &str) -> RedactedString {
     let mut original = None;
-    let output = crate::indexer::redact_secrets::redact_content_with_text_redactor(
-        input,
-        &mut |text| {
+    let output =
+        crate::indexer::redact_secrets::redact_content_with_text_redactor(input, &mut |text| {
             let redacted = redact_swarm_plain_scalar_with_engine(engine, text);
             if original.is_none() {
                 original = Some((redacted.output.clone(), redacted.changes));
             }
             redacted.output
-        },
-    );
+        });
     // Reconciliation may inspect the same credential more than once. Preserve
     // the original policy's counts only when that exact output is selected;
     // otherwise record one structural transformation of the containing field.
@@ -1304,7 +1302,10 @@ mod tests {
         assert_eq!(report.mailbox_snippets_omitted, 0);
 
         let mut hidden = SwarmEvidenceRedactor::strict_default();
-        assert_eq!(hidden.redact_mail_body_snippet(input), SWARM_MAIL_BODY_OMITTED);
+        assert_eq!(
+            hidden.redact_mail_body_snippet(input),
+            SWARM_MAIL_BODY_OMITTED
+        );
     }
 
     #[test]
@@ -1314,9 +1315,8 @@ mod tests {
         assert_eq!(redactor.redact_evidence_reference(clean), clean);
         assert!(!redactor.report().redaction_applied);
 
-        let output = redactor.redact_evidence_reference(
-            "Result: {\"registration_token\":\"fixture-small-value\"}",
-        );
+        let output = redactor
+            .redact_evidence_reference("Result: {\"registration_token\":\"fixture-small-value\"}");
         assert_eq!(output, "Result: {\"registration_token\":\"[REDACTED]\"}");
         assert!(redactor.report().redaction_applied);
         assert_eq!(redactor.report().evidence_references_scrubbed, 1);
@@ -1403,16 +1403,13 @@ mod tests {
         let path_only = "{\"path\":\"/home/alice/private-client\",\"token_count\":7}";
         let mut redactor = SwarmEvidenceRedactor::strict_default();
         let output = redactor.redact_sensitive_path(path_only);
-        assert_eq!(
-            output,
-            "{\"path\":\"[REDACTED_PATH]\",\"token_count\":7}"
-        );
+        assert_eq!(output, "{\"path\":\"[REDACTED_PATH]\",\"token_count\":7}");
         assert_eq!(redactor.report().sensitive_paths_scrubbed, 1);
     }
 
     #[test]
-    fn swarm_encoded_rch_commands_keep_original_refusals()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn swarm_encoded_rch_commands_keep_original_refusals() -> Result<(), Box<dyn std::error::Error>>
+    {
         let command = concat!(
             "rch exec -- env PAYLOAD='{\"registration_token\":",
             "\"$(hidden-command)\"}' cargo test"

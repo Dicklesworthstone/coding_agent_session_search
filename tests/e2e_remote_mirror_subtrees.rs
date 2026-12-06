@@ -159,7 +159,12 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
     let cases = [
         ("clawdbot", "~/.clawdbot/sessions", "bot.jsonl", "bot"),
         ("kiro", "~/.kiro/sessions/cli", "kiro-cli.jsonl", "kiro-cli"),
-        ("kimi", "~/.kimi/sessions", "project/legacy/wire.jsonl", "legacy"),
+        (
+            "kimi",
+            "~/.kimi/sessions",
+            "project/legacy/wire.jsonl",
+            "legacy",
+        ),
         (
             "kimi",
             "~/.kimi-code/sessions",

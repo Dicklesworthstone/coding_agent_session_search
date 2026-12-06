@@ -1234,11 +1234,18 @@ sync_schedule = "manual"
             let output = assert_cmd::Command::from_std(cmd)
                 .timeout(Duration::from_secs(120))
                 .output()?;
-            ensure!(output.status.success(), "mirror reingest failed: {output:?}");
+            ensure!(
+                output.status.success(),
+                "mirror reingest failed: {output:?}"
+            );
             let result: Value = serde_json::from_slice(&output.stdout)?;
             assert_eq!(result["status"], "complete");
             assert_eq!(result["indexing"]["success"], true);
-            assert_eq!(provider_snapshot()?, before, "indexing mutated provider history");
+            assert_eq!(
+                provider_snapshot()?,
+                before,
+                "indexing mutated provider history"
+            );
             Ok(())
         };
         let assert_hit = |needle: &str,
@@ -1278,11 +1285,17 @@ sync_schedule = "manual"
             json!({"type": "message", "message": {"role": "assistant", "content": APPEND}}),
         )?;
         let committed = bundle(&database)?;
-        assert_eq!(committed[0], before_append[0], "append must remain WAL-only");
+        assert_eq!(
+            committed[0], before_append[0],
+            "append must remain WAL-only"
+        );
         assert_ne!(committed[1], before_append[1]);
         reingest(&["beta"])?;
         assert!(search_hits(&home, &data, APPEND)?.is_empty());
-        assert_eq!(canonical_messages_for_source(&data, "alpha", &database)?, first_rows);
+        assert_eq!(
+            canonical_messages_for_source(&data, "alpha", &database)?,
+            first_rows
+        );
         let second_rows = canonical_messages_for_source(&data, "beta", &independent)?;
         assert_eq!(second_rows.len(), 1);
         let independent_hit = assert_hit(SECOND, "beta", &independent, &second_rows[0])?;
@@ -1299,13 +1312,25 @@ sync_schedule = "manual"
         let preserved = provider_snapshot()?;
         for sources in [&["alpha"][..], &["beta"][..], &["alpha", "beta"][..]] {
             reingest(sources)?;
-            assert_eq!(canonical_messages_for_source(&data, "alpha", &database)?, updated);
-            assert_eq!(canonical_messages_for_source(&data, "alpha", &unmatched)?, legacy_rows);
-            assert_eq!(canonical_messages_for_source(&data, "beta", &independent)?, second_rows);
+            assert_eq!(
+                canonical_messages_for_source(&data, "alpha", &database)?,
+                updated
+            );
+            assert_eq!(
+                canonical_messages_for_source(&data, "alpha", &unmatched)?,
+                legacy_rows
+            );
+            assert_eq!(
+                canonical_messages_for_source(&data, "beta", &independent)?,
+                second_rows
+            );
             assert_eq!(single_search_message(&home, &data, SEED)?, seeded);
             assert_eq!(single_search_message(&home, &data, APPEND)?, appended_hit);
             assert_eq!(single_search_message(&home, &data, LEGACY)?, legacy);
-            assert_eq!(single_search_message(&home, &data, SECOND)?, independent_hit);
+            assert_eq!(
+                single_search_message(&home, &data, SECOND)?,
+                independent_hit
+            );
             assert!(search_hits(&home, &data, OBSOLETE)?.is_empty());
             assert!(search_hits(&home, &data, LOCAL)?.is_empty());
             assert_eq!(provider_snapshot()?, preserved);
@@ -1315,10 +1340,21 @@ sync_schedule = "manual"
             "SELECT c.source_id, a.slug, c.external_id, c.source_path
              FROM conversations c JOIN agents a ON a.id = c.agent_id ORDER BY c.id",
             &[],
-            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?, row.get_typed(3)?)),
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                ))
+            },
         )?;
         storage.close_without_checkpoint()?;
-        assert_eq!(identities.len(), 3, "no unselected or misattributed conversations");
+        assert_eq!(
+            identities.len(),
+            3,
+            "no unselected or misattributed conversations"
+        );
         let expected: BTreeSet<_> = [
             ("alpha", "alice/shared", &database),
             ("alpha", "alice/legacy-only", &unmatched),

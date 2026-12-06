@@ -301,7 +301,10 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(fs::symlink_metadata(&session_path)?.file_type(), session_type);
+            assert_eq!(
+                fs::symlink_metadata(&session_path)?.file_type(),
+                session_type
+            );
             assert_eq!(fs::symlink_metadata(&line_path)?.file_type(), line_type);
             assert_eq!(
                 read::<Value>(Path::new("/dev/zero")).unwrap_err().kind(),

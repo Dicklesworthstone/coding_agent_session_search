@@ -221,8 +221,11 @@ fn reports_bound_samples_and_preserve_budget_only_schema() -> Result<()> {
 fn host_admission_failures_bound_samples_and_preserve_typed_causes() -> Result<()> {
     let path = PathBuf::from("private\n\"rollout.jsonl");
     let source = DiscoveredSourceFile::new(
-        "codex", &ScanRoot::local(path.clone()), path.clone(),
-        DiscoveredSourceRole::PrimarySessionLog, true,
+        "codex",
+        &ScanRoot::local(path.clone()),
+        path.clone(),
+        DiscoveredSourceRole::PrimarySessionLog,
+        true,
     );
     let mut admissions = SourceAdmissionFailures::default();
     for index in 0..MAX_REJECTION_SAMPLES + 8 {
@@ -237,9 +240,8 @@ fn host_admission_failures_bound_samples_and_preserve_typed_causes() -> Result<(
     let summary = error.to_string();
     assert!(!summary.contains('\n'));
     assert!(!summary.contains("raw-private-body"));
-    let json: serde_json::Value = serde_json::from_str(
-        summary.strip_prefix("Session scan incomplete: ").unwrap(),
-    )?;
+    let json: serde_json::Value =
+        serde_json::from_str(summary.strip_prefix("Session scan incomplete: ").unwrap())?;
     assert_eq!(json["reason"], "source_admission_failures");
     assert_eq!(json["failed_source_count"], MAX_REJECTION_SAMPLES + 8);
     assert_eq!(json["omitted_source_count"], 8);
@@ -250,11 +252,14 @@ fn host_admission_failures_bound_samples_and_preserve_typed_causes() -> Result<(
     assert_eq!(observed.len(), MAX_REJECTION_SAMPLES);
     for (index, (observed_path, reason)) in observed.iter().enumerate() {
         assert_eq!(observed_path, &path);
-        assert_eq!(*reason, if index % 2 == 0 {
-            SourceFailureReason::SourceChanged
-        } else {
-            SourceFailureReason::InvalidSourceData
-        });
+        assert_eq!(
+            *reason,
+            if index % 2 == 0 {
+                SourceFailureReason::SourceChanged
+            } else {
+                SourceFailureReason::InvalidSourceData
+            }
+        );
     }
     Ok(())
 }
@@ -263,14 +268,21 @@ fn host_admission_failures_bound_samples_and_preserve_typed_causes() -> Result<(
 fn host_admission_failures_keep_parser_and_budget_sibling_evidence() {
     let admission_path = PathBuf::from("rollout-a-prior-proof.jsonl");
     let parser_path = PathBuf::from("rollout-b-parser.jsonl");
-    let source = |path: &PathBuf| DiscoveredSourceFile::new(
-        "codex", &ScanRoot::local(path.clone()), path.clone(),
-        DiscoveredSourceRole::PrimarySessionLog, true,
-    );
+    let source = |path: &PathBuf| {
+        DiscoveredSourceFile::new(
+            "codex",
+            &ScanRoot::local(path.clone()),
+            path.clone(),
+            DiscoveredSourceRole::PrimarySessionLog,
+            true,
+        )
+    };
     for budget_only in [false, true] {
         let mut admissions = SourceAdmissionFailures::default();
-        admissions.record(&source(&admission_path),
-            io::Error::new(io::ErrorKind::Interrupted, "changed prefix").into());
+        admissions.record(
+            &source(&admission_path),
+            io::Error::new(io::ErrorKind::Interrupted, "changed prefix").into(),
+        );
         let mut parser = Failures::default();
         let parser_error = if budget_only {
             IncompleteScan {
@@ -281,7 +293,8 @@ fn host_admission_failures_keep_parser_and_budget_sibling_evidence() {
                     limit_bytes: None,
                 }],
                 ..IncompleteScan::default()
-            }.into()
+            }
+            .into()
         } else {
             io::Error::new(io::ErrorKind::UnexpectedEof, "unfinished sibling").into()
         };
@@ -293,11 +306,14 @@ fn host_admission_failures_keep_parser_and_budget_sibling_evidence() {
         }));
         assert_eq!(observed.len(), 2);
         assert!(observed.contains(&(admission_path.clone(), SourceFailureReason::SourceChanged)));
-        assert!(observed.contains(&(parser_path.clone(), if budget_only {
-            SourceFailureReason::ReadBudgetExceeded
-        } else {
-            SourceFailureReason::UnfinishedSource
-        })));
+        assert!(observed.contains(&(
+            parser_path.clone(),
+            if budget_only {
+                SourceFailureReason::ReadBudgetExceeded
+            } else {
+                SourceFailureReason::UnfinishedSource
+            }
+        )));
         if budget_only {
             assert!(error.downcast_ref::<IncompleteScan>().is_some());
         }
@@ -340,16 +356,25 @@ fn host_admission_failures_keep_direct_typed_budget_refusals() {
 #[test]
 fn host_admission_failures_preserve_terminal_delivery_error_identity() {
     let source = DiscoveredSourceFile::new(
-        "codex", &ScanRoot::local(PathBuf::from("root")),
+        "codex",
+        &ScanRoot::local(PathBuf::from("root")),
         PathBuf::from("root/rollout-refused.jsonl"),
-        DiscoveredSourceRole::PrimarySessionLog, true,
+        DiscoveredSourceRole::PrimarySessionLog,
+        true,
     );
     let mut admissions = SourceAdmissionFailures::default();
     admissions.record(&source, anyhow::anyhow!("malformed prior evidence"));
-    let error = admissions.finish(Err(io::Error::new(
-        io::ErrorKind::BrokenPipe, "terminal consumer failure",
-    ).into())).unwrap_err();
-    assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::BrokenPipe);
+    let error = admissions
+        .finish(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "terminal consumer failure",
+        )
+        .into()))
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::BrokenPipe
+    );
     assert!(format!("{error:#}").contains("terminal consumer failure"));
     assert!(SourceAdmissionFailures::default().finish(Ok(())).is_ok());
 }

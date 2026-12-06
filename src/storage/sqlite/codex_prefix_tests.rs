@@ -93,9 +93,7 @@ impl Fixture {
             StablePrefixProvider::PiAgent => {
                 crate::connectors::pi_agent::PiAgentConnector::new().scan(&ctx)?
             }
-            StablePrefixProvider::Omp => {
-                crate::connectors::omp::OmpConnector::new().scan(&ctx)?
-            }
+            StablePrefixProvider::Omp => crate::connectors::omp::OmpConnector::new().scan(&ctx)?,
         };
         assert_eq!(normalized.len(), 1);
         let conversation = crate::indexer::persist::map_to_internal(&normalized.remove(0));
@@ -532,7 +530,6 @@ fn codex_prefix_absent_metadata_preserves_legacy_behavior_but_malformed_proof_fa
     Ok(())
 }
 
-
 impl Fixture {
     fn metadata_columns(&self, conversation_id: i64) -> Result<(Option<String>, Option<Vec<u8>>)> {
         Ok(self.storage.raw().query_row_map(
@@ -590,13 +587,21 @@ fn codex_prefix_requirement_blocks_downgrade_for_new_and_existing_receipt_metada
                 // but predate the explicit canonical protocol requirement.
                 let bytes = rmp_serde::to_vec(&fixture.conversation.metadata_json)?;
                 fixture.replace_metadata(id, None, Some(&bytes))?;
-                assert!(fixture.metadata(id)?.pointer("/cass/codex_prefix_required").is_none());
+                assert!(
+                    fixture
+                        .metadata(id)?
+                        .pointer("/cass/codex_prefix_required")
+                        .is_none()
+                );
             }
             let rows = fixture.rows(id)?;
             let metadata = fixture.metadata_columns(id)?;
             let mut strict = fixture.ordinary_append();
             strict.messages[0].content = "rewritten prefix under another parser mode".to_owned();
-            let error = fixture.ingest(&strict, batched).err().context("parser downgrade merged")?;
+            let error = fixture
+                .ingest(&strict, batched)
+                .err()
+                .context("parser downgrade merged")?;
             assert!(error.to_string().contains("requires prefix admission"));
             let refusal = error
                 .downcast_ref::<CodexCanonicalRefusal>()
@@ -640,18 +645,30 @@ fn codex_prefix_requirement_preserves_legacy_metadata_for_append_and_noop_upgrad
                 let mut expected = preserved;
                 expected["cass"]["codex_prefix_required"] = serde_json::Value::Bool(true);
                 assert_eq!(fixture.metadata(id)?, expected);
-                assert!(fixture.metadata(id)?.pointer("/cass/codex_stable_prefix").is_none(),
-                    "a protocol marker must not fabricate a source publication receipt");
+                assert!(
+                    fixture
+                        .metadata(id)?
+                        .pointer("/cass/codex_stable_prefix")
+                        .is_none(),
+                    "a protocol marker must not fabricate a source publication receipt"
+                );
                 let rows = fixture.rows(id)?;
                 let metadata = fixture.metadata_columns(id)?;
                 let receipts = fixture.storage.source_ingest_ledger_entries()?;
-                let error = fixture.ingest(&fixture.ordinary_append(), batched)
-                    .err().context("legacy upgrade lost its protocol requirement")?;
+                let error = fixture
+                    .ingest(&fixture.ordinary_append(), batched)
+                    .err()
+                    .context("legacy upgrade lost its protocol requirement")?;
                 assert!(error.to_string().contains("requires prefix admission"));
                 assert_eq!(fixture.rows(id)?, rows);
                 assert_eq!(fixture.metadata_columns(id)?, metadata);
                 assert_eq!(fixture.storage.source_ingest_ledger_entries()?, receipts);
-                assert!(fixture.ingest(&fixture.conversation, batched)?.inserted_indices.is_empty());
+                assert!(
+                    fixture
+                        .ingest(&fixture.conversation, batched)?
+                        .inserted_indices
+                        .is_empty()
+                );
             }
         }
     }
@@ -665,14 +682,18 @@ fn codex_prefix_requirement_rolls_back_with_later_batch_refusal() -> Result<()> 
     let rows = fixture.rows(id)?;
     let metadata = fixture.metadata_columns(id)?;
     let strict = fixture.ordinary_append();
-    let error = fixture.storage.insert_conversations_batched_with_completion(
-        &[
-            (fixture.agent, None, &fixture.conversation),
-            (fixture.agent, None, &strict),
-        ],
-        false,
-        Some(&fixture.completion()),
-    ).err().context("a later strict packet ignored the preceding prefix admission")?;
+    let error = fixture
+        .storage
+        .insert_conversations_batched_with_completion(
+            &[
+                (fixture.agent, None, &fixture.conversation),
+                (fixture.agent, None, &strict),
+            ],
+            false,
+            Some(&fixture.completion()),
+        )
+        .err()
+        .context("a later strict packet ignored the preceding prefix admission")?;
     assert!(error.to_string().contains("requires prefix admission"));
     assert_eq!(fixture.rows(id)?, rows);
     assert_eq!(fixture.metadata_columns(id)?, metadata);
@@ -690,10 +711,22 @@ fn codex_prefix_integrity_metadata_is_bounded_and_strictly_decoded() -> Result<(
     let at_limit = at_limit.to_string();
     assert_eq!(at_limit.len(), MAX_SOURCE_PREFIX_METADATA_BYTES);
     let cases = [
-        ("json-invalid", Some("SECRET_INVALID_METADATA".to_owned()), None),
+        (
+            "json-invalid",
+            Some("SECRET_INVALID_METADATA".to_owned()),
+            None,
+        ),
         ("bin-invalid", Some(ordinary), Some(vec![0xc1])),
-        ("json-large", Some("{".repeat(MAX_SOURCE_PREFIX_METADATA_BYTES + 1)), None),
-        ("bin-large", None, Some(vec![0; MAX_SOURCE_PREFIX_METADATA_BYTES + 1])),
+        (
+            "json-large",
+            Some("{".repeat(MAX_SOURCE_PREFIX_METADATA_BYTES + 1)),
+            None,
+        ),
+        (
+            "bin-large",
+            None,
+            Some(vec![0; MAX_SOURCE_PREFIX_METADATA_BYTES + 1]),
+        ),
         ("output-large", Some(at_limit), None),
         ("root-array", Some("[]".to_owned()), None),
     ];
@@ -703,8 +736,10 @@ fn codex_prefix_integrity_metadata_is_bounded_and_strictly_decoded() -> Result<(
         fixture.replace_metadata(id, json.as_deref(), binary.as_deref())?;
         let rows = fixture.rows(id)?;
         let metadata = fixture.metadata_columns(id)?;
-        let error = fixture.ingest(&fixture.conversation, true)
-            .err().with_context(|| format!("{name}: unsafe metadata was replaced"))?;
+        let error = fixture
+            .ingest(&fixture.conversation, true)
+            .err()
+            .with_context(|| format!("{name}: unsafe metadata was replaced"))?;
         let message = error.to_string();
         match name {
             "json-invalid" => assert!(message.contains("JSON metadata")),
@@ -722,8 +757,8 @@ fn codex_prefix_integrity_metadata_is_bounded_and_strictly_decoded() -> Result<(
 
 #[test]
 fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission() -> Result<()> {
-    use std::os::unix::fs::symlink;
     use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+    use std::os::unix::fs::symlink;
 
     for legacy_upgrade in [false, true] {
         for batched in [false, true] {
@@ -745,14 +780,21 @@ fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission
                 "type": "response_item", "timestamp": "2026-11-23T12:00:02Z",
                 "payload": {"role": "user", "content": "new strict suffix"}
             });
-            fs::write(&replacement, format!("{}{appended}\n",
-                original.replace("canonical prefix message 0", "changed first source message")))?;
-            fs::File::open(&replacement)?.set_modified(
-                SystemTime::now() - Duration::from_secs(7200)
+            fs::write(
+                &replacement,
+                format!(
+                    "{}{appended}\n",
+                    original.replace("canonical prefix message 0", "changed first source message")
+                ),
             )?;
+            fs::File::open(&replacement)?
+                .set_modified(SystemTime::now() - Duration::from_secs(7200))?;
             symlink(&replacement, source)?;
-            assert_ne!(fs::canonicalize(source)?, original_key_path,
-                "the canonical-path ledger key must change in this regression");
+            assert_ne!(
+                fs::canonicalize(source)?,
+                original_key_path,
+                "the canonical-path ledger key must change in this regression"
+            );
             let ctx = ScanContext::with_roots(
                 fixture._directory.path().join("cass"),
                 vec![ScanRoot::local(source.clone())],
@@ -767,7 +809,10 @@ fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission
             };
             let mut completions = 0;
             let mut complete = |done: &SourceCompletion| {
-                assert!(crate::connectors::codex::current_prefix_receipt(&done.source.source_path).is_none());
+                assert!(
+                    crate::connectors::codex::current_prefix_receipt(&done.source.source_path)
+                        .is_none()
+                );
                 completions += 1;
                 Ok(())
             };
@@ -794,7 +839,10 @@ fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission
             let rows = fixture.rows(id)?;
             let metadata = fixture.metadata_columns(id)?;
             let receipts = fixture.storage.source_ingest_ledger_entries()?;
-            let error = fixture.ingest(&strict, batched).err().context("symlink downgrade merged")?;
+            let error = fixture
+                .ingest(&strict, batched)
+                .err()
+                .context("symlink downgrade merged")?;
             assert!(error.to_string().contains("requires prefix admission"));
             assert_eq!(fixture.rows(id)?, rows);
             assert_eq!(fixture.metadata_columns(id)?, metadata);

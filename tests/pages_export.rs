@@ -944,7 +944,11 @@ mod tests {
             conn.execute_compat(
                 "INSERT INTO messages (id, conversation_id, idx, role, content)
                  VALUES (?1, 1, ?2, 'tool', ?3)",
-                fparams![200 + n * 3, if n < 48 { -1_i64 } else { 7 }, format!("row-{n}")],
+                fparams![
+                    200 + n * 3,
+                    if n < 48 { -1_i64 } else { 7 },
+                    format!("row-{n}")
+                ],
             )?;
             conn.execute_compat(
                 "INSERT INTO snippets (id, message_id, snippet_text) VALUES (?1, 1, ?2)",
@@ -965,7 +969,10 @@ mod tests {
         let progress = RefCell::new(Vec::new());
         let stats = ExportEngine::new(&source, &output, filter)
             .with_exclusions(exclusions)
-            .execute(|done, total| progress.borrow_mut().push((done, total)), None)?;
+            .execute(
+                |done, total| progress.borrow_mut().push((done, total)),
+                None,
+            )?;
         assert_eq!(stats.conversations_processed, 36);
         assert_eq!(stats.messages_processed, 72);
         assert_eq!(
@@ -1456,7 +1463,10 @@ mod tests {
         exported.close()?;
         assert!(verify_bundle(&site, false)?.checks.share_profile.passed);
 
-        tamper(&site, "UPDATE conversations SET agent = 'agent@example.com'")?;
+        tamper(
+            &site,
+            "UPDATE conversations SET agent = 'agent@example.com'",
+        )?;
         tamper(
             &site,
             r#"UPDATE conversations SET metadata_json = '{"nested":{"first\u0040example.com":true}}'"#,

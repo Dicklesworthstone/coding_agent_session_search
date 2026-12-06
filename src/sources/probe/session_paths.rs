@@ -28,9 +28,10 @@ fn classify(agent: &str, path: &str) -> Selection {
     }
     for len in 1..=parts.len() {
         let histories: &'static [&'static str] = match &parts[..len] {
-            [.., ".grok" | ".continue" | ".factory" | ".clawdbot" | ".kimi" | ".kimi-code"] => {
-                &["sessions"]
-            }
+            [
+                ..,
+                ".grok" | ".continue" | ".factory" | ".clawdbot" | ".kimi" | ".kimi-code",
+            ] => &["sessions"],
             [.., ".kiro"] => &["sessions/cli"],
             [.., ".vibe"] => &["logs/session"],
             // Installation hints with no session layout in the Factory connector.
