@@ -15,15 +15,53 @@ const COPY_ICON =
 
 /* ---------- Header ---------- */
 const bar = $(".progress i");
-let queued = 0;
-function scrolled() {
-  queued = 0;
-  document.body.classList.toggle("scrolled", scrollY > 24);
-  const room = document.documentElement.scrollHeight - innerHeight;
-  if (bar) bar.style.transform = `scaleX(${room > 0 ? Math.min(1, scrollY / room) : 0})`;
+// With scroll timelines the compositor moves the bar from the scroll offset (same fraction, and the
+// timeline is inactive, so the bar stays at 0, when the page can't scroll); elsewhere scrolled() does.
+const timed = !!bar && typeof ScrollTimeline === "function";
+if (timed) bar.animate({ transform: ["scaleX(0)", "scaleX(1)"] }, { timeline: new ScrollTimeline({ source: document.documentElement }), fill: "both" });
+
+/**
+ * Calls `update` whenever scrolling may have changed what it shows, without a handler on every scroll
+ * frame. Observers with the given root margins wake it as a target's edge crosses a line; the roots reach
+ * far past the screen, so an edge that jumps past a line still counts. While `update` reports an edge near
+ * its own line (between the observers' lines), it follows every scroll frame, so its exact test decides
+ * there and observer rounding never does. It runs in an animation frame, as the scroll handlers did.
+ */
+function follow(update, targets, rootMargins) {
+  let queued = 0;
+  let near = false;
+  const wake = () => (queued ||= requestAnimationFrame(run));
+  function run() {
+    queued = 0;
+    const close = update();
+    if (close === near) return;
+    near = close;
+    if (near) addEventListener("scroll", wake, { passive: true });
+    else removeEventListener("scroll", wake);
+  }
+  for (const rootMargin of rootMargins) {
+    const lines = new IntersectionObserver(wake, { rootMargin });
+    for (const t of targets) lines.observe(t);
+  }
+  run();
 }
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
-scrolled();
+
+if (bar && !timed) {
+  // Without scroll timelines the bar is written on every scroll frame, and the header state with it.
+  let queued = 0;
+  const scrolled = () => {
+    queued = 0;
+    document.body.classList.toggle("scrolled", scrollY > 24);
+    const room = document.documentElement.scrollHeight - innerHeight;
+    bar.style.transform = `scaleX(${room > 0 ? Math.min(1, scrollY / room) : 0})`;
+  };
+  addEventListener("scroll", () => (queued ||= requestAnimationFrame(scrolled)), { passive: true });
+  scrolled();
+} else {
+  // The page's top edge enters a root ending 20 % of a viewport above the screen once that much is scrolled;
+  // above twice that, scroll frames decide.
+  follow(() => (document.body.classList.toggle("scrolled", scrollY > 24), scrollY < innerHeight * 0.4), [document.documentElement], ["1000000px 0px -120% 0px"]);
+}
 
 const menu = $(".menu");
 if (menu) {
@@ -75,15 +113,19 @@ for (const block of $$(".code")) {
 const tocLinks = $$(".docs-toc .toc a");
 if (tocLinks.length) {
   const targets = tocLinks.map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1)))).filter(Boolean);
-  let pending = 0;
+  // The last heading above 30 % of the viewport; observer lines at 26 % and 34 %.
   const mark = () => {
-    pending = 0;
     let current = targets[0];
-    for (const t of targets) if (t.getBoundingClientRect().top < innerHeight * 0.3) current = t;
+    let near = false;
+    for (const t of targets) {
+      const top = t.getBoundingClientRect().top;
+      if (top < innerHeight * 0.3) current = t;
+      near ||= Math.abs(top - innerHeight * 0.3) < innerHeight * 0.08;
+    }
     for (const a of tocLinks) a.classList.toggle("on", a.hash === `#${current?.id}`);
+    return near;
   };
-  addEventListener("scroll", () => (pending ||= requestAnimationFrame(mark)), { passive: true });
-  mark();
+  follow(mark, targets, ["1000000px 0px -74% 0px", "1000000px 0px -66% 0px"]);
 }
 
 /* ---------- Search engine (Pagefind) ---------- */

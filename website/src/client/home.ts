@@ -40,6 +40,21 @@ const near = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll<HTMLElement>("[data-fig]")) near.observe(el);
 
+// On a slow network a fling outruns the browser's lazy-load distance (about 1250 px) and a screenshot
+// shows its empty frame for up to a second. Once the reader scrolls, each one starts six screens ahead
+// instead: the same srcset choice, fetched earlier. Readers who never scroll fetch nothing more.
+const ahead = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      ahead.unobserve(e.target);
+      (e.target as HTMLImageElement).loading = "eager";
+    }
+  },
+  { rootMargin: "600% 0px" },
+);
+addEventListener("scroll", () => document.querySelectorAll("main img[loading=lazy]").forEach((img) => ahead.observe(img)), { once: true, passive: true });
+
 const shown = new IntersectionObserver(
   (entries) => {
     for (const e of entries) {
@@ -62,18 +77,33 @@ const offscreen = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll(".hero-map, .tour-shot")) offscreen.observe(el);
 
-// Marks the chapter being read in the header.
+// Marks the chapter being read in the header: the first one that straddles 42 % of the viewport height.
+// No handler runs on scroll frames. Observers wake it when a chapter edge crosses 38 % or 46 % of the
+// viewport; their roots reach far past the screen, so an edge that jumps past a line still counts. While
+// an edge is within 8 % of the 42 % line it follows every scroll frame, so the exact test below decides
+// there and observer rounding never does.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
 let current = "";
 let queued = 0;
+let following = false;
+const wake = () => (queued ||= requestAnimationFrame(spy));
 const spy = () => {
   queued = 0;
   const line = innerHeight * 0.42;
-  const hit = chapters.find((c) => {
+  const band = innerHeight * 0.08;
+  let hit: HTMLElement | undefined;
+  let close = false;
+  for (const c of chapters) {
     const box = c.getBoundingClientRect();
-    return box.top <= line && box.bottom > line;
-  });
+    if (!hit && box.top <= line && box.bottom > line) hit = c;
+    close ||= Math.abs(box.top - line) < band || Math.abs(box.bottom - line) < band;
+  }
+  if (close !== following) {
+    following = close;
+    if (following) addEventListener("scroll", wake, { passive: true });
+    else removeEventListener("scroll", wake);
+  }
   const id = hit?.dataset.chapter ?? "";
   if (id === current) return;
   current = id;
@@ -82,7 +112,12 @@ const spy = () => {
     else a.removeAttribute("aria-current");
   }
 };
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
+// A chapter enters or leaves a root that ends at a line as its top crosses it, one that starts there as its bottom does.
+for (const at of [38, 46])
+  for (const rootMargin of [`1000000px 0px ${at - 100}% 0px`, `${-at}% 0px 1000000px 0px`]) {
+    const lines = new IntersectionObserver(wake, { rootMargin });
+    for (const c of chapters) lines.observe(c);
+  }
 spy();
 
 // Install tabs: arrow keys move between them, as the ARIA tabs pattern expects.
