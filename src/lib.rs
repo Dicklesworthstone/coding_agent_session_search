@@ -26437,7 +26437,17 @@ fn readiness_recommended_commands(
         return commands;
     }
 
-    if healthy {
+    // An unverified source epoch (any archive write, e.g. `cass analytics
+    // rebuild`) leaves the published generation searchable and deliberately
+    // gets no refresh advice (gh496). Without this, health reported unhealthy
+    // with an empty recommended_commands list: a dead end for an agent.
+    let unverified_but_searchable = !healthy
+        && state_index_status(state) == Some("unverified")
+        && index_exists
+        && db_opened
+        && !index_empty_with_messages
+        && !rebuild_active;
+    if healthy || unverified_but_searchable {
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
                 id: "search-now",
@@ -26457,7 +26467,11 @@ fn readiness_recommended_commands(
                 ),
                 purpose: "Run a bounded machine-readable search against the ready archive.",
                 safety: "read-only",
-                run_when: "Run when healthy=true.",
+                run_when: if healthy {
+                    "Run when healthy=true."
+                } else {
+                    "Run while index.status=unverified: the published generation stays searchable until the next index run re-verifies it."
+                },
                 success_signal: "results[] plus realized.search_mode",
                 parse_fields: &["results", "realized", "_meta"],
                 retry_after_ms: None,
@@ -26481,7 +26495,11 @@ fn readiness_recommended_commands(
                 ),
                 purpose: "Build a compact evidence pack for handoff to another agent.",
                 safety: "read-only",
-                run_when: "Run when healthy=true and you need source-backed context.",
+                run_when: if healthy {
+                    "Run when healthy=true and you need source-backed context."
+                } else {
+                    "Run while index.status=unverified and you need source-backed context."
+                },
                 success_signal: "pack summary plus health/freshness/privacy/warnings",
                 parse_fields: &["pack", "health", "freshness", "privacy", "warnings"],
                 retry_after_ms: None,
@@ -26940,6 +26958,19 @@ mod readiness_projection_tests {
             commands
                 .iter()
                 .all(|command| command["id"] != "refresh-lexical-index")
+        );
+        // Searchable but unverified must still name a next step (an archive
+        // write such as `cass analytics rebuild` lands here).
+        let ids: Vec<&str> = commands
+            .iter()
+            .filter_map(|command| command["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["search-now", "build-answer-pack"]);
+        assert!(
+            commands[0]["run_when"]
+                .as_str()
+                .unwrap()
+                .contains("unverified")
         );
 
         state["index"]["status"] = json!("incompatible");

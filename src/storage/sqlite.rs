@@ -1981,12 +1981,16 @@ pub fn is_user_data_file(path: &Path) -> bool {
 /// rollout's modification time (GH #513). opencode: 2.4 assistant content
 /// moved into session_part while previously scanned sessions kept their old
 /// activity timestamps (GH #590). Version 3 also recovers mixed split/inline
-/// turns and tool errors skipped by the first session_part reader. The
+/// turns and tool errors skipped by the first session_part reader. omp and
+/// pi_agent: sub-agent transcripts nested two or more levels below a session
+/// (nhlyo) were never discovered and keep their old modification times. The
 /// dependency revision invalidates
 /// durable source completions through CASS_SOURCE_INGEST_CONTRACT.
 const CONNECTOR_SCAN_CONTRACTS: &[(&str, &str)] = &[
     ("codex", "rollout-jsonl-zst"),
     ("opencode", "session-part-v3"),
+    ("omp", "nested-subagents-v1"),
+    ("pi_agent", "nested-subagents-v1"),
 ];
 
 /// The scan contract a connector's watermark must be recorded under.
@@ -48099,7 +48103,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     #[test]
     fn a_watermark_from_before_its_connector_scan_contract_leaves_the_contract_pending()
     -> anyhow::Result<()> {
-        for connector in ["codex", "opencode"] {
+        for connector in ["codex", "opencode", "omp", "pi_agent"] {
             let dir = TempDir::new()?;
             let storage = SqliteStorage::open(&dir.path().join("test.db"))?;
             let pending = |storage: &SqliteStorage| -> anyhow::Result<bool> {

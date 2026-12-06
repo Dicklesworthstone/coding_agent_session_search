@@ -43,7 +43,7 @@ frankensearch-quill = { git = "https://github.com/Dicklesworthstone/frankensearc
 # 5.0 MB brotli), so the page's module leaves it out. To enable it, add "opencode" below plus
 # `asupersync-fad = { package = "asupersync", version = "=0.5.0", default-features = false,
 # features = ["wasm-browser-minimal"] }`, the profile FrankenSQLite's runtime needs on wasm32.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "901d1cad48d2216fab9b0c92199351958cde6bb7", default-features = false, features = ["connectors"] }
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "bb07e086d7c1f73335e74798004ab1df92836733", default-features = false, features = ["connectors"] }
 # The structured-concurrency runtime under that frankensearch. A wasm32 build must name exactly one
 # browser profile; the minimal one adds no I/O. `test-internals` (which cass enables too) provides the
 # region and task ids for the virtual-clock context the bridge hands Quill (engine.rs, `context`).

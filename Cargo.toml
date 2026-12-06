@@ -177,7 +177,7 @@ frankensearch = { version = "=0.7.1", git = "https://github.com/Dicklesworthston
 # GH#560 lets CASS approve inactive-tail recovery in the primary Codex parser.
 # GH#573 adds schema-aware native ZCode indexing without a SQLite/runtime upgrade.
 # GH#590 restores split/mixed OpenCode assistants, tool failures, coherent snapshots and healthy-store delivery.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "901d1cad48d2216fab9b0c92199351958cde6bb7", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "bb07e086d7c1f73335e74798004ab1df92836733", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
 wide = "1.4.0"  # Portable SIMD for P0 Opt 2: SIMD dot product
 arrayvec = "0.7.6"  # Stack-based arrays for P1 Opt 1.4: Edge N-gram optimization
 bloomfilter = "3.0.1"  # Probabilistic membership testing for P2 Opt 3.3: Workspace Cache
