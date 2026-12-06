@@ -23,17 +23,18 @@ export const HERO = { q: "token refresh", mode: "hybrid" as Mode, limit: 5 };
 /** One query per thing that sets cass apart; src/figures/live.test.ts checks each still shows it. */
 export const heroPresets: Preset[] = [
   { q: "token refresh", label: "Across agents" },
-  { q: "sync stuck after the laptop sleeps", label: "In other words" },
-  { q: '"Error acquiring the state lock"', label: "An exact error" },
+  { q: "logging out in one tab keeps the others signed in", label: "In other words" },
+  { q: '"database is locked"', label: "An exact error" },
   { q: "ocked", label: "Half a word" },
 ];
 
 /** The query-language figure's first state. Lexical only: the grammar is the lexical leg's. */
-export const GRAMMAR = { q: "lock AND (redis OR flock)", mode: "lexical" as Mode, limit: 6 };
+export const GRAMMAR = { q: "lock AND (sync OR stale)", mode: "lexical" as Mode, limit: 6 };
 export const grammarPresets: Preset[] = [
-  { q: "lock AND (redis OR flock)", label: "grouping" },
+  { q: "lock AND (sync OR stale)", label: "grouping" },
   { q: '"state lock"', label: "a phrase" },
   { q: "lock NOT terraform", label: "NOT" },
+  { q: "deadlock OR race", label: "OR" },
   { q: "refres*", label: "a prefix" },
   { q: "*lock*", label: "a substring" },
   { q: "tok", label: "prefixes are indexed" },
@@ -106,13 +107,14 @@ export function readoutHtml(r: SearchReply) {
   const n = r.hits.length;
   const agents = new Set(r.hits.map((h) => h.agent)).size;
   const parts = [`<span><b>${n}</b> ${n === 1 ? "hit" : "hits"}${n ? `<span class="hs-agents"> from <b>${agents}</b> ${agents === 1 ? "agent" : "agents"}</span>` : ""}</span>`];
+  // The retry first: when the line runs out of room, the mix is what gets cut.
+  if (r.wildcard_fallback && r.lexical_query) parts.push(`<span class="hs-retry">retried as <code>${escape(r.lexical_query)}</code></span>`);
+  else if (r.mode === "lexical" && r.lexical_total != null && r.lexical_total > n) parts.push(`<span class="hs-mix">of ${r.lexical_total} matches</span>`);
   if (r.mode === "hybrid" && n) {
     const both = r.hits.filter((h) => h.lexical && h.semantic).length;
     const meaning = r.hits.filter((h) => !h.lexical).length;
     parts.push(`<span class="hs-mix">${both ? `<i class="lx-sm"></i>${both} by both` : ""}${meaning ? `<i class="sm"></i>${meaning} by meaning alone` : ""}</span>`);
   }
-  if (r.wildcard_fallback && r.lexical_query) parts.push(`<span class="hs-retry">retried as <code>${escape(r.lexical_query)}</code></span>`);
-  else if (r.mode === "lexical" && r.lexical_total != null && r.lexical_total > n) parts.push(`<span class="hs-mix">of ${r.lexical_total} matches</span>`);
   return parts.join("");
 }
 

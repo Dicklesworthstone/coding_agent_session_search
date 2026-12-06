@@ -28,8 +28,13 @@ Sleep 1s
 Screenshot tui-help.png
 Escape
 Sleep 1s
+# The first query of a session loads the MiniLM model. Someone at the screen has usually searched for
+# something already, so run one first; the shot then shows how fast a search is once cass is open.
+Type "deploy"
+Sleep 4s
+Ctrl+L
 Type "lock"
-Sleep 3s
+Sleep 5s
 Screenshot tui-search.png
 Enter
 Sleep 2s
@@ -38,7 +43,7 @@ Escape
 Sleep 1s
 Ctrl+L
 Type "token refresh"
-Sleep 3s
+Sleep 5s
 Screenshot tui-search-2.png
 # The analytics dashboard, from the command palette (vhs's Alt does not reach the TUI as Alt).
 Ctrl+P

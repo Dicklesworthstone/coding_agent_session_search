@@ -1,18 +1,26 @@
 /**
  * Captures everything on the site that shows cass at work, from the real binary:
  * terminal output for the agent replay, the error envelope, auto-corrections,
- * the export receipt and the format figure, plus TUI screenshots taken by vhs.
- * cass runs against a sample HOME (sample-home.ts) with nothing inherited from
- * the real environment, so no private sessions can appear.
+ * the export receipt and the format figure, TUI screenshots taken by vhs, and the
+ * corpus the in-browser engine searches. cass runs against a sample HOME
+ * (sample-home.ts) with nothing inherited from the real environment, so no private
+ * sessions can appear. The semantic model is installed into that home and the
+ * vectors are built, so the captures show hybrid search, as cass runs once you
+ * have run `cass models install`.
  *
  *   bun run capture        needs cass, jq, vhs and magick on PATH (CASS_BIN overrides cass)
  *
- * Writes src/captured.json and media/tui-*.webp. Commit both.
+ * MiniLM comes from CASS_MODEL_DIR (a directory holding its five files), else from
+ * a model cass already installed in your own data directory, else cass downloads it
+ * (about 90 MB). Only those five public files are copied, and cass checks each one
+ * against the checksums pinned in its manifest.
+ *
+ * Writes src/captured.json, src/demo-corpus.json and media/tui-*.webp. Commit them.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { SAMPLE_SESSIONS, sampleFiles, writeSampleHome } from "./sample-home";
+import { PLANTED_SECRETS, redactionSample, SAMPLE_AGENTS, SAMPLE_SESSIONS, sampleFiles, writeSampleHome } from "./sample-home";
 
 const root = resolve(import.meta.dir, "..");
 // The sample home lives in the system temp directory, by its real path. The TUI prints some workspaces
@@ -20,7 +28,12 @@ const root = resolve(import.meta.dir, "..");
 // under the real one would put the user's name and folders into a screenshot.
 const work = join(realpathSync(tmpdir()), "cass-site-capture");
 const HOME = join(work, "home");
+/** A home cass has never indexed, for the error a first search gets. */
 const FRESH = join(work, "fresh");
+/** The same archive without the semantic model, for the figures that show what cass does before it is installed. */
+const LEXICAL = join(work, "lexical");
+/** Where the model files are staged for `cass models install --from-file`. */
+const MODEL = join(work, "model", "all-MiniLM-L6-v2");
 if (HOME.startsWith(realpathSync(homedir()) + "/")) throw new Error(`The sample home ${HOME} is inside the real home; screenshots could show its path.`);
 
 const need = (tool: string) => {
@@ -34,13 +47,14 @@ const JQ = need("jq");
 rmSync(work, { recursive: true, force: true });
 mkdirSync(FRESH, { recursive: true });
 writeSampleHome(HOME);
+writeSampleHome(LEXICAL);
 // cass runs inside the sample home. It loads a .env from its working directory or the nearest parent
 // that has one, and some connectors (Aider) also look in the working directory; an empty .env here
 // keeps any real one higher up from being read.
-for (const dir of [HOME, FRESH]) writeFileSync(join(dir, ".env"), "# Empty: stops cass loading a .env from a parent directory.\n");
+for (const dir of [HOME, FRESH, LEXICAL]) writeFileSync(join(dir, ".env"), "# Empty: stops cass loading a .env from a parent directory.\n");
 
-/** The sample home shows as ~, as a shell prompt would show a real one. */
-const tilde = (s: string) => s.replaceAll(HOME, "~").replaceAll(FRESH, "~");
+/** The sample homes show as ~, as a shell prompt would show a real one. */
+const tilde = (s: string) => s.replaceAll(HOME, "~").replaceAll(FRESH, "~").replaceAll(LEXICAL, "~");
 
 interface Run {
   stdout: string;
@@ -55,6 +69,12 @@ function cass(args: string[], home = HOME): Run {
     stderr: "pipe",
   });
   return { stdout: r.stdout.toString(), stderr: r.stderr.toString(), exit: r.exitCode ?? -1 };
+}
+/** Runs cass and stops the capture if it fails. */
+function must(args: string[], home = HOME) {
+  const r = cass(args, home);
+  if (r.exit !== 0) throw new Error(`cass ${args.join(" ")} exited ${r.exit}: ${(r.stderr || r.stdout).slice(-800)}`);
+  return r;
 }
 function jq(input: string, filter: string) {
   const r = Bun.spawnSync([JQ, filter], { stdin: new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe" });
@@ -82,37 +102,87 @@ function shot(args: string[], o: { jq?: string; stderr?: boolean; home?: string;
 
 /* ---------- Index the sample archive ---------- */
 const version = cass(["--version"]).stdout.trim();
-const indexed = cass(["index", "--full", "--json"]);
-if (indexed.exit !== 0) throw new Error(`cass index failed: ${indexed.stderr.slice(-800)}`);
-const summary = JSON.parse(indexed.stdout) as { conversations: number; messages: number; indexing_stats: { connectors: { name: string; conversations: number }[] } };
-console.log(`${version}: indexed ${summary.conversations} conversations, ${summary.messages} messages`);
-// Anything beyond the sample sessions came from outside the sample home; stop before it reaches the site.
-if (summary.conversations !== SAMPLE_SESSIONS)
-  throw new Error(`Expected the ${SAMPLE_SESSIONS} sample sessions, but cass indexed ${summary.conversations}. Something outside the sample home was read.`);
+interface IndexSummary {
+  conversations: number;
+  messages: number;
+  data_dir: string;
+  indexing_stats: { connectors: { name: string; conversations: number }[] };
+}
+/** Indexes a sample home and checks that cass found exactly the sample sessions, agent by agent. */
+function indexArchive(home: string) {
+  const summary = JSON.parse(must(["index", "--full", "--json"], home).stdout) as IndexSummary;
+  // The indexer reports Claude Code's connector as "claude".
+  const found = Object.fromEntries(summary.indexing_stats.connectors.filter((c) => c.conversations > 0).map((c) => [c.name === "claude" ? "claude_code" : c.name, c.conversations]));
+  const expected = Object.entries(SAMPLE_AGENTS);
+  // Anything beyond the sample sessions came from outside the sample home; stop before it reaches the site.
+  if (summary.conversations !== SAMPLE_SESSIONS || Object.keys(found).length !== expected.length || expected.some(([slug, n]) => found[slug] !== n))
+    throw new Error(`Expected the ${SAMPLE_SESSIONS} sample sessions (${JSON.stringify(SAMPLE_AGENTS)}), but cass indexed ${summary.conversations}: ${JSON.stringify(found)}.`);
+  return summary;
+}
+const summary = indexArchive(HOME);
+indexArchive(LEXICAL);
+console.log(`${version}: indexed ${summary.conversations} conversations, ${summary.messages} messages from ${Object.keys(SAMPLE_AGENTS).length} agents`);
 // The TUI's analytics dashboard reads rollups, which indexing alone does not build.
-const rollups = cass(["analytics", "rebuild", "--json"]);
-if (rollups.exit !== 0) throw new Error(`cass analytics rebuild failed: ${rollups.stderr.slice(-800)}`);
+must(["analytics", "rebuild", "--json"]);
+
+/* ---------- The semantic model and vectors ---------- */
+const MODEL_FILES = ["model.safetensors", "tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json"];
+function modelSource() {
+  const given = process.env.CASS_MODEL_DIR;
+  if (given) {
+    const missing = MODEL_FILES.filter((f) => !existsSync(join(given, f)));
+    if (missing.length) throw new Error(`CASS_MODEL_DIR=${given} lacks ${missing.join(", ")}`);
+    return given;
+  }
+  // A model cass already installed in your own data directory (macOS, then Linux).
+  const installed = ["Library/Application Support/com.coding-agent-search.coding-agent-search", ".local/share/coding-agent-search"].map((d) => join(homedir(), d, "models/all-MiniLM-L6-v2"));
+  return installed.find((d) => MODEL_FILES.every((f) => existsSync(join(d, f))));
+}
+const modelFrom = modelSource();
+if (modelFrom) {
+  mkdirSync(MODEL, { recursive: true });
+  for (const f of MODEL_FILES) copyFileSync(join(modelFrom, f), join(MODEL, f));
+  must(["models", "install", "--from-file", MODEL, "--yes"]);
+} else must(["models", "install", "--yes"]);
+// Building the vectors is also the index run after `analytics rebuild`, which wrote to the database after
+// the lexical index was published; triage reports that index as unverified until the next run.
+must(["index", "--semantic", "--json", "--no-progress-events"]);
+
+// Everything the site shows from here on must come from a fully ready archive: healthy, hybrid, no fallback.
+const triage = JSON.parse(must(["triage", "--json"]).stdout) as { status: string; readiness: { index: { status: string }; semantic: { status: string } } };
+if (triage.status !== "healthy" || triage.readiness.index.status !== "ready" || triage.readiness.semantic.status !== "ready")
+  throw new Error(`cass is not fully ready: status ${triage.status}, index ${triage.readiness.index.status}, semantic ${triage.readiness.semantic.status}`);
+const meta = (JSON.parse(must(["search", "stale lock", "--robot", "--robot-meta", "--limit", "1"]).stdout) as { _meta: { search_mode: string; fallback_tier: string | null } })._meta;
+if (meta.search_mode !== "hybrid" || meta.fallback_tier) throw new Error(`Search ran ${meta.search_mode} (fallback ${meta.fallback_tier}), not hybrid`);
+must(["search", "the laptop went to sleep and sync never finished", "--robot", "--mode", "semantic", "--limit", "1"]);
+console.log("Semantic model installed; hybrid search is live");
 
 /* ---------- Terminal output ---------- */
 const claudeFile = join(HOME, sampleFiles.claude_code!);
 const replay = {
   triage: shot(["triage", "--json"], { jq: "{surface, status, recommended: [.recommended_commands[].purpose]}" }),
-  search: shot(["search", "stale lock", "--robot", "--fields", "minimal", "--limit", "3"]),
+  // A quick lookup by keyword, lexical as cass's own agent quickstart recommends (hybrid stays the default).
+  search: shot(["search", "stale lock", "--mode", "lexical", "--robot", "--fields", "minimal", "--limit", "3"]),
   view: shot(["view", claudeFile, "--message-index", "2", "-C", "1", "--json"], {
     jq: "{content_source, lines: [.lines[] | {message_index, role, content}]}",
   }),
-  pack: shot(["pack", "stale lock", "--robot", "--max-tokens", "4000", "--max-evidence", "3"], {
+  // A question in plain words: hybrid search finds the sessions that answered it in other words.
+  pack: shot(["pack", "sync hangs after the laptop sleeps", "--robot", "--limit", "10", "--max-tokens", "4000", "--max-evidence", "3"], {
     jq: "{realized: (.realized | {search_mode, candidate_count, selected_evidence_count}), evidence: [.evidence[] | {excerpt, agent: .citation.agent, trust: .trust.trust_tier}], omitted: [.omitted.items[].reason], warnings}",
   }),
   error: shot(["search", "rate limit", "--robot"], { stderr: true, home: FRESH }),
   capabilities: shot(["capabilities", "--json"], { jq: "keys" }),
 };
+// The fusion and recovery figures show what cass does before the model is installed, from the archive without it.
 const fallback = shot(["search", "stale lock", "--robot", "--robot-meta", "--limit", "1"], {
   jq: "._meta | {requested_search_mode, search_mode, fallback_tier, fallback_reason}",
+  home: LEXICAL,
 });
 /** Semantic mode asked for by name, with no model installed: an error, never lexical hits in disguise. */
-const semanticError = shot(["search", "stale lock", "--robot", "--mode", "semantic"], { stderr: true });
-const exportHtml = shot(["export-html", claudeFile, "--output-dir", join(HOME, "exports"), "--json"]);
+const semanticError = shot(["search", "stale lock", "--robot", "--mode", "semantic"], { stderr: true, home: LEXICAL });
+// The session where the user pasted AWS keys from a CI log: the export redacts them by default.
+const exportHtml = shot(["export-html", join(HOME, redactionSample), "--output-dir", join(HOME, "exports"), "--json"]);
+if (!(JSON.parse(exportHtml.out) as { privacy: { redaction_applied: boolean } }).privacy.redaction_applied) throw new Error("The HTML export did not redact the planted keys");
 
 /** Typical agent mistakes and the notes cass prints for them. */
 const mistakes: [label: string, args: string[]][] = [
@@ -144,25 +214,75 @@ const formats = Object.fromEntries(
   }),
 );
 
-writeFileSync(
-  join(root, "src/captured.json"),
-  JSON.stringify(
-    {
-      version,
-      captured: new Date().toISOString().slice(0, 10),
-      archive: { conversations: summary.conversations, messages: summary.messages },
-      replay,
-      fallback,
-      semanticError,
-      exportHtml,
-      corrections,
-      formats,
-    },
-    null,
-    2,
-  ) + "\n",
+/* ---------- The corpus the browser engine searches ---------- */
+// The archive as cass stored it: `cass archive export` streams the canonical database (conversations,
+// messages, agents, workspaces) table by table, after cass's normalization and redaction.
+const archiveFile = join(work, "archive.jsonl");
+must(["archive", "export", "--data-dir", summary.data_dir, "--output", archiveFile, "--archive-id", "cass-site-sample", "--include-private", "--json"]);
+const tables: Record<string, { columns: string[]; rows: unknown[][] }> = {};
+let table = "";
+for (const line of readFileSync(archiveFile, "utf8").split("\n")) {
+  if (!line) continue;
+  const r = JSON.parse(line) as { type: string; table?: { name: string; columns: string[] }; values?: { value: unknown }[] };
+  if (r.type === "table") tables[(table = r.table!.name)] = { columns: r.table!.columns, rows: [] };
+  else if (r.type === "row") tables[table]!.rows.push(r.values!.map((v) => v.value));
+  else if (r.type !== "header" && r.type !== "completion") throw new Error(`cass archive export wrote a ${r.type} record, which the capture does not read`);
+}
+const rows = (name: string) => tables[name]!.rows.map((row) => Object.fromEntries(tables[name]!.columns.map((c, i) => [c, row[i]])) as Record<string, unknown>);
+const agentSlug = new Map(rows("agents").map((a) => [a.id, a.slug as string]));
+const workspacePath = new Map(rows("workspaces").map((w) => [w.id, w.path as string]));
+const messagesOf = Map.groupBy(rows("messages"), (m) => m.conversation_id);
+/** cass stores assistant turns with the role "agent" and prints them as "assistant"; the corpus uses the printed name. */
+const role = (r: string) => (r === "agent" ? "assistant" : r);
+const corpus = rows("conversations")
+  .sort((a, b) => (a.started_at as number) - (b.started_at as number))
+  .map((c) => ({
+    agent: agentSlug.get(c.agent_id) === "claude" ? "claude_code" : agentSlug.get(c.agent_id)!,
+    workspace: c.workspace_id == null ? null : tilde(workspacePath.get(c.workspace_id)!),
+    title: c.title as string,
+    source_path: tilde(c.source_path as string),
+    started_at: c.started_at as number,
+    messages: (messagesOf.get(c.id) ?? [])
+      .sort((a, b) => (a.idx as number) - (b.idx as number))
+      .map((m) => ({ idx: m.idx as number, role: role(m.role as string), text: m.content as string, created_at: m.created_at as number | null })),
+  }));
+if (corpus.length !== SAMPLE_SESSIONS || corpus.reduce((n, c) => n + c.messages.length, 0) !== summary.messages)
+  throw new Error(`The archive export holds ${corpus.length} conversations, not the ${SAMPLE_SESSIONS} indexed`);
+// One conversation per line: small diffs, and close to minified.
+const corpusJson = `[\n${corpus.map((c) => JSON.stringify(c)).join(",\n")}\n]\n`;
+
+/* ---------- Nothing private or secret leaves the capture ---------- */
+const captured = JSON.stringify(
+  {
+    version,
+    captured: new Date().toISOString().slice(0, 10),
+    archive: { conversations: summary.conversations, messages: summary.messages, agents: SAMPLE_AGENTS },
+    replay,
+    fallback,
+    semanticError,
+    exportHtml,
+    corrections,
+    formats,
+  },
+  null,
+  2,
 );
-console.log("Wrote src/captured.json");
+for (const [what, text] of [
+  ["src/captured.json", captured],
+  ["src/demo-corpus.json", corpusJson],
+] as const) {
+  // The planted credentials must have been redacted at index time; the work directory must not show.
+  const leaked = Object.entries(PLANTED_SECRETS).filter(([, secret]) => text.includes(secret) || text.includes(secret.slice(-16)));
+  if (leaked.length) throw new Error(`${what} contains planted credentials (${leaked.map(([k]) => k).join(", ")}): cass did not redact them`);
+  if (text.includes(work)) throw new Error(`${what} contains the capture's work directory`);
+}
+const redacted = corpus.filter((c) => c.messages.some((m) => m.text.includes("[REDACTED]"))).length;
+if (redacted < 6) throw new Error(`Only ${redacted} conversations show a redaction; the six with planted credentials should`);
+
+writeFileSync(join(root, "src/captured.json"), captured + "\n");
+writeFileSync(join(root, "src/demo-corpus.json"), corpusJson);
+const kb = (n: number) => `${(n / 1024).toFixed(1)} KB`;
+console.log(`Wrote src/captured.json and src/demo-corpus.json (${kb(corpusJson.length)}, ${kb(Bun.gzipSync(corpusJson).length)} gzipped)`);
 
 /* ---------- TUI screenshots ---------- */
 const VHS = need("vhs");
@@ -184,10 +304,13 @@ magick([join(work, "tui-help.png"), "-fuzz", "6%", "-trim", "+repage", "-borderc
 const helpSize = Bun.spawnSync([MAGICK, "identify", "-format", "%w", join(work, "tui-help.png")], { stdout: "pipe" }).stdout.toString();
 if (Number(helpSize) > 1400) throw new Error(`The help screenshot is ${helpSize}px wide after trimming: the Quick Start dialog was not on screen.`);
 // The analytics dashboard fills only the top of the screen on so small an archive: keep that part.
-magick([join(work, "tui-analytics.png"), "-crop", "1600x520+0+0", "+repage", join(work, "tui-analytics.png")], "the analytics crop");
+// (The full screenshot stays in the work directory, to check what the crop leaves out.)
+magick([join(work, "tui-analytics.png"), "-crop", "1600x520+0+0", "+repage", join(work, "tui-analytics-top.png")], "the analytics crop");
 const sizes: Record<string, number[]> = { "tui-help": [1150, 575] };
+const source: Record<string, string> = { "tui-analytics": "tui-analytics-top" };
 for (const name of ["tui-search", "tui-detail", "tui-search-2", "tui-help", "tui-analytics"])
-  for (const width of sizes[name] ?? [1600, 800]) magick([join(work, `${name}.png`), "-resize", `${width}x`, "-quality", "86", join(root, "media", `${name}-${width}.webp`)], name);
+  for (const width of sizes[name] ?? [1600, 800])
+    magick([join(work, `${source[name] ?? name}.png`), "-resize", `${width}x`, "-quality", "86", join(root, "media", `${name}-${width}.webp`)], name);
 // For the hero, the same screenshot cropped to the search bar and the first two panes, legible at small sizes.
 for (const width of [1100, 640]) {
   const out = join(root, "media", `tui-search-crop-${width}.webp`);

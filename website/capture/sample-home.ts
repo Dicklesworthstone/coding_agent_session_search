@@ -116,6 +116,9 @@ export const sampleFiles: Record<string, string> = {
   cline: `Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks/${Date.parse(formatSample.cline.start)}/api_conversation_history.json`,
 };
 
+/** A Claude Code session where the user pasted AWS keys from a CI log: the HTML export shows them redacted. */
+export const redactionSample = `.claude/projects/-Users-me-src-infra/${uuid("claude:infra-leaked-keys")}.jsonl`;
+
 /** How many sessions writeSampleHome writes, by connector; the capture checks cass indexed exactly these. */
 export const SAMPLE_AGENTS: Record<string, number> = {
   claude_code: 11,
@@ -752,6 +755,10 @@ function writeMoreSessions(put: Put, jsonl: Jsonl, claude: ClaudeWriter, said: S
         tool: { name: "replace_in_file", input: { path: "k8s/pgbouncer/values.yaml" } },
       },
       {
+        u: "Why do migrations need that advisory lock at all?",
+        a: "Every pod runs pending migrations when it starts. Without the lock, two pods starting together would both apply the same migration; with it, the second waits for the lock, then finds nothing left to apply.",
+      },
+      {
         u: "What pool size per pod now?",
         a: "10 is plenty behind PgBouncer: at last week's peak no pod had more than 6 connections in use. I set DB_POOL_SIZE to 10 and pointed DATABASE_HOST at the pgbouncer Service.",
       },
@@ -1131,8 +1138,8 @@ function writeMoreSessions(put: Put, jsonl: Jsonl, claude: ClaudeWriter, said: S
         tool: { name: "read_file", input: { path: "src/auth/refresh.ts" } },
       },
       {
-        u: "So only one tab should refresh.",
-        a: "Right. The token refresh now runs inside navigator.locks.request('token-refresh'), so only one tab refreshes at a time; the others wait for the lock and then read the new token instead of refreshing again. Tabs share the result over a BroadcastChannel. With five tabs and a forced expiry, there is one refresh request and nobody is logged out.",
+        u: "So only one tab should refresh. How do the tabs agree which one?",
+        a: "With a lock. The token refresh now runs inside navigator.locks.request('token-refresh'), so only one tab refreshes at a time; the others wait for the lock and then read the new token instead of refreshing again. Tabs share the result over a BroadcastChannel. With five tabs and a forced expiry, there is one refresh request and nobody is logged out.",
         tool: { name: "replace_in_file", input: { path: "src/auth/refresh.ts" } },
       },
       {

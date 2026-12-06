@@ -32,6 +32,9 @@ async function boot(wasm: string, corpus: string) {
   const loaded = performance.now();
   const index = engine.index(conversations);
   const done = performance.now();
+  // One search per mode before the first real one: the browser compiles hot WebAssembly a second time,
+  // optimised, after its first runs, and the reader's first timing should be the engine's, not the compiler's.
+  for (const mode of ["lexical", "semantic", "hybrid"] as const) engine.search({ q: "warm up the engine", mode, limit: 5 });
   return { engine, report: { index, ms: { load: loaded - started, index: done - loaded, total: done - started } } };
 }
 

@@ -65,8 +65,9 @@ export default function mount(root: HTMLElement) {
       return;
     }
     if (!live) {
-      // Kept, not lost: the engine runs the box's query once it is up.
-      box.dataset.stale = "";
+      // Kept, not lost: the engine runs the box's query once it is up. (If it could not start, the build's
+      // answer stays as it is.)
+      if (box.dataset.state !== "failed") box.dataset.stale = "";
       void start().catch(() => {});
       return;
     }

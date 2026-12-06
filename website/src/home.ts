@@ -42,15 +42,15 @@ ${cmd(install.brew, "Homebrew")}
 const callouts: [x: number, y: number, title: string, text: string][] = [
   [10.5, 5.9, "The query", "Results refresh on every keystroke. The line above names the theme, the search mode (Hybrid) and the ranking (Standard)."],
   [38.8, 8.3, "Filters", "Agent, workspace, time and source, each a function key away (F3 to F11)."],
-  [33.6, 17.9, "One pane per agent", "20 hits in 4 panes, each in its agent’s color; “+2” marks two more panes to the right."],
+  [33.6, 17.9, "One pane per agent", "20 hits in 6 panes, each in its agent’s color; “+4” marks four more panes to the right."],
   [85, 56, "The conversation", "The selected hit, with Messages, Snippets, Raw and JSON tabs. Enter opens it full screen."],
-  [93.5, 96.4, "The status line", "20 results loaded in 6 ms, beside index health, view density and the active mode and ranking."],
+  [96.6, 96.4, "The status line", "20 results loaded in 30 ms, beside index health, view density and the active mode and ranking."],
 ];
 
 /** A real screenshot of the whole TUI (capture/capture.ts), with its parts numbered. */
 const tour = () => `
-<section class="tour" id="tour" aria-labelledby="tour-title"><div class="wrap"><div class="tour-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>The terminal UI</p><h2 class="d2" id="tour-title">Four agents’ answers, <em class="g">one screen</em>.</h2><p class="lede">A real screenshot of ${escape(captured.version)} searching a sample archive for <code>lock</code>: 20 hits from four agents in 6 ms. Type <code>cass</code> to open it.</p></div>
-<div class="tour-grid"><figure class="tour-shot reveal"><a href="/media/tui-search-1600.webp" data-zoom data-alt="The whole cass screen searching for “lock”." aria-label="Open the screenshot full size"><img src="/media/tui-search-1600.webp" srcset="/media/tui-search-800.webp 800w, /media/tui-search-1600.webp 1600w" sizes="(max-width: 1099px) 100vw, 860px" width="1600" height="940" alt="The cass terminal interface searching for “lock”: a search bar and filter chips at the top, a Claude Code pane and a Codex pane of results, the selected conversation in a detail pane on the right, and a status line at the bottom." loading="lazy" decoding="async">${callouts
+<section class="tour" id="tour" aria-labelledby="tour-title"><div class="wrap"><div class="tour-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>The terminal UI</p><h2 class="d2" id="tour-title">Six agents’ answers, <em class="g">one screen</em>.</h2><p class="lede">A real screenshot of ${escape(captured.version)} searching a sample archive of ${captured.archive.conversations} sessions for <code>lock</code>: 20 hits from six agents in 30 ms. Type <code>cass</code> to open it.</p></div>
+<div class="tour-grid"><figure class="tour-shot reveal"><a href="/media/tui-search-1600.webp" data-zoom data-alt="The whole cass screen searching for “lock”." aria-label="Open the screenshot full size"><img src="/media/tui-search-1600.webp" srcset="/media/tui-search-800.webp 800w, /media/tui-search-1600.webp 1600w" sizes="(max-width: 1099px) 100vw, 860px" width="1600" height="940" alt="The cass terminal interface searching for “lock”: a search bar and filter chips at the top, a Claude Code pane and a Cline pane of results with four more panes to the right, the selected conversation in a detail pane on the right, and a status line at the bottom." loading="lazy" decoding="async">${callouts
   .map(([x, y], i) => `<span class="pin" style="left:${x}%;top:${y}%" aria-hidden="true">${i + 1}</span>`)
   .join("")}<span class="zoom" aria-hidden="true">${icon("zoom")}</span></a></figure>
 <ol class="tour-key reveal">${callouts.map(([, , t, text], i) => `<li><span class="pin" aria-hidden="true">${i + 1}</span><div><strong>${escape(t)}</strong><p>${escape(text)}</p></div></li>`).join("")}</ol></div></div></section>`;

@@ -3,10 +3,11 @@
  * README and source describe, so a demo cannot quietly drift from the tool.
  */
 import { describe, expect, test } from "bun:test";
-import { SAMPLE_SESSIONS } from "../capture/sample-home";
+import { PLANTED_SECRETS, SAMPLE_AGENTS, SAMPLE_SESSIONS } from "../capture/sample-home";
 import { corpus } from "./figures/corpus";
 import { Index, parse, structure } from "./figures/engine";
 import { captured } from "./captured";
+import demoCorpus from "./demo-corpus.json";
 import { corrections } from "./figures/forgive-rules";
 import { ranked, rrf } from "./figures/fusion-data";
 import { apply, rewrite } from "./figures/mapping-logic";
@@ -118,7 +119,27 @@ describe("captured output (capture/capture.ts)", () => {
     expect(e.error.kind).toBe("missing-index");
     expect(captured.replay.error.exit).toBe(e.error.code);
   });
-  test("the archive holds only the sample sessions", () => expect(captured.archive.conversations).toBe(SAMPLE_SESSIONS));
+  test("the archive holds only the sample sessions", () => {
+    expect(captured.archive.conversations).toBe(SAMPLE_SESSIONS);
+    expect(captured.archive.agents).toEqual(SAMPLE_AGENTS);
+  });
+  test("the archive was healthy and searched in hybrid mode", () => {
+    expect((JSON.parse(captured.replay.triage.out) as { status: string }).status).toBe("healthy");
+    expect((JSON.parse(captured.replay.pack.out) as { realized: { search_mode: string; selected_evidence_count: number } }).realized).toMatchObject({ search_mode: "hybrid", selected_evidence_count: 3 });
+    expect((JSON.parse(captured.exportHtml.out) as { privacy: { redaction_applied: boolean } }).privacy.redaction_applied).toBe(true);
+  });
+  test("the demo corpus is the archive cass stored, with the planted credentials redacted", () => {
+    expect(demoCorpus.length).toBe(SAMPLE_SESSIONS);
+    expect(demoCorpus.reduce((n, c) => n + c.messages.length, 0)).toBe(captured.archive.messages);
+    const agents: Record<string, number> = {};
+    for (const c of demoCorpus) agents[c.agent] = (agents[c.agent] ?? 0) + 1;
+    expect(agents).toEqual(SAMPLE_AGENTS);
+    for (const c of demoCorpus) expect(c.messages.every((m) => ["user", "assistant", "tool", "system"].includes(m.role))).toBe(true);
+    const all = JSON.stringify(demoCorpus);
+    for (const secret of Object.values(PLANTED_SECRETS)) expect(all).not.toContain(secret);
+    expect(demoCorpus.filter((c) => c.messages.some((m) => m.text.includes("[REDACTED]"))).length).toBeGreaterThanOrEqual(6);
+    expect(all).not.toMatch(/\/Users\/(?!me\/)[^/"]+/);
+  });
   test("semantic mode without a model is a real exit-15 error", () => {
     const e = JSON.parse(captured.semanticError.out) as { error: { kind: string; code: number } };
     expect(e.error.kind).toBe("semantic-unavailable");

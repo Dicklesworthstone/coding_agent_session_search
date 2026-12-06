@@ -157,7 +157,7 @@ function instrument(demo: Demo, a: FirstAnswer, o: { presets: Preset[]; label: s
       )
     : "";
   return `<div class="hs" data-live="${demo}" data-mode="${a.mode}" data-limit="${a.limit}" data-sig="${a.sig}" data-messages="${live.corpus.messages}" data-state="idle">
-${o.badge ? `<div class="hs-bar"><p class="hs-title"><span class="hs-dots" aria-hidden="true"><i></i><i></i><i></i></span><b>cass</b><span>search</span><span class="hs-arch">${live.corpus.conversations} sample sessions · ${live.corpus.agents.length} agents</span></p>${rustBadge()}</div>` : ""}
+${o.badge ? `<div class="hs-bar"><p class="hs-title"><span class="hs-dots" aria-hidden="true"><i></i><i></i><i></i></span><b>cass</b><span>search</span><span class="hs-arch">${live.corpus.conversations} sessions · ${live.corpus.agents.length} agents</span></p>${rustBadge()}</div>` : ""}
 <form class="hs-q" role="search" action="#" data-form><label class="hs-box" for="${id}">${icon("search")}<span class="sr">${escape(o.label)}</span><input id="${id}" type="search" value="${escape(a.q)}" placeholder="${escape(o.placeholder)}" maxlength="160" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-controls="${demo}-hits"></label>${mode}</form>
 <div class="hs-try" role="group" aria-label="Example searches">${chips(o.presets, a.q)}</div>
 ${o.parse ? `<dl class="hs-parse" data-parse>${parseHtml(a.reply)}</dl>` : ""}<ol class="hs-hits" id="${demo}-hits" aria-label="Results" data-hits>${a.html}</ol>

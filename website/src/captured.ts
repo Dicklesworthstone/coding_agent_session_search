@@ -14,7 +14,8 @@ export interface Shot {
 interface Captured {
   version: string;
   captured: string;
-  archive: { conversations: number; messages: number };
+  /** What the sample archive holds; `agents` counts its sessions by connector. */
+  archive: { conversations: number; messages: number; agents: Record<string, number> };
   replay: Record<"triage" | "search" | "view" | "pack" | "error" | "capabilities", Shot>;
   fallback: Shot;
   semanticError: Shot;
@@ -26,4 +27,4 @@ interface Captured {
 export const captured = data as Captured;
 
 /** The line every captured figure carries, so no one mistakes it for a mock-up. */
-export const provenance = `Real output of ${captured.version}, captured ${captured.captured} on a sample archive of ${captured.archive.conversations} sessions written for this site. The sample home directory shows as ~.`;
+export const provenance = `Real output of ${captured.version}, captured ${captured.captured} on a sample archive of ${captured.archive.conversations} sessions from ${Object.keys(captured.archive.agents).length} coding agents, written for this site. The sample home directory shows as ~.`;

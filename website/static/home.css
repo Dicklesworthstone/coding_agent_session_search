@@ -3729,6 +3729,13 @@ mark.secret {
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
+/* The query-language figure shows its examples' syntax, on as many lines as it takes (they never change). */
+@media (min-width: 600px) {
+  .fig .hs-try {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+}
 /* In the hero the examples are named for what they show; the query appears in the box. */
 .hero-live .hs-try code {
   display: none;
@@ -4051,8 +4058,19 @@ mark.secret {
   .hs-why {
     display: none;
   }
-  .fig-head .rust-pop {
-    right: auto;
-    left: 0;
+  /* On a phone the details open across the whole demo, just under the badge (their static position),
+     rather than hanging off the badge's edge. */
+  .rust {
+    position: static;
+  }
+  .fig-head {
+    position: relative;
+  }
+  .rust-pop {
+    top: auto;
+    right: 10px;
+    left: 10px;
+    width: auto;
+    margin-top: 8px;
   }
 }
