@@ -50,7 +50,16 @@ fn seed_codex_session_under(root: &Path, filename: &str, ts_millis: u64, content
 {{"type":"response_item","timestamp":{},"payload":{{"role":"assistant","content":"{content}_response"}}}}"#,
         ts_millis + 1000
     );
-    fs::write(file, body).expect("write codex session");
+    fs::write(&file, body).expect("write codex session");
+    // A finished session. Since stable-prefix admission (f9d7a0a80), a Codex
+    // rollout written within the active-session recent-write window (120 s by
+    // default) keeps its trailing record pending, and the scan reports the
+    // source as an incomplete read.
+    fs::File::open(&file)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .expect("age codex session");
 }
 
 fn scan_codex_collected(scan_roots: Vec<ScanRoot>, data_dir: &Path) -> Vec<NormalizedConversation> {
