@@ -77,14 +77,19 @@ describe("the module", () => {
 });
 
 describe("connectors", () => {
-  test("find every sample session in its agent's own format, except Codex's", () => {
+  test("find every sample session in its agent's own format, except Codex's and OpenCode's", () => {
+    // Codex: the rollouts are there, but franken-agent-detection's Codex reader duplicates its file handle
+    // (codex/reader.rs: File::try_clone), which WASI preview 1 cannot do.
+    // OpenCode: FAD compiles its OpenCode connector only with the `opencode` feature, which links
+    // FrankenSQLite for OpenCode's v1.2+ database. That build reads these sessions, but it quadruples
+    // engine.wasm, so the page's module leaves the feature off (website/wasm/Cargo.toml).
+    const absent = ["codex", "opencode"];
     const agents = new Map<string, number>();
     for (const c of parsed.conversations) agents.set(c.agent, (agents.get(c.agent) ?? 0) + 1);
-    expect(Object.fromEntries(agents)).toEqual(Object.fromEntries(Object.entries(SAMPLE_AGENTS).filter(([slug]) => slug !== "codex")));
-    // The five Codex rollouts are there, but franken-agent-detection's Codex reader duplicates its file
-    // handle (codex/reader.rs: File::try_clone), which WASI preview 1 cannot do.
-    expect(parsed.conversations.length).toBe(SAMPLE_SESSIONS - SAMPLE_CODEX_SESSIONS);
+    expect(Object.fromEntries(agents)).toEqual(Object.fromEntries(Object.entries(SAMPLE_AGENTS).filter(([slug]) => !absent.includes(slug))));
+    expect(parsed.conversations.length).toBe(SAMPLE_SESSIONS - SAMPLE_CODEX_SESSIONS - SAMPLE_AGENTS.opencode!);
     expect(parsed.connectors.find((c) => c.slug === "codex")?.error).toContain("duplicate opened Codex rollout handle");
+    expect(parsed.connectors.some((c) => c.slug === "opencode")).toBe(false);
   });
 
   test("keep roles, timestamps and workspaces", () => {

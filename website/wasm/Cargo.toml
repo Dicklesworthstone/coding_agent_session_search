@@ -36,9 +36,14 @@ frankensearch = { version = "=0.8.0", git = "https://github.com/Dicklesworthston
 # (Quill's on-disk keeper refuses non-Unix targets). It adds entry points; ingest, parsing and scoring
 # are unchanged.
 frankensearch-quill = { git = "https://github.com/Dicklesworthstone/frankensearch", rev = "edccc6784f9144bd70fe56509be6cbf17a4d4e0c", features = ["bench-internals"] }
-# Exactly the revision cass pins. The connector library alone: cass also enables SQLite- and zstd-backed
-# connectors, which need native code.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "224184da59adc2229072cd79ed8e8b751f2375a7", default-features = false, features = ["connectors"] }
+# Exactly the revision cass pins, with its file-based connectors. cass also enables the SQLite-backed
+# ones. OpenCode is among those: FAD compiles its OpenCode module only with the `opencode` feature, which
+# links FrankenSQLite for OpenCode v1.2+'s `opencode.db`. That feature builds for wasm32-wasip1 and
+# reads the sample's pre-v1.2 JSON sessions, but it takes engine.wasm from 4.7 MB to 20.3 MB (1.3 MB to
+# 5.0 MB brotli), so the page's module leaves it out. To enable it, add "opencode" below plus
+# `asupersync-fad = { package = "asupersync", version = "=0.5.0", default-features = false,
+# features = ["wasm-browser-minimal"] }`, the profile FrankenSQLite's runtime needs on wasm32.
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "901d1cad48d2216fab9b0c92199351958cde6bb7", default-features = false, features = ["connectors"] }
 # The structured-concurrency runtime under that frankensearch. A wasm32 build must name exactly one
 # browser profile; the minimal one adds no I/O. `test-internals` (which cass enables too) provides the
 # region and task ids for the virtual-clock context the bridge hands Quill (engine.rs, `context`).

@@ -18,7 +18,9 @@
 //! - semantic: the canonicalized query embedded the same way, exact top-k over the passages with 4x
 //!   chunk over-fetch, collapsed to each message's best passage (query.rs:5835-5887);
 //! - hybrid: candidate budgets from the query's class (query.rs:1417-1469), both legs, then
-//!   frankensearch's `rrf_fuse` with its default k = 60 (query.rs:3040).
+//!   frankensearch's `rrf_fuse` with its default k = 60 (query.rs:3040). The page may pass another
+//!   `k` to show what the constant does; each hit reports what each leg added to its score, and with
+//!   `legs` the reply also carries each leg's own top hits, as fusion received them.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -53,7 +55,7 @@ use crate::{ms, utf16_at};
 pub const FRANKENSEARCH_REV: &str = "edccc6784f9144bd70fe56509be6cbf17a4d4e0c";
 /// What cass's Cargo.toml pins, reported beside the revision actually built.
 pub const CASS_FRANKENSEARCH_REV: &str = "bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33";
-pub const FAD_REV: &str = "224184da59adc2229072cd79ed8e8b751f2375a7";
+pub const FAD_REV: &str = "901d1cad48d2216fab9b0c92199351958cde6bb7";
 
 /// cass's own files this module compiles, relative to the repository root.
 pub const CASS_SOURCES: &[&str] = &[
@@ -380,6 +382,12 @@ struct SearchInput {
     agent: Option<String>,
     #[serde(default)]
     workspaces: Vec<String>,
+    /// Hybrid only: the RRF constant K, cass's 60 (frankensearch's default) when absent.
+    #[serde(default)]
+    k: Option<f64>,
+    /// Hybrid only: also return the top `legs` hits of each leg's own list, as fusion received them.
+    #[serde(default)]
+    legs: usize,
 }
 const fn ten() -> usize {
     10
@@ -603,6 +611,10 @@ fn fusion_key(message: usize) -> String {
     format!("msg:{message}")
 }
 
+fn fused_message(doc_id: &str) -> Option<usize> {
+    doc_id.strip_prefix("msg:")?.parse().ok()
+}
+
 /// `snippet_terms_for_query` (query.rs:4798), unchanged.
 fn snippet_terms_for_query(query: &str) -> Vec<String> {
     query
@@ -712,6 +724,14 @@ pub fn search(input: &str) -> Result<Value, String> {
         request.agents.push(agent);
     }
     let limit = request.limit.clamp(1, 200);
+    let legs = request.legs.min(200);
+    // RRF's K: cass passes frankensearch's default, 60 (query.rs:3040); the page may ask for another.
+    // frankensearch would quietly use 60 for a K it cannot take, so the bridge refuses one instead.
+    let k = request.k.unwrap_or_else(|| RrfConfig::default().k);
+    if !(k.is_finite() && k >= 0.0) {
+        return Err(format!("k must be a finite number of at least 0, not {k}"));
+    }
+    let rrf = RrfConfig { k, ..RrfConfig::default() };
     let total_started = Instant::now();
     with_engine(|engine| {
         let cx = context();
@@ -755,6 +775,8 @@ pub fn search(input: &str) -> Result<Value, String> {
             score: f64,
             lexical: Option<(usize, f32)>,
             semantic: Option<(usize, f32)>,
+            /// Hybrid: what each leg added to the fused score.
+            terms: Option<(Option<f64>, Option<f64>)>,
         }
         let lex_hits = lexical.as_ref().map(|l| l.hits.as_slice()).unwrap_or_default();
         let sem_hits = semantic.as_deref().unwrap_or_default();
@@ -762,8 +784,14 @@ pub fn search(input: &str) -> Result<Value, String> {
         let sem_rank: HashMap<usize, (usize, f32)> = sem_hits.iter().enumerate().map(|(i, h)| (h.message, (i, h.score))).collect();
         let started = Instant::now();
         let rows: Vec<Row> = match request.mode {
-            Mode::Lexical => lex_hits.iter().map(|h| Row { message: h.message, score: f64::from(h.score), lexical: lex_rank.get(&h.message).copied(), semantic: None }).collect(),
-            Mode::Semantic => sem_hits.iter().map(|h| Row { message: h.message, score: f64::from(h.score), lexical: None, semantic: sem_rank.get(&h.message).copied() }).collect(),
+            Mode::Lexical => lex_hits
+                .iter()
+                .map(|h| Row { message: h.message, score: f64::from(h.score), lexical: lex_rank.get(&h.message).copied(), semantic: None, terms: None })
+                .collect(),
+            Mode::Semantic => sem_hits
+                .iter()
+                .map(|h| Row { message: h.message, score: f64::from(h.score), lexical: None, semantic: sem_rank.get(&h.message).copied(), terms: None })
+                .collect(),
             Mode::Hybrid => {
                 let lexical_scored: Vec<ScoredResult> = lex_hits
                     .iter()
@@ -785,12 +813,24 @@ pub fn search(input: &str) -> Result<Value, String> {
                     .enumerate()
                     .map(|(i, h)| VectorHit { index: u32::try_from(i).unwrap_or(u32::MAX), score: h.score, doc_id: fusion_key(h.message).into() })
                     .collect();
-                let fused = rrf_fuse(&lexical_scored, &semantic_scored, lexical_scored.len() + semantic_scored.len(), 0, &RrfConfig::default());
-                fused
-                    .iter()
-                    .filter_map(|f| {
-                        let message: usize = f.doc_id.as_str().strip_prefix("msg:")?.parse().ok()?;
-                        Some(Row { message, score: f.rrf_score, lexical: lex_rank.get(&message).copied(), semantic: sem_rank.get(&message).copied() })
+                let fuse = |lexical: &[ScoredResult], semantic: &[VectorHit]| {
+                    rrf_fuse(lexical, semantic, lexical.len() + semantic.len(), 0, &rrf)
+                        .into_iter()
+                        .filter_map(|f| Some((fused_message(f.doc_id.as_str())?, f.rrf_score)))
+                        .collect::<Vec<_>>()
+                };
+                // Each leg's term in a hit's score is the score rrf_fuse gives that leg's list alone:
+                // frankensearch's own 1 / (K + rank), never restated here.
+                let lex_terms: HashMap<usize, f64> = fuse(&lexical_scored, &[]).into_iter().collect();
+                let sem_terms: HashMap<usize, f64> = fuse(&[], &semantic_scored).into_iter().collect();
+                fuse(&lexical_scored, &semantic_scored)
+                    .into_iter()
+                    .map(|(message, score)| Row {
+                        message,
+                        score,
+                        lexical: lex_rank.get(&message).copied(),
+                        semantic: sem_rank.get(&message).copied(),
+                        terms: Some((lex_terms.get(&message).copied(), sem_terms.get(&message).copied())),
                     })
                     .take(limit)
                     .collect()
@@ -814,40 +854,56 @@ pub fn search(input: &str) -> Result<Value, String> {
             )
         });
         let lexical_match = lexical.as_ref().map_or(MatchType::Exact, |l| l.match_type);
-        let hits: Vec<Value> = rows
-            .iter()
-            .map(|row| {
-                let msg = &engine.messages[row.message];
-                let conv = &engine.conversations[msg.conversation];
-                let marked = if row.lexical.is_some() {
-                    match generator.as_mut().and_then(|g| g.snippet(&msg.content)) {
-                        Some(s) => unescape_html(&s),
-                        None => quick_prefix_snippet(&msg.content, &sanitized, SNIPPET_CHARS),
-                    }
-                } else {
-                    snippet_from_content(&msg.content)
-                };
-                let (snippet, highlights) = unmark(&marked);
-                let match_type = if row.lexical.is_some() { lexical_match } else { MatchType::Exact };
-                json!({
-                    "message": row.message,
-                    "conversation": msg.conversation,
-                    "line_number": msg.idx + 1,
-                    "agent": conv.agent,
-                    "workspace": conv.workspace,
-                    "title": conv.title,
-                    "source_path": conv.source_path,
-                    "role": msg.role,
-                    "created_at": msg.created_at.or(conv.started_at),
-                    "score": row.score,
-                    "lexical": row.lexical.map(|(rank, score)| json!({ "rank": rank, "score": score })),
-                    "semantic": row.semantic.map(|(rank, score)| json!({ "rank": rank, "score": score })),
-                    "match_type": match_type.name(),
-                    "snippet": snippet,
-                    "highlights": highlights,
-                })
+        let mut render = |row: &Row| {
+            let msg = &engine.messages[row.message];
+            let conv = &engine.conversations[msg.conversation];
+            let marked = if row.lexical.is_some() {
+                match generator.as_mut().and_then(|g| g.snippet(&msg.content)) {
+                    Some(s) => unescape_html(&s),
+                    None => quick_prefix_snippet(&msg.content, &sanitized, SNIPPET_CHARS),
+                }
+            } else {
+                snippet_from_content(&msg.content)
+            };
+            let (snippet, highlights) = unmark(&marked);
+            let match_type = if row.lexical.is_some() { lexical_match } else { MatchType::Exact };
+            json!({
+                "message": row.message,
+                "conversation": msg.conversation,
+                "line_number": msg.idx + 1,
+                "agent": conv.agent,
+                "workspace": conv.workspace,
+                "title": conv.title,
+                "source_path": conv.source_path,
+                "role": msg.role,
+                "created_at": msg.created_at.or(conv.started_at),
+                "score": row.score,
+                "lexical": row.lexical.map(|(rank, score)| json!({ "rank": rank, "score": score })),
+                "semantic": row.semantic.map(|(rank, score)| json!({ "rank": rank, "score": score })),
+                "match_type": match_type.name(),
+                "snippet": snippet,
+                "highlights": highlights,
+                "rrf": row.terms.map(|(lexical, semantic)| json!({ "lexical": lexical, "semantic": semantic })),
             })
-            .collect();
+        };
+        let hits: Vec<Value> = rows.iter().map(&mut render).collect();
+        // Each leg's own list, top first, as fusion received it (hybrid, when asked for).
+        let leg = |hits: &[Ranked], render: &mut dyn FnMut(&Row) -> Value| -> Vec<Value> {
+            hits.iter()
+                .take(legs)
+                .map(|h| {
+                    render(&Row {
+                        message: h.message,
+                        score: f64::from(h.score),
+                        lexical: lex_rank.get(&h.message).copied(),
+                        semantic: sem_rank.get(&h.message).copied(),
+                        terms: None,
+                    })
+                })
+                .collect()
+        };
+        let legs_json = (request.mode == Mode::Hybrid && legs > 0)
+            .then(|| json!({ "lexical": leg(lex_hits, &mut render), "semantic": leg(sem_hits, &mut render) }));
         timing.insert("snippets".into(), json!(ms(started)));
         timing.insert("total".into(), json!(ms(total_started)));
 
@@ -861,7 +917,9 @@ pub fn search(input: &str) -> Result<Value, String> {
             "semantic_count": semantic.as_ref().map(Vec::len),
             "wildcard_fallback": lexical.as_ref().is_some_and(|l| l.wildcard),
             "lexical_query": lexical.as_ref().map(|l| l.ran.clone()),
+            "k": (request.mode == Mode::Hybrid).then_some(k),
             "hits": hits,
+            "legs": legs_json,
             "ms": timing,
         }))
     })
