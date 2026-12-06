@@ -356,6 +356,7 @@ impl StablePrefixReceipt {
             &file,
             self.committed_bytes,
             None,
+            None,
             self.inactive_eof,
             false,
         )?;
@@ -397,6 +398,7 @@ fn copy_view(
     original: &Path,
     file: &File,
     admitted: u64,
+    mut previous: Option<&StablePrefixReceipt>,
     tick: Option<&(dyn Fn() + Send + Sync)>,
     inactive_eof: bool,
     defer_prompt_tail: bool,
@@ -435,7 +437,10 @@ fn copy_view(
     let mut preceding_digest = digest;
     let mut buffer = [0_u8; COPY_BUFFER_BYTES];
     while remaining > 0 {
-        let count = usize::try_from(remaining.min(buffer.len() as u64))?;
+        // End a read at the durable boundary so the same running hash covers
+        // exactly the old bytes *as copied*, even if a writer edits in place.
+        let until_boundary = previous.map_or(remaining, |prior| prior.committed_bytes - copied);
+        let count = usize::try_from(until_boundary.min(buffer.len() as u64))?;
         source
             .read_exact(&mut buffer[..count])
             .context("Codex source was truncated while capturing its prefix")?;
@@ -464,6 +469,18 @@ fn copy_view(
         }
         copied += count as u64;
         remaining -= count as u64;
+        if let Some(prior) = previous
+            && copied == prior.committed_bytes
+        {
+            if hasher.finalize().to_hex().as_str() != prior.blake3 {
+                return Err(changed("Codex admitted prefix was modified in place"));
+            }
+            anyhow::ensure!(
+                prior.inactive_eof || buffer[count - 1] == b'\n',
+                "Codex prefix boundary is not a complete record"
+            );
+            previous = None;
+        }
         if let Some(tick) = tick {
             tick();
         }
@@ -554,7 +571,8 @@ impl StablePrefixSnapshot {
                 previous.source_path == source,
                 "Codex prior prefix belongs to another source"
             );
-            previous.validate_opened(&file, tick)?;
+            previous.validate_shape()?;
+            previous.validate_identity(&file)?;
         }
         if before.len() == 0 {
             return Ok(None);
@@ -569,6 +587,7 @@ impl StablePrefixSnapshot {
             source,
             &file,
             before.len(),
+            previous,
             tick,
             inactive_eof,
             provider == StablePrefixProvider::Codex && !inactive,
