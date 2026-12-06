@@ -14,7 +14,22 @@ use coding_agent_search::connectors::{Connector, ScanContext, ScanRoot};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs as unix_fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+
+/// Gives a finished fixture session the mtime of a closed one.
+///
+/// Since active Claude Code prefix admission (90e68ceac), a session file
+/// written within the active-session recent-write window (120 s by default)
+/// is treated as still being written: its unterminated final record is held
+/// back and the scan reports the source as incomplete. These fixtures model
+/// finished sessions; what they exercise is the path, not the writer.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
+}
 
 // =============================================================================
 // Missing File/Directory Tests
@@ -320,6 +335,7 @@ fn path_with_spaces_is_handled() {
         r#"{"type":"user","message":{"role":"user","content":"Spaces in path"},"timestamp":"2025-11-12T18:31:18.000Z"}"#,
     )
     .unwrap();
+    age_closed_session(&projects.join("session.jsonl"));
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -347,6 +363,7 @@ fn path_with_unicode_is_handled() {
         r#"{"type":"user","message":{"role":"user","content":"Unicode path"},"timestamp":"2025-11-12T18:31:18.000Z"}"#,
     )
     .unwrap();
+    age_closed_session(&projects.join("session.jsonl"));
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -495,19 +512,23 @@ fn multiple_bad_files_dont_prevent_good_file_processing() {
         r#"{"type":"user","message":{"role":"user","content":"Good"},"timestamp":"2025-11-12T18:31:18.000Z"}"#,
     )
     .unwrap();
+    age_closed_session(&good.join("session.jsonl"));
 
     // Create multiple problematic projects
     let empty = projects.join("empty-proj");
     fs::create_dir_all(&empty).unwrap();
     fs::write(empty.join("session.jsonl"), "").unwrap();
+    age_closed_session(&empty.join("session.jsonl"));
 
     let bad_json = projects.join("bad-json-proj");
     fs::create_dir_all(&bad_json).unwrap();
     fs::write(bad_json.join("session.jsonl"), "{ invalid }").unwrap();
+    age_closed_session(&bad_json.join("session.jsonl"));
 
     let whitespace = projects.join("whitespace-proj");
     fs::create_dir_all(&whitespace).unwrap();
     fs::write(whitespace.join("session.jsonl"), "   \n   \n   ").unwrap();
+    age_closed_session(&whitespace.join("session.jsonl"));
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -551,6 +572,7 @@ fn file_readable_with_other_handle() {
         r#"{"type":"user","message":{"role":"user","content":"Concurrent"},"timestamp":"2025-11-12T18:31:18.000Z"}"#,
     )
     .unwrap();
+    age_closed_session(&file);
 
     // Open file for reading (keeps handle open)
     let _handle = fs::File::open(&file).unwrap();

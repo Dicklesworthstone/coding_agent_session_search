@@ -921,6 +921,10 @@ fn gh513_an_older_codex_watermark_does_not_hide_old_compressed_sessions() {
             gh513_rollout_text("gh513plainneedle"),
         )
         .unwrap();
+        // A finished session: a rollout written within the active-session
+        // recent-write window (f9d7a0a80) keeps the run from recording the
+        // Codex watermark this test starts from.
+        age_closed_sessions(&[&plain_day]);
         gh511_cass(&home, &data)
             .env("CASS_STREAMING_INDEX", streaming)
             .args(["index", "--full", "--json", "--no-progress-events"])
@@ -1592,6 +1596,7 @@ fn multi_connector_pipeline() {
         r#"{{"type": "event_msg", "timestamp": {now_ts}, "payload": {{"type": "user_message", "message": "codex_new"}}}}"#
     );
     fs::write(sessions.join("rollout-2.jsonl"), content).unwrap();
+    age_closed_sessions(&[&sessions.join("rollout-2.jsonl")]);
 
     let incr_idx_output = command_env
         .cass_assert_command()
@@ -1728,6 +1733,35 @@ fn make_codex_session(
     fs::write(file, sample).unwrap();
 }
 
+/// Gives finished fixture sessions the mtime of closed ones.
+///
+/// Since stable-prefix admission (f9d7a0a80 for Codex rollouts, 90e68ceac for
+/// Claude Code sessions), a source written within the active-session
+/// recent-write window (120 s by default) is treated as still being written:
+/// its trailing record is held back and `cass index` reports the source as
+/// incomplete (exit 9). These fixtures model finished sessions. Each root is a
+/// session file or a directory of them.
+fn age_closed_sessions(roots: &[&Path]) {
+    fn age(path: &Path) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path());
+            }
+        } else {
+            fs::File::open(path)
+                .and_then(|file| {
+                    file.set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(7_200),
+                    )
+                })
+                .unwrap();
+        }
+    }
+    for root in roots {
+        age(root);
+    }
+}
+
 /// Creates a Claude Code session with specific content.
 fn make_claude_session(
     claude_home: &Path,
@@ -1785,6 +1819,8 @@ fn multi_connector_codex_and_claude() {
     );
 
     // Phase: Index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -1933,6 +1969,8 @@ fn multi_connector_agent_filter_isolation() {
     );
 
     // Phase: Index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -2152,6 +2190,8 @@ fn multi_connector_unique_content() {
     );
 
     // Phase: Index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -2355,6 +2395,8 @@ fn multi_connector_aggregation() {
     );
 
     // Phase: Index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -2519,6 +2561,8 @@ fn multi_connector_incremental_index() {
     );
 
     // Phase: Full index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_full_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -2604,6 +2648,10 @@ fn multi_connector_incremental_index() {
         "incrtest new_claude",
         &now_iso,
     );
+    age_closed_sessions(&[
+        &codex_home.join("sessions/2024/11/21/rollout-incr2.jsonl"),
+        &claude_home.join("projects/incr-project2/session-incr2.jsonl"),
+    ]);
 
     let incr_start = std::time::Instant::now();
     let incr_idx_output = command_env
@@ -2748,6 +2796,8 @@ fn multi_connector_multiple_agent_filter() {
     );
 
     // Phase: Index
+    age_closed_sessions(&[&codex_home, &claude_home]);
+
     let phase_start = tracker.start("run_index", Some("Run full index"));
     let idx_output = command_env
         .cass_assert_command()
@@ -2893,6 +2943,8 @@ fn multi_connector_empty_connector() {
     );
 
     // Phase: Index with missing connector
+    age_closed_sessions(&[&codex_home]);
+
     let phase_start = tracker.start("run_index", Some("Index with non-existent claude_home"));
     let idx_output = command_env
         .cass_assert_command()

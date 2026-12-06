@@ -21944,7 +21944,7 @@ fn store_chatgpt_import_conversation(
     } else {
         (incoming.clone(), ChatGptImportChange::Imported)
     };
-    publish_chatgpt_import_snapshot(path, change == ChatGptImportChange::Updated, |file| {
+    publish_file_snapshot(path, change == ChatGptImportChange::Updated, |file| {
         serde_json::to_writer(file, &snapshot).map_err(io::Error::other)
     })?;
     Ok(change)
@@ -22083,7 +22083,7 @@ fn merge_chatgpt_import_node(existing: &mut serde_json::Value, incoming: &serde_
 
 /// Stage a complete file beside its destination. Readers see the complete old
 /// or new snapshot, never a truncated in-place rewrite.
-fn publish_chatgpt_import_snapshot(
+fn publish_file_snapshot(
     path: &Path,
     replace: bool,
     write_staged: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
@@ -22091,11 +22091,11 @@ fn publish_chatgpt_import_snapshot(
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "conversation path has no parent",
+            "snapshot path has no parent",
         )
     })?;
     let mut staged = tempfile::Builder::new()
-        .prefix(".cass-chatgpt-import-")
+        .prefix(".cass-snapshot-")
         .suffix(".tmp")
         .tempfile_in(parent)?;
     write_staged(staged.as_file_mut())?;
@@ -22179,7 +22179,7 @@ mod chatgpt_import_file_stem_tests {
 #[cfg(test)]
 mod chatgpt_import_refresh_tests {
     use super::{
-        ChatGptImportChange, publish_chatgpt_import_snapshot, store_chatgpt_import_conversation,
+        ChatGptImportChange, publish_file_snapshot, store_chatgpt_import_conversation,
     };
     use serde_json::{Value, json};
     use std::io::{self, Write};
@@ -22514,7 +22514,7 @@ mod chatgpt_import_refresh_tests {
         let path = tmp.path().join("growing-chat.json");
         let original = serde_json::to_vec(&snapshot()).unwrap();
         std::fs::write(&path, &original).unwrap();
-        let failure = publish_chatgpt_import_snapshot(&path, true, |file| {
+        let failure = publish_file_snapshot(&path, true, |file| {
             file.write_all(b"partial replacement")?;
             Err(io::Error::other("injected staging failure"))
         });
@@ -22522,7 +22522,7 @@ mod chatgpt_import_refresh_tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
 
-        let collision = publish_chatgpt_import_snapshot(&path, false, |file| {
+        let collision = publish_file_snapshot(&path, false, |file| {
             file.write_all(b"new file must not replace existing")
         });
         assert!(collision.is_err());
@@ -34651,6 +34651,34 @@ fn execute_search_operation(
     Ok((result, mode_meta))
 }
 
+fn select_hash_search_tier(
+    mode: crate::search::query::SearchMode,
+    tier: crate::search::query::SemanticTierMode,
+    selected_hash: bool,
+) -> CliResult<bool> {
+    use crate::search::query::{SearchMode, SemanticTierMode};
+
+    if selected_hash
+        && mode == SearchMode::Semantic
+        && matches!(
+            tier,
+            SemanticTierMode::QualityOnly | SemanticTierMode::Progressive
+        )
+    {
+        return Err(CliError {
+            code: 15,
+            kind: CliErrorKind::SemanticUnavailable.kind_str(),
+            message: "The requested quality tier cannot use hash embeddings".to_string(),
+            hint: Some(
+                "Select a semantic model with a published quality index (for example --model minilm), or use --fast-only for hash search"
+                    .to_string(),
+            ),
+            retryable: false,
+        });
+    }
+    Ok(selected_hash || tier == SemanticTierMode::FastOnly)
+}
+
 fn configure_bounded_search_semantics(
     client: std::sync::Arc<crate::search::query::SearchClient>,
     data_dir: PathBuf,
@@ -34705,8 +34733,11 @@ fn configure_bounded_search_semantics(
     let daemon_embedder_id = embedder_info
         .filter(|entry| entry.is_semantic)
         .map(|entry| entry.id.to_string());
-    let prefer_hash = semantic_opts.tier_mode == crate::search::query::SemanticTierMode::FastOnly
-        || embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER);
+    let prefer_hash = select_hash_search_tier(
+        mode_meta.requested,
+        semantic_opts.tier_mode,
+        embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER),
+    )?;
     let setup = if prefer_hash {
         if no_maintenance {
             load_hash_semantic_context_strict(&data_dir, &db_path)
@@ -34734,6 +34765,7 @@ fn configure_bounded_search_semantics(
     };
 
     if let Some(context) = setup.context {
+        mode_meta.quality_tier_refined = context.embedder.is_semantic();
         let embedder = context.embedder;
         let artifacts = context.artifacts;
         let quality_artifact = context.quality_artifact;
@@ -35447,8 +35479,6 @@ fn run_cli_search(
     // If semantic assets are unavailable, hybrid searches fail open to lexical
     // while robot metadata reports the realized mode and fallback reason.
     let mut mode_meta = SearchModeMeta::new(mode.unwrap_or_default(), mode.is_none());
-    mode_meta.quality_tier_refined =
-        semantic_opts.tier_mode != crate::search::query::SemanticTierMode::FastOnly;
     let hybrid_fail_open = mode_meta.fail_open_on_semantic_unavailable();
     let semantic_requested = matches!(
         mode_meta.requested,
@@ -35593,9 +35623,11 @@ fn run_cli_search(
         // `--fast-only` is a request for the hash-vector space, not merely a
         // scoring toggle over a quality embedding. Feeding a MiniLM daemon
         // vector to the same-dimensional FNV index is silently wrong (#347).
-        let prefer_hash = semantic_opts.tier_mode
-            == crate::search::query::SemanticTierMode::FastOnly
-            || embedder_info.is_some_and(|e| e.name == HASH_EMBEDDER);
+        let prefer_hash = select_hash_search_tier(
+            mode_meta.requested,
+            semantic_opts.tier_mode,
+            embedder_info.is_some_and(|entry| entry.name == HASH_EMBEDDER),
+        )?;
 
         let setup = if prefer_hash {
             if no_maintenance {
@@ -35624,6 +35656,7 @@ fn run_cli_search(
         };
 
         if let Some(context) = setup.context {
+            mode_meta.quality_tier_refined = context.embedder.is_semantic();
             let embedder = context.embedder;
             let artifacts = context.artifacts;
             let quality_artifact = context.quality_artifact;
@@ -39591,8 +39624,7 @@ impl SearchModeMeta {
 
     /// The realized refinement level for `--robot-meta` (bead .5.4): a precise
     /// `lexical_only` / `fully_hybrid_refined` instead of a bare bool. A
-    /// one-shot CLI search runs to completion, so the quality tier contributes
-    /// whenever semantic/hybrid did not fail open to lexical.
+    /// completed one-shot search reports the producer admitted during setup.
     fn realized_refinement(&self) -> crate::search::readiness::SearchRefinementLevel {
         if self.fell_back_to_lexical() {
             crate::search::readiness::SearchRefinementLevel::LexicalOnly
@@ -118047,29 +118079,20 @@ mod resolve_data_dir_tests {
     }
 }
 
-/// Read session paths from a file or stdin (when path is "-").
-/// Returns a HashSet of session paths for filtering.
-fn read_session_paths(source: &str) -> Result<std::collections::HashSet<String>, std::io::Error> {
-    use std::collections::HashSet;
-    use std::io::{BufRead, BufReader};
+mod session_path_input;
 
-    let reader: Box<dyn BufRead> = if source == "-" {
-        Box::new(BufReader::new(std::io::stdin()))
+/// Read the entire admitted scope or fail without exposing a partial filter.
+fn read_session_paths(
+    source: &str,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<std::collections::HashSet<String>> {
+    use std::io::BufReader;
+
+    if source == "-" {
+        session_path_input::read_scope(BufReader::new(std::io::stdin()), deadline)
     } else {
-        Box::new(BufReader::new(std::fs::File::open(source)?))
-    };
-
-    let mut paths = HashSet::new();
-    for line_result in reader.lines() {
-        let line = line_result?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        paths.insert(trimmed.to_string());
+        session_path_input::read_scope(BufReader::new(std::fs::File::open(source)?), deadline)
     }
-
-    Ok(paths)
 }
 
 enum BoundedSessionPaths {
@@ -118094,7 +118117,7 @@ fn read_session_paths_bounded(
     remaining_ms: Option<u64>,
 ) -> CliResult<BoundedSessionPaths> {
     let Some(remaining_ms) = remaining_ms else {
-        return read_session_paths(source)
+        return read_session_paths(source, None)
             .map(BoundedSessionPaths::Complete)
             .map_err(sessions_from_error);
     };
@@ -118103,14 +118126,18 @@ fn read_session_paths_bounded(
     }
 
     let source = source.to_string();
+    let deadline = std::time::Instant::now().checked_add(Duration::from_millis(remaining_ms));
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("cass-bounded-session-paths".to_string())
         .spawn(move || {
-            let _ = sender.send(read_session_paths(&source));
+            let _ = sender.send(read_session_paths(&source, deadline));
         })
         .map_err(|error| sessions_from_error(format!("could not start reader: {error}")))?;
     match receiver.recv_timeout(Duration::from_millis(remaining_ms)) {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Ok(BoundedSessionPaths::TimedOut)
+        }
         Ok(result) => result
             .map(BoundedSessionPaths::Complete)
             .map_err(sessions_from_error),
@@ -119693,6 +119720,93 @@ fn run_resume(
     Ok(())
 }
 
+/// Publish a regular export atomically without replacing its transcript, a
+/// provider database containing the virtual session, or CASS's archive.
+fn write_conversation_export(
+    output: &Path,
+    database: &Path,
+    local_session: Option<&Path>,
+    contents: &[u8],
+) -> io::Result<()> {
+    let output_name = output
+        .file_name()
+        .ok_or_else(|| io::Error::other("export destination must name a file"))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let named_output = dunce::canonicalize(parent)?.join(output_name);
+    let (destination, existing) = match std::fs::symlink_metadata(&named_output) {
+        Ok(_) => {
+            // Resolve existing links before atomic publication. Refuse a
+            // dangling link instead of silently replacing the link itself.
+            let metadata = std::fs::metadata(&named_output)?;
+            let destination = if metadata.is_file() {
+                dunce::canonicalize(&named_output)?
+            } else {
+                // A /dev/stdout backed by a pipe has no canonical filename.
+                named_output
+            };
+            (destination, Some(metadata))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (named_output, None),
+        Err(e) => return Err(e),
+    };
+
+    let conflict = || io::Error::other("export destination overlaps the source session or database");
+    let mut protected = Vec::new();
+    let mut databases = vec![database];
+    if let Some(session) = local_session {
+        // SQLite-backed providers store logical handles as db/session-id.
+        if let Some(container) = session.ancestors().skip(1).find(|path| path.is_file()) {
+            databases.push(container);
+        } else {
+            protected.push(normalize_path_identity(session));
+        }
+    }
+    for database in databases {
+        let database = normalize_path_identity(database);
+        // Parallel WAL segments can be created after admission. Reserve
+        // their names even when there is no current segment to inspect.
+        if let Some(name) = database.file_name()
+            && destination.parent() == database.parent()
+            && destination.file_name().is_some_and(|candidate| {
+                candidate.to_string_lossy().starts_with(&format!("{}-wal-seg-", name.to_string_lossy()))
+            })
+        {
+            return Err(conflict());
+        }
+        protected.extend(pages::sqlite_fixed_artifact_paths(&database));
+        protected.push(database);
+    }
+    for input in protected {
+        if input == destination {
+            return Err(conflict());
+        }
+        if existing.as_ref().is_some_and(std::fs::Metadata::is_file)
+            && input.is_file()
+            && same_file::is_same_file(&destination, &input)?
+        {
+            return Err(conflict());
+        }
+    }
+
+    if let Some(metadata) = &existing {
+        // Preserve write-permission checks and stream destinations such as
+        // /dev/null. Never rename a regular temporary file over a device.
+        let mut writable = OpenOptions::new().write(true).open(&destination)?;
+        if writable.metadata()?.is_file() != metadata.is_file() {
+            return Err(io::Error::other("export destination changed file type"));
+        }
+        if !metadata.is_file() {
+            return writable.write_all(contents);
+        }
+    }
+    publish_file_snapshot(&destination, existing.is_some(), |file| {
+        file.write_all(contents)
+    })
+}
+
 /// Export a conversation to markdown or other formats
 #[allow(clippy::too_many_arguments)]
 fn run_export(
@@ -119707,9 +119821,6 @@ fn run_export(
     include_secrets: bool,
     messages_only: bool,
 ) -> CliResult<()> {
-    use std::fs::File;
-    use std::io::Write;
-
     let include_tools = include_tools && !messages_only;
     if let Some(source_id) = source_id {
         validate_followup_source_id(source_id, "cass export")?;
@@ -119979,22 +120090,19 @@ fn run_export(
     };
 
     if let Some(out_path) = output {
-        let mut out_file = File::create(out_path).map_err(|e| CliError {
+        write_conversation_export(
+            out_path,
+            &db_path,
+            allow_direct_file.then_some(path),
+            formatted.as_bytes(),
+        )
+        .map_err(|error| CliError {
             code: 9,
-            kind: CliErrorKind::FileCreate.kind_str(),
-            message: format!("Failed to create output file: {e}"),
+            kind: CliErrorKind::FileWrite.kind_str(),
+            message: format!("Failed to publish export at {}: {error}", out_path.display()),
             hint: None,
             retryable: false,
         })?;
-        out_file
-            .write_all(formatted.as_bytes())
-            .map_err(|e| CliError {
-                code: 9,
-                kind: CliErrorKind::FileWrite.kind_str(),
-                message: format!("Failed to write output: {e}"),
-                hint: None,
-                retryable: false,
-            })?;
         println!("Exported to: {}", out_path.display());
     } else if clipboard {
         match copy_to_system_clipboard(&formatted) {
@@ -120211,6 +120319,31 @@ fn sync_export_parent_directory(_path: &Path) -> io::Result<()> {
     // Windows does not document FlushFileBuffers for directory handles. The
     // staged file itself is synced before and after the no-clobber publish.
     Ok(())
+}
+
+#[cfg(test)]
+mod conversation_export_output_tests {
+    use super::*;
+
+    #[test]
+    fn virtual_session_protects_its_container_and_recovery_files() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("archive.db");
+        let provider = root.path().join("opencode.db");
+        let session = provider.join("session-42");
+        std::fs::write(&provider, b"provider history")?;
+        for protected in [
+            provider.clone(),
+            root.path().join("opencode.db-wal"),
+            root.path().join("opencode.db-wal-seg-1"),
+            archive.clone(),
+        ] {
+            assert!(write_conversation_export(&protected, &archive, Some(&session), b"export").is_err());
+        }
+        assert_eq!(std::fs::read(&provider)?, b"provider history");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -132781,7 +132914,6 @@ fn run_models_build_hnsw(
         maintain_hnsw_accelerator,
     };
     use crate::search::semantic_manifest::{HnswRecord, SemanticManifest, TierKind};
-    use crate::search::vector_index::VectorIndex as FsVectorIndex;
     use colored::Colorize;
 
     let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
@@ -132864,53 +132996,20 @@ fn run_models_build_hnsw(
         )),
         retryable: true,
     })?;
-    if !crate::search::semantic_manifest::semantic_shard_artifact_path_is_safe(&record.index_path) {
-        return Err(CliError {
-            code: 5,
-            kind: CliErrorKind::Storage.kind_str(),
-            message: format!(
-                "manifest {} artifact path is not a safe relative path: {:?}",
-                tier.as_str(),
-                record.index_path
-            ),
-            hint: Some(
-                "Run 'cass index --semantic --force-rebuild' to republish the artifact".into(),
-            ),
-            retryable: false,
-        });
-    }
-    let index_path = data_dir.join(&record.index_path);
-    let fs_index = FsVectorIndex::open_read_only(&index_path).map_err(|err| CliError {
+    let source = crate::search::model_manager::open_hnsw_maintenance_source(
+        &data_dir, &manifest, tier, &record,
+    )
+    .map_err(|error| CliError {
         code: 5,
         kind: CliErrorKind::Storage.kind_str(),
         message: format!(
-            "published {} artifact {} cannot be opened: {err}",
-            tier.as_str(),
-            index_path.display()
+            "Cannot admit published {} HNSW source: {error:#}",
+            tier.as_str()
         ),
         hint: Some("Run 'cass index --semantic --force-rebuild' to republish the artifact".into()),
         retryable: false,
     })?;
-    if fs_index
-        .embedder_id()
-        .cmp(record.embedder_id.as_str())
-        .is_ne()
-    {
-        return Err(CliError {
-            code: 5,
-            kind: CliErrorKind::Storage.kind_str(),
-            message: format!(
-                "published {} artifact reports embedder '{}' but the manifest records '{}'",
-                tier.as_str(),
-                fs_index.embedder_id(),
-                record.embedder_id
-            ),
-            hint: Some(
-                "Run 'cass index --semantic --force-rebuild' to republish the artifact".into(),
-            ),
-            retryable: false,
-        });
-    }
+    let fs_index = source.index();
     let vector_count = fs_index.record_count();
     let selected_ann = hnsw_maintenance_path(&data_dir, &db_path, &manifest, tier, &record)
         .map_err(|error| CliError {
@@ -132930,12 +133029,12 @@ fn run_models_build_hnsw(
     });
 
     let (before, action, after, manifest_published) = if check {
-        let before = inspect_hnsw_accelerator(&ann_path, &fs_index);
+        let before = inspect_hnsw_accelerator(&ann_path, fs_index);
         (before, "check_only", before, false)
     } else {
         let maintenance = maintain_hnsw_accelerator(
             &ann_path,
-            &fs_index,
+            fs_index,
             frankensearch::index::HnswConfig::default(),
             force,
         )
@@ -135681,6 +135780,44 @@ mod subcommand_robot_output_tests {
         assert_eq!(meta.realized, crate::search::query::SearchMode::Lexical);
         assert_eq!(meta.fallback_tier, Some("lexical"));
         assert!(!meta.semantic_refinement());
+    }
+
+    #[test]
+    fn hash_tier_selection_respects_quality_requests() {
+        use crate::search::query::{SearchMode, SemanticTierMode};
+
+        let tiers = [
+            SemanticTierMode::Single,
+            SemanticTierMode::FastOnly,
+            SemanticTierMode::QualityOnly,
+            SemanticTierMode::Progressive,
+        ];
+        for mode in [SearchMode::Lexical, SearchMode::Semantic, SearchMode::Hybrid] {
+            for (selected_hash, expected) in [
+                (false, [Some(false), Some(true), Some(false), Some(false)]),
+                (
+                    true,
+                    if mode == SearchMode::Semantic {
+                        [Some(true), Some(true), None, None]
+                    } else {
+                        [Some(true); 4]
+                    },
+                ),
+            ] {
+                for (tier, expected) in tiers.into_iter().zip(expected) {
+                    let result = select_hash_search_tier(mode, tier, selected_hash);
+                    match expected {
+                        Some(hash) => assert_eq!(result.expect("compatible tier"), hash),
+                        None => {
+                            let error = result.expect_err("hash cannot satisfy a quality request");
+                            assert_eq!(error.code, 15);
+                            assert_eq!(error.kind, CliErrorKind::SemanticUnavailable.kind_str());
+                            assert!(!error.retryable);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -119,6 +119,59 @@ fn export_privacy_session(root: &Path) -> Result<std::path::PathBuf, Box<dyn std
     Ok(session)
 }
 
+#[test]
+fn export_output_preserves_sources_and_replaces_an_ordinary_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = TempDir::new()?;
+    let session = export_privacy_session(root.path())?;
+    let original = fs::read(&session)?;
+    let archive = root.path().join("archive.db");
+    fs::write(&archive, b"archive sentinel")?;
+    let hard_link = root.path().join("alias");
+    fs::hard_link(&session, &hard_link)?;
+
+    let export = |output: &Path| {
+        export_privacy_command(root.path())
+            .arg("--db")
+            .arg(&archive)
+            .arg("export")
+            .arg(&session)
+            .arg("--output")
+            .arg(output)
+            .output()
+    };
+    for protected in [&session, &archive, &hard_link] {
+        let result = export(protected)?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("overlaps"));
+    }
+    #[cfg(unix)]
+    {
+        let alias = root.path().join("linked-archive");
+        std::os::unix::fs::symlink(&archive, &alias)?;
+        assert!(!export(&alias)?.status.success());
+        assert!(fs::symlink_metadata(alias)?.is_symlink());
+    }
+    assert_eq!(fs::read(&session)?, original);
+    assert_eq!(fs::read(&hard_link)?, original);
+    assert_eq!(fs::read(&archive)?, b"archive sentinel");
+
+    #[cfg(target_os = "linux")]
+    {
+        let result = export(Path::new("/dev/stdout"))?;
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(String::from_utf8_lossy(&result.stdout).contains("exportprivacycanary"));
+    }
+
+    fs::write(root.path().join("saved.md"), b"prior export")?;
+    let result = export(Path::new("saved.md"))?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let saved = fs::read_to_string(root.path().join("saved.md"))?;
+    assert!(saved.contains("exportprivacycanary"));
+    assert!(!saved.contains(EXPORT_PRIVACY_SECRET));
+    Ok(())
+}
+
 fn export_privacy_html(
     root: &Path,
     session: &Path,

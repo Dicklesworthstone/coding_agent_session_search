@@ -1061,6 +1061,22 @@ fn hermes_non_db_filename_override_child() {
         database.join("override-session")
     );
 
+    // A checkpoint may have already unlinked the exact sidecar selected by
+    // watch-once. Keep the configured owner even for arbitrary DB filenames.
+    for suffix in ["-wal", "-journal", "-shm"] {
+        let mut sidecar = database.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let selected = PathBuf::from(sidecar);
+        let conversations = connector
+            .scan(&explicit_context(&data_dir, &[&selected]))
+            .expect("reconcile the selected override's SQLite sidecar");
+        assert_eq!(conversations.len(), 1);
+        assert_eq!(
+            conversations[0].source_path,
+            database.join("override-session")
+        );
+    }
+
     let selected_home = hermes_home.join("profiles/selected");
     let selected_db = selected_home.join("state.db");
     for selected in [&selected_home, &selected_db] {

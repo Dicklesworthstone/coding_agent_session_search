@@ -88,6 +88,65 @@ impl Monolith {
     }
 }
 
+/// Open the vector source selected for explicit ANN maintenance. This uses the
+/// serving reader's source checks without opening the archive, loading model
+/// weights, or claiming that the generation covers today's canonical rows.
+pub(crate) fn open_hnsw_maintenance_source(
+    data_dir: &Path,
+    manifest: &SemanticManifest,
+    tier: TierKind,
+    record: &ArtifactRecord,
+) -> anyhow::Result<SemanticIndexArtifact> {
+    if let Some(refusal) = selected_generation_owner_requirement(data_dir) {
+        anyhow::bail!("{}", refusal.summary());
+    }
+    let id = record.embedder_id.as_str();
+    let dimension = if let Some(dimension) =
+        crate::search::external_embedder::external_identity_dimension(id)
+    {
+        dimension
+    } else {
+        crate::indexer::semantic_local_embedder_metadata(id)
+            .filter(|(canonical, _)| canonical == id)
+            .map(|(_, dimension)| dimension)
+            .ok_or_else(|| anyhow::anyhow!("unknown semantic producer {id}"))?
+    };
+    anyhow::ensure!(
+        record.ready
+            && record.tier == tier
+            && tier == producer_tier(id)
+            && record.dimension == dimension
+            && record.schema_version == crate::search::policy::SEMANTIC_SCHEMA_VERSION
+            && record.chunking_version == crate::search::policy::CHUNKING_STRATEGY_VERSION
+            && record.model_revision == crate::indexer::semantic_model_revision_for_embedder_id(id),
+        "incompatible semantic producer contract for {id}"
+    );
+    if let Some(certificate) = manifest.coverage.get(id) {
+        let at_publication = crate::search::vector_index::SemanticCoverageSnapshot::at_snapshot(
+            certificate,
+            certificate.mutation_seq,
+            certificate.max_message_id,
+        );
+        return super::coverage::authenticate_artifact(
+            data_dir,
+            record,
+            certificate.clone(),
+            dimension,
+            at_publication,
+            None,
+        );
+    }
+
+    let path = checked_monolithic_path(data_dir, &record.index_path).map_err(anyhow::Error::msg)?;
+    let artifact =
+        open_validated_semantic_artifact(&path, None, id, dimension).map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        u64::try_from(artifact.index().record_count())? == record.doc_count,
+        "published vector count does not match the selected semantic artifact"
+    );
+    Ok(artifact)
+}
+
 /// Presence probes can stat a rejected final entry without crossing a redirected
 /// parent or entering a protected publication's directory.
 pub(in crate::search) fn declared_ann_path(

@@ -1309,6 +1309,12 @@ fn workspace_exclusion_advances_scan_and_removal_revisits_unchanged_source() -> 
         "/work/scratch/retired",
         chrono::Utc::now() - chrono::Duration::days(180),
     )?;
+    // A finished rollout. Since stable-prefix admission (f9d7a0a80), one
+    // written within the active-session recent-write window (120 s by
+    // default) keeps its trailing record pending, which leaves the scan
+    // incomplete and rightly withholds the watermark this test checks.
+    fs::File::open(&source)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))?;
     let source_before = fs::read(&source)?;
     let mut previous_scan = None;
     for (iteration, extra) in [&["--full"][..], &[][..]].into_iter().enumerate() {

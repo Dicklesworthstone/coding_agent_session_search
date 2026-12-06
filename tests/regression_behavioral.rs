@@ -15,10 +15,26 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod util;
+
+/// Gives a finished fixture rollout the mtime of a closed one.
+///
+/// Since stable-prefix admission (f9d7a0a80), a Codex rollout written within
+/// the active-session recent-write window (120 s by default) is treated as
+/// still being written: its trailing record awaits a neighbor and the scan can
+/// report the source as incomplete (exit 9). These fixtures model finished
+/// rollouts.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .unwrap();
+}
 
 /// Run environment-dependent detection in its own process. A serial mutex
 /// cannot isolate HOME from the unannotated CLI tests running beside it.
@@ -349,6 +365,7 @@ fn repeated_reindex_maintains_message_integrity() {
     let content = r#"{"type": "event_msg", "timestamp": 1732118400000, "payload": {"type": "user_message", "message": "REPEATED_INTEGRITY_MARKER"}}
 {"type": "response_item", "timestamp": 1732118401000, "payload": {"role": "assistant", "content": "response"}}"#;
     fs::write(&session_file, content).unwrap();
+    age_closed_session(&session_file);
 
     // Full index
     cargo_bin_cmd!("cass")
@@ -386,6 +403,9 @@ fn repeated_reindex_maintains_message_integrity() {
             .unwrap();
         writeln!(f).unwrap();
         std::thread::sleep(Duration::from_millis(20));
+        // The append is a finished write; source-boundary rescans pick the
+        // changed rollout up by its ledger receipt, not by its mtime.
+        age_closed_session(&session_file);
 
         cargo_bin_cmd!("cass")
             .args(["index", "--data-dir"])
@@ -564,6 +584,7 @@ fn fresh_index_returns_expected_results() {
 {"type": "response_item", "timestamp": 1732118501000, "payload": {"role": "assistant", "content": "Here's an example using actix-web with middleware authentication..."}}"#;
 
     fs::write(sessions.join("rollout-auth-discussion.jsonl"), content).unwrap();
+    age_closed_session(&sessions.join("rollout-auth-discussion.jsonl"));
 
     cargo_bin_cmd!("cass")
         .args(["index", "--full", "--data-dir"])

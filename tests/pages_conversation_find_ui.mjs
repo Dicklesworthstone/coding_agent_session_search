@@ -105,6 +105,58 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+function openFixtureHandle(realRows, navigation, sqlReads) {
+  const native = new DatabaseSync(":memory:");
+  native.exec(`CREATE TABLE conversations (
+    id INTEGER PRIMARY KEY, agent TEXT, workspace TEXT, title TEXT, source_path TEXT,
+    started_at INTEGER, ended_at INTEGER, message_count INTEGER, metadata_json TEXT);
+    CREATE TABLE messages (
+      id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER, content TEXT, role TEXT);
+    CREATE INDEX message_order ON messages(conversation_id, idx);
+    CREATE VIRTUAL TABLE messages_fts USING fts5(content, tokenize = 'porter unicode61');
+    CREATE VIRTUAL TABLE messages_code_fts USING fts5(content, tokenize = 'unicode61');`);
+  const insert = native.prepare("INSERT INTO messages(id,conversation_id,idx,content) VALUES(?, ?, ?, ?)");
+  for (const row of realRows ?? []) insert.run(row.id, row.conversation, row.idx, row.content);
+  if (navigation) {
+    const rows = [
+      [1, "/project/one", "run selected answer", 3000],
+      [2, "/project/one", "running related answer", 3000],
+      [3, "/project/two", "run other project", 3000],
+      [4, "/project/one", "run older answer", 1000],
+      [5, SPECIAL_WORKSPACE, "run special workspace", 3000],
+    ];
+    for (const [id, workspace, content, started] of rows) {
+      native.prepare("INSERT INTO conversations VALUES(?, 'codex', ?, ?, '/source', ?, ?, 1, '{}')")
+        .run(id, workspace, `Conversation ${id}`, started, started);
+      insert.run(id * 10, id, 0, content);
+      for (const table of ["messages_fts", "messages_code_fts"]) {
+        native.prepare(`INSERT INTO ${table}(rowid,content) VALUES(?, ?)`).run(id * 10, content);
+      }
+    }
+    native.exec("PRAGMA query_only=ON");
+  }
+  return {
+    prepare(sql) {
+      const statement = native.prepare(sql);
+      const log = { sql, params: [], rows: [] };
+      sqlReads.push(log);
+      let iterator, row;
+      return {
+        bind(params) { log.params = params; },
+        step() {
+          iterator ??= statement.iterate(...log.params);
+          const next = iterator.next(); row = next.value;
+          if (!next.done) log.rows.push({ ...row });
+          return !next.done;
+        },
+        get(key) { return typeof key === "number" ? Object.values(row)[key] : { ...row }; },
+        finalize() { iterator?.return(); },
+      };
+    },
+    close() { native.close(); },
+  };
+}
+
 async function fixture(realRows = null, navigation = false) {
   const document = { nodes: new Map(), activeElement: null,
     getElementById(id) { return this.nodes.get(id) ?? null; },
@@ -175,7 +227,7 @@ async function fixture(realRows = null, navigation = false) {
         onNavigate = options.onNavigate; navigate("search"); return stubRouter;
       }, getRouter: () => stubRouter,
       parseSearchParams: () => ({ query: "", agent: null, since: null, until: null, timePreset: null }) },
-    "./search.js": { clearSearch: noOp, getSearchState: () => ({ query: "", filters: {} }),
+    "./search.js": { cleanupSearch: noOp, clearSearch: noOp, getSearchState: () => ({ query: "", filters: {} }),
       initSearch: noOp, setSearchRoute: async () => {} },
     "./settings.js": { cleanupSettings: noOp, initSettings: async () => {}, render: async () => {} },
     "./share.js": { copyConversationLink: async () => ({ success: true }), getConversationLink: (id, m) => `${id}/${m}`,
@@ -190,63 +242,16 @@ async function fixture(realRows = null, navigation = false) {
   });
   const sqlReads = [];
   const realModules = new Map();
+  let reopenDatabase = () => {};
   if (realRows || navigation) {
-    const native = new DatabaseSync(":memory:");
-    native.exec(`CREATE TABLE conversations (
-      id INTEGER PRIMARY KEY, agent TEXT, workspace TEXT, title TEXT, source_path TEXT,
-      started_at INTEGER, ended_at INTEGER, message_count INTEGER, metadata_json TEXT);
-      CREATE TABLE messages (
-        id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER, content TEXT, role TEXT);
-      CREATE INDEX message_order ON messages(conversation_id, idx);
-      CREATE VIRTUAL TABLE messages_fts USING fts5(content, tokenize = 'porter unicode61');
-      CREATE VIRTUAL TABLE messages_code_fts USING fts5(content, tokenize = 'unicode61');`);
-    const insert = native.prepare("INSERT INTO messages(id,conversation_id,idx,content) VALUES(?, ?, ?, ?)");
-    for (const row of realRows ?? []) insert.run(row.id, row.conversation, row.idx, row.content);
-    if (navigation) {
-      const rows = [
-        [1, "/project/one", "run selected answer", 3000],
-        [2, "/project/one", "running related answer", 3000],
-        [3, "/project/two", "run other project", 3000],
-        [4, "/project/one", "run older answer", 1000],
-        [5, SPECIAL_WORKSPACE, "run special workspace", 3000],
-      ];
-      for (const [id, workspace, content, started] of rows) {
-        native.prepare("INSERT INTO conversations VALUES(?, 'codex', ?, ?, '/source', ?, ?, 1, '{}')")
-          .run(id, workspace, `Conversation ${id}`, started, started);
-        insert.run(id * 10, id, 0, content);
-        for (const table of ["messages_fts", "messages_code_fts"]) {
-          native.prepare(`INSERT INTO ${table}(rowid,content) VALUES(?, ?)`).run(id * 10, content);
-        }
-      }
-      native.exec("PRAGMA query_only=ON");
-    }
-    const handle = {
-      prepare(sql) {
-        const statement = native.prepare(sql);
-        const log = { sql, params: [], rows: [] };
-        sqlReads.push(log);
-        let iterator, row;
-        return {
-          bind(params) { log.params = params; },
-          step() {
-            iterator ??= statement.iterate(...log.params);
-            const next = iterator.next(); row = next.value;
-            if (!next.done) log.rows.push({ ...row });
-            return !next.done;
-          },
-          get(key) { return typeof key === "number" ? Object.values(row)[key] : { ...row }; },
-          finalize() { iterator?.return(); },
-        };
-      },
-      close() { native.close(); },
-    };
     const databaseText = await readFile(new URL("../src/pages_assets/database.js", import.meta.url), "utf8");
     const dbModule = new vm.SourceTextModule(databaseText + `
       export function installFixture(handle) { db = handle; isInitialized = true; lifecycleGeneration++; }
     `, { context });
     await dbModule.link(() => { throw new Error("unexpected database import"); });
     await dbModule.evaluate();
-    dbModule.namespace.installFixture(handle);
+    reopenDatabase = () => dbModule.namespace.installFixture(openFixtureHandle(realRows, navigation, sqlReads));
+    reopenDatabase();
     for (const name of ["ConversationMessageSource", "closeDatabase", "isDatabaseReady"]) {
       imports["./database.js"][name] = dbModule.namespace[name];
     }
@@ -301,7 +306,7 @@ async function fixture(realRows = null, navigation = false) {
     },
     breakNavigation() { throwNavigation = true; },
     pendingConversation() { currentConversation = null; },
-    unlock() { ready = true; window.fire("cass:db-ready"); api.init(); },
+    unlock() { reopenDatabase(); ready = true; window.fire("cass:db-ready"); api.init(); },
     close() { api.cleanup(); },
   };
 }
@@ -871,6 +876,10 @@ for (const action of ["lock", "cleanup"]) {
         agent: "codex", searchMode: "code", since: 0, until: 4000 });
       f.api.navigateToConversation(1, 10);
       f.flushNavigation();
+      const workspaces = f.document.getElementById("workspace-filter");
+      const agents = f.document.getElementById("agent-filter");
+      const root = f.document.getElementById("app-content");
+      assert.ok(workspaces.options.some(option => option.value === SPECIAL_WORKSPACE));
       if (action === "lock") f.window.fire("cass:lock", { detail: {} });
       else f.api.cleanup();
       const state = f.api.getState();
@@ -880,7 +889,16 @@ for (const action of ["lock", "cleanup"]) {
       assert(Object.values(state.searchFilters).every((value) => value === null));
       assert.equal(f.search.getSearchState().query, "");
       assert.equal(f.search.getSearchState().resultCount, 0);
+      assert.equal(workspaces.options.length, 0);
+      assert.equal(agents.options.length, 0);
+      assert.equal(root.innerHTML, "");
       if (action === "lock") assert.equal(f.window.location.hash, "#/");
+      f.unlock();
+      await navigationSettled();
+      assert.ok(f.api.getState().initialized);
+      assert.ok(f.document.getElementById("workspace-filter").options.some(
+        option => option.value === SPECIAL_WORKSPACE,
+      ));
     } finally { f.close(); }
   });
 }

@@ -11112,7 +11112,7 @@ fn storage_semantic_identity_tier(tier: SemanticTierKind) -> SemanticIdentityTie
     }
 }
 
-fn semantic_model_revision_for_embedder_id(embedder_id: &str) -> String {
+pub(crate) fn semantic_model_revision_for_embedder_id(embedder_id: &str) -> String {
     if embedder_id == "fnv1a-384" {
         "hash".to_string()
     } else if crate::search::external_embedder::is_external_identity(embedder_id) {
@@ -11139,8 +11139,8 @@ fn semantic_vector_matches_current_contract(
 /// Resolve the local input contract without loading a model or constructing
 /// an external provider. Admission and delta publication must use the same
 /// metadata even when no inference is needed.
-fn semantic_local_embedder_metadata(requested_embedder: &str) -> Option<(String, usize)> {
-    if requested_embedder == "hash" {
+pub(crate) fn semantic_local_embedder_metadata(requested_embedder: &str) -> Option<(String, usize)> {
+    if matches!(requested_embedder, "hash" | "fnv1a-384") {
         return Some(("fnv1a-384".to_string(), 384));
     }
     let config = crate::search::fastembed_embedder::FastEmbedder::config_for(requested_embedder)?;
@@ -11209,10 +11209,6 @@ fn maintain_requested_hnsw(
         return Ok(0);
     };
     let expected_manifest = manifest.clone();
-    anyhow::ensure!(
-        semantic_index_has_current_contract(data_dir, requested_embedder),
-        "cannot build HNSW: the requested semantic artifact is not published under the current input contract; run 'cass index --semantic --force-rebuild'"
-    );
     let tier = if matches!(requested_embedder, "hash" | "fnv1a-384") {
         SemanticTierKind::Fast
     } else {
@@ -11220,21 +11216,26 @@ fn maintain_requested_hnsw(
     };
     let artifact = semantic_artifact_for_tier(&manifest, tier)
         .context("requested semantic tier is absent after publication")?;
-    let index_path = semantic_artifact_index_path(data_dir, artifact)?;
-    let index = FsVectorIndex::open_read_only(&index_path)
-        .context("opening the published semantic artifact for HNSW maintenance")?;
-    let vector_count = index.record_count();
     anyhow::ensure!(
-        u64::try_from(vector_count).ok() == Some(artifact.doc_count),
-        "cannot build HNSW: published vector count does not match the selected semantic artifact"
+        semantic_local_embedder_metadata(requested_embedder)
+            .is_some_and(|(id, _)| id == artifact.embedder_id)
+            && (manifest.coverage.contains_key(&artifact.embedder_id)
+                || data_dir.join(&artifact.index_path)
+                    == vector_index_path(data_dir, &artifact.embedder_id)),
+        "cannot build HNSW: the requested semantic artifact is not published under the current input contract; run 'cass index --semantic --force-rebuild'"
     );
+    let source = crate::search::model_manager::open_hnsw_maintenance_source(
+        data_dir, &manifest, tier, artifact,
+    )?;
+    let index = source.index();
+    let vector_count = index.record_count();
     let embedder_id = artifact.embedder_id.clone();
     let selected_ann = hnsw_maintenance_path(data_dir, db_path, &manifest, tier, artifact)?;
     let ann_path = selected_ann.path;
     let relative_ann_path = selected_ann.relative_path;
     let maintenance = maintain_hnsw_accelerator(
         &ann_path,
-        &index,
+        index,
         frankensearch::index::HnswConfig::default(),
         false,
     )?;
@@ -35723,14 +35724,8 @@ fn selected_opencode_database(root: &ScanRoot, database: &Path) -> Option<PathBu
 
 /// Share Hermes's shallow profile discovery with watch registration. The
 /// connector inventories metadata only, so polling never opens a history DB.
-fn hermes_database_candidates(root: &ScanRoot) -> Result<Vec<PathBuf>> {
-    let ctx = ScanContext::with_roots(PathBuf::new(), vec![root.clone()], None);
-    Ok(crate::connectors::hermes::HermesConnector::new()
-        .discover_source_files(&ctx)?
-        .into_iter()
-        .filter(|source| source.role == crate::connectors::DiscoveredSourceRole::SqliteDatabase)
-        .map(|source| source.source_path)
-        .collect())
+fn hermes_database_candidates(root: &ScanRoot) -> Result<BTreeMap<PathBuf, PathBuf>> {
+    crate::connectors::hermes::HermesConnector::watch_databases(root)
 }
 
 /// Database readers take an explicit file root as their database and fail the
@@ -36075,6 +36070,7 @@ fn refresh_watch_root_registrations<W: Watcher>(
     // the caller's original roots, preserving source provenance and scan scope.
     let mut registration_roots = roots.to_vec();
     let mut database_discoveries = BTreeMap::new();
+    let mut hermes_databases = BTreeSet::new();
     let mut database_paths: HashSet<PathBuf> = roots
         .iter()
         .filter(|(kind, _)| *kind == ConnectorKind::OpenClaw)
@@ -36085,7 +36081,9 @@ fn refresh_watch_root_registrations<W: Watcher>(
         if *kind == ConnectorKind::Hermes {
             // Each profile has an independent WAL. Enroll every admitted DB
             // while retaining the directory watch for profiles created later.
-            for database in hermes_database_candidates(root)? {
+            for (database, configured) in hermes_database_candidates(root)? {
+                hermes_databases.insert(configured);
+                hermes_databases.insert(database.clone());
                 if database != root.path {
                     registration_roots.push((*kind, root.with_path(database)));
                 }
@@ -36188,7 +36186,9 @@ fn refresh_watch_root_registrations<W: Watcher>(
         let Some(Ok(metadata)) = observations.get(&root.path) else {
             continue;
         };
-        let database_file = is_database_watch_path(*kind, &root.path) && metadata.is_file();
+        let database_file = metadata.is_file()
+            && (is_database_watch_path(*kind, &root.path)
+                || (*kind == ConnectorKind::Hermes && hermes_databases.contains(&root.path)));
         let watch_path = if database_file {
             refreshed.database_roots.insert(root.path.clone());
             root.path.parent().unwrap_or(&root.path)
@@ -41428,15 +41428,7 @@ fn classify_paths(
                 return BTreeMap::new();
             }
             match hermes_database_candidates(root) {
-                Ok(candidates) => candidates
-                    .into_iter()
-                    .map(|path| {
-                        (
-                            dunce::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-                            path,
-                        )
-                    })
-                    .collect(),
+                Ok(candidates) => candidates,
                 Err(error) => {
                     tracing::warn!(root = %root.path.display(), %error, "Hermes watch discovery failed");
                     BTreeMap::new()
@@ -41444,6 +41436,19 @@ fn classify_paths(
             }
         })
         .collect();
+    // Resolve both spellings of an admitted SQLite bundle, including deleted
+    // sidecars and stores whose configured name has no .db extension.
+    let mut hermes_events = BTreeMap::new();
+    for candidates in &hermes_databases {
+        for (physical, configured) in candidates {
+            for database in [physical, configured] {
+                hermes_events.insert(database.clone(), physical);
+                for sidecar in database_watch_sidecar_paths(database) {
+                    hermes_events.insert(sidecar, physical);
+                }
+            }
+        }
+    }
     // Keep provenance on the original roots while comparing both sides in
     // the same path namespace, including macOS /var aliases and linked roots.
     let match_root_paths: Vec<PathBuf> = roots
@@ -41497,14 +41502,13 @@ fn classify_paths(
         let opencode_database = has_opencode_root
             .then(|| sqlite_event_database(p))
             .flatten();
-        let hermes_database = has_hermes_root
-            .then(|| sqlite_event_database(p))
-            .flatten()
-            .filter(|database| {
-                hermes_databases
-                    .iter()
-                    .any(|candidates| candidates.contains_key(database))
-            });
+        let hermes_database = hermes_events.get(p).copied().cloned().or_else(|| {
+            // Notifications can also name an intermediate directory alias.
+            has_hermes_root
+                .then(|| sqlite_event_database(p))
+                .flatten()
+                .filter(|database| hermes_events.contains_key(database))
+        });
         let openclaw_database = openclaw_database_for_sidecar(p);
         let zcode_database = zcode_database_for_watch_path(p, &zcode_databases);
         let surviving_database = openclaw_database
@@ -41577,7 +41581,7 @@ fn classify_paths(
                 // An explicitly requested SHM still reconciles its owner.
                 if matches!(kind, ConnectorKind::OpenCode | ConnectorKind::Hermes)
                     && !prefer_explicit_paths
-                    && p.extension().is_some_and(|extension| extension == "db-shm")
+                    && p.as_os_str().as_encoded_bytes().ends_with(b"-shm")
                 {
                     continue;
                 }
@@ -41637,7 +41641,10 @@ fn classify_paths(
                         || (is_database_watch_root(*kind, root)
                             && database_watch_sidecar_paths(candidate).contains(source_path))
                 };
-                if under(match_root_path) || alternate_root_path.as_ref().is_some_and(under) {
+                if hermes_target.is_some()
+                    || under(match_root_path)
+                    || alternate_root_path.as_ref().is_some_and(under)
+                {
                     // Aliases can make a physical descendant's configured
                     // spelling shorter than its ancestor's (or vice versa).
                     // Compare their resolved coverage, but scan the original
@@ -53294,7 +53301,16 @@ mod tests {
             );
         }
         assert!(semantic_local_embedder_metadata("external").is_none());
-        assert!(semantic_local_embedder_metadata("fnv1a-384").is_none());
+        // 6fc69ab8c accepts the hash embedder's own identity as an alias for
+        // `hash`, so both names resolve to the same local input contract.
+        assert_eq!(
+            semantic_local_embedder_metadata("fnv1a-384"),
+            Some(("fnv1a-384".to_string(), 384))
+        );
+        assert_eq!(
+            semantic_local_embedder_metadata("fnv1a-384"),
+            semantic_local_embedder_metadata("hash")
+        );
         Ok(())
     }
 
@@ -78255,6 +78271,71 @@ c.close()
                 assert!(since.is_some() && watermark.is_some());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hermes_watch_follows_the_current_profile_link_and_retains_its_session_paths() {
+        let tmp = TempDir::new().unwrap();
+        const CHILD: &str = "CASS_TEST_HERMES_WATCH_LINK";
+        if std::env::var_os(CHILD).is_none() {
+            // HERMES_SQLITE_DB is process-wide. Exercise its actual production
+            // resolver in a child without changing another test's discovery.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "hermes_watch_follows_the_current_profile_link_and_retains_its_session_paths",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HERMES_SQLITE_DB", tmp.path().join("overrides/history.sqlite"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("HERMES_WATCH_LINK_CHILD_OK"));
+            return;
+        }
+
+        let custom = PathBuf::from(std::env::var_os("HERMES_SQLITE_DB").unwrap());
+        let home = tmp.path().join(".hermes");
+        let configured = home.join("profiles/dev/state.db");
+        fs::create_dir_all(configured.parent().unwrap()).unwrap();
+        let first = tmp.path().join("first.sqlite");
+        let second = tmp.path().join("second.sqlite");
+        for path in [&first, &second] {
+            fs::write(path, b"SQLite format 3\0").unwrap();
+        }
+        fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        for (root_path, selected) in [(home, configured), (custom.clone(), custom.clone())] {
+            std::os::unix::fs::symlink(&first, &selected).unwrap();
+            let roots = [(ConnectorKind::Hermes, ScanRoot::local(root_path))];
+            let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+            let mut registered = BTreeMap::new();
+            for (active, inactive) in [(&first, &second), (&second, &first)] {
+                if active == &second {
+                    fs::remove_file(&selected).unwrap();
+                    std::os::unix::fs::symlink(active, &selected).unwrap();
+                }
+                let refresh =
+                    refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None)
+                        .unwrap();
+                let physical = dunce::canonicalize(active).unwrap();
+                assert!(refresh.database_roots.contains(&physical));
+                if selected == custom {
+                    assert!(refresh.database_roots.contains(&selected));
+                    let parent = dunce::canonicalize(selected.parent().unwrap()).unwrap();
+                    assert!(!registered[&parent].recursive);
+                }
+                let removed_wal = database_sidecar_paths(&physical)[0].clone();
+                for explicit in [false, true] {
+                    let classified = classify_paths(vec![removed_wal.clone()], &roots, explicit);
+                    assert_eq!(classified.len(), 1);
+                    assert_eq!(classified[0].1.path, selected);
+                    let unrelated = database_sidecar_paths(inactive)[0].clone();
+                    assert!(classify_paths(vec![unrelated], &roots, explicit).is_empty());
+                }
+            }
+        }
+        println!("HERMES_WATCH_LINK_CHILD_OK");
     }
 
     #[test]

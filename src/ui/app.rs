@@ -23176,8 +23176,14 @@ fn write_export_bytes_no_overwrite(
     Ok(published)
 }
 
+fn tui_export_allows_direct_file(hit: &SearchHit) -> bool {
+    // A path can be reused by another conversation. Only unpinned local
+    // hits may follow the current contents of that path.
+    hit.conversation_id.is_none() && hit_is_local_source(hit)
+}
+
 fn tui_prefers_direct_followup_file(hit: &SearchHit) -> bool {
-    if !hit_is_local_source(hit) {
+    if !tui_export_allows_direct_file(hit) {
         return false;
     }
 
@@ -23269,6 +23275,16 @@ fn load_indexed_export_view(
 
     let storage = FrankenStorage::open_readonly(db_path)
         .map_err(|err| format!("Failed to open database: {err}"))?;
+    // Exports outlive the visible detail pane. Revalidate an ID against the
+    // current archive even if the UI still has a matching cached view.
+    if let Some(id) = hit.conversation_id {
+        let view = crate::ui::data::load_conversation_by_id_uncached(&storage, id)
+            .map_err(|err| format!("Failed to load conversation {id}: {err}"))?;
+        return view
+            .filter(|view| conversation_view_matches_hit(view, hit))
+            .map(Some)
+            .ok_or_else(|| format!("No matching archived conversation for ID {id}"));
+    }
     load_conversation_for_hit(&storage, hit).map_err(|err| format!("Failed to load session: {err}"))
 }
 
@@ -23292,7 +23308,7 @@ fn export_session_task(
     };
 
     let session_path = std::path::Path::new(&hit.source_path);
-    let allow_direct_file = hit_is_local_source(hit);
+    let allow_direct_file = tui_export_allows_direct_file(hit);
     let prefer_direct_file = tui_prefers_direct_followup_file(hit);
     // A verified preview can withhold a tool-derived title even when a newer
     // local file no longer carries the message that originally supplied it.
@@ -23481,7 +23497,7 @@ fn export_session_markdown_task(
     preview_title: Option<&str>,
 ) -> Result<PathBuf, String> {
     let session_path = std::path::Path::new(&hit.source_path);
-    let allow_direct_file = hit_is_local_source(hit);
+    let allow_direct_file = tui_export_allows_direct_file(hit);
     let prefer_direct_file = tui_prefers_direct_followup_file(hit);
     let title_withheld = preview_title.is_none();
     let preview_title = preview_title.unwrap_or_default();
@@ -25238,8 +25254,47 @@ mod tests {
             assert!(app.export_modal_state.is_none());
             assert_eq!(app.show_detail_modal, from_detail);
         }
-        assert_eq!(std::fs::read(db_path)?, before);
+        assert_eq!(std::fs::read(&db_path)?, before);
         assert!(!first_path.exists() && !second_path.exists());
+
+        let replacement = b"{\"role\":\"user\",\"content\":\"UNRELATED_LIVE_SESSION\"}\n";
+        std::fs::write(&first_path, replacement)?;
+        let export = |hit: &SearchHit, stem: &str| {
+            [
+                export_session_task(
+                    &db_path,
+                    hit,
+                    &root.path().join(format!("{stem}.html")),
+                    false,
+                    None,
+                    true,
+                    true,
+                    Some(first_prompt),
+                    "Codex",
+                ),
+                export_session_markdown_task(
+                    &db_path,
+                    hit,
+                    &root.path().join(format!("{stem}.md")),
+                    true,
+                    Some(first_prompt),
+                ),
+            ]
+        };
+        for result in export(&first, "pinned") {
+            let body = std::fs::read_to_string(result.map_err(anyhow::Error::msg)?)?;
+            assert!(body.contains(first_prompt));
+            assert!(!body.contains("UNRELATED_LIVE_SESSION"));
+        }
+        // The ID exists but belongs to a different path. Neither writer may
+        // silently substitute the readable file for this mismatched hit.
+        first.conversation_id = second.conversation_id;
+        for result in export(&first, "mismatch") {
+            assert!(result.is_err());
+        }
+        assert!(!root.path().join("mismatch.html").exists());
+        assert!(!root.path().join("mismatch.md").exists());
+        assert_eq!(std::fs::read(&first_path)?, replacement);
         Ok(())
     }
 

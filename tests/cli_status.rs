@@ -278,6 +278,14 @@ fn status_source_scan_currency_reports_overdue_disabled_unknown_and_noop() {
     fs::create_dir_all(source.parent().unwrap()).unwrap();
     let original = include_str!("fixtures/codex_real/sessions/2025/11/25/rollout-test.jsonl");
     fs::write(&source, original).unwrap();
+    // A finished session. Since stable-prefix admission (f9d7a0a80), a Codex
+    // rollout written within the active-session recent-write window (120 s by
+    // default) is held back, and the incremental run below keeps the scan clock.
+    fs::File::open(&source)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+        })
+        .unwrap();
     let cass = || {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
         cmd.env_clear();

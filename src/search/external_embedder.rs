@@ -221,19 +221,19 @@ impl ExternalEmbeddingConfig {
 
 /// Only recognize canonical identities, never arbitrary path-like strings.
 pub fn is_external_identity(id: &str) -> bool {
-    let Some((dimension, digest)) = id
-        .strip_prefix("external-v1-")
-        .and_then(|rest| rest.split_once('-'))
-    else {
-        return false;
-    };
-    dimension
-        .parse::<usize>()
-        .is_ok_and(|d| (1..=MAX_DIMENSION).contains(&d) && d.to_string() == dimension)
+    external_identity_dimension(id).is_some()
+}
+
+pub(crate) fn external_identity_dimension(id: &str) -> Option<usize> {
+    let (dimension, digest) = id.strip_prefix("external-v1-")?.split_once('-')?;
+    let parsed = dimension.parse::<usize>().ok()?;
+    ((1..=MAX_DIMENSION).contains(&parsed)
+        && parsed.to_string() == dimension
         && digest.len() == 64
         && digest
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(parsed)
 }
 
 pub struct ExternalEmbedder {

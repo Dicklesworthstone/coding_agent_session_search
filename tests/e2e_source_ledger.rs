@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn cass(home: &Path, streaming: &str) -> assert_cmd::Command {
     let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("cass"));
@@ -63,7 +63,19 @@ fn transcript(directory: &Path, provider: &str, source: usize) -> PathBuf {
     }
     content.push_str(&format!("{}\n", row(provider, source, 0)));
     fs::write(&path, content).unwrap();
+    age_closed_transcript(&path);
     path
+}
+
+/// Every transcript and append here models a finished write. Since stable-prefix
+/// admission (f9d7a0a80 for Codex, 90e68ceac for Claude Code), a JSONL source
+/// written within the active-session recent-write window (120 s by default)
+/// keeps its trailing record pending, so the reuse and parse counts below would
+/// describe a still-open session instead of the ledger contract.
+fn age_closed_transcript(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
 }
 
 fn index(home: &Path, streaming: &str, step: &str, skipped: usize, parsed: usize) {
@@ -282,6 +294,7 @@ fn gh512_persisted_legacy_reuse_and_primary_append_reach_search_in_both_modes() 
             let mut content = fs::read_to_string(&first).unwrap();
             content.push_str(&format!("{}\n", row(provider, 0, 1)));
             fs::write(&first, content).unwrap();
+            age_closed_transcript(&first);
             index(
                 home,
                 streaming,
@@ -363,6 +376,7 @@ fn gh512_whole_source_exclusions_reuse_allowed_files_without_losing_deferred_sou
             let mut content = fs::read_to_string(&first).unwrap();
             content.push_str(&format!("{}\n", row(provider, 0, 1)));
             fs::write(&first, content).unwrap();
+            age_closed_transcript(&first);
             index_with_exclusion(
                 home,
                 streaming,
@@ -469,6 +483,7 @@ fn gh536_a_new_device_number_after_a_remount_does_not_reparse_unchanged_sources(
             let mut content = fs::read_to_string(&first).unwrap();
             content.push_str(&format!("{}\n", row(provider, 0, 1)));
             fs::write(&first, content).unwrap();
+            age_closed_transcript(&first);
             index(
                 home,
                 streaming,
