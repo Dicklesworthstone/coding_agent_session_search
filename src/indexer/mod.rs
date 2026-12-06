@@ -53301,7 +53301,16 @@ mod tests {
             );
         }
         assert!(semantic_local_embedder_metadata("external").is_none());
-        assert!(semantic_local_embedder_metadata("fnv1a-384").is_none());
+        // 6fc69ab8c accepts the hash embedder's own identity as an alias for
+        // `hash`, so both names resolve to the same local input contract.
+        assert_eq!(
+            semantic_local_embedder_metadata("fnv1a-384"),
+            Some(("fnv1a-384".to_string(), 384))
+        );
+        assert_eq!(
+            semantic_local_embedder_metadata("fnv1a-384"),
+            semantic_local_embedder_metadata("hash")
+        );
         Ok(())
     }
 
