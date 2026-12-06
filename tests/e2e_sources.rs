@@ -431,15 +431,16 @@ fn full_opencode_scan_finishes_interrupted_watch_publication() {
             ],
         );
         write_store(&empty, &[]);
-        fs::write(&failed, b"not a SQLite database\n").unwrap();
         let alias = temp.path().join("primary-alias.db");
         std::os::unix::fs::symlink(&primary, &alias).unwrap();
 
         let command = || {
             let mut command = isolated_agent_exclusion_command(&tracker, &home, &config, &data);
             command.env("CASS_STREAMING_INDEX", streaming);
-            // This failed higher-priority store must not be certified by a
-            // successful native sibling. Its read error is swallowed by FAD.
+            // This higher-priority store must not be certified by a
+            // successful native sibling. It is absent, and then unreadable,
+            // below; an absent store is skipped like the read error FAD used
+            // to swallow.
             command.env("OPENCODE_SQLITE_DB", &failed);
             command
         };
@@ -505,13 +506,49 @@ fn full_opencode_scan_finishes_interrupted_watch_publication() {
                 .any(|row| row.5.contains("watchfullunconsumed578"))
         );
 
-        index(&["index", "--full", "--json"]);
+        // Since FAD 224184d (pinned by e3455ac81, #590) an unreadable store's
+        // error is no longer swallowed: the run fails (exit 9) after the
+        // healthy stores are delivered. Their tail is indexed and published,
+        // but the census is incomplete, so no debt is acknowledged, not even
+        // the primary database's.
+        fs::write(&failed, b"not a SQLite database\n").unwrap();
+        let output = command()
+            .args(["index", "--full", "--json", "--no-progress-events"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(9), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let opencode = report["indexing_stats"]["connectors"]
+            .as_array()
+            .expect("connector summaries")
+            .iter()
+            .find(|connector| connector["name"] == "opencode")
+            .expect("OpenCode scan report");
+        assert!(
+            opencode["error"]
+                .as_str()
+                .expect("store read error")
+                .contains(failed.to_string_lossy().as_ref()),
+            "{opencode}"
+        );
         assert_eq!(hits("watchfullunconsumed578").len(), 1);
         assert!(
             agent_exclusion_archive_rows(&data)
                 .iter()
                 .any(|row| row.5.contains("watchfullunconsumed578"))
         );
+        assert_eq!(
+            read_debts(&archive),
+            before,
+            "a store read failure leaves the full census incomplete"
+        );
+
+        // Once that store is readable (and empty, so it owns no session), a
+        // full census proves the primary database.
+        fs::remove_file(&failed).unwrap();
+        write_store(&failed, &[]);
+        index(&["index", "--full", "--json"]);
+        assert_eq!(hits("watchfullunconsumed578").len(), 1);
         let mut expected = before;
         expected.remove(&primary_debt.0);
         expected.remove(&alias_debt.0);
