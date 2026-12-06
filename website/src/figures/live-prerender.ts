@@ -1,7 +1,9 @@
 /**
- * The live demos at build time. The page's search demos run cass's engine (website/wasm) in a Web Worker;
- * here the same engine.wasm runs under Bun on the same sample archive, so the page carries each demo's
- * first answer before any script runs, and the browser's engine takes over without changing the markup.
+ * The live demos at build time. The page's demos run cass's engine (website/wasm) in a Web Worker; here the
+ * same engine.wasm runs under Bun on the same sample archive, so the page carries each demo's first answer
+ * before any script runs, and the browser's engine takes over without changing the markup. That covers the
+ * hero's search, the query-language figure, the search-modes figure (one hybrid search with both legs, at
+ * cass's K) and the connectors figure (each sample session parsed by the module's connectors).
  *
  * The archive is src/demo-corpus.json when it exists (conversations as cass normalized them, the shape the
  * engine's `index` takes). Until then it is the sample home from capture/sample-home.ts, read by the
@@ -9,12 +11,15 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { brotliCompressSync, constants } from "node:zlib";
-import { writeSampleHome } from "../../capture/sample-home";
+import { sampleFiles, writeSampleHome } from "../../capture/sample-home";
 import { loadEngineSync, type About, type ConversationIn, type IndexReport, type Mode, type SearchReply } from "../../wasm/engine";
 import { bySlug } from "../agents";
-import { escape, icon, seg } from "../parts";
+import { captured } from "../captured";
+import { escape, icon, range, seg } from "../parts";
+import { conversationHtml, FIRST, formatsReadout, SAMPLE_ORDER, sampleHtml, tabsHtml, type FormatSample } from "./formats-data";
+import { FUSION, fusionHtml, fusionPresets, fusionReadout, fusionRequest } from "./fusion-view";
 import { GRAMMAR, grammarPresets, HERO, heroPresets, hitsHtml, parseHtml, readoutHtml, signature, type Demo, type Preset } from "./live-data";
 
 const web = resolve(import.meta.dir, "../..");
@@ -32,8 +37,9 @@ function sampleHomeFiles() {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
-      // Only this build's files: an earlier version of the sample may have left others behind.
-      else if (statSync(path).mtimeMs >= since) files.push({ path: relative(home, path), text: readFileSync(path, "utf8") });
+      // Only this build's files: an earlier version of the sample may have left others behind. By ctime,
+      // which writing or re-dating a file sets to now: the sample backdates the Aider history's mtime.
+      else if (statSync(path).ctimeMs >= since) files.push({ path: relative(home, path), text: readFileSync(path, "utf8") });
     }
   };
   walk(home);
@@ -89,6 +95,63 @@ const first = (s: { q: string; mode: Mode; limit: number }): FirstAnswer => {
   return { ...s, reply, html, sig: signature(html) };
 };
 
+/** The search-modes figure's first state: one hybrid search, with both legs, at cass's K. */
+const fusionFirst = (() => {
+  const reply = engine.search(fusionRequest(FUSION.q, FUSION.k));
+  const html = fusionHtml(reply);
+  return { ...FUSION, reply, html, sig: signature(html) };
+})();
+
+/**
+ * The connectors figure's samples: each agent's session files from the sample home, and the conversation cass
+ * made of them. For the agents the module's connectors read, that is this engine's `parse` of exactly those
+ * files; for Codex and OpenCode, what cass stored at capture time (src/demo-corpus.json).
+ */
+function formatSamples(): Record<string, FormatSample> {
+  const home = new Map(sampleHomeFiles().map((f) => [f.path, f.text]));
+  const file = (path: string) => {
+    const text = home.get(path);
+    if (text === undefined) throw new Error(`The sample home has no ${path}`);
+    return { path, text };
+  };
+  const under = (dir: string) => [...home.keys()].filter((p) => dirname(p) === dir).sort();
+  const stored = (path: string) => {
+    const c = conversations.find((c) => c.source_path === `~/${path}`);
+    if (!c) throw new Error(`${source} holds no conversation from ~/${path}; the connectors figure needs src/demo-corpus.json`);
+    return c;
+  };
+  // OpenCode keeps a session as one file for the session, one per message and one per message part.
+  const opencode = () => {
+    const session = conversations.find((c) => c.agent === "opencode" && c.title === "Invoice total one cent off");
+    if (!session?.source_path) throw new Error("The corpus has no OpenCode session titled “Invoice total one cent off”");
+    const main = session.source_path.replace(/^~\//, "");
+    const id = main.split("/").at(-1)!.replace(/\.json$/, "");
+    const root = ".local/share/opencode/storage";
+    const messages = under(`${root}/message/${id}`);
+    return [main, ...messages.flatMap((m) => [m, ...under(`${root}/part/${m.split("/").at(-1)!.replace(/\.json$/, "")}`)])];
+  };
+  const paths: Record<string, string[]> = {
+    // Cline keeps the task's title and folder beside the conversation.
+    cline: [sampleFiles.cline!, `${dirname(sampleFiles.cline!)}/task_metadata.json`],
+    opencode: opencode(),
+  };
+  const out: Record<string, FormatSample> = {};
+  for (const slug of SAMPLE_ORDER) {
+    const files = (paths[slug] ?? [sampleFiles[slug]!]).map(file);
+    if (slug === "codex" || slug === "opencode") {
+      out[slug] = { slug, files, source: "captured", conversation: stored(files[0]!.path) };
+      continue;
+    }
+    const parsed = engine.parse(files);
+    const found = parsed.conversations.filter((c) => c.agent === slug);
+    if (found.length !== 1) throw new Error(`The engine's connectors read ${found.length} ${slug} conversations from its sample, not 1`);
+    const connector = parsed.connectors.find((c) => (c.conversations ?? 0) > 0)?.slug;
+    out[slug] = { slug, files, source: "live", conversation: found[0]!, connector };
+  }
+  return out;
+}
+const samples = formatSamples();
+
 export const live = {
   about,
   /** What the page fetches for its worker to index. */
@@ -107,8 +170,16 @@ export const live = {
   },
   hero: first(HERO),
   grammar: first(GRAMMAR),
+  fusion: fusionFirst,
+  formats: {
+    samples,
+    /** What the connectors figure fetches: every sample's files, and the conversation the build drew. */
+    json: JSON.stringify(samples),
+    first: { slug: FIRST, html: conversationHtml(samples[FIRST]!.conversation), sig: signature(conversationHtml(samples[FIRST]!.conversation)) },
+  },
   /** The build's engine, for tests that compare the page with fresh answers. */
   search: engine.search,
+  parse: engine.parse,
 };
 
 const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
@@ -118,7 +189,7 @@ const names = (slugs: string[]) => {
 };
 
 /** The badge on engine-backed demos, with what runs behind it. Works without scripts (`<details>`). */
-export function rustBadge() {
+export function rustBadge(what = "This search is") {
   const files = about.cass_sources.map((f) => `<code>${escape(f.replace(/^src\//, ""))}</code>`).join(" ");
   const rows: [string, string][] = [
     ["cass’s own source, compiled in", files],
@@ -131,7 +202,7 @@ export function rustBadge() {
       `${live.corpus.conversations} sessions, ${live.corpus.messages} messages from ${escape(names(live.corpus.agents))}<span class="rust-here" data-indexed></span>`,
     ],
   ];
-  return `<details class="rust"><summary>${icon("engine")}<span>Runs cass’s Rust in your browser</span><svg class="rust-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="rust-pop"><p class="rust-lead">This search is cass’s own Rust, compiled to WebAssembly (${mb(live.wasm.compressed)} over the wire) and running in a worker on this page. Nothing you type leaves the tab.</p><dl>${rows
+  return `<details class="rust"><summary>${icon("engine")}<span>Runs cass’s Rust in your browser</span><svg class="rust-chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="rust-pop"><p class="rust-lead">${what} cass’s own Rust, compiled to WebAssembly (${mb(live.wasm.compressed)} over the wire) and running in a worker on this page. Nothing you type leaves the tab.</p><dl>${rows
     .map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`)
     .join("")}</dl></div></details>`;
 }
@@ -174,6 +245,38 @@ export const heroDemo = () =>
     modes: true,
     badge: true,
   })}</div>`;
+
+/** The search-modes figure's body: one query in all three modes, fused live (figures/fusion.ts). */
+export function fusionDemo() {
+  const f = live.fusion;
+  const show = seg(
+    "show",
+    "Which list to show",
+    [
+      ["hybrid", "Hybrid"],
+      ["lexical", "Lexical"],
+      ["semantic", "Semantic"],
+    ],
+    "hybrid",
+  );
+  return `<div class="fx" data-fx data-k="${f.k}" data-sig="${f.sig}" data-state="idle">
+<div class="fx-ctl"><form class="fx-q" role="search" action="#" data-form><label class="hs-box" for="fx-q">${icon("search")}<span class="sr">Search the sample archive in all three modes</span><input id="fx-q" type="search" value="${escape(f.q)}" placeholder="Search ${live.corpus.messages} messages in three modes…" maxlength="160" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search"></label></form>${range("k", "K", 0, 120, 1, f.k, "60 · cass")}</div>
+<div class="hs-try fx-try" role="group" aria-label="Example searches">${chips(fusionPresets, f.q)}</div>
+<div class="fx-show">${show}</div>
+<div class="fx-grid" data-fx-grid data-show="hybrid">${f.html}</div>
+<div class="fx-read"><p data-fx-read>${fusionReadout(f.reply)}</p><p class="hs-ms" data-ms><i aria-hidden="true"></i><span data-ms-text>Live on first search</span></p></div>
+<p class="sr" role="status" data-status></p><noscript><p class="hs-nojs">This is cass’s real answer for the first query at K = 60. Searching and moving K need JavaScript.</p></noscript></div>`;
+}
+
+/** The connectors figure's body: tabs, the first sample drawn, and the line under it (figures/formats.ts). */
+export function formatsDemo() {
+  const s = live.formats.samples[FIRST]!;
+  return `<div class="fmx" data-fmx data-agent="${FIRST}" data-sig="${live.formats.first.sig}" data-version="${escape(captured.version)}" data-state="idle">
+<div class="fmx-tabs" role="group" aria-label="Agents with a sample session">${tabsHtml(FIRST)}</div>
+<div class="fmx-panel" data-fmx-panel>${sampleHtml(s, captured.version)}</div>
+<div class="fx-read fmx-read"><p data-fmx-read>${formatsReadout(s)}</p><p class="hs-ms" data-ms><i aria-hidden="true"></i><span data-ms-text>${s.source === "live" ? "Live on first pick" : `Stored by ${escape(captured.version)}`}</span></p></div>
+<p class="sr" role="status" data-status></p><noscript><p class="hs-nojs">This is what cass’s connector made of the first sample. The other agents, and editing the file, need JavaScript.</p></noscript></div>`;
+}
 
 /** The query-language figure's body. */
 export const grammarDemo = () =>

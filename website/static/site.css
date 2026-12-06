@@ -865,3 +865,19 @@ a.hit mark,
 .missing .lede {
   margin: 20px 0 28px;
 }
+
+/* Touch: the header's mark and the footer's links are at least 44 px tall. */
+@media (pointer: coarse) {
+  .brand {
+    min-height: 44px;
+  }
+  .end nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .stamp a {
+    display: inline-block;
+    padding: 12px 0;
+  }
+}

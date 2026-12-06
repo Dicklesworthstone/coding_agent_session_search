@@ -13,7 +13,7 @@ export const engine: Chapter = {
   colour: "#bb9af7",
   title: "History in SQLite, *indexes on demand*.",
   thesis:
-    "Conversations live in a SQLite database written by FrankenSQLite, a SQLite engine in Rust. The search index and the vectors derive from it, so when one is missing, stale or damaged, cass rebuilds it from the archive in the background. Your history never depends on an index surviving.",
+    "Conversations live in SQLite, written by FrankenSQLite, a SQLite engine in Rust. The search index and vectors derive from it, so a missing, stale or damaged one is rebuilt in the background. Your history never depends on an index surviving.",
   sections: [
     ["pipeline", "Architecture"],
     ["recovery", "Self-repair"],

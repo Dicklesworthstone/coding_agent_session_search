@@ -36,6 +36,10 @@ export interface SearchRequest {
   agent?: string;
   agents?: string[];
   workspaces?: string[];
+  /** Hybrid: reciprocal rank fusion's K. cass uses 60, the default. */
+  k?: number;
+  /** Hybrid: also return the top `legs` hits of each leg's own list (`SearchReply.legs`). */
+  legs?: number;
 }
 export type RankingMode = "recent_heavy" | "balanced" | "relevance_heavy" | "match_quality_heavy" | "date_newest" | "date_oldest";
 export type MatchType = "exact" | "prefix" | "suffix" | "substring" | "wildcard" | "implicit_wildcard" | "semantic_title" | "semantic_title_body";
@@ -84,6 +88,8 @@ export interface Hit {
   snippet: string;
   /** UTF-16 [start, end) ranges of `snippet` to highlight. */
   highlights: [number, number][];
+  /** Hybrid: what each leg added to `score`, 1 / (K + rank), as frankensearch's rrf_fuse computed it. */
+  rrf: { lexical: number | null; semantic: number | null } | null;
 }
 export interface SearchReply {
   query: string;
@@ -96,7 +102,11 @@ export interface SearchReply {
   wildcard_fallback: boolean;
   /** The query the lexical leg answered: the original, or its `*term*` retry. */
   lexical_query: string | null;
+  /** Hybrid: the K the fusion used. */
+  k: number | null;
   hits: Hit[];
+  /** Hybrid with `legs`: each leg's own top hits, in its own order, with its own scores. */
+  legs: { lexical: Hit[]; semantic: Hit[] } | null;
   ms: Partial<Record<"parse" | "lexical" | "embed" | "vector" | "fuse" | "snippets" | "total", number>>;
 }
 export interface RedactReply {

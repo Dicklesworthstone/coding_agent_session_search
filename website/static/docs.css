@@ -69,9 +69,25 @@
 .doc-head .kick span {
   color: var(--faint);
 }
+.doc-head {
+  margin-bottom: 34px;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--line);
+}
 .doc-head h1 {
-  margin-bottom: 28px;
   font-size: clamp(36px, 4.4vw, 60px);
+}
+.doc-meta {
+  margin-top: 16px;
+  color: var(--faint);
+  font: 600 12px/1.4 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.doc-meta span + span::before {
+  content: "·";
+  margin: 0 0.7em;
+  color: var(--line3);
 }
 .doc-head .kick {
   color: var(--chapter);
@@ -113,11 +129,19 @@
 .prose > * + * {
   margin-top: 1em;
 }
+/* Each major section opens on a hairline, so a long page reads as parts rather than one stream. */
 .prose h2 {
   margin-top: 2.2em;
+  padding-top: 1.15em;
+  border-top: 1px solid var(--line);
   font-size: 27px;
   line-height: 1.2;
   letter-spacing: -0.02em;
+}
+.prose > h2:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
 .prose h3 {
   margin-top: 1.9em;
@@ -210,17 +234,18 @@
 }
 .code .lang {
   position: absolute;
-  top: 8px;
-  right: 56px;
+  top: 12px;
+  right: 52px;
   color: var(--faint);
   font: 600 11px/1 var(--mono);
   letter-spacing: 0.08em;
   text-transform: uppercase;
   pointer-events: none;
 }
+/* The first line starts below the label and the copy button, so a long line never runs under them. */
 .code pre {
   margin: 0;
-  padding: 16px 18px;
+  padding: 38px 18px 16px;
   overflow-x: auto;
   color: var(--text);
   font-size: 13px;
@@ -229,8 +254,8 @@
 }
 .code .copy {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: 4px;
+  right: 4px;
   min-height: 30px;
   padding: 0 8px;
   opacity: 0.6;
@@ -470,4 +495,93 @@
   gap: 4px;
   max-width: 760px;
   margin-top: 20px;
+}
+
+/* ---------- Phones ---------- */
+@media (max-width: 639px) {
+  /* Commands, settings and JSON wrap rather than run off the side; diagrams and other text keep their lines. */
+  .code pre > code:is(.language-bash, .language-sh, .language-shell, .language-console, .language-powershell, .language-toml, .language-json) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .code pre {
+    padding: 38px 14px 14px;
+    font-size: 12.5px;
+  }
+  /* A two-column table (a name and what it does) reads as one card per row. */
+  .table-wrap.t2 {
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+  }
+  .t2 table,
+  .t2 tbody,
+  .t2 tr,
+  .t2 td {
+    display: block;
+  }
+  .t2 thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .t2 tbody {
+    display: grid;
+    gap: 8px;
+  }
+  .t2 tr {
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: rgba(16, 18, 28, 0.55);
+  }
+  .prose .t2 td {
+    padding: 0;
+    border: 0;
+  }
+  .prose .t2 td:first-child {
+    margin-bottom: 4px;
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .doc-head {
+    margin-bottom: 26px;
+    padding-bottom: 18px;
+  }
+}
+
+/* Touch: links and buttons a finger uses are at least 44 px tall. */
+@media (pointer: coarse) {
+  .toc a,
+  .docnav a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .code .copy {
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    opacity: 1;
+  }
+  .code pre {
+    padding-top: 52px;
+  }
+  .code .lang {
+    top: 18px;
+    right: 60px;
+  }
+  .doc-head .kick a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    margin: -14px 0;
+  }
+  .libgroup a {
+    align-items: center;
+    min-height: 44px;
+  }
 }

@@ -9,7 +9,7 @@ import { captured } from "./captured";
 import { install, secretPatterns, themes, version } from "./facts";
 import { escape } from "./layout";
 import { heroDemo } from "./figures/live-prerender";
-import { cmd, icon, spell, type Refs } from "./parts";
+import { cmd, icon, quantity, spell, type Refs } from "./parts";
 import { converge, ilArchive, ilEngine, ilFleet, ilRedact, ilRobot } from "./visuals";
 
 export const chapters = [archive, robots, terminal, fleet, privacy, engine];
@@ -35,7 +35,7 @@ const hero = () => `
 ${cmd(install.brew, "Homebrew")}
 </div>${heroDemo()}</div></section>
 <div class="wrap"><ul class="stats">${stats
-  .map(([n, label, note, to]) => `<li><a href="${to}"><b>${escape(n)}</b><strong>${escape(label)}</strong><span>${escape(note)}</span></a></li>`)
+  .map(([n, label, note, to]) => `<li><a href="${to}"><b>${quantity(n)}</b><strong>${escape(label)}</strong><span>${escape(note)}</span></a></li>`)
   .join("")}</ul></div>`;
 
 /** Where the numbered markers sit on the real screenshot, in percent of its width and height. */
@@ -53,7 +53,15 @@ const tour = () => `
 <div class="tour-grid"><figure class="tour-shot reveal"><a href="/media/tui-search-1600.webp" data-zoom data-alt="The whole cass screen searching for “lock”." aria-label="Open the screenshot full size"><img src="/media/tui-search-1600.webp" srcset="/media/tui-search-800.webp 800w, /media/tui-search-1600.webp 1600w" sizes="(max-width: 1099px) 100vw, 860px" width="1600" height="940" alt="The cass terminal interface searching for “lock”: a search bar and filter chips at the top, a Claude Code pane and a Cline pane of results with four more panes to the right, the selected conversation in a detail pane on the right, and a status line at the bottom." loading="lazy" decoding="async">${callouts
   .map(([x, y], i) => `<span class="pin" style="left:${x}%;top:${y}%" aria-hidden="true">${i + 1}</span>`)
   .join("")}<span class="zoom" aria-hidden="true">${icon("zoom")}</span></a></figure>
-<ol class="tour-key reveal">${callouts.map(([, , t, text], i) => `<li><span class="pin" aria-hidden="true">${i + 1}</span><div><strong>${escape(t)}</strong><p>${escape(text)}</p></div></li>`).join("")}</ol></div></div></section>`;
+<ol class="tour-key reveal">${callouts.map(([x, y, t, text], i) => `<li style="--x:${x};--y:${y}">${tourCrop(i + 1)}<span class="pin" aria-hidden="true">${i + 1}</span><div><strong>${escape(t)}</strong><p>${escape(text)}</p></div></li>`).join("")}</ol></div></div></section>`;
+
+/**
+ * On a phone the whole screenshot is too small to read, so each callout also shows the same image at a
+ * readable scale, centered on its marker (home.css). It opens the full screenshot, like the one above;
+ * that link is the one assistive technology and the keyboard use, so this copy is hidden from both.
+ */
+const tourCrop = (n: number) =>
+  `<a class="tk-crop" href="/media/tui-search-1600.webp" data-zoom data-alt="The whole cass screen searching for “lock”." tabindex="-1" aria-hidden="true"><img src="/media/tui-search-1600.webp" width="1600" height="940" alt="" loading="lazy" decoding="async"><span class="pin">${n}</span></a>`;
 
 const cards: { to: string; colour: string; label: string; title: string; text: string; tags: string[]; art: string }[] = [
   {
@@ -112,6 +120,44 @@ const cards: { to: string; colour: string; label: string; title: string; text: s
   },
 ];
 
+/**
+ * "Why not just grep?": what cass does beside the two things people already reach for. Every cell must hold
+ * for the tool as it ships; the comment on each row says where cass's claim is documented.
+ * A cell is a check, a cross, a short note (partly, or in its own way), or a check with a note.
+ */
+type Cell = boolean | string | [true, string];
+const why: { need: string; grep: Cell; own: Cell; cass: Cell }[] = [
+  // README "Supported agents" / src/connectors (agents.ts). grep reads text; Cursor, OpenCode and others keep SQLite.
+  { need: "Every agent’s sessions in one search", grep: "text files only", own: "its own only", cass: [true, `${agents.length} formats`] },
+  // README "Instant Search (Sub-60ms Latency)": search-as-you-type, BM25 ranking. Resume pickers list sessions by date.
+  { need: "Ranked results as you type", grep: false, own: "newest first", cass: [true, "< 60 ms"] },
+  // README "Optional Semantic Search (Local by Default)": hybrid is the default intent; MiniLM runs locally.
+  { need: "Finds it in other words", grep: false, own: false, cass: [true, "hybrid search"] },
+  // README robot mode (--robot JSON on every command) and `cass serve --stdio --mcp`. rg prints matches as JSON.
+  { need: "JSON and MCP for your agents", grep: "rg --json", own: false, cass: [true, "--robot · MCP"] },
+  // README "Secret Redaction at Index Time": CASS_INDEX_REDACTION=full by default.
+  { need: "Pasted keys scrubbed from results", grep: false, own: false, cass: [true, `${secretPatterns} patterns`] },
+  // README "Remote Sources": SSH/rsync sync with provenance.
+  { need: "Sessions from your other machines", grep: "this machine", own: "this machine", cass: [true, "over SSH"] },
+  // README raw mirror: "agent harnesses can prune their own logs"; cass "never retires the only copy of a session
+  // whose provider has since deleted it", and "disappearing source files do not erase the preserved canonical history".
+  { need: "Keeps sessions the agent deletes", grep: false, own: false, cass: [true, "archived"] },
+];
+
+function cell(c: Cell, us = false) {
+  const attrs = `role="cell"${us ? ' class="us"' : ""}`;
+  if (c === true) return `<td ${attrs}><span class="m yes">${icon("check")}<span class="sr">Yes</span></span></td>`;
+  if (c === false) return `<td ${attrs}><span class="m no">${icon("close")}<span class="sr">No</span></span></td>`;
+  if (typeof c === "string") return `<td ${attrs}><span class="m note">${escape(c)}</span></td>`;
+  return `<td ${attrs}><span class="m yes">${icon("check")}<span class="sr">Yes:</span></span><span class="m-say">${escape(c[1])}</span></td>`;
+}
+
+const whyCass = () => `
+<div class="why" id="why"><div class="why-head reveal"><p class="kick small"><span class="dot on" aria-hidden="true"></span>Why cass</p><h3 class="d3" id="why-title">Why not just <em class="g">grep</em>?</h3><p class="why-lede">grep reads the files you point it at. Each agent’s history shows only its own sessions. cass keeps every session from every agent and machine in one private index, ranked and searchable by meaning.</p><p class="why-aside">Keep <code>grep</code> for a string in a file you already know. Reach for <code>cass</code> when an agent solved it once and you can’t remember which, or when.</p></div>
+<div class="why-table reveal"><table role="table" aria-labelledby="why-title"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr">What you need</span></th><th scope="col" role="columnheader"><code>grep -r</code><small>over the agents’ folders</small></th><th scope="col" role="columnheader">Each agent’s history<small><code>claude --resume</code>, <code>codex resume</code></small></th><th scope="col" role="columnheader" class="us"><span class="why-logo">${icon("search")}cass</span><small>every agent, one index</small></th></tr></thead><tbody role="rowgroup">${why
+  .map((r) => `<tr role="row"><th scope="row" role="rowheader">${escape(r.need)}</th>${cell(r.grep)}${cell(r.own)}${cell(r.cass, true)}</tr>`)
+  .join("")}</tbody></table></div></div>`;
+
 const overview = () => `
 <section class="ov" aria-labelledby="ov-title"><div class="wrap"><div class="ov-head"><div class="ov-intro reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>What you get</p><h2 class="d2" id="ov-title">Six parts, <em class="g">one archive</em>.</h2><p class="lede">Every agent’s sessions flow into one index on your machine. You read it in the terminal; your agents read it as JSON or over MCP; anyone you send an HTML export can read one conversation.</p></div>
 <figure class="ov-map reveal" data-offscreen>${converge()}<figcaption class="cv-cap"><span class="micro">Read it as</span><b>Terminal UI</b><b>Robot JSON</b><b>MCP server</b><b>HTML export</b></figcaption></figure></div><ul class="ov-grid">${cards
@@ -119,7 +165,7 @@ const overview = () => `
     (c) =>
       `<li class="reveal" style="--chapter:${c.colour}"><a href="${c.to}"><div class="ov-art">${c.art}</div><div class="ov-text"><p class="micro">${escape(c.label)}</p><h3>${escape(c.title)}</h3><p>${escape(c.text)}</p><ul class="ov-tags">${c.tags.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul></div></a></li>`,
   )
-  .join("")}</ul></div></section>`;
+  .join("")}</ul>${whyCass()}</div></section>`;
 
 const tabs: [id: string, label: string, body: string, note: string][] = [
   ["unix", "macOS and Linux", cmd(install.curl), "Installs the latest release to ~/.local/bin and verifies its checksum. Add --version to pin a release."],

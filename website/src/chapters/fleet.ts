@@ -12,7 +12,7 @@ export const fleet: Chapter = {
   colour: "#7dcfff",
   title: "One index for *every machine*.",
   thesis:
-    "Your agents run on laptops, desktops and build servers. cass pulls their session files over SSH with rsync, records where each conversation came from, and searches every machine's history from the one in front of you.",
+    "Your agents run on laptops, desktops and build servers. cass pulls their sessions over SSH, records where each one came from, and searches every machine's history from the one in front of you.",
   sections: [
     ["setup", "Setup wizard"],
     ["mappings", "Path mappings"],
@@ -43,9 +43,9 @@ const steps: [string, string][] = [
 ];
 
 const setupBody = () =>
-  `<div class="wz"><ol class="wz-steps reveal">${steps
+  `<div class="wz"><div class="wz-left reveal"><ol class="wz-steps">${steps
     .map(([t, d], i) => `<li><span class="n">${i + 1}</span><div><strong>${escape(t)}</strong><p>${escape(d)}</p></div></li>`)
-    .join("")}</ol>${config}</div><p class="fig-foot plain reveal"><code>--dry-run</code> previews every change; an interrupted setup continues with <code>--resume</code>.</p>`;
+    .join("")}</ol><p class="wz-note"><code>--dry-run</code> previews every change; an interrupted setup continues with <code>--resume</code>.</p></div>${config}</div>`;
 
 const mappingFigure = () => {
   const r = mappingResult(defaultMappings, defaultPath, "claude_code");

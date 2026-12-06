@@ -40,6 +40,9 @@ export type IconName = keyof typeof ICONS;
 export const icon = (name: IconName) =>
   `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 
+/** A big number with its unit set small, so "< 60 ms" stays on one line: `< 60<small>ms</small>`. */
+export const quantity = (v: string) => escape(v).replace(/ (ms|s|min|KiB|MB)$/, "<small>$1</small>");
+
 /** A heading with one phrase picked out: `One index for *every machine*.` */
 export const title = (s: string) => escape(s).replace(/\*(.+?)\*/g, '<em class="g">$1</em>');
 
@@ -74,7 +77,7 @@ export const chapterOpen = (c: Chapter) => `
 <p class="kick"><span class="dot on" aria-hidden="true"></span><span class="kick-n">${String(c.n).padStart(2, "0")}</span>${escape(c.label)}</p>
 <h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${escape(c.thesis)}</p>
 <ul class="opener-index">${c.sections.map(([id, label]) => `<li><a href="#${id}">${escape(label)}</a></li>`).join("")}</ul></div>
-<dl class="glance reveal">${c.glance.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${escape(v)}</dd></div>`).join("")}</dl></div></section>`;
+<dl class="glance reveal">${c.glance.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${quantity(v)}</dd></div>`).join("")}</dl></div></section>`;
 export const chapterClose = "</div>";
 
 export function section(o: {
@@ -98,7 +101,7 @@ export function section(o: {
 
 /** A row of short facts: a value, set large, over what it measures. */
 export const specs = (items: [value: string, label: string][]) =>
-  `<dl class="specs reveal">${items.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${escape(v)}</dd></div>`).join("")}</dl>`;
+  `<dl class="specs reveal">${items.map(([v, l]) => `<div><dt>${escape(l)}</dt><dd>${quantity(v)}</dd></div>`).join("")}</dl>`;
 
 /** Short labels in a row, such as the kinds of credential a rule covers. */
 export const chips = (items: string[], label?: string) =>

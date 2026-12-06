@@ -1,8 +1,8 @@
 import { captured } from "../captured";
 import { themes } from "../facts";
-import { formula, MODES, rankingRows } from "../figures/ranking-data";
+import { rankingBadge, rankingBody } from "../figures/ranking-prerender";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, cmd, figure, icon, section, seg, spell, terminal as term, type Chapter, type Refs } from "../parts";
+import { chapterClose, chapterOpen, cmd, figure, icon, section, spell, terminal as term, type Chapter, type Refs } from "../parts";
 
 export const terminal: Chapter = {
   n: 3,
@@ -13,7 +13,7 @@ export const terminal: Chapter = {
   colour: "#e0af68",
   title: "A search box that *keeps up with you*.",
   thesis:
-    "Type cass for a full-screen search interface. Hits arrive as you type, grouped by agent, with up to three lines of context each. Enter opens the whole conversation with Markdown rendered and tool calls folded away.",
+    "Type cass for a full-screen search: hits arrive as you type, grouped by agent, with up to three lines of context each. Enter opens the whole conversation, Markdown rendered and tool calls folded away.",
   sections: [
     ["screens", "The interface"],
     ["ranking", "Ranking"],
@@ -28,8 +28,17 @@ export const terminal: Chapter = {
   ],
 };
 
-const shot = (name: string, w: [number, number], h: [number, number], alt: string, caption: string, sizes: string, cls = "") =>
-  `<figure class="shot ${cls} reveal"><a href="/media/${name}-${w[0]}.webp" data-zoom aria-label="Open the full-size screenshot: ${escape(caption)}"><img src="/media/${name}-${w[1]}.webp" srcset="/media/${name}-${w[1]}.webp ${w[1]}w, /media/${name}-${w[0]}.webp ${w[0]}w" sizes="${sizes}" width="${w[1]}" height="${h[1]}" alt="${escape(alt)}" loading="lazy" decoding="async"><span class="zoom" aria-hidden="true">${icon("zoom")}</span></a><figcaption>${escape(caption)}</figcaption></figure>`;
+/**
+ * On a phone a whole screen is too small to read, so each screenshot shows a detail at a readable scale:
+ * the image at 0.55 of its full width (the same text size for all four), framed on `focus`, the point in
+ * percent of its width and height that lines up with the same point of the frame (home.css). A tap opens
+ * the whole image.
+ */
+const PHONE_SCALE = 0.55;
+const shot = (name: string, w: [number, number], h: [number, number], alt: string, caption: string, sizes: string, cls: string, focus: [x: number, y: number]) => {
+  const phone = Math.round(w[0] * PHONE_SCALE);
+  return `<figure class="shot ${cls} reveal" style="--x:${focus[0]};--y:${focus[1]};--cw:${phone}px"><a href="/media/${name}-${w[0]}.webp" data-zoom aria-label="Open the full-size screenshot: ${escape(caption)}"><img src="/media/${name}-${w[1]}.webp" srcset="/media/${name}-${w[1]}.webp ${w[1]}w, /media/${name}-${w[0]}.webp ${w[0]}w" sizes="(max-width: 639px) ${phone}px, ${sizes}" width="${w[1]}" height="${h[1]}" alt="${escape(alt)}" loading="lazy" decoding="async"><span class="zoom" aria-hidden="true">${icon("zoom")}</span></a><figcaption>${escape(caption)}</figcaption></figure>`;
+};
 
 /** Real screenshots only: the TUI on the sample archive, taken by capture/capture.ts. */
 const screens = () => `<div class="shots">${shot(
@@ -38,22 +47,27 @@ const screens = () => `<div class="shots">${shot(
   [940, 470],
   "A Claude Code conversation about a stuck Terraform state lock, open in the detail view: four messages with every “lock” marked, hit 3 of 4 selected, and a find bar at the bottom showing match 1 of 5.",
   "Enter opens the conversation with every hit marked; / searches inside it.",
-  "(max-width: 999px) 100vw, 1100px",
+  "(max-width: 1099px) 100vw, 860px",
   "wide",
+  [0, 30],
 )}${shot(
   "tui-search-2",
   [1600, 800],
   [940, 470],
   "A search for “token refresh”: 20 hits in six panes, with an Aider pane and a Claude Code pane side by side, four more panes to the right, and the selected Claude Code conversation in the detail pane.",
   "“token refresh” on the sample archive: 20 hits from six agents, one pane each.",
-  "(max-width: 799px) 100vw, 640px",
+  "(max-width: 799px) 100vw, (max-width: 1099px) 640px, 420px",
+  "",
+  [38, 15],
 )}${shot(
   "tui-help",
   [1150, 575],
   [680, 340],
   "The Quick Start dialog: a sketch of the screen's layout, where cass keeps its index and settings, and the agents it reads.",
   "A new archive opens on the Quick Start; F1 brings it back.",
-  "(max-width: 799px) 100vw, 460px",
+  "(max-width: 799px) 100vw, (max-width: 1099px) 460px, 420px",
+  "",
+  [0, 100],
 )}${shot(
   "tui-analytics",
   [1600, 800],
@@ -62,15 +76,16 @@ const screens = () => `<div class="shots">${shot(
   "Alt+A opens analytics: a dashboard and six more views of tokens, tools, plans and coverage.",
   "(max-width: 999px) 100vw, 1100px",
   "wide",
+  [0, 20],
 )}</div>`;
 
 const rankingFigure = () =>
   figure({
     name: "ranking",
-    todo: "Pick a mode to re-rank the same eight hits",
-    kind: "live",
-    note: "The formulas from `src/ui/ranking.rs`, run on eight sample hits: recency = 0.5^(age in days ÷ 14), and relevance is the engine score rescaled so the loaded hits span 0 to 1. Match quality puts exact matches ahead of wildcard ones, so on a set of exact hits it orders like Relevance heavy.",
-    body: `<div class="rk">${seg("mode", "Ranking mode", MODES, "balanced")}<p class="rk-formula" aria-live="polite" data-formula>${formula("balanced")}</p><ol class="rk-list" data-list>${rankingRows("balanced")}</ol></div>`,
+    todo: "Press a mode: the same real hits re-rank in place",
+    badge: rankingBadge(),
+    note: "Relevance is the engine’s score rescaled so these hits span 0 to 1; recency is 0.5 ^ (age in days ÷ 14). Each bar is the mode’s weighted sum of the two, and ▲▼ count places moved from the engine’s own order.",
+    body: rankingBody(),
   });
 
 const keys: [k: string[], what: string][] = [
@@ -105,7 +120,7 @@ export const renderTerminal = (ref: Refs) =>
     eyebrow: "The interface",
     title: "Every agent, *side by side*.",
     kicker:
-      "Each agent gets its own color, so a mixed list reads at a glance. Built on FrankenTUI, it holds a fixed frame budget and trims borders and animation on its own to stay responsive under load. On a first run it indexes in the background, and search goes live the moment that lands.",
+      "Each agent gets its own color, so a mixed list reads at a glance. Built on FrankenTUI, it holds a fixed frame budget and sheds borders and animation under load to stay responsive.",
     more: ["Keyboard reference", "complete-keyboard-reference"],
     body: screens(),
   }) +

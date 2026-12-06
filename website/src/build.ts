@@ -30,6 +30,43 @@ function asset(file: string) {
   return versions.get(file)!;
 }
 
+/**
+ * A stylesheet without its comments and indentation: every run of whitespace becomes one space, and none is
+ * kept beside `{ } ; ,`, where CSS ignores it. Strings are copied as written. Nothing else changes, so the
+ * browser reads the same rules (the sheets use no backslash escapes outside strings, where this would not hold).
+ */
+function minifyCss(css: string) {
+  let out = "";
+  let gap = false;
+  const tight = (c: string | undefined) => c === "{" || c === "}" || c === ";" || c === ",";
+  for (let i = 0; i < css.length; ) {
+    const c = css[i]!;
+    if (c === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      i = end < 0 ? css.length : end + 2;
+      gap = true;
+      continue;
+    }
+    if (c === " " || c === "\n" || c === "\t" || c === "\r" || c === "\f") {
+      gap = true;
+      i++;
+      continue;
+    }
+    if (gap && out && !tight(out.at(-1)) && !tight(c)) out += " ";
+    gap = false;
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < css.length && css[j] !== c) j += css[j] === "\\" ? 2 : 1;
+      out += css.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+
 /* ---------- The live engine ---------- */
 // cass's own code compiled to WebAssembly (wasm/, built by `bun run wasm`), at a content-addressed
 // address. Client code reads it as CASS_ENGINE_WASM (wasm/engine.ts exports it as `engineUrl`).
@@ -41,6 +78,9 @@ emit(engineUrl, engineBytes);
 // The sample archive the live demos search, as the worker indexes it (figures/live-prerender.ts).
 const corpusUrl = `/assets/corpus-${hash(live.corpus.json)}.json`;
 emit(corpusUrl, live.corpus.json);
+// The connectors figure's sample sessions, which the page's engine parses (figures/formats.ts).
+const formatsUrl = `/assets/formats-${hash(live.formats.json)}.json`;
+emit(formatsUrl, live.formats.json);
 // The worker that runs the engine, bundled on its own: it shares no code with the page.
 const workerBundle = await Bun.build({
   entrypoints: [join(root, "src/client/worker.ts")],
@@ -62,7 +102,12 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
-  define: { CASS_ENGINE_WASM: JSON.stringify(engineUrl), CASS_ENGINE_WORKER: JSON.stringify(workerUrl), CASS_DEMO_CORPUS: JSON.stringify(corpusUrl) },
+  define: {
+    CASS_ENGINE_WASM: JSON.stringify(engineUrl),
+    CASS_ENGINE_WORKER: JSON.stringify(workerUrl),
+    CASS_DEMO_CORPUS: JSON.stringify(corpusUrl),
+    CASS_FORMAT_SAMPLES: JSON.stringify(formatsUrl),
+  },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 let client = "";
@@ -74,6 +119,8 @@ for (const file of bundle.outputs) {
 
 /* ---------- Pages ---------- */
 /** The link-preview card for a page, drawn by stills.ts: home, docs, or docs/<slug> for one docs page. */
+const altFile = join(root, "media/share/alt.json");
+const cardAlts: Record<string, string> = existsSync(altFile) ? JSON.parse(readFileSync(altFile, "utf8")) : {};
 function share(id: string, alt?: string): Shell["share"] {
   const file = (name: string) => {
     const path = `/media/share/${name}.jpg`;
@@ -81,10 +128,13 @@ function share(id: string, alt?: string): Shell["share"] {
     return existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : undefined;
   };
   const fallback = id.startsWith("docs") ? "docs" : "home";
+  // What the card shows, as stills.ts wrote it when it drew the card (media/share/alt.json).
+  const shown = file(id) ? id : fallback;
   const text =
-    alt ??
+    cardAlts[shown] ??
+    (shown === id ? alt : undefined) ??
     (fallback === "home"
-      ? `cass: every coding agent's history, in one search. Beside the headline, a diagram of the sessions of ${agents.length} coding agents flowing into one local index, read as a terminal UI, robot JSON, an MCP server or HTML exports.`
+      ? `cass, which reads the sessions of ${agents.length} coding agents: every coding agent's history, in one search, beside a search of its sample archive answered by cass's own engine.`
       : `The cass documentation: ${entries.length} pages in ${groups.length} groups, from ${groups[0]!.name} to ${groups.at(-1)!.name}.`);
   return {
     src: file(id) ?? file(fallback) ?? "/media/share/home.jpg",
@@ -166,6 +216,8 @@ emit(
   JSON.stringify({ sections: entries.flatMap((e) => [[e.group, e.title, e.url], ...e.jumps.map((s) => [e.title, s.title, `${e.url}#${s.id}`])]) }),
 );
 cpSync(join(root, "static"), out, { recursive: true });
+// The stylesheets block the first paint, and a fifth of their bytes are comments and indentation.
+for (const sheet of ["site.css", "home.css", "docs.css"]) emit(sheet, minifyCss(readFileSync(join(root, "static", sheet), "utf8")));
 cpSync(join(root, "media"), join(out, "media"), { recursive: true });
 for (const [from, to] of media) emit(to, readFileSync(join(repoRoot, from)));
 for (const [font, pkg, file] of [

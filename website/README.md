@@ -27,7 +27,7 @@ Every screenshot of cass and every block of cass output on the site comes from t
 
 It needs `cass`, `jq`, `vhs` and `magick` on `PATH` (`CASS_BIN` picks another cass, such as a build of the current `main`). The model comes from `CASS_MODEL_DIR`, a directory holding MiniLM's five files (`model.safetensors`, `tokenizer.json`, `config.json`, `special_tokens_map.json`, `tokenizer_config.json`), or from a model cass already installed in your own data directory; otherwise cass downloads it, about 90 MB. Only those five files are copied, and `cass models install --from-file` checks each against the checksums cass pins. Commit `src/captured.json`, `src/demo-corpus.json` and `media/` afterwards. The build warns when the captures come from a different cass version than `Cargo.toml`.
 
-Where a figure models behavior instead of showing it (ranking, fusion, path mappings, the pack planner, redaction, the query demo), it is labeled "Worked example" or "Interactive" and its note says what is illustrative.
+Figures that run cass's engine in the page (the hero search, the query figure, rank fusion, connectors, redaction, ranking) carry a "Runs cass's Rust in your browser" badge that lists what runs. Figures that replay captured output are badged "Real output"; the path-mapping and pack-planner figures are "Interactive".
 
 ## Where the facts come from
 
@@ -46,17 +46,17 @@ The site reads the repository while it builds, so the numbers on the page follow
 
 The build stops if one of these can no longer be read, rather than printing a stale number.
 
-Some figures port small pieces of cass to the browser: the TUI ranking formulas (`src/ui/ranking.rs`), path mappings (`PathMapping::apply`), the sixteen redaction patterns and reciprocal rank fusion. `src/figures.test.ts` checks the ports against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
+The path-mapping figure ports `PathMapping::apply` to TypeScript. `src/figures.test.ts` checks it, and the older TypeScript ports of the ranking formulas, the sixteen redaction patterns and reciprocal rank fusion, against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
 
 ## The live engine (WebAssembly)
 
-The search demos run cass itself. `wasm/` compiles cass's own source files, the search engine it links and its session connectors into one WebAssembly module, `wasm/pkg/engine.wasm`. The hero demo and the archive chapter's query figure call it through a Web Worker (`src/client/worker.ts`, started by `src/client/runtime.ts`) over the sample archive in `src/demo-corpus.json`. At build time `src/figures/live-prerender.ts` runs the same module under Bun, so each demo's first answer is in the page before any script loads.
+The demos run cass itself. `wasm/` compiles cass's own source files, the search engine it links and its session connectors into one WebAssembly module, `wasm/pkg/engine.wasm`. The hero search, the query, fusion, connectors, redaction and ranking figures call it through one Web Worker (`src/client/worker.ts`, started by `src/client/runtime.ts`) over the sample archive in `src/demo-corpus.json`. At build time the same module runs under Bun (`src/figures/live-prerender.ts`, `redact-prerender.ts`, `ranking-prerender.ts`), so each figure's first answer is in the page before any script loads, and tests check that the page holds exactly what the engine returns.
 
 | Call | Runs |
 | --- | --- |
 | `parse(files)` | franken-agent-detection's file-based connectors, at cass's pinned revision, over an in-memory home directory |
 | `index(conversations)` | cass's `redact_content`, `is_hard_message_noise`, `embedding_passages`, `canonicalize_for_embedding` and `HashEmbedder`; Quill bound to cass's schema; frankensearch's f16 vector index |
-| `search({q, mode, limit, agents})` | Lexical (Quill BM25 with cass's query parser and its `*term*` retry for sparse results), semantic (hash embeddings), or hybrid (reciprocal rank fusion, k = 60) |
+| `search({q, mode, limit, agents, k, legs})` | Lexical (Quill BM25 with cass's query parser and its `*term*` retry for sparse results), semantic (hash embeddings), or hybrid (frankensearch's `rrf_fuse`, `k` defaulting to cass's 60; `legs: N` also returns each list's own top N) |
 | `redact(text)` | cass's redaction, with each span and the patterns that matched it |
 | `rank({mode, hits})` | the TUI ranking modes from `src/ui/ranking.rs` |
 
@@ -86,11 +86,13 @@ The search demos run cass itself. `wasm/` compiles cass's own source files, the 
 
 `media/share/` holds 1200 × 630 cards for Open Graph and 1200 × 600 versions for X (`<name>-wide.jpg`):
 
-- `home`: the headline beside the hero's diagram of agents flowing into one index.
+- `home`: the hero's headline beside the hero's search, answered by cass's engine.
 - `docs`: the documentation's groups and how many pages each has.
 - `docs/<slug>`: one per docs page, in its group's color, with the page's section titles and the other pages of its group.
 
-Chrome draws them from HTML, using the site's own fonts. `bun run capture` redraws them; after changing the hero copy, the diagram or the docs, run:
+The home card's results are real. `src/stills.ts` loads `wasm/pkg/engine.wasm`, indexes `src/demo-corpus.json` and runs the hero's first search (`HERO` in `src/figures/live-data.ts`, at the hero's own limit). The card lists the first four hits, which is all it has room for, and prints the hero's line under them (`readoutHtml`), so its counts are the page's. The timing is the median of 21 searches after five warm-up runs, as the engine measured them. The script stops if those four rows no longer come from at least three agents.
+
+Chrome draws the cards from HTML, using the site's own fonts, with one page per size that is never resized. Before writing a card, the script checks that the viewport and the document both measure exactly the card's size. It also checks that the captured image does not repeat its top band lower down; a resized page once let Chrome capture doubled renders. Either check failing stops the run. The same script writes `media/share/alt.json`, which describes each card; the build uses it for `og:image:alt` and `twitter:image:alt`. `bun run capture` redraws them. After changing the hero copy or query, the engine, the sample archive or the docs, run:
 
 ```sh
 bun run stills                     # every card

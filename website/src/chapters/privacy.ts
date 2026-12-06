@@ -1,7 +1,7 @@
 import { secretPatterns } from "../facts";
-import { marked, PATTERNS, sampleTranscript } from "../figures/redact-logic";
+import { patternNames, redactBadge, redactBody, samples } from "../figures/redact-prerender";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, chips, cmd, figure, icon, section, spell, type Chapter, type IconName, type Refs } from "../parts";
+import { chapterClose, chapterOpen, cmd, figure, icon, section, spell, type Chapter, type IconName, type Refs } from "../parts";
 
 export const privacy: Chapter = {
   n: 5,
@@ -26,34 +26,17 @@ export const privacy: Chapter = {
   ],
 };
 
-const covered = [
-  "AWS keys",
-  "GitHub tokens",
-  "Slack tokens",
-  "Stripe keys",
-  "OpenAI keys",
-  "Anthropic keys",
-  "Bearer and Authorization headers",
-  "Cookies",
-  "JWTs",
-  "Private-key blocks",
-  "Credentials in URLs",
-  "JSON fields named like password or token",
-];
+// The engine reports cass's pattern list; the page's count comes from cass's source. They must agree.
+if (patternNames.length !== secretPatterns) throw new Error(`The redaction demo's engine has ${patternNames.length} patterns; cass has ${secretPatterns}`);
 
-if (PATTERNS.length !== secretPatterns) throw new Error(`The redaction demo has ${PATTERNS.length} patterns; cass has ${secretPatterns}`);
-
-const redactFigure = () => {
-  const text = sampleTranscript();
-  const m = marked(text);
-  return figure({
+const redactFigure = () =>
+  figure({
     name: "redact",
-    todo: "Edit the transcript, or paste your own, and see what cass would store",
-    kind: "live",
-    note: `cass's ${spell(secretPatterns)} patterns from \`src/indexer/redact_secrets.rs\`, running in your browser: nothing you type here leaves the page. The sample's keys are fakes.`,
-    body: `<div class="rd"><label class="rd-in"><span class="micro">Session text</span><textarea spellcheck="false" rows="11" maxlength="8000" aria-label="Session text to redact">${escape(text)}</textarea></label><div class="rd-out"><p class="micro">Stored in the archive <span data-total aria-live="polite">· ${m.total} redacted</span></p><pre class="rd-pre" tabindex="0" aria-label="Text as stored, with credentials redacted" data-out>${m.html}</pre><ul class="rd-legend" data-legend>${m.legend}</ul></div></div>`,
+    todo: "Pick a leak, or paste your own: watch cass scrub it",
+    badge: redactBadge(),
+    note: `${spell(samples.length - 1, true)} leaks from the sample archive, read from each agent’s own session files by cass’s connectors, plus a pasted \`.env\`. Every key is invented, and your own text never leaves this tab.`,
+    body: redactBody(),
   });
-};
 
 /** The only times cass uses the network: what triggers each, and the switch that controls it. */
 const network: [title: string, ico: IconName, when: string, what: string][] = [
@@ -82,9 +65,9 @@ export const renderPrivacy = (ref: Refs) =>
     id: "redact",
     eyebrow: "Secret redaction",
     title: "Keys are scrubbed *before indexing*.",
-    kicker: `By default (\`CASS_INDEX_REDACTION=full\`), ${spell(secretPatterns)} patterns replace credentials before anything reaches SQLite or the search index, so search results and robot output never repeat them. Your original files, and cass's raw mirror of them, keep the text exactly as your agents wrote it.`,
+    kicker: `By default (\`CASS_INDEX_REDACTION=full\`), ${spell(secretPatterns)} patterns replace credentials before anything reaches SQLite or the index, so results and robot output never repeat them. Your original files, and cass's raw mirror of them, stay exactly as your agents wrote them.`,
     more: ["How redaction works", "secret-redaction-at-index-time"],
-    body: chips(covered, "What the patterns cover") + redactFigure(),
+    body: redactFigure(),
   }) +
   section({
     ref,

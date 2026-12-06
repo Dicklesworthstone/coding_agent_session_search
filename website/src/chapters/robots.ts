@@ -15,7 +15,7 @@ export const robots: Chapter = {
   colour: "#9ece6a",
   title: "Your agents can *search it too*.",
   thesis:
-    "A coding agent starts each session with no memory of the last one. With cass it can check what earlier sessions already tried, its own or another tool's, before it writes a line. Every command has a JSON mode with a pinned schema, stable exit codes and errors that name the next step.",
+    "An agent starts each session with no memory of the last. With cass it checks what earlier sessions tried, from any tool, before writing a line: every command speaks JSON, with stable exit codes and errors that name the fix.",
   sections: [
     ["session", "An agent's session"],
     ["forgive", "Forgiving syntax"],
@@ -103,9 +103,19 @@ const acts: [act: string, label: string][] = [
   ["kind", "Branch on kind"],
 ];
 
+/** The MCP server's tools, by the flag of `cass serve` that turns each group on. */
+const mcpTools: [flag: string, tools: string[]][] = [
+  ["", ["cass_search", "cass_status", "cass_reload", "cass_unload"]],
+  ["--db", ["cass_view", "cass_view_batch", "cass_transcript"]],
+  ["--semantic-embedder", ["cass_semantic_search"]],
+  ["--reranker-model", ["cass_refine"]],
+];
+
 const contractsBody = () => `<div class="ct"><div class="ct-col"><div class="ct-card"><p class="micro">Exit codes, by what to do next</p><ul class="exits">${exits
   .map(([c, m, a]) => `<li class="x-${a}"><b>${c}</b><span>${escape(m)}</span></li>`)
-  .join("")}</ul><ul class="exits-key">${acts.map(([a, l]) => `<li class="x-${a}"><i aria-hidden="true"></i>${l}</li>`).join("")}</ul></div><div class="ct-card"><p class="micro">The same API over MCP</p><p><code>cass serve --stdio --mcp --data-dir DIR</code> keeps one warm index reader open and answers tool calls with per-call deadlines and a memory cap. <code>cass_search</code>, <code>cass_status</code>, <code>cass_reload</code> and <code>cass_unload</code> are always on. <code>--db</code> adds <code>cass_view</code>, <code>cass_view_batch</code> and <code>cass_transcript</code>; <code>--semantic-embedder</code> adds <code>cass_semantic_search</code>; <code>--reranker-model</code> adds <code>cass_refine</code>.</p></div></div><div class="ct-col"><div class="ct-card"><p class="micro">Every error, one shape</p><pre class="ct-err" tabindex="0"><code>${escape(captured.replay.error.out)}</code></pre><p>Exactly what <code>${escape(captured.version)}</code> prints before the first index. Agents branch on <code>kind</code>, one of ${errorKinds} stable names, and follow the hint.</p></div><div class="ct-card"><p class="micro">Self-describing</p><ul class="ct-self"><li><code>cass capabilities --json</code><span>Workflows, recoveries, commands, exit codes, settings</span></li><li><code>cass introspect --json</code><span>Every argument and response schema</span></li><li><code>cass robot-docs guide</code><span>A walkthrough written for models</span></li></ul></div></div></div>`;
+  .join("")}</ul><ul class="exits-key">${acts.map(([a, l]) => `<li class="x-${a}"><i aria-hidden="true"></i>${l}</li>`).join("")}</ul></div><div class="ct-card"><p class="micro">The same API over MCP · ${mcpTools.reduce((n, [, tools]) => n + tools.length, 0)} tools</p><p class="ct-serve"><code>cass serve --stdio --mcp --data-dir DIR</code></p><p>One warm index reader, with a deadline on every call and a memory cap.</p><dl class="mcp">${mcpTools
+  .map(([flag, tools]) => `<div><dt>${flag ? `<code>${escape(flag)}</code> adds` : "Always on"}</dt><dd>${tools.map((t) => `<code>${t}</code>`).join("")}</dd></div>`)
+  .join("")}</dl></div></div><div class="ct-col"><div class="ct-card"><p class="micro">Every error, one shape</p><pre class="ct-err" tabindex="0"><code>${escape(captured.replay.error.out)}</code></pre><p>Exactly what <code>${escape(captured.version)}</code> prints before the first index. Agents branch on <code>kind</code>, one of ${errorKinds} stable names, and follow the hint.</p></div><div class="ct-card"><p class="micro">Self-describing</p><ul class="ct-self"><li><code>cass capabilities --json</code><span>Workflows, recoveries, commands, exit codes, settings</span></li><li><code>cass introspect --json</code><span>Every argument and response schema</span></li><li><code>cass robot-docs guide</code><span>A walkthrough written for models</span></li></ul></div></div></div>`;
 
 export const renderRobots = (ref: Refs) =>
   chapterOpen(robots) +

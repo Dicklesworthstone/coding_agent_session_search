@@ -150,6 +150,19 @@ for (const root of document.querySelectorAll<HTMLElement>("[data-tabs]")) {
   if (p.startsWith("win")) select(tabs.find((t) => t.id === "tab-windows") ?? tabs[0]!);
 }
 
+// On a phone, lists of cards become rows that scroll sideways (home.css). A row a keyboard could not
+// otherwise reach into takes focus itself, so arrow keys scroll it; on wider screens it is a grid again.
+const phone = matchMedia("(max-width: 639px)");
+const swipeRows = [...document.querySelectorAll<HTMLElement>(".tour-key, .mcards, .keep, .fr, .nw2-gates, .pl, .ct")];
+const markRows = () => {
+  for (const row of swipeRows) {
+    if (phone.matches) row.tabIndex = 0;
+    else row.removeAttribute("tabindex");
+  }
+};
+phone.addEventListener("change", markRows);
+markRows();
+
 // Screenshots open full size in a dialog; without scripts the link opens the image.
 let viewer: HTMLDialogElement | undefined;
 for (const a of document.querySelectorAll<HTMLAnchorElement>("[data-zoom]")) {
@@ -159,9 +172,14 @@ for (const a of document.querySelectorAll<HTMLAnchorElement>("[data-zoom]")) {
     if (!viewer) {
       viewer = document.createElement("dialog");
       viewer.className = "viewer";
-      viewer.innerHTML = `<button type="button" class="viewer-close" aria-label="Close">Close</button><img alt="">`;
+      // On a phone the image opens at a readable scale and pans (home.css sizes it from --nw, its own width).
+      viewer.innerHTML = `<button type="button" class="viewer-close" aria-label="Close">Close</button><img alt=""><p class="viewer-hint" aria-hidden="true">Swipe to pan</p>`;
       viewer.addEventListener("click", (ev) => {
         if (ev.target === viewer || (ev.target as HTMLElement).closest(".viewer-close")) viewer!.close();
+      });
+      viewer.querySelector("img")!.addEventListener("load", (ev) => {
+        const loaded = ev.target as HTMLImageElement;
+        loaded.style.setProperty("--nw", `${loaded.naturalWidth}px`);
       });
       document.body.append(viewer);
     }
@@ -170,5 +188,6 @@ for (const a of document.querySelectorAll<HTMLAnchorElement>("[data-zoom]")) {
     // A cropped preview names its full image's contents separately.
     img.alt = a.dataset.alt ?? a.querySelector("img")?.alt ?? "";
     viewer.showModal();
+    viewer.scrollTo(0, 0);
   });
 }

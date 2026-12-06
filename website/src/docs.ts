@@ -201,12 +201,29 @@ md.renderer.rules.fence = (tokens, idx) => {
   return `<div class="code${lang === "mermaid" ? " mermaid-src" : ""}">${label ? `<span class="lang">${escape(label)}</span>` : ""}<pre tabindex="0"><code${lang ? ` class="language-${escape(lang)}"` : ""}>${escape(t.content)}</code></pre></div>\n`;
 };
 // Each scrollable table is a named region, numbered so that the names on one page differ.
-md.renderer.rules.table_open = (_tokens, _idx, _options, env) => {
+// A table of two columns (a name and what it does) is marked `t2`: on a phone docs.css stacks each row
+// instead of scrolling it sideways, and the explicit roles keep it a table for assistive technology
+// once its display changes.
+md.renderer.rules.table_open = (tokens, idx, _options, env) => {
   const counter = env as { tables?: number };
   counter.tables = (counter.tables ?? 0) + 1;
-  return `<div class="table-wrap" tabindex="0" role="region" aria-label="Table ${counter.tables}"><table>\n`;
+  let columns = 0;
+  for (let i = idx + 1; i < tokens.length && tokens[i]!.type !== "tr_close"; i++) if (tokens[i]!.type === "th_open") columns++;
+  return `<div class="table-wrap${columns === 2 ? " t2" : ""}" tabindex="0" role="region" aria-label="Table ${counter.tables}"><table role="table">\n`;
 };
 md.renderer.rules.table_close = () => "</table></div>\n";
+for (const [rule, role] of [
+  ["thead_open", "rowgroup"],
+  ["tbody_open", "rowgroup"],
+  ["tr_open", "row"],
+  ["th_open", "columnheader"],
+  ["td_open", "cell"],
+] as const) {
+  md.renderer.rules[rule] = (tokens, idx, options, _env, self) => {
+    tokens[idx]!.attrSet("role", role);
+    return self.renderToken(tokens, idx, options);
+  };
+}
 
 export function render(entry: Entry) {
   const seen = new Map<string, number>();
@@ -278,7 +295,14 @@ export function docPage(entry: Entry, html: string) {
     )
     .join("")}</nav>`;
   const pager = `<nav class="pager" aria-label="Previous and next">${prev ? `<a class="prev" href="${prev.url}"><small>${icon("left")}Previous</small><span>${escape(prev.title)}</span></a>` : "<span></span>"}${next ? `<a class="next" href="${next.url}"><small>Next${icon("right")}</small><span>${escape(next.title)}</span></a>` : ""}</nav>`;
-  return `<div class="docs wrap"><aside class="docs-side" aria-label="All documentation pages">${side}</aside><article class="doc" style="--chapter:${colourOf(entry.group)}" data-pagefind-body><header class="doc-head"><p class="kick small"><a href="/docs/">Docs</a><span aria-hidden="true">/</span>${escape(entry.group)}</p><h1 class="d2">${escape(entry.title)}</h1></header>${
+  // What the page holds, at a glance: its sections and a reading time at about 230 words a minute.
+  const words = entry.markdown.split(/\s+/).filter(Boolean).length;
+  const meta = [
+    entry.sub.length ? `${entry.sub.length} section${entry.sub.length === 1 ? "" : "s"}` : "",
+    `${Math.max(1, Math.round(words / 230))} min read`,
+    `page ${i + 1} of ${entries.length}`,
+  ].filter(Boolean);
+  return `<div class="docs wrap"><aside class="docs-side" aria-label="All documentation pages">${side}</aside><article class="doc" style="--chapter:${colourOf(entry.group)}" data-pagefind-body><header class="doc-head"><p class="kick small"><a href="/docs/">Docs</a><span aria-hidden="true">/</span>${escape(entry.group)}</p><h1 class="d2">${escape(entry.title)}</h1><p class="doc-meta" data-pagefind-ignore>${meta.map((m) => `<span>${m}</span>`).join("")}</p></header>${
     toc ? `<details class="toc-mobile"><summary>On this page</summary>${toc}</details>` : ""
   }<div class="prose">${html}</div><footer class="doc-foot"><a class="more" href="${blob("README.md")}">Edit on GitHub${icon("out")}</a>${pager}</footer></article><aside class="docs-toc" aria-label="Sections of this page">${toc}</aside></div>`;
 }
