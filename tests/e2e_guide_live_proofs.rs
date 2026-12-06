@@ -72,9 +72,29 @@ fn run(command: &mut Command, data_dir: &Path) -> (bool, Value) {
     (output.status.success(), payload)
 }
 
+/// Seeds a finished Codex session. Since stable-prefix admission (f9d7a0a80), a
+/// rollout written within the active-session recent-write window (120 s by
+/// default) keeps its trailing record pending, so onboarding would see an open
+/// session. The active writer in
+/// `live_onboarding_reports_partial_progress_when_a_session_has_an_active_writer`
+/// is its advisory lock, which this does not touch.
+fn seed_closed_codex_session(
+    codex_home: &Path,
+    filename: &str,
+    keyword: &str,
+    include_assistant: bool,
+) {
+    util::seed_codex_session(codex_home, filename, keyword, include_assistant);
+    std::fs::File::open(codex_home.join("sessions/2026/04/23").join(filename))
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+        })
+        .expect("age seeded codex session");
+}
+
 fn seed_archive(home: &Path, data_dir: &Path) {
     std::fs::create_dir_all(data_dir).expect("data directory");
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &home.join(".codex"),
         "rollout-guide-live.jsonl",
         PRIVATE_BODY,
@@ -172,7 +192,7 @@ fn live_onboarding_indexes_configured_local_sources_only_after_confirmation() {
         let data_dir = home.path().join("data with spaces");
         let db = home.path().join("selected local archive.db");
         let source_root = home.path().join("configured codex");
-        util::seed_codex_session(
+        seed_closed_codex_session(
             &source_root,
             "rollout-guide-local.jsonl",
             PRIVATE_BODY,
@@ -287,14 +307,14 @@ fn live_onboarding_mixed_sources_requires_every_configured_local_path() {
         let mirror = data_dir.join("remotes/guide-remote/mirror").join(
             coding_agent_search::sources::sync::path_to_safe_dirname("~/.codex"),
         );
-        util::seed_codex_session(
+        seed_closed_codex_session(
             &mirror,
             "rollout-mixed-remote.jsonl",
             "mixedremotemarker",
             true,
         );
         let local_root = home.path().join("configured codex");
-        util::seed_codex_session(
+        seed_closed_codex_session(
             &local_root,
             "rollout-mixed-local.jsonl",
             "mixedlocalmarker",
@@ -347,7 +367,7 @@ fn live_onboarding_indexes_a_staged_remote_only_after_explicit_confirmation() {
     let mirror = data_dir.join("remotes/guide-remote/mirror").join(
         coding_agent_search::sources::sync::path_to_safe_dirname("~/.codex"),
     );
-    util::seed_codex_session(&mirror, "rollout-guide-remote.jsonl", PRIVATE_BODY, true);
+    seed_closed_codex_session(&mirror, "rollout-guide-remote.jsonl", PRIVATE_BODY, true);
     let config_before = std::fs::read(&config).expect("config bytes");
     let unconfirmed = onboard(home.path(), &data_dir, &db, false);
     let preview = step(&unconfirmed, "sources.dry-sync");
@@ -450,7 +470,7 @@ fn live_onboarding_preserves_the_archive_when_another_indexer_holds_the_lock() {
     let mirror = data_dir.join("remotes/guide-remote/mirror").join(
         coding_agent_search::sources::sync::path_to_safe_dirname("~/.codex"),
     );
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &mirror,
         "rollout-guide-locked.jsonl",
         "guidependingremote",
@@ -491,7 +511,7 @@ fn live_onboarding_times_out_a_blocked_indexer_and_releases_its_archive_lock() {
     let db = data_dir.join("agent_search.db");
     seed_archive(home.path(), &data_dir);
     let source_root = home.path().join("configured codex");
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &source_root,
         "rollout-guide-timeout.jsonl",
         "guidetimeoutpending",
@@ -635,7 +655,7 @@ fn live_onboarding_reports_partial_progress_when_a_session_has_an_active_writer(
     let mirror = data_dir.join("remotes/guide-remote/mirror").join(
         coding_agent_search::sources::sync::path_to_safe_dirname("~/.codex"),
     );
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &mirror,
         "rollout-available.jsonl",
         "guideavailablemarker",
@@ -644,7 +664,7 @@ fn live_onboarding_reports_partial_progress_when_a_session_has_an_active_writer(
     // Mirrors are intentionally immutable snapshots for the active-source
     // policy. Hold a real local writer while the staged remote stays readable.
     let local = home.path().join(".codex");
-    util::seed_codex_session(&local, "rollout-active.jsonl", "guideactivemarker", true);
+    seed_closed_codex_session(&local, "rollout-active.jsonl", "guideactivemarker", true);
     let active = local.join("sessions/2026/04/23/rollout-active.jsonl");
     let holder = std::fs::OpenOptions::new()
         .read(true)
@@ -833,7 +853,7 @@ fn live_confirmed_lexical_repair_verifies_the_selected_archive_without_ingesting
     let data_dir = home.path().join("data with spaces");
     let db_path = home.path().join("selected canonical.db");
     std::fs::create_dir_all(&data_dir).expect("data directory");
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &home.path().join(".codex"),
         "rollout-guide-repair.jsonl",
         PRIVATE_BODY,
@@ -847,7 +867,7 @@ fn live_confirmed_lexical_repair_verifies_the_selected_archive_without_ingesting
     let index_dir = coding_agent_search::search::tantivy::expected_index_dir(&data_dir);
     std::fs::rename(&index_dir, home.path().join("preserved-lexical-generation"))
         .expect("preserve lexical assets outside the active index directory");
-    util::seed_codex_session(
+    seed_closed_codex_session(
         &home.path().join(".codex"),
         "rollout-guide-pending.jsonl",
         "guideunindexedpendingmarker",
@@ -962,7 +982,7 @@ fn canonical_repair_guard_refuses_missing_and_empty_archives_without_source_disc
             assert!(success, "initialize empty archive: {empty}");
             assert_eq!(empty["conversations"], 0);
         }
-        util::seed_codex_session(
+        seed_closed_codex_session(
             &home.path().join(".codex"),
             "rollout-guide-guard.jsonl",
             "guidecanonicalguardmarker",
