@@ -1451,6 +1451,21 @@ fn append_jsonl_lines(file: &Path, lines: &[serde_json::Value]) {
     }
 }
 
+/// Gives a finished fixture rollout the mtime of a closed one.
+///
+/// Since stable-prefix admission (f9d7a0a80), a Codex rollout written within
+/// the active-session recent-write window (120 s by default) is treated as
+/// still being written: its trailing record awaits a neighbor and the scan can
+/// report the source as incomplete (exit 9). These fixtures model finished
+/// rollouts.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .unwrap();
+}
+
 /// Helper to create Codex session with modern envelope format.
 fn make_codex_session(root: &Path, date_path: &str, filename: &str, content: &str, ts: u64) {
     let sessions = root.join(format!("sessions/{date_path}"));
@@ -4128,6 +4143,7 @@ fn watch_once_indexes_specified_path() {
         "watch_once_initial",
         1732118400000,
     );
+    age_closed_session(&codex_home.join("sessions/2024/11/20/rollout-watch.jsonl"));
 
     // Initial index
     command_env
@@ -4155,6 +4171,7 @@ fn watch_once_indexes_specified_path() {
         now_ts + 1000
     );
     fs::write(&watch_file, sample).unwrap();
+    age_closed_session(&watch_file);
 
     // Run watch-once with specific path
     command_env

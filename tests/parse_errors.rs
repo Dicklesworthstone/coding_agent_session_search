@@ -13,11 +13,26 @@ use coding_agent_search::connectors::codex::CodexConnector;
 use coding_agent_search::connectors::gemini::GeminiConnector;
 use coding_agent_search::connectors::{Connector, ScanContext};
 use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 // =============================================================================
 // Claude Code Connector - Parsing Error Tests
 // =============================================================================
+
+/// Gives a finished fixture session the mtime of a closed one.
+///
+/// Since active Claude Code prefix admission (90e68ceac), a session file
+/// written within the active-session recent-write window (120 s by default)
+/// is treated as still being written: its unterminated final record is held
+/// back and the scan reports the source as incomplete. These fixtures model
+/// finished (if malformed) sessions.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
+}
 
 fn create_claude_temp() -> TempDir {
     TempDir::new().unwrap()
@@ -234,6 +249,7 @@ fn claude_handles_whitespace_only_file() {
     let file = projects.join("session.jsonl");
 
     fs::write(&file, "   \n\n   \n  ").unwrap();
+    age_closed_session(&file);
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -471,11 +487,13 @@ fn claude_processes_valid_files_despite_bad_ones() {
         r#"{"type":"user","message":{"role":"user","content":"Good project"},"timestamp":"2025-11-12T18:31:18.000Z"}"#,
     )
     .unwrap();
+    age_closed_session(&good_proj.join("session.jsonl"));
 
     // Create bad project with invalid JSON
     let bad_proj = projects.join("bad-proj");
     fs::create_dir_all(&bad_proj).unwrap();
     fs::write(bad_proj.join("session.jsonl"), "{ invalid json }").unwrap();
+    age_closed_session(&bad_proj.join("session.jsonl"));
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -511,6 +529,7 @@ fn claude_handles_extremely_long_content() {
         r#"{{"type":"user","message":{{"role":"user","content":"{long_content}"}},"timestamp":"2025-11-12T18:31:18.000Z"}}"#
     );
     fs::write(&file, sample).unwrap();
+    age_closed_session(&file);
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {
@@ -541,6 +560,7 @@ fn claude_handles_deeply_nested_json() {
         r#"{{"type":"user","message":{{"role":"user","content":{nested}}},"timestamp":"2025-11-12T18:31:18.000Z"}}"#
     );
     fs::write(&file, sample).unwrap();
+    age_closed_session(&file);
 
     let conn = ClaudeCodeConnector::new();
     let ctx = ScanContext {

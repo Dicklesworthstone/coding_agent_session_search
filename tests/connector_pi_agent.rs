@@ -1,10 +1,24 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
 
 use coding_agent_search::connectors::{
     Connector, ScanContext, ScanRoot, pi_agent::PiAgentConnector,
 };
+
+/// Gives a finished fixture session the mtime of a closed one.
+///
+/// Since active Pi/OMP prefix admission (178499176), a session file written
+/// within the active-session recent-write window (120 s by default) is treated
+/// as still being written, so its unterminated final record is held back.
+/// These fixtures model finished sessions whose last line simply lacks a
+/// newline.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
+}
 
 #[test]
 fn gh553_pi_agent_recovers_complete_records_without_inventing_nested_messages() {
@@ -24,6 +38,7 @@ fn gh553_pi_agent_recovers_complete_records_without_inventing_nested_messages() 
                 if damaged { prefix } else { "" }
             );
             fs::write(&path, &body).unwrap();
+            age_closed_session(&path);
             let context = ScanContext::with_roots(root.clone(), vec![ScanRoot::local(root)], None);
             let conversations = PiAgentConnector::new().scan(&context).unwrap();
             assert_eq!(conversations.len(), 1);
@@ -1018,6 +1033,7 @@ fn pi_agent_connector_handles_very_long_session() {
     }
 
     fs::write(&file, lines.join("\n")).unwrap();
+    age_closed_session(&file);
 
     let connector = PiAgentConnector::new();
     // qu81y: the tempdir pi-agent home is passed as an EXPLICIT scan root

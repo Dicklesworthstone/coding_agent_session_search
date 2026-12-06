@@ -1943,6 +1943,21 @@ fn content_hit_count(search_json: &Value, needle: &str) -> usize {
     })
 }
 
+/// Gives a finished fixture rollout the mtime of a closed one.
+///
+/// Since stable-prefix admission (f9d7a0a80), a Codex rollout written within
+/// the active-session recent-write window (120 s by default) is treated as
+/// still being written: its trailing record awaits a neighbor and the scan
+/// reports the source as incomplete (exit 9). Watch tests about deferred
+/// sources set that window explicitly; these fixtures model finished rollouts.
+fn age_closed_session(path: &Path) {
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+        })
+        .unwrap();
+}
+
 fn write_codex_session(path: &Path, user_text: &str, session_id: &str) {
     let sample = format!(
         concat!(
@@ -2177,6 +2192,7 @@ fn watch_once_survives_corrupt_file_without_persisting_watch_state() {
     std::fs::create_dir_all(&codex_root).unwrap();
     let rollout = codex_root.join("rollout-corrupt.jsonl");
     std::fs::write(&rollout, r#"{"role": "user", "content": bad json"#).unwrap();
+    age_closed_session(&rollout);
 
     let (output, stdout, stderr) = run_watch_once(
         &[rollout.as_path()],
@@ -2349,6 +2365,7 @@ fn watch_once_bootstraps_corpus_and_health_reports_truthful_ready_state() {
     std::fs::create_dir_all(&codex_root).expect("codex root");
     let rollout = codex_root.join("rollout-watch-bootstrap.jsonl");
     write_codex_session(&rollout, "watchbootstrapcontent", "watch-bootstrap-sess");
+    age_closed_session(&rollout);
 
     let (out, stdout, stderr) = run_watch_once(
         &[rollout.as_path()],

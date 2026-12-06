@@ -8,12 +8,26 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 mod util;
 use util::e2e_log::{E2ePerformanceMetrics, PhaseTracker};
 
 fn tracker_for(test_name: &str) -> PhaseTracker {
     PhaseTracker::new("e2e_filters", test_name)
+}
+
+/// Gives a finished fixture session the mtime of a closed one.
+///
+/// Since stable-prefix admission (f9d7a0a80 for Codex rollouts, 90e68ceac for
+/// Claude Code sessions), a source written within the active-session
+/// recent-write window (120 s by default) is treated as still being written:
+/// its unterminated trailing record is held back and `cass index` reports the
+/// source as incomplete (exit 9). These fixtures model finished sessions.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(7_200)))
+        .unwrap();
 }
 
 /// Creates a Codex session with specific date and content.
@@ -33,7 +47,8 @@ fn make_codex_session_at(
 {{"type": "response_item", "timestamp": {}, "payload": {{"role": "assistant", "content": "{content}_response"}}}}"#,
         ts_millis + 1000
     );
-    fs::write(file, sample).unwrap();
+    fs::write(&file, sample).unwrap();
+    age_closed_session(&file);
 }
 
 /// Creates a Claude Code session with specific date and content.
@@ -45,7 +60,8 @@ fn make_claude_session_at(claude_home: &Path, project_name: &str, content: &str,
         r#"{{"type": "user", "timestamp": "{ts_iso}", "message": {{"role": "user", "content": "{content}"}}}}
 {{"type": "assistant", "timestamp": "{ts_iso}", "message": {{"role": "assistant", "content": "{content}_response"}}}}"#
     );
-    fs::write(file, sample).unwrap();
+    fs::write(&file, sample).unwrap();
+    age_closed_session(&file);
 }
 
 /// Test: Agent filter correctly limits results to specified connector

@@ -32,6 +32,21 @@ use util::e2e_log::{E2eCommandEnvironment, E2ePerformanceMetrics, PhaseTracker};
 
 // PhaseTracker is provided by util::e2e_log
 
+/// Gives a finished fixture rollout the mtime of a closed one.
+///
+/// Since stable-prefix admission (f9d7a0a80), a Codex rollout written within
+/// the active-session recent-write window (120 s by default) is treated as
+/// still being written: its trailing record awaits a neighbor and the scan can
+/// report the source as incomplete (exit 9). These fixtures model finished
+/// rollouts.
+fn age_closed_session(path: &Path) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .unwrap();
+}
+
 /// Create a minimal Codex session fixture.
 fn make_codex_session(root: &std::path::Path, content: &str, ts: u64) {
     let sessions = root.join("sessions/2024/12/01");
@@ -1277,6 +1292,7 @@ fn index_incremental_processes_file_changes() {
 
     // Create initial fixture
     make_codex_session(&codex_home, "initial session content", 1733011200000);
+    age_closed_session(&codex_home.join("sessions/2024/12/01/rollout-test.jsonl"));
 
     // Run full index first
     let phase_start = tracker.start("initial_index", Some("Run initial full index"));
@@ -1306,6 +1322,7 @@ fn index_incremental_processes_file_changes() {
     let new_content = r#"{"type": "event_msg", "timestamp": 1733097600000, "payload": {"type": "user_message", "message": "new session content"}}
 {"type": "response_item", "timestamp": 1733097601000, "payload": {"role": "assistant", "content": "response to new session"}}"#;
     fs::write(&new_file, new_content).unwrap();
+    age_closed_session(&new_file);
 
     // Run incremental index to pick up the new file
     let incr_start = tracker.start("incremental_index", Some("Run incremental index"));

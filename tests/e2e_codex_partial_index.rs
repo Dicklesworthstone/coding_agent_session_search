@@ -197,6 +197,17 @@ fn incremental_runs_stay_partial_without_reparsing(streaming: &str) {
         middle.write_all(padding.as_bytes()).unwrap();
     }
     drop(middle);
+    // These are finished rollouts. Since stable-prefix admission (f9d7a0a80),
+    // a rollout written within the active-session recent-write window (120 s
+    // by default) keeps its trailing record pending, so the neighbors would
+    // be re-examined as still being written instead of reusing their ledger
+    // entries.
+    for path in &paths {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+            .unwrap();
+    }
     for run in 0..3 {
         let trace = home.join(format!("trace-{run}.jsonl"));
         let output = cass(home, streaming)
