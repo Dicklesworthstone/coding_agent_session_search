@@ -1,0 +1,64 @@
+[package]
+name = "cass-web-engine"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../LICENSE"
+publish = false
+description = "cass-tool.com's live demos: cass's own redaction, canonicalization, hash embedder and ranking source files, with the search engine and connectors cass links, compiled to WebAssembly."
+
+# Its own workspace: cass is a single-crate project and must not claim this crate.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+# cass's included files carry their own unit tests, written against the whole cass crate; the
+# module is tested from website/src/engine.test.ts instead.
+test = false
+doctest = false
+
+# The engines come from git revisions (never a local path), so the browser runs published code.
+# Features are a subset of cass's own.
+[dependencies]
+# frankensearch: NOT the revision cass pins, which cannot be built for wasm32.
+#
+# cass pins bc28e5e2 on frankensearch's 0.4 maintenance line (frankensearch 0.7.1, Quill 0.4.0,
+# asupersync 0.5.0). There Quill asserts a 64-bit memory layout at compile time (scribe.rs:1774,
+# `8 + size_of::<Bucket>() + 8 == 40`), so that Quill has no wasm32 build. The two lines cannot be
+# mixed either (each pins `arc-swap` exactly, 1.9.2 against 1.9.5). edccc678 is the first commit that
+# builds for 32-bit targets: it pins the constant at 40 and checks the layout only on 64-bit hosts.
+# Against cass's pin it carries main's work from 2026-11-10 to 2026-12-04. Unchanged between the two:
+# the hash embedder, the canonicalizer, the query classifier, Quill's schema module and cass's schema
+# identity (`CASS_SCHEMA_HASH`, `legacy_v9`). Changed: RRF (explanations), the vector index, and Quill's
+# cass query parser and snippets. Re-pin to cass's revision once cass moves past edccc678.
+frankensearch = { version = "=0.8.0", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "edccc6784f9144bd70fe56509be6cbf17a4d4e0c", default-features = false, features = ["hash", "quill"] }
+# Same package as frankensearch's `quill` feature, one extra feature: `bench-internals` exposes
+# `QuillIndex::in_memory_with_schema`, the only way to bind cass's schema to an index with no filesystem
+# (Quill's on-disk keeper refuses non-Unix targets). It adds entry points; ingest, parsing and scoring
+# are unchanged.
+frankensearch-quill = { git = "https://github.com/Dicklesworthstone/frankensearch", rev = "edccc6784f9144bd70fe56509be6cbf17a4d4e0c", features = ["bench-internals"] }
+# Exactly the revision cass pins. The connector library alone: cass also enables SQLite- and zstd-backed
+# connectors, which need native code.
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "224184da59adc2229072cd79ed8e8b751f2375a7", default-features = false, features = ["connectors"] }
+# The structured-concurrency runtime under that frankensearch. A wasm32 build must name exactly one
+# browser profile; the minimal one adds no I/O. `test-internals` (which cass enables too) provides the
+# region and task ids for the virtual-clock context the bridge hands Quill (engine.rs, `context`).
+asupersync = { version = "=0.6.2", default-features = false, features = ["proc-macros", "wasm-browser-minimal", "test-internals"] }
+# What cass's included source files import, at cass's requirements.
+blake3 = "1.8.5"
+dotenvy = "0.15.7"
+hex = "0.4.3"
+once_cell = "1.21.4"
+regex = "1.12.3"
+ring = "0.17.14"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+tracing = "0.1.44"
+unicode-normalization = "0.1.25"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

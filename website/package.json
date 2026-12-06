@@ -9,9 +9,11 @@
     "preview": "bun run build && bun src/serve.ts",
     "capture": "bun capture/capture.ts && bun src/stills.ts",
     "stills": "bun src/stills.ts",
+    "wasm": "bun src/wasm.ts",
     "deploy": "bun run build && wrangler deploy"
   },
   "dependencies": {
+    "@bjorn3/browser_wasi_shim": "0.4.2",
     "@fontsource-variable/inter": "5.2.8",
     "@fontsource-variable/jetbrains-mono": "5.2.8",
     "markdown-it": "15.0.3"

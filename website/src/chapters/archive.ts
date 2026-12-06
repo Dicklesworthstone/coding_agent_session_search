@@ -1,10 +1,8 @@
 import { agents } from "../agents";
 import { captured } from "../captured";
-import { corpus } from "../figures/corpus";
 import { sampleDetail, samples } from "../figures/formats-data";
 import { fusionMeta, fusionRows } from "../figures/fusion-data";
-import { parseInfo } from "../figures/query";
-import { DEFAULT_QUERY, demoAgents, index, renderResults, status, suggestions } from "../figures/results";
+import { grammarDemo, live, rustBadge } from "../figures/live-prerender";
 import { escape } from "../layout";
 import { chapterClose, chapterOpen, figure, range, section, seg, specs, spell, toggle, type Chapter, type Refs } from "../parts";
 
@@ -85,23 +83,15 @@ const formatsFigure = () => {
   });
 };
 
-/** The query language on invented sessions, searched in the browser. */
-const searchFigure = () => {
-  const r = index.search(DEFAULT_QUERY);
-  const chips = demoAgents
-    .slice(0, 6)
-    .map((a) => `<button type="button" data-agent="${a.slug}" aria-pressed="false" style="--a:${a.color}"><span class="glyph" aria-hidden="true">${a.glyph}</span>${escape(a.name)}</button>`)
-    .join("");
-  return figure({
-    name: "search",
-    todo: `Type a query or pick an example: ${corpus.length} sample sessions, searched on every keystroke`,
-    kind: "live",
-    note: "A BM25 index running in your browser, with cass's query grammar: `NOT` binds tightest, then `AND`, then `OR`, and parentheses group. cass itself runs the Quill engine, which expands each suffix or substring wildcard across up to 16,384 dictionary terms.",
-    body: `<div class="win sx"><form class="win-search" role="search" action="#" data-search><label class="win-label" for="demo-q">Query</label><input id="demo-q" type="search" value="${escape(DEFAULT_QUERY)}" autocomplete="off" spellcheck="false" maxlength="120" aria-describedby="demo-status"></form><div class="win-try" role="group" aria-label="Example queries">${suggestions
-      .map(([q, shows]) => `<button type="button" data-q="${escape(q)}" title="${escape(shows)}">${escape(q)}</button>`)
-      .join("")}</div><dl class="sx-parse" data-parse>${parseInfo(r)}</dl><div class="win-chips" role="group" aria-label="Filter by agent"><button type="button" data-agent="" aria-pressed="true">All agents</button>${chips}</div><div class="win-results" data-results tabindex="0" aria-label="Results">${renderResults(r)}</div><div class="win-status"><span id="demo-status" data-status aria-live="polite">${status(r)}</span><span data-ms>BM25 in your browser</span></div></div>`,
+/** The query language, run by cass's own engine on the sample archive (figures/live.ts). */
+const searchFigure = () =>
+  figure({
+    name: "grammar",
+    todo: `Write a query, or pick one: ${live.corpus.messages} messages, searched on every keystroke`,
+    badge: rustBadge(),
+    note: "cass’s own query parser and Quill’s BM25, running in your browser: `NOT` binds tightest, then `AND`, then `OR`, and parentheses group. When a query finds fewer than three messages, cass retries every word as `*word*` on its own.",
+    body: grammarDemo(),
   });
-};
 
 const fusionFigure = () =>
   figure({

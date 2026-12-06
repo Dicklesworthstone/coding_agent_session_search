@@ -38,7 +38,7 @@
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: minmax(0, 0.96fr) minmax(0, 1.04fr);
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
   gap: clamp(28px, 3.5vw, 56px);
   align-items: center;
 }
@@ -98,8 +98,8 @@
   min-width: 0;
 }
 
-/* The hero's diagram: agents flowing into one index. */
-.hero-map {
+/* The overview's diagram: agents flowing into one index. */
+.ov-map {
   margin: 0;
   min-width: 0;
 }
@@ -156,9 +156,10 @@
   .cv-halo {
     animation: cv-breathe 4s ease-in-out infinite;
   }
-  /* client/home.ts marks the diagram while it is off screen: endless animations cost every frame. */
-  .hero-map[data-offscreen] .cv-pulse,
-  .hero-map[data-offscreen] .cv-halo {
+  /* client/home.ts marks the diagram while it is off screen: endless animations cost every frame.
+     The page starts it marked, since it sits far below the first screen; without scripts it just runs. */
+  .js .ov-map[data-offscreen] .cv-pulse,
+  .js .ov-map[data-offscreen] .cv-halo {
     animation-play-state: paused;
   }
 }
@@ -520,7 +521,10 @@
   .hero-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .hero-map {
+  .hero-live {
+    max-width: 760px;
+  }
+  .ov-map {
     max-width: 720px;
   }
   .stats {
@@ -749,7 +753,20 @@
   padding: clamp(56px, 8vw, 112px) 0 clamp(16px, 3vw, 32px);
 }
 .ov-head {
+  display: grid;
+  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+  gap: clamp(28px, 4vw, 64px);
+  align-items: center;
   margin-bottom: clamp(28px, 3.5vw, 44px);
+}
+.ov-intro .lede {
+  margin-top: 22px;
+  max-width: 30em;
+}
+@media (max-width: 1099px) {
+  .ov-head {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .ov-grid {
   display: grid;
@@ -3426,5 +3443,616 @@ mark.secret {
   }
   .tabs {
     padding: 14px;
+  }
+}
+
+/* ---------- The live engine: cass's search running in the page (figures/live.ts) ----------
+   Every part has a fixed height (rows, read-out, query line), so a new answer never moves the page. */
+.hero-live {
+  position: relative;
+  min-width: 0;
+}
+.hero-live::before {
+  content: "";
+  position: absolute;
+  inset: -12% -10% -14%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(closest-side at 62% 40%, rgba(122, 162, 247, 0.2), transparent 75%),
+    radial-gradient(closest-side at 30% 80%, rgba(187, 154, 247, 0.1), transparent 70%);
+}
+.hs {
+  --lx: #e0af68;
+  --sm: #bb9af7;
+  --row: 88px;
+  --rows: 5;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.hero-live .hs,
+.fig .hs {
+  border: 1px solid var(--line2);
+  border-radius: 18px;
+  background: linear-gradient(180deg, rgba(24, 27, 43, 0.94), rgba(12, 14, 22, 0.97));
+  box-shadow:
+    0 40px 90px -40px rgba(0, 0, 0, 0.85),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+.fig .hs {
+  --rows: 6;
+  border-radius: 14px;
+  background: rgba(10, 11, 18, 0.5);
+  box-shadow: none;
+}
+
+/* The window bar: what this is, and the engine badge. */
+.hs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 48px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+.hs-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font: 500 12.5px/1 var(--mono);
+  white-space: nowrap;
+}
+.hs-title b {
+  color: var(--ink);
+  font-weight: 700;
+}
+.hs-dots {
+  display: inline-flex;
+  gap: 6px;
+  margin-right: 8px;
+}
+.hs-dots i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: rgba(247, 118, 142, 0.45);
+}
+.hs-dots i + i {
+  background: rgba(224, 175, 104, 0.45);
+}
+.hs-dots i + i + i {
+  background: rgba(158, 206, 106, 0.45);
+}
+.hs-arch {
+  margin-left: 6px;
+  overflow: hidden;
+  color: var(--faint);
+  text-overflow: ellipsis;
+}
+
+/* "Runs cass's Rust in your browser", and what that means. */
+.rust {
+  position: relative;
+  flex: none;
+}
+.rust summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 9px 0 9px;
+  border: 1px solid rgba(255, 158, 100, 0.45);
+  border-radius: 999px;
+  background: linear-gradient(180deg, rgba(255, 158, 100, 0.16), rgba(255, 158, 100, 0.06));
+  color: #ffd9c2;
+  font: 650 11px/1 var(--mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.rust summary::-webkit-details-marker {
+  display: none;
+}
+.rust summary:hover,
+.rust[open] summary {
+  border-color: rgba(255, 158, 100, 0.8);
+}
+.rust summary svg {
+  width: 15px;
+  height: 15px;
+  color: var(--orange);
+}
+.rust .rust-chev {
+  width: 12px;
+  height: 12px;
+  color: #ffd9c2;
+  transition: transform 0.2s var(--ease);
+}
+.rust[open] .rust-chev {
+  transform: rotate(180deg);
+}
+.rust-pop {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 30;
+  width: min(450px, calc(100vw - 32px));
+  padding: 18px 18px 16px;
+  border: 1px solid var(--line3);
+  border-radius: 14px;
+  background: #11131e;
+  box-shadow: 0 30px 80px -24px rgba(0, 0, 0, 0.8);
+  text-align: left;
+  white-space: normal;
+}
+.rust-lead {
+  color: var(--ink);
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+.rust-pop dl {
+  display: grid;
+  gap: 11px;
+  margin: 14px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.rust-pop dt {
+  color: var(--orange);
+  font: 650 10.5px/1.3 var(--mono);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.rust-pop dd {
+  margin: 4px 0 0;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.rust-pop dd code {
+  display: inline-block;
+  margin: 0 2px 3px 0;
+  font-size: 11.5px;
+}
+.rust-here {
+  color: var(--green);
+}
+
+/* The query line: box and modes. */
+.hs-q {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 14px 12px;
+}
+.hs-box {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+}
+.hs-box svg {
+  position: absolute;
+  left: 14px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.hs-box input {
+  width: 100%;
+  height: 48px;
+  padding: 0 12px 0 42px;
+  border: 1px solid var(--line2);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--ink);
+  font: 500 16px/1 var(--mono);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.hs-box input::placeholder {
+  color: var(--faint);
+}
+.hs-box input:focus {
+  border-color: var(--blue);
+  box-shadow: 0 0 0 3px rgba(122, 162, 247, 0.22);
+}
+.hs-q .seg {
+  flex: none;
+  flex-wrap: nowrap;
+}
+.hs-q .seg button {
+  min-height: 38px;
+  padding: 0 12px;
+  font-size: 13.5px;
+}
+
+/* Examples. */
+.hs-try {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 14px 14px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.hs-try::-webkit-scrollbar {
+  display: none;
+}
+.hs-try button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 560;
+  white-space: nowrap;
+  transition: border-color 0.15s, color 0.15s, background-color 0.15s;
+}
+.hs-try button:hover {
+  border-color: var(--line3);
+  color: var(--ink);
+}
+.hs-try button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--blue) 60%, transparent);
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  color: var(--ink);
+}
+.hs-try code {
+  padding: 0;
+  background: none;
+  color: var(--text);
+  font-size: 12.5px;
+}
+.hs-try .hs-k {
+  color: var(--faint);
+  font: 650 10.5px/1 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+/* In the hero the examples are named for what they show; the query appears in the box. */
+.hero-live .hs-try code {
+  display: none;
+}
+.hero-live .hs-try .hs-k {
+  color: inherit;
+  font: inherit;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* How the lexical leg read the query (query-language figure). */
+.hs-parse {
+  display: flex;
+  gap: 8px 26px;
+  height: 42px;
+  margin: 0;
+  padding: 0 16px;
+  align-items: center;
+  overflow: hidden;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.hs-parse div {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.hs-parse dt {
+  color: var(--faint);
+  font: 600 11px/1.3 var(--mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.hs-parse dd {
+  margin: 0;
+  overflow: hidden;
+  color: var(--ink);
+  text-overflow: ellipsis;
+}
+.hs-parse code {
+  padding: 0;
+  background: none;
+  color: var(--chapter);
+}
+.hs-why {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* Results: a fixed number of fixed-height rows. */
+.hs-hits {
+  height: calc(var(--rows) * var(--row) + 12px);
+  margin: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  transition: opacity 0.2s;
+}
+.hs[data-stale] .hs-hits {
+  opacity: 0.45;
+}
+.lh {
+  position: relative;
+  height: var(--row);
+  padding: 11px 10px 11px 14px;
+  border-radius: 10px;
+  overflow: hidden;
+}
+.lh::before {
+  content: "";
+  position: absolute;
+  top: 13px;
+  bottom: 13px;
+  left: 3px;
+  width: 2px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--a) 80%, transparent);
+}
+.lh:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+.lh-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 20px;
+  overflow: hidden;
+  color: var(--faint);
+  font: 12px/1 var(--mono);
+  white-space: nowrap;
+}
+.lh-n {
+  flex: none;
+  min-width: 1ch;
+  color: var(--faint);
+}
+.lh-meta .agent {
+  flex: none;
+  gap: 6px;
+  font: 620 13.5px/1 var(--sans);
+}
+.lh-ws {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lh-when,
+.lh-role {
+  flex: none;
+}
+.lh-legs {
+  display: flex;
+  flex: none;
+  gap: 5px;
+  margin-left: auto;
+}
+.lh-legs i {
+  padding: 3px 7px;
+  border: 1px solid;
+  border-radius: 6px;
+  font: 600 11px/1 var(--mono);
+  font-style: normal;
+}
+.lh-legs .lx {
+  border-color: rgba(224, 175, 104, 0.4);
+  background: rgba(224, 175, 104, 0.08);
+  color: #f3d3a4;
+}
+.lh-legs .sm {
+  border-color: rgba(187, 154, 247, 0.42);
+  background: rgba(187, 154, 247, 0.09);
+  color: #dccbfc;
+}
+.lh-legs .sm.only {
+  border-color: var(--sm);
+  background: var(--sm);
+  color: #12101c;
+}
+.lh-snip {
+  display: -webkit-box;
+  margin-top: 7px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 21px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.lh-snip mark {
+  padding: 0 2px;
+  border-radius: 3px;
+  background: rgba(122, 162, 247, 0.28);
+  color: #fff;
+}
+.lh-none {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 24px;
+  color: var(--muted);
+  font-size: 15px;
+  text-align: center;
+}
+.lh-none button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+/* The read-out: counts on the left, the engine's state and timing on the right. */
+.hs-read {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  height: 44px;
+  padding: 0 16px;
+  border-top: 1px solid var(--line);
+  color: var(--faint);
+  font: 12.5px/1 var(--mono);
+  white-space: nowrap;
+}
+.hs-read [data-read] {
+  display: flex;
+  gap: 16px;
+  min-width: 0;
+  overflow: hidden;
+}
+.hs-read b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.hs-mix i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  vertical-align: 0;
+}
+.hs-mix i:not(:first-child) {
+  margin-left: 12px;
+}
+.hs-mix i.lx-sm {
+  background: linear-gradient(90deg, var(--lx) 50%, var(--sm) 50%);
+}
+.hs-mix i.sm {
+  background: var(--sm);
+}
+.hs-retry code {
+  padding: 0;
+  background: none;
+  color: var(--lx);
+}
+/* A fixed width, left-aligned: the text can change without moving anything. */
+.hs-ms {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  width: 15.5em;
+  overflow: hidden;
+  color: var(--muted);
+}
+.hs-ms i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.hs[data-state="loading"] .hs-ms i {
+  background: var(--amber);
+}
+.hs[data-state="live"] .hs-ms i {
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(158, 206, 106, 0.8);
+}
+.hs[data-state="failed"] .hs-ms i {
+  background: var(--red);
+}
+.hs-ms b {
+  color: var(--green);
+}
+.hs-nojs {
+  padding: 0 16px 14px;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+@media (max-width: 599px) {
+  .hs {
+    --row: 86px;
+  }
+  .fig .hs {
+    --rows: 5;
+  }
+  .fig-body > .hs {
+    margin: 0 -4px;
+  }
+  .hs-title,
+  .hs-dots {
+    display: none;
+  }
+  .hs-bar {
+    padding: 0 10px;
+  }
+  .hs-q {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 12px 12px 10px;
+  }
+  .hs-q .seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+  }
+  .hs-try {
+    padding: 0 12px 12px;
+  }
+  .hs-hits {
+    padding: 4px 4px;
+  }
+  .lh {
+    padding: 10px 8px 10px 12px;
+  }
+  .lh-meta {
+    gap: 8px;
+  }
+  .lh-ws,
+  .lh-role,
+  .lh-legs .long {
+    display: none;
+  }
+  .hs-read {
+    padding: 0 12px;
+  }
+  .hs-read .hs-mix,
+  .hs-read .hs-retry,
+  .hs-read .hs-agents {
+    display: none;
+  }
+  .hs-parse div:nth-child(3),
+  .hs-why {
+    display: none;
+  }
+  .fig-head .rust-pop {
+    right: auto;
+    left: 0;
   }
 }

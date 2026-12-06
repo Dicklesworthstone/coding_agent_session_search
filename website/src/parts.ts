@@ -104,10 +104,14 @@ export const specs = (items: [value: string, label: string][]) =>
 export const chips = (items: string[], label?: string) =>
   `<ul class="chips reveal"${label ? ` aria-label="${escape(label)}"` : ""}>${items.map((t) => `<li>${escape(t)}</li>`).join("")}</ul>`;
 
-/** A figure: one line saying what to do with it, the thing itself, and a footnote where one helps. */
-export function figure(o: { name: string; todo: string; kind?: Kind; note?: string; body: string; className?: string; ref?: Refs }) {
+/**
+ * A figure: one line saying what to do with it, the thing itself, and a footnote where one helps.
+ * `badge` replaces the kind's tag, e.g. with the live engine's badge (figures/live-prerender.ts).
+ */
+export function figure(o: { name: string; todo: string; kind?: Kind; badge?: string; note?: string; body: string; className?: string; ref?: Refs }) {
+  const tag = o.badge ?? (o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : "");
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}" data-fig="${o.name}">
-<header class="fig-head"><p class="todo">${escape(o.todo)}</p>${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</header>
+<header class="fig-head"><p class="todo">${escape(o.todo)}</p>${tag}</header>
 <div class="fig-body">${o.body}</div>${o.note ? `<figcaption class="fig-foot">${copy(o.note, o.ref)}</figcaption>` : ""}</figure>`;
 }
 

@@ -1,7 +1,10 @@
 /** The home page's behavior: entrances, the chapter marker, tabs, zoom, and figures that load as they come near. */
 
+const live = () => import("../figures/live");
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
-  search: () => import("../figures/search"),
+  // cass's engine in a worker: the hero's search and the query-language figure.
+  live,
+  grammar: live,
   formats: () => import("../figures/formats"),
   fusion: () => import("../figures/fusion"),
   replay: () => import("../figures/replay"),
@@ -67,7 +70,7 @@ const shown = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll(".reveal, .fig")) shown.observe(el);
 
-// The hero diagram and the tour's pins animate forever; they pause while well off screen so they cost
+// The overview's diagram and the tour's pins animate forever; they pause while well off screen so they cost
 // nothing there. The margin resumes them before any part comes into view.
 const offscreen = new IntersectionObserver(
   (entries) => {
@@ -75,7 +78,7 @@ const offscreen = new IntersectionObserver(
   },
   { rootMargin: "50% 0px" },
 );
-for (const el of document.querySelectorAll(".hero-map, .tour-shot")) offscreen.observe(el);
+for (const el of document.querySelectorAll(".ov-map, .tour-shot")) offscreen.observe(el);
 
 // Marks the chapter being read in the header: the first one that straddles 42 % of the viewport height.
 // No handler runs on scroll frames. Observers wake it when a chapter edge crosses 38 % or 46 % of the

@@ -8,6 +8,7 @@ import { renderTerminal, terminal } from "./chapters/terminal";
 import { captured } from "./captured";
 import { install, secretPatterns, themes, version } from "./facts";
 import { escape } from "./layout";
+import { heroDemo } from "./figures/live-prerender";
 import { cmd, icon, spell, type Refs } from "./parts";
 import { converge, ilArchive, ilEngine, ilFleet, ilRedact, ilRobot } from "./visuals";
 
@@ -29,10 +30,10 @@ const hero = () => `
 <section class="hero" aria-labelledby="hero-title"><div class="glow" aria-hidden="true"></div><div class="wrap hero-grid"><div class="hero-copy">
 <p class="pill"><span class="dot on" aria-hidden="true"></span>Open source<i></i><span class="v">v${escape(version)}</span><i class="os"></i><span class="os">Linux · macOS · Windows</span></p>
 <h1 class="d1" id="hero-title"><span>Every coding agent’s history,</span> <em class="g">in one search.</em></h1>
-<p class="lede">cass indexes the sessions Claude Code, Codex, Cursor, Gemini CLI, Aider and ${agents.length - 5} other coding agents leave on your disk, then searches all of them in milliseconds as you type. Your agents query the same index as JSON or over MCP. It runs on your machine and leaves every session file exactly as your agents wrote it.</p>
+<p class="lede">cass indexes the sessions Claude Code, Codex, Cursor, Gemini CLI, Aider and ${agents.length - 5} other coding agents leave on your disk, and finds any of them in milliseconds as you type. Your agents search the same index as JSON or over MCP. Nothing leaves your machine.</p>
 <div class="cta"><a class="btn go" href="#install">Install cass${icon("down")}</a><a class="btn" href="#tour">See it work${icon("right")}</a></div>
 ${cmd(install.brew, "Homebrew")}
-</div><figure class="hero-map">${converge()}<figcaption class="cv-cap"><span class="micro">Read it as</span><b>Terminal UI</b><b>Robot JSON</b><b>MCP server</b><b>HTML export</b></figcaption></figure></div></section>
+</div>${heroDemo()}</div></section>
 <div class="wrap"><ul class="stats">${stats
   .map(([n, label, note, to]) => `<li><a href="${to}"><b>${escape(n)}</b><strong>${escape(label)}</strong><span>${escape(note)}</span></a></li>`)
   .join("")}</ul></div>`;
@@ -112,7 +113,8 @@ const cards: { to: string; colour: string; label: string; title: string; text: s
 ];
 
 const overview = () => `
-<section class="ov" aria-labelledby="ov-title"><div class="wrap"><div class="ov-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>What you get</p><h2 class="d2" id="ov-title">Six parts, <em class="g">one archive</em>.</h2></div><ul class="ov-grid">${cards
+<section class="ov" aria-labelledby="ov-title"><div class="wrap"><div class="ov-head"><div class="ov-intro reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>What you get</p><h2 class="d2" id="ov-title">Six parts, <em class="g">one archive</em>.</h2><p class="lede">Every agent’s sessions flow into one index on your machine. You read it in the terminal; your agents read it as JSON or over MCP; anyone you send an HTML export can read one conversation.</p></div>
+<figure class="ov-map reveal" data-offscreen>${converge()}<figcaption class="cv-cap"><span class="micro">Read it as</span><b>Terminal UI</b><b>Robot JSON</b><b>MCP server</b><b>HTML export</b></figcaption></figure></div><ul class="ov-grid">${cards
   .map(
     (c) =>
       `<li class="reveal" style="--chapter:${c.colour}"><a href="${c.to}"><div class="ov-art">${c.art}</div><div class="ov-text"><p class="micro">${escape(c.label)}</p><h3>${escape(c.title)}</h3><p>${escape(c.text)}</p><ul class="ov-tags">${c.tags.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul></div></a></li>`,

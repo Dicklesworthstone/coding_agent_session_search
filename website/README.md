@@ -45,6 +45,28 @@ The site reads the repository while it builds, so the numbers on the page follow
 
 The build stops if one of these can no longer be read, rather than printing a stale number.
 
+## The live engine (WebAssembly)
+
+`wasm/` compiles cass's own code to WebAssembly for live demos in the browser. `bun run wasm` builds it for `wasm32-wasip1`, shrinks it with `wasm-opt -Oz` and writes `wasm/pkg/engine.wasm`, which is committed. `bun run build` copies that file to `out/assets/engine-<hash>.wasm`, and client code gets the address as `engineUrl` from `wasm/engine.ts`, which also loads the module and types its calls.
+
+| Call | Runs |
+| --- | --- |
+| `parse(files)` | franken-agent-detection's connectors (cass's pinned revision) over files written to an in-memory home directory |
+| `index(conversations)` | cass's `redact_content`, `is_hard_message_noise`, `embedding_passages`, `canonicalize_for_embedding` and `HashEmbedder`, compiled from `src/`; Quill bound to cass's schema; frankensearch's f16 vector index |
+| `search({q, mode, limit, agents})` | Lexical (Quill BM25 with cass's query parser, the `*term*` retry when results are sparse), semantic (hash embeddings), or hybrid (reciprocal rank fusion, k = 60) |
+| `redact(text)` | cass's redaction, with each span and the patterns that matched it |
+| `rank({mode, hits})` | the TUI ranking modes, `src/ui/ranking.rs` |
+
+The cass files are compiled in place through `#[path]` modules; nothing is copied. Where the bridge restates a rule from `src/search/query.rs` (candidate budgets, the wildcard retry, snippets), the comment cites the line it follows.
+
+Three limits, all from the WebAssembly target:
+
+- **frankensearch is not cass's pinned revision.** At cass's pin, Quill asserts a 64-bit memory layout at compile time, so it cannot build for wasm32. The module uses `edccc678`, the first frankensearch commit that builds for 32-bit targets. `wasm/Cargo.toml` lists what differs between the two.
+- **Codex sessions do not parse.** The Codex reader duplicates its file handle, which WASI preview 1 does not support.
+- **The cargo build runs locally.** It goes through `rch exec` with `RCH_ENABLED=false`: the workers have no `wasm32-wasip1` standard library, and the bridge reads `../../src`, outside the crate RCH would sync. Set `CASS_WASM_TARGET_DIR` to choose the target directory. If `CC_wasm32_wasip1` is unset, ring's C code is compiled with Homebrew's LLVM clang.
+
+`src/engine.test.ts` loads the module, parses and indexes the sample home from `capture/sample-home.ts`, searches in each mode, and checks redaction, including against the redaction figure's TypeScript port.
+
 The figures port small pieces of cass to the browser: the TUI ranking formulas (`src/ui/ranking.rs`), path mappings (`PathMapping::apply`), the sixteen redaction patterns and reciprocal rank fusion. The query demo is a small BM25 index over invented sessions that follows cass's query grammar; it is not the Quill engine. `src/figures.test.ts` checks the ports against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
 
 ## Layout
@@ -59,6 +81,7 @@ The figures port small pieces of cass to the browser: the TUI ranking formulas (
 | `src/docs.ts` | The README split into pages, with links rewritten |
 | `src/client/home.ts` | Loads a figure's script when it nears the screen |
 | `src/stills.ts` | The link-preview cards in `media/share/` |
+| `wasm/`, `src/wasm.ts` | The live engine: cass's code compiled to WebAssembly, and its build |
 | `capture/` | The sample archive, the capture script and the vhs tape |
 | `static/` | Stylesheets, the shared script and the icon |
 

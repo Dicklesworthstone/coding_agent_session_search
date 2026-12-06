@@ -4,6 +4,7 @@ import { captured } from "./captured";
 import { agents } from "./agents";
 import { docPage, entries, groups, library, media, ref, render } from "./docs";
 import { readme, repo, repoRoot, version } from "./facts";
+import { live } from "./figures/live-prerender";
 import { home, homeNav } from "./home";
 import { defaultDescription, origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
@@ -29,6 +30,30 @@ function asset(file: string) {
   return versions.get(file)!;
 }
 
+/* ---------- The live engine ---------- */
+// cass's own code compiled to WebAssembly (wasm/, built by `bun run wasm`), at a content-addressed
+// address. Client code reads it as CASS_ENGINE_WASM (wasm/engine.ts exports it as `engineUrl`).
+const engineFile = join(root, "wasm/pkg/engine.wasm");
+if (!existsSync(engineFile)) throw new Error(`${engineFile} is missing; run \`bun run wasm\``);
+const engineBytes = readFileSync(engineFile);
+const engineUrl = `/assets/engine-${hash(engineBytes)}.wasm`;
+emit(engineUrl, engineBytes);
+// The sample archive the live demos search, as the worker indexes it (figures/live-prerender.ts).
+const corpusUrl = `/assets/corpus-${hash(live.corpus.json)}.json`;
+emit(corpusUrl, live.corpus.json);
+// The worker that runs the engine, bundled on its own: it shares no code with the page.
+const workerBundle = await Bun.build({
+  entrypoints: [join(root, "src/client/worker.ts")],
+  target: "browser",
+  format: "esm",
+  minify: true,
+  naming: { entry: "[name]-[hash].[ext]" },
+});
+if (!workerBundle.success) throw new AggregateError(workerBundle.logs, "The engine's worker did not bundle");
+const workerFile = workerBundle.outputs.find((f) => f.kind === "entry-point")!;
+const workerUrl = `/assets/${workerFile.path.replace(/^\.?\//, "")}`;
+emit(workerUrl, new Uint8Array(await workerFile.arrayBuffer()));
+
 /* ---------- Scripts ---------- */
 const bundle = await Bun.build({
   entrypoints: [join(root, "src/client/home.ts")],
@@ -37,6 +62,7 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
+  define: { CASS_ENGINE_WASM: JSON.stringify(engineUrl), CASS_ENGINE_WORKER: JSON.stringify(workerUrl), CASS_DEMO_CORPUS: JSON.stringify(corpusUrl) },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 let client = "";
@@ -162,3 +188,4 @@ emit(
   "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n",
 );
 console.log(`Built cass ${version}: home, ${entries.length} docs pages, ${media.size} README images.`);
+console.log(`Live demos: ${live.corpus.conversations} sessions (${live.corpus.messages} messages) from ${live.corpus.source}, indexed by engine.wasm in ${live.indexed.ms.total.toFixed(0)} ms.`);
