@@ -37,7 +37,7 @@ export function agentTag(slug: string) {
 export function renderResults(r: Result, limit = 8) {
   if (r.note) return `<p class="empty">${esc(r.note)}</p>`;
   if (!r.hits.length)
-    return `<p class="empty">No session in this sample matches. Try a shorter word: the last word also matches as a prefix, so <code>flak</code> finds “flaky”.</p>`;
+    return `<p class="empty">Nothing in this sample matches yet. Try a shorter word: the last word also matches as a prefix, so <code>flak</code> finds “flaky”.</p>`;
   const shown = r.hits.slice(0, limit);
   const groups = new Map<string, typeof shown>();
   for (const h of shown) {

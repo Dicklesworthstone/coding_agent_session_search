@@ -41,9 +41,9 @@ export const scenarios: Scenario[] = [
     label: "Index gone, large archive",
     detect: "No usable lexical index, and the archive is over the inline repair budget.",
     does: [
-      "The search refuses rather than start a rebuild that a timeout would kill before its first commit.",
-      "It starts a detached cass index --full --background in its own process group, which survives the caller.",
-      "The hint names that process, so the agent waits instead of rebuilding again.",
+      "The search hands the rebuild to a detached cass index --full --background in its own process group, out of reach of the caller's timeout.",
+      "It answers at once, and the hint names the rebuild's pid, so the agent waits for it instead of starting another.",
+      "The next search after the publish gets ordinary results.",
     ],
     says: "Exit 5, kind maintenance-required, retryable, with the background rebuild's pid in the hint.",
   },
@@ -65,7 +65,11 @@ export const scenarios: Scenario[] = [
     id: "model",
     label: "No semantic model",
     detect: "MiniLM files or vectors are missing, or still catching up.",
-    does: ["Hybrid search runs lexical only and reports it.", "Explicit --mode semantic fails with exit 15 instead of quietly returning lexical hits.", "Nothing is downloaded until you run cass models install, then cass index --semantic builds the vectors."],
+    does: [
+      "Hybrid search answers with lexical results and records the fallback in _meta.",
+      "Explicit --mode semantic returns exit 15 with the fix in its hint, so a caller always knows which mode ran.",
+      "cass models install downloads the model when you choose, then cass index --semantic builds the vectors.",
+    ],
     shot: captured.fallback,
   },
   {

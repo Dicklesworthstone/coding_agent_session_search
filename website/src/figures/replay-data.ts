@@ -10,26 +10,28 @@ export interface Step extends Shot {
 }
 
 const r = captured.replay;
+/** How long the recorded search took, as cass reported it. */
+const searchMs = (JSON.parse(r.search.out) as { budget: { elapsed_ms: number } }).budget.elapsed_ms;
 export const steps: Step[] = [
   {
     ...r.triage,
     title: "Check readiness",
-    why: "One read-only call says whether the index is ready and what to run next. This archive has no semantic model, so cass suggests lexical search while it stays optional.",
+    why: "One read-only call reports the archive's health and the commands it recommends next, so the agent knows where it stands before it searches.",
   },
   {
     ...r.search,
     title: "Search",
-    why: "Minimal fields return only what the next command needs: the file, the line, the agent and the conversation. total_matches says how many more there are.",
+    why: `Answered in ${searchMs} ms. Minimal fields return only what the next command needs: the file, the line, the agent and the conversation. total_matches says how many more there are.`,
   },
   {
     ...r.view,
     title: "Read around a hit",
-    why: "view fetches the messages around a hit from the archive, so it still works after the agent that wrote the session has pruned its log.",
+    why: "view reads the messages around a hit from cass's own archive, so it works even after the agent that wrote the session has pruned its log.",
   },
   {
     ...r.pack,
     title: "Build a handoff",
-    why: "A pack is a bounded set of cited excerpts. Its realized mode, omissions, trust tiers and warnings come back as fields an agent can branch on.",
+    why: "A pack is a token-bounded set of cited excerpts. The search mode it ran, what it left out, trust tiers and warnings all come back as fields an agent can branch on.",
   },
   {
     ...r.error,

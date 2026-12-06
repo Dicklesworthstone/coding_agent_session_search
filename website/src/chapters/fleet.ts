@@ -12,7 +12,7 @@ export const fleet: Chapter = {
   colour: "#7dcfff",
   title: "One index for *every machine*.",
   thesis:
-    "Agents run on laptops, desktops and build servers. cass copies their session files over SSH with rsync, records where each conversation came from, and searches them all from one place.",
+    "Your agents run on laptops, desktops and build servers. cass pulls their session files over SSH with rsync, records where each conversation came from, and searches every machine's history from the one in front of you.",
   sections: [
     ["setup", "Setup wizard"],
     ["mappings", "Path mappings"],
@@ -20,10 +20,10 @@ export const fleet: Chapter = {
     ["fresh", "Staying current"],
   ],
   glance: [
-    ["SSH", "rsync that never writes remotely"],
+    ["1", "command to set up"],
+    ["SSH", "rsync, read-only on remotes"],
     ["15 min", "between scheduled runs"],
     ["0", "files deleted by a sync"],
-    ["256 KiB", "mirror chunks"],
   ],
 };
 
@@ -33,12 +33,12 @@ const sourcesToml = (() => {
   if (!m) throw new Error("The README's sources.toml example was not found");
   return m[1]!;
 })();
-const config = `<div class="cfg reveal"><p class="micro">sources.toml, as the README documents it</p><pre class="fmt-raw" tabindex="0"><code>${escape(sourcesToml)}</code></pre><p>Linux keeps it in <code>~/.config/cass/</code>, macOS in <code>~/Library/Application Support/cass/</code>. The wizard writes it; you can also edit it by hand.</p></div>`;
+const config = `<div class="cfg reveal"><p class="micro">sources.toml, as the README documents it</p><pre class="fmt-raw" tabindex="0"><code>${escape(sourcesToml)}</code></pre><p>The wizard writes it, and it stays plain enough to edit by hand. Linux keeps it in <code>~/.config/cass/</code>, macOS in <code>~/Library/Application Support/cass/</code>.</p></div>`;
 
 const steps: [string, string][] = [
   ["Discover", "Reads the hosts in ~/.ssh/config, and your tailnet with --tailscale."],
   ["Probe", "Checks each host for cass, agent data, session counts, disk and memory."],
-  ["Install", "Puts cass on hosts that lack it: a checksummed binary, or a source build as a fallback."],
+  ["Install", "Puts cass on any host that needs it, as a checksummed binary or a source build."],
   ["Configure and sync", "Writes sources.toml with paths and mappings, then pulls the sessions."],
 ];
 
@@ -106,7 +106,7 @@ export const renderFleet = (ref: Refs) =>
     eyebrow: "Path mappings",
     title: "Remote paths, *local links*.",
     kicker:
-      "A project recorded on a server as `/home/dev/projects/api` does not exist on your laptop. Mappings rewrite path prefixes so file links open locally. The longest matching prefix wins, and a mapping can be limited to some agents.",
+      "Mappings rewrite a server path like `/home/dev/projects/api` to the same checkout on your laptop, so every file link opens locally. The longest matching prefix wins, and a rule can target specific agents.",
     more: ["Path mappings", "path-mappings"],
     body: mappingFigure(),
   }) +

@@ -8,12 +8,12 @@ import { blob, readme, repo } from "./facts";
 import { escape, icon } from "./parts";
 
 const GROUPS: [name: string, blurb: string, slugs: string[]][] = [
-  ["Start here", "Install, first run and what cass is for.", ["introduction", "quickstart", "why-this-exists", "screenshots", "use-cases-workflows", "system-requirements"]],
+  ["Start here", "Install, first run and what cass can do for you.",["introduction", "quickstart", "why-this-exists", "screenshots", "use-cases-workflows", "system-requirements"]],
   ["Search", "Modes, query syntax, ranking and how sessions become records.", ["key-features", "query-language-reference", "ranking-scoring-explained", "the-normalization-pipeline", "deduplication-strategy"]],
-  ["For agents", "Robot mode, answer packs, contracts and coordination.", ["agent-quickstart-robot-mode", "ai-automation-mode", "agent-mail-fallback-when-mcp-tools-are-not-exposed"]],
+  ["For agents", "Robot mode, answer packs, stable contracts and multi-agent coordination.",["agent-quickstart-robot-mode", "ai-automation-mode", "agent-mail-fallback-when-mcp-tools-are-not-exposed"]],
   ["The terminal UI", "Keys, views, themes and bookmarks.", ["complete-keyboard-reference", "command-palette", "saved-views", "density-modes", "theme-system", "bookmark-system", "toast-notification-system"]],
   ["Running cass", "Commands, configuration, freshness, recovery and safety.", ["cli-reference", "environment", "watch-mode-internals", "index-resilience-recovery", "integrity-safety", "installer-strategy", "automatic-update-checking", "shell-completions", "troubleshooting"]],
-  ["Internals", "Architecture, performance and how the project is built.", ["architecture-engineering", "deep-dive-internals", "performance-engineering-caching-warming", "the-connector-interface-polymorphism", "dependency-source-contract", "developer-workflow", "about-contributions"]],
+  ["Internals", "Architecture, performance engineering and how the project is built.",["architecture-engineering", "deep-dive-internals", "performance-engineering-caching-warming", "the-connector-interface-polymorphism", "dependency-source-contract", "developer-workflow", "about-contributions"]],
 ];
 
 /** GitHub's anchor for a heading: lowercase, punctuation and emoji dropped, spaces to hyphens. */
@@ -284,7 +284,7 @@ export function docPage(entry: Entry, html: string) {
 }
 
 export function library() {
-  return `<section class="libhead"><div class="wrap"><p class="kick"><span class="dot on" aria-hidden="true"></span>Documentation</p><h1 class="d2">The whole README, <em class="g">one page per topic</em>.</h1><p class="lede">Every section of the cass README, split by topic and searchable. Press <kbd>/</kbd> anywhere to search, or download it as one <a class="txt" href="/readme.md" download>Markdown file</a>.</p></div></section><div class="wrap libgrid">${groups
+  return `<section class="libhead"><div class="wrap"><p class="kick"><span class="dot on" aria-hidden="true"></span>Documentation</p><h1 class="d2">The whole README, <em class="g">one page per topic</em>.</h1><p class="lede">The complete cass README, split by topic and searchable. Press <kbd>/</kbd> anywhere to search, or download it as one <a class="txt" href="/readme.md" download>Markdown file</a>.</p></div></section><div class="wrap libgrid">${groups
     .map(
       (g) =>
         `<section class="libgroup" style="--chapter:${colourOf(g.name)}" aria-labelledby="g-${cleanSlug(g.name)}"><p class="micro">${((n) => `${n} page${n === 1 ? "" : "s"}`)(entries.filter((e) => e.group === g.name).length)}</p><h2 id="g-${cleanSlug(g.name)}">${escape(g.name)}</h2><p>${escape(g.blurb)}</p><ul>${entries

@@ -1,4 +1,4 @@
-import { captured, provenance } from "../captured";
+import { captured } from "../captured";
 import { themes } from "../facts";
 import { formula, MODES, rankingRows } from "../figures/ranking-data";
 import { escape } from "../layout";
@@ -13,7 +13,7 @@ export const terminal: Chapter = {
   colour: "#e0af68",
   title: "A search box that *keeps up with you*.",
   thesis:
-    "Run cass with no arguments for a full-screen search interface. Type, and hits arrive grouped by agent with up to three lines of context each. Press Enter to read the whole conversation, with Markdown rendered and tool calls folded away.",
+    "Type cass for a full-screen search interface. Hits arrive as you type, grouped by agent, with up to three lines of context each. Enter opens the whole conversation with Markdown rendered and tool calls folded away.",
   sections: [
     ["screens", "The interface"],
     ["ranking", "Ranking"],
@@ -69,7 +69,7 @@ const rankingFigure = () =>
     name: "ranking",
     todo: "Pick a mode to re-rank the same eight hits",
     kind: "live",
-    note: "The formulas from `src/ui/ranking.rs`: recency = 0.5^(age in days ÷ 14), and relevance is the engine score rescaled so the loaded hits span 0 to 1. The eight hits, their scores and ages are invented. Every hit of one search shares a match class, so Match quality orders like Relevance heavy unless the wildcard fallback mixed classes.",
+    note: "The formulas from `src/ui/ranking.rs`, run on eight sample hits: recency = 0.5^(age in days ÷ 14), and relevance is the engine score rescaled so the loaded hits span 0 to 1. Match quality puts exact matches ahead of wildcard ones, so on a set of exact hits it orders like Relevance heavy.",
     body: `<div class="rk">${seg("mode", "Ranking mode", MODES, "balanced")}<p class="rk-formula" aria-live="polite" data-formula>${formula("balanced")}</p><ol class="rk-list" data-list>${rankingRows("balanced")}</ol></div>`,
   });
 
@@ -90,9 +90,12 @@ const keys: [k: string[], what: string][] = [
 const keysBody = () =>
   `<ul class="keys reveal">${keys
     .map(([k, what]) => `<li><span class="caps">${k.map((x) => `<kbd>${escape(x)}</kbd>`).join("<span>+</span>")}</span><span>${escape(what)}</span></li>`)
-    .join("")}</ul><p class="keys-note reveal">The ${spell(themes)} themes include high-contrast and colorblind-safe presets. <code>cass tui --inline</code> keeps your scrollback, and <code>--asciicast</code> records a session for a bug report.</p>`;
+    .join("")}</ul><p class="keys-note reveal">The ${spell(themes)} themes include high-contrast and colorblind-safe presets. <code>cass tui --inline</code> keeps your scrollback, and <code>--asciicast</code> records a session as a shareable demo.</p>`;
 
-const exportBody = () => `<div class="ex"><div class="ex-card reveal"><p class="micro">One conversation</p>${term(captured.exportHtml, "cass")}<p class="ex-prov">${escape(provenance)}</p><ul class="ex-facts"><li><b>Offline</b><span>Layout and conversation inlined; only the syntax highlighter loads from a CDN, pinned by hash.</span></li><li><b>Encrypted</b><span><code>--encrypt --password-stdin</code>: AES-256-GCM, a PBKDF2 key of 600,000 iterations, decrypted in the browser.</span></li><li><b>Redacted</b><span>Credentials removed by default; <code>--messages-only</code> keeps just prompts and replies.</span></li></ul></div><div class="ex-card reveal"><p class="micro">A whole archive</p>${cmd("cass pages")}<ul class="ex-facts"><li><b>Deploys</b><span>A searchable static site of your sessions, to GitHub Pages or Cloudflare Pages.</span></li><li><b>Key slots</b><span>AES-256-GCM; each password or recovery secret wraps the data key in its own slot, so one can be revoked without re-encrypting. Argon2id, 64 MiB.</span></li><li><b>Fails closed</b><span>The public profile strips usernames, hosts, emails and home paths; a credential found by the final scan stops the export.</span></li></ul></div></div>`;
+/** The recorded export's own report of what it wrote. */
+const exported = (JSON.parse(captured.exportHtml.out) as { exported: { messages_count: number; size_bytes: number } }).exported;
+
+const exportBody = () => `<div class="ex"><div class="ex-card reveal"><p class="micro">One conversation</p>${term(captured.exportHtml, "cass")}<p class="ex-prov">Real output of ${escape(captured.version)}: ${exported.messages_count} messages in one ${Math.round(exported.size_bytes / 1000)} KB file.</p><ul class="ex-facts"><li><b>One file</b><span>Layout, styles and conversation inlined, so it opens straight from disk with no server.</span></li><li><b>Encrypted</b><span><code>--encrypt --password-stdin</code>: AES-256-GCM, a PBKDF2 key of 600,000 iterations, decrypted in the browser.</span></li><li><b>Redacted</b><span>Credentials removed by default; <code>--messages-only</code> keeps just prompts and replies.</span></li></ul></div><div class="ex-card reveal"><p class="micro">A whole archive</p>${cmd("cass pages")}<ul class="ex-facts"><li><b>Deploys</b><span>A searchable static site of your sessions, to GitHub Pages or Cloudflare Pages.</span></li><li><b>Key slots</b><span>AES-256-GCM with Argon2id (64 MiB). Each password or recovery secret wraps the data key in its own slot, so you revoke one without re-encrypting.</span></li><li><b>Fails closed</b><span>The public profile strips usernames, hosts, emails and home paths, and a credential found by the final scan stops the export.</span></li></ul></div></div>`;
 
 export const renderTerminal = (ref: Refs) =>
   chapterOpen(terminal) +
@@ -102,7 +105,7 @@ export const renderTerminal = (ref: Refs) =>
     eyebrow: "The interface",
     title: "Every agent, *side by side*.",
     kicker:
-      "Each agent gets its own color, so a mixed list stays readable. Built on FrankenTUI, it drops borders and animation by itself when frames run late. On a first run it indexes in the background and search goes live when that lands.",
+      "Each agent gets its own color, so a mixed list reads at a glance. Built on FrankenTUI, it holds a fixed frame budget and trims borders and animation on its own to stay responsive under load. On a first run it indexes in the background, and search goes live the moment that lands.",
     more: ["Keyboard reference", "complete-keyboard-reference"],
     body: screens(),
   }) +
@@ -130,7 +133,7 @@ export const renderTerminal = (ref: Refs) =>
     eyebrow: "Export",
     title: "Share a session as *one HTML file*.",
     kicker:
-      "Ctrl+E on a conversation, or `cass export-html`, writes one page with dark and light themes, folded tool calls and its own search box. `cass pages` does the same for a whole archive, encrypted.",
+      "Ctrl+E on a conversation, or `cass export-html`, writes one page with dark and light themes, folded tool calls and its own search box. `cass pages` publishes a whole archive as a searchable static site, encrypted on request.",
     more: ["HTML export", "html-session-export"],
     body: exportBody(),
   }) +

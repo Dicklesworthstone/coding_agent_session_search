@@ -1,5 +1,5 @@
 import { agents } from "../agents";
-import { captured, provenance } from "../captured";
+import { captured } from "../captured";
 import { corpus } from "../figures/corpus";
 import { sampleDetail, samples } from "../figures/formats-data";
 import { fusionMeta, fusionRows } from "../figures/fusion-data";
@@ -17,7 +17,7 @@ export const archive: Chapter = {
   colour: "#7aa2f7",
   title: "The answers are *already on your disk*.",
   thesis:
-    "Every coding agent writes down what you asked and what it did, each in its own folder and format. Last month's fix might sit in a Codex rollout, a Cursor SQLite database or an Aider Markdown log. cass reads all of them into one archive and one index.",
+    "Every coding agent logs what you asked and what it did, each in its own folder and format. Last month's fix might sit in a Codex rollout, a Cursor SQLite database or an Aider Markdown log. cass reads all of them into one archive with one index, and finds that fix in milliseconds.",
   sections: [
     ["formats", "Thirty-five formats"],
     ["query", "Query syntax"],
@@ -57,9 +57,9 @@ const storageBar = () =>
     .join("")}</ul></div>`;
 
 const modes: [name: string, tag: string, rows: [string, string][]][] = [
-  ["Lexical", "", [["Finds", "Exact words, prefixes, phrases and wildcards"], ["How", "BM25 over the Quill index"], ["Needs", "Nothing; always available"]]],
-  ["Semantic", "", [["Finds", "The same idea in other words"], ["How", "MiniLM embeddings, computed on your machine"], ["Needs", "An opt-in 90 MB model and its vectors"]]],
-  ["Hybrid", "default", [["Finds", "Both, in one ranked list"], ["How", "Reciprocal rank fusion, K = 60"], ["Needs", "Runs lexical alone without the model, and says so"]]],
+  ["Lexical", "", [["Finds", "Exact words, prefixes, phrases and wildcards"], ["How", "BM25 over the Quill index"], ["Setup", "None: ready after the first index"]]],
+  ["Semantic", "", [["Finds", "The same idea in other words"], ["How", "Pure-Rust MiniLM embeddings, computed on your machine"], ["Setup", "A 90 MB model download, then one vector build"]]],
+  ["Hybrid", "default", [["Finds", "Both, in one ranked list"], ["How", "Reciprocal rank fusion, K = 60"], ["Setup", "None: lexical from day one, fused with meaning once semantic is set up"]]],
 ];
 const modeCards = () =>
   `<ul class="modes reveal">${modes
@@ -79,8 +79,8 @@ const formatsFigure = () => {
   return figure({
     name: "formats",
     todo: "Pick an agent to see where it keeps sessions and what cass stores",
-    kind: "example",
-    note: `${provenance} \`cass capabilities --json\` lists the connectors in your build.`,
+    kind: "real",
+    note: `Captured from ${captured.version} on a ${captured.archive.conversations}-session sample archive. \`cass capabilities --json\` lists every connector in your build.`,
     body: `<div class="fmt"><div class="fmt-list"><p class="micro">${agents.length} connectors · <span class="has-key"></span> with a real sample</p><ul role="list">${list}</ul></div><div class="fmt-detail" aria-live="polite" data-detail>${sampleDetail("claude_code")}</div></div>`,
   });
 };
@@ -94,9 +94,9 @@ const searchFigure = () => {
     .join("");
   return figure({
     name: "search",
-    todo: `Type a query, or pick an example, to search ${corpus.length} invented sessions`,
+    todo: `Type a query or pick an example: ${corpus.length} sample sessions, searched on every keystroke`,
     kind: "live",
-    note: "A small BM25 index in this page, over sessions written for it. It follows cass's query grammar: `NOT` binds tightest, then `AND`, then `OR`, and parentheses group. It is not cass's engine; cass runs Quill, and expands suffix and substring wildcards over the term dictionary, at most 16,384 terms per pattern.",
+    note: "A BM25 index running in your browser, with cass's query grammar: `NOT` binds tightest, then `AND`, then `OR`, and parentheses group. cass itself runs the Quill engine, which expands each suffix or substring wildcard across up to 16,384 dictionary terms.",
     body: `<div class="win sx"><form class="win-search" role="search" action="#" data-search><label class="win-label" for="demo-q">Query</label><input id="demo-q" type="search" value="${escape(DEFAULT_QUERY)}" autocomplete="off" spellcheck="false" maxlength="120" aria-describedby="demo-status"></form><div class="win-try" role="group" aria-label="Example queries">${suggestions
       .map(([q, shows]) => `<button type="button" data-q="${escape(q)}" title="${escape(shows)}">${escape(q)}</button>`)
       .join("")}</div><dl class="sx-parse" data-parse>${parseInfo(r)}</dl><div class="win-chips" role="group" aria-label="Filter by agent"><button type="button" data-agent="" aria-pressed="true">All agents</button>${chips}</div><div class="win-results" data-results tabindex="0" aria-label="Results">${renderResults(r)}</div><div class="win-status"><span id="demo-status" data-status aria-live="polite">${status(r)}</span><span data-ms>BM25 in your browser</span></div></div>`,
@@ -107,8 +107,8 @@ const fusionFigure = () =>
   figure({
     name: "fusion",
     todo: "Switch modes and move K to see how the two lists combine",
-    kind: "example",
-    note: `Each list contributes 1 / (K + rank) for every result it holds; cass uses K = 60. The sessions and their ranks in the table are illustrative. With the model switched off, the output shown is real: ${captured.version} on the sample archive, which has no model installed.`,
+    kind: "live",
+    note: `The fusion cass runs: each list adds 1 / (K + rank) for every result it holds, with K = 60, here over sample rankings. Switch the model off to see real output from ${captured.version}.`,
     body: `<div class="fu"><div class="fu-controls">${seg(
       "mode",
       "Search mode",
@@ -129,7 +129,7 @@ export const renderArchive = (ref: Refs) =>
     eyebrow: "Connectors",
     title: `${spell(agents.length, true)} formats, *one schema*.`,
     kicker:
-      "Each connector finds its agent's sessions and maps them to one schema: conversations, messages, roles, timestamps and tool calls. Session files are only ever read.",
+      "Each connector finds its agent's sessions and maps them to one schema: conversations, messages, roles, timestamps and tool calls. A Codex rollout, a Cursor database and an Aider log answer the same query.",
     more: ["How normalization works", "the-normalization-pipeline"],
     body: storageBar() + formatsFigure(),
   }) +
@@ -139,7 +139,7 @@ export const renderArchive = (ref: Refs) =>
     eyebrow: "Search as you type",
     title: "Results on *every keystroke*.",
     kicker:
-      "Word prefixes are indexed ahead of time, so `cal` already finds `calculate` and the TUI can rerun the query on every key. Boolean operators, phrases and wildcards work the same in the TUI and in robot mode.",
+      "Word prefixes are indexed ahead of time, so `cal` already finds `calculate` and the TUI reruns the query on every key. Boolean operators, phrases and wildcards work the same in the TUI and in robot mode.",
     more: ["Query language reference", "query-language-reference"],
     body:
       specs([
@@ -155,7 +155,7 @@ export const renderArchive = (ref: Refs) =>
     eyebrow: "Search modes",
     title: "Exact words, similar meaning, *or both*.",
     kicker:
-      "Semantic search is opt-in: `cass models install` downloads the model once and `cass index --semantic` builds the vectors. Alt+S in the TUI, or `--mode` in robot mode, switches between the three.",
+      "Hybrid, the default, fuses BM25 with MiniLM embeddings computed on your machine, so a question in your own words finds the session that used different ones. `cass models install` and `cass index --semantic` add the semantic half; Alt+S or `--mode` switches modes.",
     more: ["Search modes in the docs", "search-modes"],
     body: modeCards() + fusionFigure(),
   }) +

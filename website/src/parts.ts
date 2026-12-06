@@ -6,9 +6,9 @@ export const escape = (s: string) =>
 /** Where a heading of the README is published: a slug of its title, resolved by the docs build. */
 export type Refs = (slug: string) => string;
 
-/** The small tag on a figure: whether it computes live, or walks through fixed data. */
-export type Kind = "live" | "example";
-const KIND: Record<Kind, string> = { live: "Interactive", example: "Worked example" };
+/** The small tag on a figure: whether it computes live in the page, or replays output captured from the cass binary. */
+export type Kind = "live" | "real";
+const KIND: Record<Kind, string> = { live: "Interactive", real: "Real output" };
 
 const ICONS = {
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>',

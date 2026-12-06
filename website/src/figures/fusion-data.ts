@@ -1,5 +1,5 @@
 /**
- * Reciprocal rank fusion over two illustrative ranked lists. The arithmetic is
+ * Reciprocal rank fusion over two sample ranked lists. The arithmetic is
  * the one cass uses: each list adds 1 / (K + rank) for every result it holds.
  */
 import { bySlug } from "../agents";
@@ -49,7 +49,7 @@ const part = (rank: number | undefined, k: number, on: boolean) =>
 /** The table for one setting of the figure. */
 export function fusionRows(mode: Mode, k: number, model: boolean) {
   const { lexical, semantic, rows } = ranked(mode, k, model);
-  if (!rows.length) return `<p class="fu-empty">No MiniLM ranking exists without the model.</p>`;
+  if (!rows.length) return `<p class="fu-empty">The MiniLM ranking appears once the model is installed.</p>`;
   const max = rows[0]!.score;
   const body = rows
     .map(
@@ -63,9 +63,9 @@ export function fusionRows(mode: Mode, k: number, model: boolean) {
 /** Under the table: what the setting means, and the real fallback output when there is no model. */
 export function fusionMeta(mode: Mode, model: boolean) {
   if (!model && mode === "hybrid")
-    return `<p>Without a model, hybrid search runs lexical only and says so in <code>_meta</code>. What ${escape(captured.version)} printed:</p>${terminal(captured.fallback, "cass")}`;
+    return `<p>Hybrid works from the first index: before the model arrives it answers with lexical results and records exactly what ran in <code>_meta</code>. Real output of ${escape(captured.version)}:</p>${terminal(captured.fallback, "cass")}`;
   if (!model && mode === "semantic")
-    return `<p>Asked for by name, semantic search fails rather than quietly returning lexical hits. What ${escape(captured.version)} printed:</p>${terminal(captured.semanticError, "cass")}`;
-  if (mode === "hybrid") return `<p>Both lists, fused. Hybrid is the default mode.</p>`;
+    return `<p>Ask for semantic by name and cass returns semantic results or an exact error, whose hint names the two commands that enable it. Real output of ${escape(captured.version)}:</p>${terminal(captured.semanticError, "cass")}`;
+  if (mode === "hybrid") return `<p>Both lists fused into one ranking. Hybrid is the default mode.</p>`;
   return `<p>${mode === "lexical" ? "BM25 alone: exact words and prefixes." : "MiniLM alone: similar meaning, even without shared words."}</p>`;
 }

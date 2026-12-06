@@ -375,7 +375,7 @@ export class Index {
       parsed,
       matchType: matchType(parsed.root),
       structure: structure(parsed.root),
-      note: negOnly ? "A query needs at least one term to include, not only terms to exclude." : undefined,
+      note: negOnly ? "Add a term to include: exclusions narrow a search, so they need something to narrow." : undefined,
       ms: typeof performance === "undefined" ? 0 : performance.now() - t0,
     };
   }

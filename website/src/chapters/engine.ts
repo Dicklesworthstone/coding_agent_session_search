@@ -13,7 +13,7 @@ export const engine: Chapter = {
   colour: "#bb9af7",
   title: "History in SQLite, *indexes on demand*.",
   thesis:
-    "Conversations live in a SQLite database written by FrankenSQLite, a SQLite engine in Rust. The search index and the vectors are derived from it, so when one is missing, stale or damaged, cass rebuilds it from the archive in the background. No conversation depends on an index surviving.",
+    "Conversations live in a SQLite database written by FrankenSQLite, a SQLite engine in Rust. The search index and the vectors derive from it, so when one is missing, stale or damaged, cass rebuilds it from the archive in the background. Your history never depends on an index surviving.",
   sections: [
     ["pipeline", "Architecture"],
     ["recovery", "Self-repair"],
@@ -47,8 +47,7 @@ const recoveryFigure = () =>
   figure({
     name: "recovery",
     todo: "Pick a failure to see how cass handles it",
-    kind: "example",
-    note: "Where the sample archive could reproduce a case, the output shown is real; the others state the documented result. Every repair path rebuilds derived data from the archive, and corrupt artifacts are quarantined for inspection, not deleted.",
+    note: "Every repair path rebuilds derived data from the archive, and cass keeps any damaged artifact in quarantine for you to inspect.",
     body: `<div class="rc"><div class="rc-tabs" role="group" aria-label="Failure">${scenarios
       .map((s, i) => `<button type="button" data-s="${s.id}" aria-pressed="${i === 0}">${escape(s.label)}</button>`)
       .join("")}</div><div class="rc-detail" aria-live="polite" data-detail>${scenarioDetail(scenarios[0]!)}</div></div>`,
@@ -108,7 +107,7 @@ export const renderEngine = (ref: Refs) =>
     id: "suite",
     eyebrow: "The Franken suite",
     title: "Built on *its own libraries*.",
-    kicker: "cass is the main user of a set of Rust libraries by the same author. Each is a separate project you can use on its own.",
+    kicker: "cass runs on its author's own Rust libraries: a SQLite engine, a search engine, a terminal UI framework and an async runtime. Each one is a separate project you can use on its own.",
     body: suiteBody(),
   }) +
   section({

@@ -15,6 +15,6 @@ export function sampleDetail(slug: string) {
   const s = samples[slug];
   const head = `<p class="fmt-where"><span class="agent" style="--a:${a.color}"><span class="glyph" aria-hidden="true">${a.glyph}</span>${escape(a.name)}</span><code>${escape(s?.path ?? a.where)}</code><span class="fmt-kind">${escape(a.format)}</span></p>`;
   if (!s)
-    return `${head}<div class="fmt-none"><p>cass reads ${escape(a.name)} sessions from <code>${escape(a.where)}</code> (${escape(a.format)}) and stores them in the same conversation and message records as every other agent.</p><p>Agents marked with a dot have a real sample to compare.</p></div>`;
+    return `${head}<div class="fmt-none"><p>cass reads ${escape(a.name)} sessions from <code>${escape(a.where)}</code> (${escape(a.format)}) into the same conversation and message records as every other agent, so one query searches them together.</p><p>Pick an agent with a dot to see its file on disk beside what cass stored.</p></div>`;
   return `${head}<div class="fmt-pair"><div class="fmt-col"><p class="micro">The file on disk</p><pre class="fmt-raw" tabindex="0"><code>${escape(s.raw)}</code></pre></div><div class="fmt-col"><p class="micro">What cass stored</p>${terminal(s.stored, "cass")}</div></div>`;
 }

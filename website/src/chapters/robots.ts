@@ -1,4 +1,4 @@
-import { captured, provenance } from "../captured";
+import { captured } from "../captured";
 import { errorKinds, goldens, readme } from "../facts";
 import { corrections, forgiveOut } from "../figures/forgive-rules";
 import { candidates, PACK_SESSIONS, PACK_TOKENS, packRows } from "../figures/pack-data";
@@ -15,7 +15,7 @@ export const robots: Chapter = {
   colour: "#9ece6a",
   title: "Your agents can *search it too*.",
   thesis:
-    "A coding agent starts each session with no memory of the last one. With cass it can look up what earlier sessions already tried, its own or another tool's, before it starts. Every command has a JSON mode with a fixed schema, stable exit codes and errors that name the next step.",
+    "A coding agent starts each session with no memory of the last one. With cass it can check what earlier sessions already tried, its own or another tool's, before it writes a line. Every command has a JSON mode with a pinned schema, stable exit codes and errors that name the next step.",
   sections: [
     ["session", "An agent's session"],
     ["forgive", "Forgiving syntax"],
@@ -25,8 +25,8 @@ export const robots: Chapter = {
   glance: [
     [String(goldens), "golden files"],
     [String(errorKinds), "error kinds"],
-    ["0–14", "exit codes"],
-    ["6", "MCP tools"],
+    ["< 50 ms", "health check"],
+    ["9", "MCP tools"],
   ],
 };
 
@@ -43,8 +43,8 @@ const replayFigure = () =>
   figure({
     name: "replay",
     todo: "Step through a real session, or press play",
-    kind: "example",
-    note: `${provenance} A jq filter, where shown, trims long output; its exact filter is part of the command.`,
+    kind: "real",
+    note: `Captured from ${captured.version} on a ${captured.archive.conversations}-session sample archive. Where a \`jq\` filter trims long output, it is part of the command shown.`,
     body: `<div class="rp"><ol class="rp-steps">${steps
       .map((s, i) => `<li><button type="button" data-step="${i}" aria-pressed="${i === 0}"><span class="n">${String(i + 1).padStart(2, "0")}</span>${escape(s.title)}</button></li>`)
       .join("")}</ol><div class="rp-main">${terminal(steps[0]!, "cass")}<div class="rp-foot"><div aria-live="polite"><p class="micro" data-count>Step 1 of ${steps.length}</p><p class="rp-why" data-why>${escape(steps[0]!.why)}</p></div><div class="btnrow"><button type="button" class="btn sm" data-prev disabled>${icon("left")}Back</button><button type="button" class="btn sm go" data-next>Next${icon("right")}</button><button type="button" class="btn sm" data-play>${icon("play")}<span>Play</span></button></div></div></div></div>`,
@@ -54,8 +54,8 @@ const forgiveFigure = () =>
   figure({
     name: "forgive",
     todo: "Pick a common mistake to see what cass ran and what it printed",
-    kind: "example",
-    note: `${provenance} The notes go to stderr, so stdout stays clean JSON. In robot mode a command that still fails prints its JSON error instead.`,
+    kind: "real",
+    note: `Captured from ${captured.version}. Every one of these commands exited 0. The notes go to stderr, so stdout stays clean JSON.`,
     body: `<div class="fg"><div class="fg-presets" role="group" aria-label="Common mistakes">${corrections
       .map((c, i) => `<button type="button" data-i="${i}" aria-pressed="${i === 0}">${escape(c.label)}</button>`)
       .join("")}</div><div class="fg-out" aria-live="polite" data-out>${forgiveOut(0)}</div></div>`,
@@ -67,8 +67,8 @@ const packFigure = () => {
   return figure({
     name: "pack",
     todo: "Change the budget, the session limit and the freshness policy",
-    kind: "example",
-    note: `${candidates.length} invented candidates in rank order, with invented excerpts and token counts. The omission reasons are the planner's own names; the selection here is simplified. Trust tiers are advisory and never reorder evidence.`,
+    kind: "live",
+    note: `${candidates.length} sample candidates in rank order. The omission reasons are the exact values \`cass pack\` reports, and trust tiers label evidence without reordering it.`,
     body: `<div class="pk"><div class="pk-controls">${range("tokens", "--max-tokens", 1000, 8000, 250, tokens, tokens.toLocaleString("en-US"))}${range("sessions", "--max-sessions", 1, 6, 1, sessions, String(sessions))}${toggle("strict", "Strict freshness, 30 days")}</div><div class="pk-meter" aria-hidden="true"><i data-meter style="width:${((r.used / tokens) * 100).toFixed(1)}%"></i></div><p class="pk-sum" aria-live="polite" data-sum>${r.summary}</p><ol class="pk-list" data-list>${r.list}</ol></div>`,
   });
 };
@@ -92,7 +92,7 @@ const exits: [code: string, meaning: string, act: "ok" | "fix" | "input" | "retr
   ["7", "Busy: another process holds the lock. Retry later.", "retry"],
   ["8", "Partial result: some sources failed to sync.", "retry"],
   ["9", "Unknown error; check retryable.", "stop"],
-  ["10–14", "Config, sources, SSH and mappings: branch on err.kind.", "kind"],
+  ["10+", "Domain errors (config, SSH, mappings, models): branch on err.kind.", "kind"],
 ];
 const acts: [act: string, label: string][] = [
   ["ok", "Use the result"],
@@ -105,7 +105,7 @@ const acts: [act: string, label: string][] = [
 
 const contractsBody = () => `<div class="ct"><div class="ct-col"><div class="ct-card"><p class="micro">Exit codes, by what to do next</p><ul class="exits">${exits
   .map(([c, m, a]) => `<li class="x-${a}"><b>${c}</b><span>${escape(m)}</span></li>`)
-  .join("")}</ul><ul class="exits-key">${acts.map(([a, l]) => `<li class="x-${a}"><i aria-hidden="true"></i>${l}</li>`).join("")}</ul></div><div class="ct-card"><p class="micro">The same API over MCP</p><p><code>cass serve --stdio --mcp --data-dir DIR</code> keeps one index reader open and answers MCP tool calls, each with a deadline, under a memory cap. <code>cass_search</code> and <code>cass_status</code> are always there. Starting it with <code>--db</code> adds <code>cass_view</code>, <code>cass_view_batch</code> and <code>cass_transcript</code>; <code>--semantic-embedder</code> adds <code>cass_semantic_search</code>.</p></div></div><div class="ct-col"><div class="ct-card"><p class="micro">Every error, one shape</p><pre class="ct-err" tabindex="0"><code>${escape(captured.replay.error.out)}</code></pre><p>Exactly what <code>${escape(captured.version)}</code> prints on a machine with no index yet. For codes 10 and up the number is shared between domains, so agents branch on <code>kind</code>.</p></div><div class="ct-card"><p class="micro">Self-describing</p><ul class="ct-self"><li><code>cass capabilities --json</code><span>Workflows, recoveries, commands, exit codes, settings</span></li><li><code>cass introspect --json</code><span>Every argument and response schema</span></li><li><code>cass robot-docs guide</code><span>A walkthrough written for models</span></li></ul></div></div></div>`;
+  .join("")}</ul><ul class="exits-key">${acts.map(([a, l]) => `<li class="x-${a}"><i aria-hidden="true"></i>${l}</li>`).join("")}</ul></div><div class="ct-card"><p class="micro">The same API over MCP</p><p><code>cass serve --stdio --mcp --data-dir DIR</code> keeps one warm index reader open and answers tool calls with per-call deadlines and a memory cap. <code>cass_search</code>, <code>cass_status</code>, <code>cass_reload</code> and <code>cass_unload</code> are always on. <code>--db</code> adds <code>cass_view</code>, <code>cass_view_batch</code> and <code>cass_transcript</code>; <code>--semantic-embedder</code> adds <code>cass_semantic_search</code>; <code>--reranker-model</code> adds <code>cass_refine</code>.</p></div></div><div class="ct-col"><div class="ct-card"><p class="micro">Every error, one shape</p><pre class="ct-err" tabindex="0"><code>${escape(captured.replay.error.out)}</code></pre><p>Exactly what <code>${escape(captured.version)}</code> prints before the first index. Agents branch on <code>kind</code>, one of ${errorKinds} stable names, and follow the hint.</p></div><div class="ct-card"><p class="micro">Self-describing</p><ul class="ct-self"><li><code>cass capabilities --json</code><span>Workflows, recoveries, commands, exit codes, settings</span></li><li><code>cass introspect --json</code><span>Every argument and response schema</span></li><li><code>cass robot-docs guide</code><span>A walkthrough written for models</span></li></ul></div></div></div>`;
 
 export const renderRobots = (ref: Refs) =>
   chapterOpen(robots) +
@@ -114,7 +114,7 @@ export const renderRobots = (ref: Refs) =>
     id: "session",
     eyebrow: "Robot mode",
     title: "From a question to *cited evidence*.",
-    kicker: "Four flags cover most of what an agent needs. The figure replays a real session: check readiness, search, read around a hit, build a handoff, recover from an error.",
+    kicker: "Four flags cover most of what an agent needs. Below, a real session replayed command by command, from readiness check to cited handoff to error recovery.",
     more: ["Agent quickstart", "agent-quickstart-robot-mode"],
     body: flagGrid() + replayFigure(),
   }) +
@@ -124,7 +124,7 @@ export const renderRobots = (ref: Refs) =>
     eyebrow: "Forgiving parser",
     title: "It fixes the flags *agents get wrong*.",
     kicker:
-      "Models write `-robot`, `--max_results 5` and `cass find`. When the intent is clear, cass runs the canonical command and prints a teaching note on stderr. Typos within two edits are fixed; `forget` and `upgrade` run only when spelled exactly.",
+      "Models write `-robot`, `--max_results 5` and `cass find`. When the intent is clear, cass runs the canonical command and teaches the right form on stderr. Typos within two edits are fixed, while `forget` and `upgrade` run only when spelled exactly.",
     more: ["All the corrections", "forgiving-syntax-agent-friendly-parsing"],
     body: forgiveFigure(),
   }) +

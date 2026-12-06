@@ -6,7 +6,7 @@ import { privacy, renderPrivacy } from "./chapters/privacy";
 import { blurb, renderRobots, robots } from "./chapters/robots";
 import { renderTerminal, terminal } from "./chapters/terminal";
 import { captured } from "./captured";
-import { goldens, install, secretPatterns, themes, version } from "./facts";
+import { install, secretPatterns, themes, version } from "./facts";
 import { escape } from "./layout";
 import { cmd, icon, spell, type Refs } from "./parts";
 import { converge, ilArchive, ilEngine, ilFleet, ilRedact, ilRobot } from "./visuals";
@@ -18,18 +18,18 @@ export const homeNav = chapters
   .join("");
 
 const stats: [n: string, label: string, note: string, to: string][] = [
-  [String(agents.length), "agent formats", "JSONL, SQLite, Markdown and JSON, read where they lie.", "#formats"],
+  [String(agents.length), "agent formats", "JSONL, SQLite, Markdown and JSON, read in place.", "#formats"],
+  ["< 60 ms", "engine query", "Fast enough to rerun on every keystroke.", "#query"],
   ["3", "search modes", "Exact words, similar meaning, or both fused.", "#modes"],
   [String(secretPatterns), "secret patterns", "Scrubbed before anything is indexed.", "#redact"],
   ["0", "servers to run", "Index, search and embeddings stay local.", "#network"],
-  [String(goldens), "golden files", "Pin the JSON your agents parse.", "#contracts"],
 ];
 
 const hero = () => `
 <section class="hero" aria-labelledby="hero-title"><div class="glow" aria-hidden="true"></div><div class="wrap hero-grid"><div class="hero-copy">
 <p class="pill"><span class="dot on" aria-hidden="true"></span>Open source<i></i><span class="v">v${escape(version)}</span><i class="os"></i><span class="os">Linux · macOS · Windows</span></p>
 <h1 class="d1" id="hero-title"><span>Every coding agent’s history,</span> <em class="g">in one search.</em></h1>
-<p class="lede">cass indexes the sessions that Claude Code, Codex, Cursor, Gemini CLI, Aider and ${agents.length - 5} other coding agents leave on your disk. Search them as you type in the terminal, or let your agents query the same index as JSON. It runs on your machine and never edits a session file.</p>
+<p class="lede">cass indexes the sessions Claude Code, Codex, Cursor, Gemini CLI, Aider and ${agents.length - 5} other coding agents leave on your disk, then searches all of them in milliseconds as you type. Your agents query the same index as JSON or over MCP. It runs on your machine and leaves every session file exactly as your agents wrote it.</p>
 <div class="cta"><a class="btn go" href="#install">Install cass${icon("down")}</a><a class="btn" href="#tour">See it work${icon("right")}</a></div>
 ${cmd(install.brew, "Homebrew")}
 </div><figure class="hero-map">${converge()}<figcaption class="cv-cap"><span class="micro">Read it as</span><b>Terminal UI</b><b>Robot JSON</b><b>MCP server</b><b>HTML export</b></figcaption></figure></div></section>
@@ -39,16 +39,16 @@ ${cmd(install.brew, "Homebrew")}
 
 /** Where the numbered markers sit on the real screenshot, in percent of its width and height. */
 const callouts: [x: number, y: number, title: string, text: string][] = [
-  [10.5, 5.9, "The query", "Typed into the search bar; the line above names the theme, the search mode (Hybrid) and the ranking (Standard)."],
-  [38.8, 8.3, "Filters", "Agent, workspace, time and source. F3 to F11 set them from the keyboard."],
-  [33.6, 17.9, "One pane per agent", "20 hits in 4 panes, each in its agent’s color; “+2” marks two more panes off to the right."],
+  [10.5, 5.9, "The query", "Results refresh on every keystroke. The line above names the theme, the search mode (Hybrid) and the ranking (Standard)."],
+  [38.8, 8.3, "Filters", "Agent, workspace, time and source, each a function key away (F3 to F11)."],
+  [33.6, 17.9, "One pane per agent", "20 hits in 4 panes, each in its agent’s color; “+2” marks two more panes to the right."],
   [85, 56, "The conversation", "The selected hit, with Messages, Snippets, Raw and JSON tabs. Enter opens it full screen."],
-  [93.5, 96.4, "The status line", "Loaded 20 results in 3 ms, and it says outright that search fell back to lexical: this archive has no semantic model."],
+  [93.5, 96.4, "The status line", "20 results loaded in 6 ms, beside index health, view density and the active mode and ranking."],
 ];
 
 /** A real screenshot of the whole TUI (capture/capture.ts), with its parts numbered. */
 const tour = () => `
-<section class="tour" id="tour" aria-labelledby="tour-title"><div class="wrap"><div class="tour-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>The terminal UI</p><h2 class="d2" id="tour-title">Four agents’ answers, <em class="g">one screen</em>.</h2><p class="lede">A real screenshot of ${escape(captured.version)} searching a sample archive for <code>lock</code>. Run <code>cass</code> with no arguments to get it.</p></div>
+<section class="tour" id="tour" aria-labelledby="tour-title"><div class="wrap"><div class="tour-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>The terminal UI</p><h2 class="d2" id="tour-title">Four agents’ answers, <em class="g">one screen</em>.</h2><p class="lede">A real screenshot of ${escape(captured.version)} searching a sample archive for <code>lock</code>: 20 hits from four agents in 6 ms. Type <code>cass</code> to open it.</p></div>
 <div class="tour-grid"><figure class="tour-shot reveal"><a href="/media/tui-search-1600.webp" data-zoom data-alt="The whole cass screen searching for “lock”." aria-label="Open the screenshot full size"><img src="/media/tui-search-1600.webp" srcset="/media/tui-search-800.webp 800w, /media/tui-search-1600.webp 1600w" sizes="(max-width: 1099px) 100vw, 860px" width="1600" height="940" alt="The cass terminal interface searching for “lock”: a search bar and filter chips at the top, a Claude Code pane and a Codex pane of results, the selected conversation in a detail pane on the right, and a status line at the bottom." loading="lazy" decoding="async">${callouts
   .map(([x, y], i) => `<span class="pin" style="left:${x}%;top:${y}%" aria-hidden="true">${i + 1}</span>`)
   .join("")}<span class="zoom" aria-hidden="true">${icon("zoom")}</span></a></figure>
@@ -60,7 +60,7 @@ const cards: { to: string; colour: string; label: string; title: string; text: s
     colour: archive.colour,
     label: "The archive",
     title: `${agents.length} agents, one archive`,
-    text: "Connectors read each agent’s sessions where they already live and map them to one schema. Session files are only ever read.",
+    text: "Connectors read each agent’s sessions in place and map them to one schema of conversations, messages, roles and tool calls.",
     tags: ["cass index", "cass capabilities"],
     art: ilArchive(),
   },
@@ -69,7 +69,7 @@ const cards: { to: string; colour: string; label: string; title: string; text: s
     colour: robots.colour,
     label: "For agents",
     title: "JSON your agents can rely on",
-    text: "Every command has a robot mode: JSON on stdout, stable exit codes, errors that name the next step. The figure shows the start of a real response.",
+    text: "Every command speaks JSON, with stable exit codes and errors that name the fix. The same index also runs as an MCP server.",
     tags: ["--robot", "cass pack"],
     art: ilRobot(),
   },
@@ -105,14 +105,14 @@ const cards: { to: string; colour: string; label: string; title: string; text: s
     colour: engine.colour,
     label: "The engine",
     title: "Indexes that rebuild themselves",
-    text: "Conversations live in SQLite. The index and vectors derive from it and are rebuilt in the background when missing or damaged.",
+    text: "Conversations live in SQLite. The search index and vectors derive from it, and cass rebuilds them in the background whenever one goes missing or gets damaged.",
     tags: ["cass doctor", "atomic swap"],
     art: ilEngine(),
   },
 ];
 
 const overview = () => `
-<section class="ov" aria-labelledby="ov-title"><div class="wrap"><div class="ov-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>What is inside</p><h2 class="d2" id="ov-title">Six parts, <em class="g">one archive</em>.</h2></div><ul class="ov-grid">${cards
+<section class="ov" aria-labelledby="ov-title"><div class="wrap"><div class="ov-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>What you get</p><h2 class="d2" id="ov-title">Six parts, <em class="g">one archive</em>.</h2></div><ul class="ov-grid">${cards
   .map(
     (c) =>
       `<li class="reveal" style="--chapter:${c.colour}"><a href="${c.to}"><div class="ov-art">${c.art}</div><div class="ov-text"><p class="micro">${escape(c.label)}</p><h3>${escape(c.title)}</h3><p>${escape(c.text)}</p><ul class="ov-tags">${c.tags.map((t) => `<li><code>${escape(t)}</code></li>`).join("")}</ul></div></a></li>`,
@@ -122,18 +122,18 @@ const overview = () => `
 const tabs: [id: string, label: string, body: string, note: string][] = [
   ["unix", "macOS and Linux", cmd(install.curl), "Installs the latest release to ~/.local/bin and verifies its checksum. Add --version to pin a release."],
   ["brew", "Homebrew", cmd(install.brew), "Apple Silicon Macs and Linux. Upgrade later with brew upgrade cass."],
-  ["windows", "Windows", `${cmd(install.scoop, "Scoop")}${cmd(install.powershell, "PowerShell")}`, "64-bit Windows. Scoop keeps cass updated; the PowerShell script installs one release."],
+  ["windows", "Windows", `${cmd(install.scoop, "Scoop")}${cmd(install.powershell, "PowerShell")}`, "64-bit Windows. Scoop keeps cass up to date; the PowerShell script installs the latest release and verifies it."],
 ];
 
 const steps: [cmd: string, what: string][] = [
-  ["cass", "Opens the terminal UI and starts the first index in the background. Search goes live when it finishes, no restart needed."],
-  ['cass search "database is locked" --robot --limit 5', "The same index, as JSON, for scripts and agents."],
-  ["cass sources setup", "Adds your other machines over SSH."],
-  ["cass models install", "Downloads the 90 MB MiniLM model once. Then cass index --semantic builds the vectors for semantic and hybrid search."],
+  ["cass", "Opens the terminal UI and builds the first index in the background. Search goes live the moment it lands, with no restart."],
+  ['cass search "database is locked" --robot --limit 5', "The same index as JSON, for scripts and agents."],
+  ["cass sources setup", "Finds your other machines in your SSH config and pulls in their sessions."],
+  ["cass models install", "Adds semantic search: a one-time 90 MB MiniLM download, then cass index --semantic builds the vectors."],
 ];
 
 const close = (ref: Refs) => `
-<section class="install" id="install" aria-labelledby="install-title"><div class="wrap"><div class="install-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>Install</p><h2 class="d2" id="install-title">One line, <em class="g">then type</em>.</h2><p class="lede">Prebuilt for Linux x86_64 and ARM64 (glibc 2.28 or newer), Apple Silicon and Windows. Intel Macs build from source with <code>--from-source</code>.</p></div>
+<section class="install" id="install" aria-labelledby="install-title"><div class="wrap"><div class="install-head reveal"><p class="kick"><span class="dot on" aria-hidden="true"></span>Install</p><h2 class="d2" id="install-title">One line, <em class="g">then type</em>.</h2><p class="lede">Prebuilt, checksummed binaries for Linux x86_64 and ARM64, Apple Silicon and Windows. Install, type <code>cass</code>, and the first index builds while you look around.</p></div>
 <div class="install-grid"><div class="tabs reveal" data-tabs><div class="tablist" role="tablist" aria-label="Platform">${tabs
   .map(([id, label], i) => `<button type="button" role="tab" id="tab-${id}" aria-controls="panel-${id}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${escape(label)}</button>`)
   .join("")}</div>${tabs
@@ -142,7 +142,7 @@ const close = (ref: Refs) => `
 <div class="first reveal"><p class="micro" id="first-title">The first five minutes</p><ol aria-labelledby="first-title">${steps
   .map(([c, w], i) => `<li><span class="n">${i + 1}</span><div><code>${escape(c)}</code><p>${escape(w)}</p></div></li>`)
   .join("")}</ol></div></div>
-<div class="teach reveal"><div><h3 class="d3">Tell your agents it exists.</h3><p>Paste this into <code>AGENTS.md</code> or <code>CLAUDE.md</code>. Before solving a problem from scratch, an agent can then check whether an earlier session already solved it.</p><div class="cta"><a class="btn" href="${ref("agent-quickstart-robot-mode")}">${icon("book")}Robot mode docs</a><a class="btn" href="/docs/">All docs${icon("right")}</a></div></div><div class="teach-code"><div class="ct-blurb-head"><p class="micro">AGENTS.md</p><button type="button" class="copy" data-copy-target="#blurb-2" aria-label="Copy the AGENTS.md snippet">${icon("copy")}<span>Copy</span></button></div><pre id="blurb-2" tabindex="0"><code>${escape(blurb)}</code></pre></div></div>
+<div class="teach reveal"><div><h3 class="d3">Tell your agents it exists.</h3><p>Paste this into <code>AGENTS.md</code> or <code>CLAUDE.md</code>. It tells every agent to check whether an earlier session, from any tool, already solved the problem before it starts from scratch.</p><div class="cta"><a class="btn" href="${ref("agent-quickstart-robot-mode")}">${icon("book")}Robot mode docs</a><a class="btn" href="/docs/">All docs${icon("right")}</a></div></div><div class="teach-code"><div class="ct-blurb-head"><p class="micro">AGENTS.md</p><button type="button" class="copy" data-copy-target="#blurb-2" aria-label="Copy the AGENTS.md snippet">${icon("copy")}<span>Copy</span></button></div><pre id="blurb-2" tabindex="0"><code>${escape(blurb)}</code></pre></div></div>
 </div></section>`;
 
 export function home(ref: Refs) {

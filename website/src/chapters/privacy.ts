@@ -21,7 +21,7 @@ export const privacy: Chapter = {
   glance: [
     [String(secretPatterns), "secret patterns"],
     ["0", "session files modified"],
-    ["5", "times it uses the network"],
+    ["5", "network uses, all listed"],
     ["AES-256", "for encrypted exports"],
   ],
 };
@@ -50,7 +50,7 @@ const redactFigure = () => {
     name: "redact",
     todo: "Edit the transcript, or paste your own, and see what cass would store",
     kind: "live",
-    note: `The ${spell(secretPatterns)} patterns from \`src/indexer/redact_secrets.rs\`, translated to JavaScript, run in your browser on up to 8,000 characters: nothing you type here leaves the page. Every value in the sample is invented.`,
+    note: `cass's ${spell(secretPatterns)} patterns from \`src/indexer/redact_secrets.rs\`, running in your browser: nothing you type here leaves the page. The sample's keys are fakes.`,
     body: `<div class="rd"><label class="rd-in"><span class="micro">Session text</span><textarea spellcheck="false" rows="11" maxlength="8000" aria-label="Session text to redact">${escape(text)}</textarea></label><div class="rd-out"><p class="micro">Stored in the archive <span data-total aria-live="polite">· ${m.total} redacted</span></p><pre class="rd-pre" tabindex="0" aria-label="Text as stored, with credentials redacted" data-out>${m.html}</pre><ul class="rd-legend" data-legend>${m.legend}</ul></div></div>`,
   });
 };
@@ -58,7 +58,7 @@ const redactFigure = () => {
 /** The only times cass uses the network: what triggers each, and the switch that controls it. */
 const network: [title: string, ico: IconName, when: string, what: string][] = [
   ["Models", "download", "cass models install", "Downloads MiniLM from Hugging Face, checksums verified. Air-gapped machines use `--from-file`."],
-  ["Embedding services", "out", "CASS_EXTERNAL_EMBEDDINGS=1", "Required consent before text goes to an external embedder. A URL alone sends nothing."],
+  ["Embedding services", "out", "CASS_EXTERNAL_EMBEDDINGS=1", "Your explicit consent before any text reaches an external embedder. A URL alone sends nothing."],
   ["Updates", "redo", "CASS_SKIP_UPDATE=1 turns it off", "The TUI asks GitHub for a newer release at most once an hour, never in CI."],
   ["Other machines", "fleet", "cass sources sync", "Pulls from your machines over your SSH, with strict host-key checks."],
   ["Exports", "archive", "cass export-html · cass pages", "Redacted by default. Keeping secrets takes `--include-secrets`; Pages refuses any credential."],
@@ -73,7 +73,7 @@ const networkBody = () =>
     .join("")}</ul></div>`;
 
 const forgetBody = () =>
-  `<div class="fg2 reveal"><div>${cmd("cass forget --workspace-glob '/work/scratch/*' --older-than 90d --json")}<p>Previews what would go: counts and sample sessions. Nothing changes until you repeat it with <code>--apply</code>, and the search index is rebuilt once afterwards.</p></div><div>${cmd("cass sources agents exclude openclaw")}<p>Stops indexing a noisy harness for good. By default it also removes what that harness already archived, at once and without a preview; <code>--keep-indexed-data</code> blocks future imports only.</p></div><div>${cmd("CASS_EXCLUDE_PATHS=~/clients/acme cass index")}<p>Keeps a directory out of the archive, the index and the raw mirror from now on.</p></div></div>`;
+  `<div class="fg2 reveal"><div>${cmd("cass forget --workspace-glob '/work/scratch/*' --older-than 90d --json")}<p>Previews what would go, with counts and sample sessions. Repeat it with <code>--apply</code> to remove them; the search index is rebuilt once afterwards.</p></div><div>${cmd("cass sources agents exclude openclaw")}<p>Stops indexing a noisy harness and immediately removes what it already archived. <code>--keep-indexed-data</code> blocks only future imports.</p></div><div>${cmd("CASS_EXCLUDE_PATHS=~/clients/acme cass index")}<p>Keeps a directory out of the archive, the index and the raw mirror from now on.</p></div></div>`;
 
 export const renderPrivacy = (ref: Refs) =>
   chapterOpen(privacy) +
@@ -82,7 +82,7 @@ export const renderPrivacy = (ref: Refs) =>
     id: "redact",
     eyebrow: "Secret redaction",
     title: "Keys are scrubbed *before indexing*.",
-    kicker: `With the default \`CASS_INDEX_REDACTION=full\`, ${spell(secretPatterns)} patterns replace credentials before anything reaches SQLite or the index, so search results and robot output can't repeat them. The original files, and cass's raw mirror of them, keep the raw text on your disk.`,
+    kicker: `By default (\`CASS_INDEX_REDACTION=full\`), ${spell(secretPatterns)} patterns replace credentials before anything reaches SQLite or the search index, so search results and robot output never repeat them. Your original files, and cass's raw mirror of them, keep the text exactly as your agents wrote it.`,
     more: ["How redaction works", "secret-redaction-at-index-time"],
     body: chips(covered, "What the patterns cover") + redactFigure(),
   }) +
@@ -91,7 +91,7 @@ export const renderPrivacy = (ref: Refs) =>
     id: "network",
     eyebrow: "Network",
     title: "Your data leaves *only when you send it*.",
-    kicker: "These five are the only times cass talks to the network, and each starts with something you run or set.",
+    kicker: "cass talks to the network in exactly these five cases, and each one starts with something you run or set.",
     more: ["Integrity and safety", "integrity-safety"],
     body: networkBody(),
   }) +
@@ -100,7 +100,7 @@ export const renderPrivacy = (ref: Refs) =>
     id: "forget",
     eyebrow: "Forgetting",
     title: "Remove history *on purpose*.",
-    kicker: "cass never deletes archived history on its own. It removes conversations when you tell it to, and `cass forget` shows you what it would remove before it does.",
+    kicker: "Archived history stays until you remove it, and `cass forget` previews what will go before anything does.",
     more: ["Forgetting and exclusions", "environment"],
     body: forgetBody(),
   }) +
