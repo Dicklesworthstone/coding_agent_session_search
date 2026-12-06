@@ -39,11 +39,9 @@ use self::refresh_ledger::{
     RefreshLedgerEvidence, RefreshPhase,
 };
 pub(crate) use self::source_writer_probe::source_can_recover_incomplete_tail;
-#[cfg(test)]
-use self::source_writer_probe::source_file_has_active_advisory_lock;
 use self::source_writer_probe::{
     ActiveSessionSourceReason, SourceFileId, SourceWriterProbe, active_session_recent_write_window,
-    is_session_log_source_candidate, source_file_id,
+    is_session_log_source_candidate, source_file_has_active_advisory_lock, source_file_id,
 };
 
 use std::any::Any;
@@ -218,6 +216,23 @@ fn should_skip_active_session_source(
             || crate::connectors::claude_code::guarded_active_jsonl_source(source_path)
             || crate::connectors::omp::guarded_active_jsonl_source(source_path)
     })
+}
+
+/// GH #530: a writer's advisory lock defers its local session for this run,
+/// as the pre-parse filter already reports. Keep such a source from the
+/// connector too: a stable-prefix capture refuses a locked file, and that
+/// refusal would fail the connector instead of being counted as a deferral.
+fn defer_advisory_locked_source(
+    active_source_filter: &ActiveSessionSourceFilter,
+    source: &DiscoveredSourceFile,
+) -> bool {
+    let locked = source.origin.kind == SourceKind::Local
+        && is_session_log_source_candidate(&source.source_path)
+        && source_file_has_active_advisory_lock(&source.source_path);
+    if locked {
+        active_source_filter.defer_source(&source.source_path);
+    }
+    locked
 }
 
 /// Admit an attempt only for a bounded prefix parser. Filename eligibility
@@ -16070,6 +16085,10 @@ fn scan_with_durable_source_boundaries(
             && saved.is_some_and(|saved| {
                 source_ledger_matches_with_contract(saved, source, &producer_contract)
             });
+        if !skip && defer_advisory_locked_source(&config.active_source_filter, source) {
+            sender.borrow_mut().partial_sources_observed = true;
+            return false;
+        }
         if !skip
             && let Some(provider) =
                 crate::connectors::codex::StablePrefixProvider::from_slug(&source.provider_slug)
