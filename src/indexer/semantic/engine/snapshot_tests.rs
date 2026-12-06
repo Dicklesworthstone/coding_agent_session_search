@@ -68,8 +68,8 @@ fn owned_snapshot_transfers_the_same_inode_instead_of_copying_it_again() -> Resu
         "the first snapshot must be a real copy, not a link to published bytes"
     );
     let output = root.path().join("owned.fsvi");
-    let owned =
-        indexer.reconcile_in_private_directory(Vec::new(), &output, &ids, || Ok(directory))?;
+    let owned = indexer
+        .reconcile_in_private_directory(Vec::new(), &output, ids.clone(), || Ok(directory))?;
     let output_identity = fs::metadata(&output)?;
     assert_eq!(
         (output_identity.dev(), output_identity.ino()),
@@ -131,7 +131,7 @@ fn owned_snapshot_rejects_invalid_replacements_before_preparing_files() -> Resul
             .reconcile_in_private_directory(
                 replacement,
                 &root.path().join("must-not-exist.fsvi"),
-                &ids,
+                ids.clone(),
                 || {
                     prepared.set(true);
                     anyhow::bail!("preparation must not run");
@@ -175,7 +175,7 @@ fn owned_snapshot_reconciles_edits_deletions_and_retained_vectors_exactly() -> R
     let output = indexer.reconcile_in_private_directory(
         replacements,
         &root.path().join("reconciled.fsvi"),
-        &ids,
+        ids.clone(),
         || Ok(directory),
     )?;
     assert_eq!(vector_signature(&output)?, vector_signature(&expected)?);
@@ -206,11 +206,11 @@ fn owned_snapshot_preserves_destination_and_cleans_scratch_on_coverage_failure()
     let directory = private_snapshot(&source, root.path())?;
     let scratch_path = directory.path().to_path_buf();
     let error = indexer
-        .reconcile_in_private_directory(Vec::new(), &source, &ids, || Ok(directory))
+        .reconcile_in_private_directory(Vec::new(), &source, ids.clone(), || Ok(directory))
         .unwrap_err();
     assert!(
-        error.to_string().contains("staging count mismatch"),
-        "{error}"
+        format!("{error:#}").contains("document count differs from the validated candidate"),
+        "{error:#}"
     );
     assert_eq!(fs::read(&source)?, before);
     assert!(
@@ -264,7 +264,9 @@ fn owned_snapshot_consumes_real_wal_without_replaying_it_after_publication() -> 
     let scratch = directory.path().to_path_buf();
     let output_path = root.path().join("wal-reconciled.fsvi");
     let output =
-        indexer.reconcile_in_private_directory(Vec::new(), &output_path, &ids, || Ok(directory))?;
+        indexer.reconcile_in_private_directory(Vec::new(), &output_path, ids.clone(), || {
+            Ok(directory)
+        })?;
     assert_eq!(output.live_doc_ids()?, ids);
     assert_eq!(output.record_count(), 3);
     assert_eq!(output.wal_record_count(), 0);
@@ -307,9 +309,12 @@ fn owned_snapshot_can_replace_a_foreign_contract_only_with_complete_new_vectors(
         .collect::<HashSet<_>>();
     let rejected = private_snapshot(&source, root.path())?;
     let error = indexer
-        .reconcile_in_private_directory(Vec::new(), &root.path().join("reject.fsvi"), &ids, || {
-            Ok(rejected)
-        })
+        .reconcile_in_private_directory(
+            Vec::new(),
+            &root.path().join("reject.fsvi"),
+            ids.clone(),
+            || Ok(rejected),
+        )
         .unwrap_err();
     assert!(
         error.to_string().contains("incompatible with embedder"),
@@ -319,7 +324,7 @@ fn owned_snapshot_can_replace_a_foreign_contract_only_with_complete_new_vectors(
     let output = indexer.reconcile_in_private_directory(
         embedded,
         &root.path().join("replace.fsvi"),
-        &ids,
+        ids.clone(),
         || Ok(accepted),
     )?;
     assert_eq!(output.embedder_revision(), indexer.vector_space_revision()?);
