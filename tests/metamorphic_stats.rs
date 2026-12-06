@@ -111,7 +111,16 @@ fn write_codex_session(
 {{"type": "response_item", "timestamp": {}, "payload": {{"role": "assistant", "content": "{content}_response"}}}}"#,
         ts_millis + 1000
     );
-    fs::write(file, sample).unwrap();
+    fs::write(&file, sample).unwrap();
+    // A finished session. Since stable-prefix admission (f9d7a0a80), a Codex
+    // rollout written within the active-session recent-write window (120 s by
+    // default) keeps its trailing record pending and `cass index` reports the
+    // source as incomplete (exit 9).
+    fs::File::open(&file)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .unwrap();
 }
 
 /// `coding_agent_session_search-5v5b4`: pin the metamorphic relation
