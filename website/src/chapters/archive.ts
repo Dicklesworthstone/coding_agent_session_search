@@ -1,10 +1,9 @@
 import { agents } from "../agents";
 import { captured } from "../captured";
-import { sampleDetail, samples } from "../figures/formats-data";
-import { fusionMeta, fusionRows } from "../figures/fusion-data";
-import { grammarDemo, live, rustBadge } from "../figures/live-prerender";
+import { SAMPLE_ORDER } from "../figures/formats-data";
+import { formatsDemo, fusionDemo, grammarDemo, live, rustBadge } from "../figures/live-prerender";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, figure, range, section, seg, specs, spell, toggle, type Chapter, type Refs } from "../parts";
+import { chapterClose, chapterOpen, figure, section, specs, spell, type Chapter, type Refs } from "../parts";
 
 export const archive: Chapter = {
   n: 1,
@@ -15,7 +14,7 @@ export const archive: Chapter = {
   colour: "#7aa2f7",
   title: "The answers are *already on your disk*.",
   thesis:
-    "Every coding agent logs what you asked and what it did, each in its own folder and format. Last month's fix might sit in a Codex rollout, a Cursor SQLite database or an Aider Markdown log. cass reads all of them into one archive with one index, and finds that fix in milliseconds.",
+    "Every coding agent logs what you asked and what it did, each in its own folder and format. cass reads them all into one archive with one index, so last month's fix is milliseconds away, whichever agent wrote it.",
   sections: [
     ["formats", "Thirty-five formats"],
     ["query", "Query syntax"],
@@ -44,42 +43,50 @@ const storage = (() => {
   return counts.filter((c) => c.who.length).sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
 })();
 
-const storageBar = () =>
-  `<div class="mix reveal"><p class="micro">How the ${agents.length} agents store their sessions</p><div class="mix-bar" role="img" aria-label="${escape(storage.map((k) => `${k.who.length} ${k.name}`).join(", "))}">${storage
+/** All 35 connectors at a glance: how their agents store sessions, and where each one looks. */
+const overview = () => {
+  const kind = new Map(storage.flatMap((k) => k.who.map((name) => [name, k] as const)));
+  const sample = new Set(SAMPLE_ORDER);
+  const tiles = storage
+    .flatMap((k) => agents.filter((a) => kind.get(a.name) === k))
+    .map((a) => {
+      const k = kind.get(a.name)!;
+      const inner = `<span class="cx-name"><span class="glyph" aria-hidden="true">${a.glyph}</span>${escape(a.name)}</span><code class="cx-where">${escape(a.where)}</code>`;
+      return sample.has(a.slug)
+        ? `<li class="cx-live" style="--k:${k.colour};--a:${a.color}"><a href="#fig-formats" data-pick-agent="${a.slug}" title="${escape(`${a.format}. See its sample below`)}">${inner}<span class="cx-s">sample</span></a></li>`
+        : `<li style="--k:${k.colour};--a:${a.color}" title="${escape(a.format)}"><div>${inner}</div></li>`;
+    })
+    .join("");
+  return `<div class="cx reveal"><div class="cx-top"><p class="micro">${agents.length} connectors · how their agents store sessions</p><ul class="cx-key">${storage
+    .map((k) => `<li style="--k:${k.colour}"><i aria-hidden="true"></i>${escape(k.name === "Mixed" ? "JSONL + SQLite" : k.name)}<b>${k.who.length}</b></li>`)
+    .join("")}</ul></div><div class="mix-bar" role="img" aria-label="${escape(storage.map((k) => `${k.who.length} ${k.name}`).join(", "))}">${storage
     .map((k) => `<span style="flex:${k.who.length};--k:${k.colour}"><b>${k.who.length}</b></span>`)
-    .join("")}</div><ul class="mix-key">${storage
-    .map(
-      (k) =>
-        `<li style="--k:${k.colour}"><strong><i aria-hidden="true"></i>${escape(k.name === "Mixed" ? "JSONL and SQLite" : k.name)}</strong><span>${escape(k.who.slice(0, 3).join(", "))}${k.who.length > 3 ? ` and ${k.who.length - 3} more` : ""}</span></li>`,
-    )
-    .join("")}</ul></div>`;
+    .join("")}</div><ul class="cx-grid" aria-label="Every connector, and where it looks by default">${tiles}</ul></div>`;
+};
 
-const modes: [name: string, tag: string, rows: [string, string][]][] = [
-  ["Lexical", "", [["Finds", "Exact words, prefixes, phrases and wildcards"], ["How", "BM25 over the Quill index"], ["Setup", "None: ready after the first index"]]],
-  ["Semantic", "", [["Finds", "The same idea in other words"], ["How", "Pure-Rust MiniLM embeddings, computed on your machine"], ["Setup", "A 90 MB model download, then one vector build"]]],
-  ["Hybrid", "default", [["Finds", "Both, in one ranked list"], ["How", "Reciprocal rank fusion, K = 60"], ["Setup", "None: lexical from day one, fused with meaning once semantic is set up"]]],
+/** The three modes, side by side, in the colours the fusion figure draws them in. */
+const modes: [cls: string, name: string, tag: string, finds: string, how: string, setup: string][] = [
+  ["lx", "Lexical", "", "Exact words, prefixes, phrases, wildcards", "BM25 over the Quill index", "Ready after the first index"],
+  ["sm", "Semantic", "", "The same idea in other words", "MiniLM embeddings, computed on your machine", "One 90 MB model, one vector build"],
+  ["hy", "Hybrid", "default", "Both, in one ranked list", "Reciprocal rank fusion, K = 60", "Lexical from day one, fused once MiniLM is in"],
 ];
 const modeCards = () =>
-  `<ul class="modes reveal">${modes
+  `<ul class="mcards reveal">${modes
     .map(
-      ([name, tag, rows]) =>
-        `<li${tag ? ' class="on"' : ""}><h4>${name}${tag ? `<span>${tag}</span>` : ""}</h4><dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${escape(v)}</dd></div>`).join("")}</dl></li>`,
+      ([cls, name, tag, finds, how, setup]) =>
+        `<li class="mc-${cls}"><h4><i aria-hidden="true"></i>${name}${tag ? `<span>${tag}</span>` : ""}</h4><p class="mc-finds">${escape(finds)}</p><p class="mc-how">${escape(how)}<span>${escape(setup)}</span></p></li>`,
     )
     .join("")}</ul>`;
 
+/** Each agent's session as written, beside what cass's connector made of it, parsed in the page (figures/formats.ts). */
 const formatsFigure = () => {
-  const list = agents
-    .map(
-      (a) =>
-        `<li><button type="button" data-agent="${a.slug}" aria-pressed="${a.slug === "claude_code"}" style="--a:${a.color}"><span class="glyph" aria-hidden="true">${a.glyph}</span><span class="name">${escape(a.name)}</span>${samples[a.slug] ? '<span class="has" title="Real sample"></span>' : ""}</button></li>`,
-    )
-    .join("");
+  const parsed = Object.values(live.formats.samples).filter((s) => s.source === "live").length;
   return figure({
     name: "formats",
-    todo: "Pick an agent to see where it keeps sessions and what cass stores",
-    kind: "real",
-    note: `Captured from ${captured.version} on a ${captured.archive.conversations}-session sample archive. \`cass capabilities --json\` lists every connector in your build.`,
-    body: `<div class="fmt"><div class="fmt-list"><p class="micro">${agents.length} connectors · <span class="has-key"></span> with a real sample</p><ul role="list">${list}</ul></div><div class="fmt-detail" aria-live="polite" data-detail>${sampleDetail("claude_code")}</div></div>`,
+    todo: "Pick an agent: its session as written to disk, and what cass makes of it",
+    badge: rustBadge("The connectors reading these files are"),
+    note: `Sample sessions in each agent's own format. ${spell(parsed, true)} are parsed right here by the connectors cass runs (franken-agent-detection, compiled to WebAssembly): edit a file and it is read again. Codex and OpenCode show what ${captured.version} stored.`,
+    body: formatsDemo(),
   });
 };
 
@@ -93,22 +100,14 @@ const searchFigure = () =>
     body: grammarDemo(),
   });
 
+/** One query in all three modes, fused by the engine as the reader watches (figures/fusion.ts). */
 const fusionFigure = () =>
   figure({
     name: "fusion",
-    todo: "Switch modes and move K to see how the two lists combine",
-    kind: "live",
-    note: `The fusion cass runs: each list adds 1 / (K + rank) for every result it holds, with K = 60, here over sample rankings. Switch the model off to see real output from ${captured.version}.`,
-    body: `<div class="fu"><div class="fu-controls">${seg(
-      "mode",
-      "Search mode",
-      [
-        ["lexical", "Lexical"],
-        ["semantic", "Semantic"],
-        ["hybrid", "Hybrid"],
-      ],
-      "hybrid",
-    )}${range("k", "K", 1, 120, 1, 60, "60 (cass)")}${toggle("model", "MiniLM installed", true)}</div><p class="fu-q"><span class="micro">Query</span><code>login keeps failing after the token expires</code></p><div class="fu-table" data-table>${fusionRows("hybrid", 60, true)}</div><div class="fu-meta" data-meta>${fusionMeta("hybrid", true)}</div></div>`,
+    todo: "Type a query, then move K: two ranked lists, fused live",
+    badge: rustBadge("Each search and fusion is"),
+    note: "Every rank and score comes from cass’s engine in this tab: its query parser and Quill’s BM25 on the left, its hash embedder on the right (`--embedder hash`: instant, nothing to download), and frankensearch’s `rrf_fuse` in the middle, adding 1 / (K + rank) from each list. `cass models install` swaps in MiniLM, which matches meaning itself.",
+    body: fusionDemo(),
   });
 
 export const renderArchive = (ref: Refs) =>
@@ -121,7 +120,7 @@ export const renderArchive = (ref: Refs) =>
     kicker:
       "Each connector finds its agent's sessions and maps them to one schema: conversations, messages, roles, timestamps and tool calls. A Codex rollout, a Cursor database and an Aider log answer the same query.",
     more: ["How normalization works", "the-normalization-pipeline"],
-    body: storageBar() + formatsFigure(),
+    body: overview() + formatsFigure(),
   }) +
   section({
     ref,
@@ -129,7 +128,7 @@ export const renderArchive = (ref: Refs) =>
     eyebrow: "Search as you type",
     title: "Results on *every keystroke*.",
     kicker:
-      "Word prefixes are indexed ahead of time, so `cal` already finds `calculate` and the TUI reruns the query on every key. Boolean operators, phrases and wildcards work the same in the TUI and in robot mode.",
+      "Word prefixes are indexed ahead of time, so `cal` already finds `calculate` and every key reruns the query. Boolean operators, phrases and wildcards work the same in the TUI and in robot mode.",
     more: ["Query language reference", "query-language-reference"],
     body:
       specs([
@@ -145,7 +144,7 @@ export const renderArchive = (ref: Refs) =>
     eyebrow: "Search modes",
     title: "Exact words, similar meaning, *or both*.",
     kicker:
-      "Hybrid, the default, fuses BM25 with MiniLM embeddings computed on your machine, so a question in your own words finds the session that used different ones. `cass models install` and `cass index --semantic` add the semantic half; Alt+S or `--mode` switches modes.",
+      "Hybrid, the default, runs both searches and fuses their rankings: a session both agree on rises to the top, and your own words still find the one phrased differently. Alt+S or `--mode` switches.",
     more: ["Search modes in the docs", "search-modes"],
     body: modeCards() + fusionFigure(),
   }) +

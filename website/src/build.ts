@@ -24,16 +24,28 @@ function emit(path: string, data: string | Uint8Array) {
 }
 const hash = (data: string | Uint8Array) => Bun.hash(data).toString(16).padStart(16, "0").slice(0, 10);
 const versions = new Map<string, string>();
-/** A static file's address with its content hash, so a deploy never mixes two versions. */
+/**
+ * A static file as served (a stylesheet minified), named by a hash of those bytes, so a deploy never mixes two
+ * versions and browsers keep it without asking again (_headers): a returning reader's first paint does not wait on a
+ * round trip per stylesheet. A changed file, or a change in how it is minified, gets a new name.
+ */
 function asset(file: string) {
-  if (!versions.has(file)) versions.set(file, `${file}?v=${hash(readFileSync(join(root, "static", file)))}`);
-  return versions.get(file)!;
+  let url = versions.get(file);
+  if (!url) {
+    const source = readFileSync(join(root, "static", file));
+    const bytes = file.endsWith(".css") ? minifyCss(source.toString("utf8")) : source;
+    const [, name, ext] = /^\/(.+)\.(\w+)$/.exec(file)!;
+    url = `/${name}-${hash(bytes)}.${ext}`;
+    emit(url, bytes);
+    versions.set(file, url);
+  }
+  return url;
 }
 
 /**
  * A stylesheet without its comments and indentation: every run of whitespace becomes one space, and none is
- * kept beside `{ } ; ,`, where CSS ignores it. Strings are copied as written. Nothing else changes, so the
- * browser reads the same rules (the sheets use no backslash escapes outside strings, where this would not hold).
+ * kept beside `{ } ; ,`, where CSS ignores it. Strings and escapes (with the space that may end one) are copied
+ * as written. Nothing else changes, so the browser reads the same rules.
  */
 function minifyCss(css: string) {
   let out = "";
@@ -59,6 +71,15 @@ function minifyCss(css: string) {
       while (j < css.length && css[j] !== c) j += css[j] === "\\" ? 2 : 1;
       out += css.slice(i, j + 1);
       i = j + 1;
+      continue;
+    }
+    if (c === "\\") {
+      // A hex escape runs up to six digits and may end with one whitespace character, which belongs to it.
+      let j = i + 1;
+      while (j < css.length && j - i <= 6 && /[0-9a-f]/i.test(css[j]!)) j++;
+      j = j === i + 1 ? j + 1 : /[ \n\t\r\f]/.test(css[j] ?? "") ? j + 1 : j;
+      out += css.slice(i, j);
+      i = j;
       continue;
     }
     out += c;
@@ -216,7 +237,8 @@ emit(
   JSON.stringify({ sections: entries.flatMap((e) => [[e.group, e.title, e.url], ...e.jumps.map((s) => [e.title, s.title, `${e.url}#${s.id}`])]) }),
 );
 cpSync(join(root, "static"), out, { recursive: true });
-// The stylesheets block the first paint, and a fifth of their bytes are comments and indentation.
+// The stylesheets block the first paint, and a fifth of their bytes are comments and indentation. These copies keep
+// the addresses pages linked before asset() (`/site.css?v=…`), for a page a browser restores from an earlier deploy.
 for (const sheet of ["site.css", "home.css", "docs.css"]) emit(sheet, minifyCss(readFileSync(join(root, "static", sheet), "utf8")));
 cpSync(join(root, "media"), join(out, "media"), { recursive: true });
 for (const [from, to] of media) emit(to, readFileSync(join(repoRoot, from)));
@@ -235,9 +257,11 @@ emit(
     .join("")}</urlset>`,
 );
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
+// asset()'s files are listed by exact name, not a pattern: rules apply to 404s as well, and a browser would keep a
+// 404 for a year if it asked for a new name while a deploy was still reaching the server that answered.
 emit(
   "_headers",
-  "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n",
+  ["/assets/*", "/fonts/*", ...versions.values()].map((path) => `${path}\n  Cache-Control: public, max-age=31536000, immutable\n`).join(""),
 );
 console.log(`Built cass ${version}: home, ${entries.length} docs pages, ${media.size} README images.`);
 console.log(`Live demos: ${live.corpus.conversations} sessions (${live.corpus.messages} messages) from ${live.corpus.source}, indexed by engine.wasm in ${live.indexed.ms.total.toFixed(0)} ms.`);

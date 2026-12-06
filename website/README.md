@@ -80,7 +80,7 @@ The demos run cass itself. `wasm/` compiles cass's own source files, the search 
 | `src/client/worker.ts`, `src/client/runtime.ts` | The Web Worker that runs the engine, and the page's side of it |
 | `src/figures/live-prerender.ts`, `src/demo-corpus.json` | The live demos' first answers, rendered at build time, and the archive they search |
 | `capture/` | The sample archive, the capture script and the vhs tape |
-| `static/` | Stylesheets, the shared script and the icon |
+| `static/` | Stylesheets (the build strips their comments and indentation), the shared script and the icon. Pages link the stylesheets and script at `out/<name>-<hash>.<ext>`, named by a hash of the bytes served, which `_headers` lists by exact name so browsers keep them for a year |
 
 ## Share cards
 
@@ -107,4 +107,4 @@ The build links each page to its card with a hash of the file in the URL, so a r
 bun run deploy
 ```
 
-This rebuilds the site and publishes it to the Cloudflare Worker in `wrangler.jsonc`, which serves cass-tool.com and redirects www to it.
+This rebuilds the site and publishes it to the Cloudflare Worker in `wrangler.jsonc`, which serves cass-tool.com and redirects www to it. `_headers` caches `/assets/*` and `/fonts/*` for a year, and Cloudflare applies it to 404s too, so `worker.js` sends errors on those paths with `no-store`: a file requested while a deploy is still rolling out loads on the next visit.
