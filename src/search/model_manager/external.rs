@@ -13,6 +13,7 @@ use crate::search::vector_index::SemanticCoverageSnapshot;
 struct ExternalPublication {
     record: ArtifactRecord,
     coverage: Option<SemanticCoverageCertificate>,
+    ann_path: Result<Option<PathBuf>, String>,
 }
 
 fn failed(context: impl Into<String>) -> SemanticAvailability {
@@ -47,13 +48,14 @@ fn recorded_artifact(
         })?;
     let artifact = manifest
         .quality_tier
+        .as_ref()
         .ok_or_else(|| stale("no completed external quality artifact; run external backfill"))?;
     let coverage = manifest.coverage.get(&id).cloned();
     // A certificate and its artifact come from the same ledger read. A damaged
     // certificate must never downgrade to the mutable legacy builder path.
     if coverage.as_ref().is_some_and(|certificate| {
         !cfg!(unix)
-            || !certificate.matches_artifact(&artifact)
+            || !certificate.matches_artifact(artifact)
             || Some(certificate.vector_space_revision.as_str())
                 != expected_vector_space_revision(&id)
     }) {
@@ -89,7 +91,8 @@ fn recorded_artifact(
         ));
     }
     Ok(ExternalPublication {
-        record: artifact,
+        ann_path: legacy::serving_ann_path(&manifest, artifact, data_dir),
+        record: artifact.clone(),
         coverage,
     })
 }
@@ -101,7 +104,8 @@ fn open_recorded(
     snapshot: Option<SemanticCoverageSnapshot>,
 ) -> Result<SemanticIndexArtifact, SemanticAvailability> {
     let record = &publication.record;
-    if let Some(certificate) = &publication.coverage {
+    let ann_path = publication.ann_path.as_ref().ok().cloned().flatten();
+    let artifact = if let Some(certificate) = &publication.coverage {
         let snapshot = snapshot.unwrap_or_else(|| {
             SemanticCoverageSnapshot::at_snapshot(
                 certificate,
@@ -109,35 +113,40 @@ fn open_recorded(
                 certificate.max_message_id,
             )
         });
-        return coverage::authenticate_artifact(
+        coverage::authenticate_artifact(
             data_dir,
             record,
             certificate.clone(),
             config.dimension(),
             snapshot,
-            None,
+            ann_path,
         )
-        .map_err(|error| failed(format!("external semantic coverage admission: {error:#}")));
-    }
-    let path = vector_index_path(data_dir, &config.identity());
-    if !semantic_artifact_candidate_exists(&path).map_err(failed)? {
-        return Err(SemanticAvailability::IndexMissing { index_path: path });
-    }
-    // ANN qualification is independent of external-provider admission. Keep
-    // this first external path on the existing exact retained-reader surface.
-    let artifact =
-        open_validated_semantic_artifact(&path, None, &config.identity(), config.dimension())
-            .map_err(failed)?;
-    let index = artifact.index();
-    if index.wal_record_count() != 0
-        || index.tombstone_count() != 0
-        || u64::try_from(index.record_count()).ok() != Some(record.doc_count)
-    {
-        return Err(failed(
-            "external artifact differs from its completed publication; resume/rebuild external backfill",
-        ));
-    }
-    Ok(artifact)
+        .map_err(|error| failed(format!("external semantic coverage admission: {error:#}")))?
+    } else {
+        let path = vector_index_path(data_dir, &config.identity());
+        if !semantic_artifact_candidate_exists(&path).map_err(failed)? {
+            return Err(SemanticAvailability::IndexMissing { index_path: path });
+        }
+        let artifact = open_validated_semantic_artifact(
+            &path, ann_path, &config.identity(), config.dimension(),
+        )
+        .map_err(failed)?;
+        let index = artifact.index();
+        if index.wal_record_count() != 0
+            || index.tombstone_count() != 0
+            || u64::try_from(index.record_count()).ok() != Some(record.doc_count)
+        {
+            return Err(failed(
+                "external artifact differs from its completed publication; resume/rebuild external backfill",
+            ));
+        }
+        artifact
+    };
+    Ok(if publication.ann_path.is_err() {
+        artifact.with_rejected_ann_path()
+    } else {
+        artifact
+    })
 }
 
 fn admit_archive(
@@ -176,9 +185,9 @@ fn revalidate_after_preflight(
     db_path: &Path,
     config: &ExternalEmbeddingConfig,
     publication: &ExternalPublication,
-    artifact: &SemanticIndexArtifact,
+    artifact: SemanticIndexArtifact,
     admitted_fingerprint: &str,
-) -> Result<(), SemanticAvailability> {
+) -> Result<SemanticIndexArtifact, SemanticAvailability> {
     let storage = FrankenStorage::open_strict_readonly(db_path).map_err(|error| {
         SemanticAvailability::DatabaseUnavailable {
             db_path: db_path.to_path_buf(),
@@ -205,7 +214,8 @@ fn revalidate_after_preflight(
     }
     // An unrelated fast-tier checkpoint/backlog update must not invalidate
     // quality. Compare the exact admitted quality record, not ledger bytes.
-    if recorded_artifact(data_dir, config)? != *publication {
+    let current = recorded_artifact(data_dir, config)?;
+    if current.record != publication.record || current.coverage != publication.coverage {
         return Err(SemanticAvailability::IndexStale {
             embedder_id: record.embedder_id.clone(),
             reason: "external_admission_changed: completed publication changed during preflight; retry against the current external index".into(),
@@ -217,7 +227,14 @@ fn revalidate_after_preflight(
     artifact
         .verify_coverage_file()
         .map_err(|error| failed(format!("external retained coverage changed: {error:#}")))?;
-    Ok(())
+    // The graph is optional. If it was revoked, redirected or replaced while
+    // preflight ran, keep the admitted vector owner for exact retrieval. A
+    // graph first declared during preflight is eligible on the next load.
+    Ok(if artifact.ann_path().is_some() && current.ann_path != publication.ann_path {
+        artifact.with_rejected_ann_path()
+    } else {
+        artifact
+    })
 }
 
 pub(super) fn probe(data_dir: &Path) -> SemanticAvailability {
@@ -327,12 +344,12 @@ fn load_with_config_at_epoch(
         if cancelled() {
             return Err(failed("external_cancelled: query admission was cancelled"));
         }
-        revalidate_after_preflight(
+        let artifact = revalidate_after_preflight(
             data_dir,
             db_path,
             &config,
             &publication,
-            &artifact,
+            artifact,
             &admitted_fingerprint,
         )?;
         if cancelled() {

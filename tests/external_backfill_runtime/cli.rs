@@ -373,6 +373,46 @@ fn external_cli_query_uses_matching_space_and_disabled_queries_send_nothing() ->
     Ok(())
 }
 
+#[test]
+fn external_cli_search_admits_published_native_graph_and_falls_back_on_revocation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = seed(dir.path())?;
+    let server = Server::start(384)?;
+    let mut build = backfill(&server, dir.path(), &db, 10);
+    build.args(["--embedder", "external"]);
+    success(run(build)?)?;
+    server.take_inputs();
+
+    let mut accelerate = process(&server, dir.path(), &db);
+    accelerate.args(["models", "build-hnsw", "--tier", "quality", "--json"]);
+    assert_eq!(success(run(accelerate)?)?["state_after"], "native_valid");
+    assert!(server.take_inputs().is_empty());
+
+    let query = "private corpus conversation 1 message 0 compiler evidence";
+    let search = || -> Result<Value> {
+        let mut command = process(&server, dir.path(), &db);
+        command.args([
+            "search", query, "--mode", "semantic", "--model", "external", "--no-daemon",
+            "--no-maintenance", "--approximate", "--robot", "--robot-meta", "--limit", "2",
+        ]);
+        let result = success(run(command)?)?;
+        assert!(!result["hits"].as_array().context("search hits")?.is_empty());
+        assert_eq!(corpus(&server), vec![query.to_owned()]);
+        Ok(result)
+    };
+    let native = search()?;
+    assert!(native.pointer("/_meta/ann_stats").is_some_and(Value::is_object), "{native}");
+    assert!(native.pointer("/_meta/ann_unavailable_reason").is_none(), "{native}");
+
+    let mut manifest = SemanticManifest::load(dir.path())?.context("published manifest")?;
+    manifest.hnsw.as_mut().context("published graph")?.ready = false;
+    manifest.save(dir.path())?;
+    let exact = search()?;
+    assert!(exact.pointer("/_meta/ann_stats").is_none_or(Value::is_null), "{exact}");
+    assert_eq!(exact["_meta"]["ann_unavailable_reason"], "ann_sidecar_missing");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn external_cli_signals_stop_after_inflight_request_and_resume_from_checkpoint() -> Result<()> {
