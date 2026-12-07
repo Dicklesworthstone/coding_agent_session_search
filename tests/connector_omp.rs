@@ -526,6 +526,44 @@ fn gh424_deferred_omp_analytics_cli_maintenance_preserves_published_search() -> 
     Ok(())
 }
 
+/// nhlyo: omp keeps a sub-agent's own sub-agents one directory deeper, named
+/// after the sub-agent's transcript; the pinned connector must index them.
+#[test]
+fn nhlyo_omp_sub_agents_of_sub_agents_are_indexed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("copied-home");
+    let main = write_omp_session(&home.join(".omp/agent"), "omp-main", "Nested OMP session");
+    let sub = write_omp_subagent(&main, "omp-sub");
+    let sub_sub = write_omp_subagent(&sub, "omp-sub-sub");
+    assert!(sub_sub.ends_with("Researcher/Researcher.jsonl"));
+
+    let ctx = ScanContext::with_roots(
+        temp.path().join("cass-state"),
+        vec![ScanRoot::local(home)],
+        None,
+    );
+    let conversations = runtime_connector("omp")
+        .scan(&ctx)
+        .expect("scan nested OMP sub-agents through the production registry");
+    let paths: Vec<_> = conversations
+        .iter()
+        .map(|conversation| conversation.source_path.clone())
+        .collect();
+    assert_eq!(conversations.len(), 3, "{paths:?}");
+    assert!(
+        conversations.iter().any(|conversation| {
+            conversation
+                .source_path
+                .ends_with("Researcher/Researcher.jsonl")
+                && conversation
+                    .messages
+                    .iter()
+                    .any(|message| message.content == "OMP sub-agent task")
+        }),
+        "the sub-agent's sub-agent must be parsed: {paths:?}"
+    );
+}
+
 #[test]
 fn omp_v18_profiles_are_first_class_and_not_scanned_by_pi_agent() {
     let temp = tempfile::tempdir().expect("tempdir");
