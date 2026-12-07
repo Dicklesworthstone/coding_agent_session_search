@@ -718,7 +718,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "franken-agent-detection"
 version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/franken_agent_detection?rev=901d1cad48d2216fab9b0c92199351958cde6bb7#901d1cad48d2216fab9b0c92199351958cde6bb7"
+source = "git+https://github.com/Dicklesworthstone/franken_agent_detection?rev=bb07e086d7c1f73335e74798004ab1df92836733#bb07e086d7c1f73335e74798004ab1df92836733"
 dependencies = [
  "anyhow",
  "bloomfilter",
