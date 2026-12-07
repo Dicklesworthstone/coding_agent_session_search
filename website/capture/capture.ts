@@ -299,15 +299,34 @@ for (const name of ["tui-search", "tui-detail", "tui-search-2", "tui-help", "tui
   const png = join(work, `${name}.png`);
   if (!existsSync(png)) throw new Error(`vhs did not write ${name}.png`);
 }
-// The Quick Start help is a dialog on an empty screen: keep the dialog, with a little of the screen around it.
-magick([join(work, "tui-help.png"), "-fuzz", "6%", "-trim", "+repage", "-bordercolor", "#0d0e15", "-border", "16", join(work, "tui-help.png")], "the help crop");
-const helpSize = Bun.spawnSync([MAGICK, "identify", "-format", "%w", join(work, "tui-help.png")], { stdout: "pipe" }).stdout.toString();
-if (Number(helpSize) > 1400) throw new Error(`The help screenshot is ${helpSize}px wide after trimming: the Quick Start dialog was not on screen.`);
+// The Quick Start help is a dialog over the search screen (a new archive already lists its sessions
+// behind it). Keep the dialog, with a little margin: find its border, the only bright vertical lines
+// taller than 40% of the screen, and crop to them. (The full screenshot stays in the work directory.)
+{
+  const W = 1600, H = 940;
+  const gray = Bun.spawnSync([MAGICK, join(work, "tui-help.png"), "-colorspace", "gray", "-depth", "8", "gray:-"], { stdout: "pipe" }).stdout;
+  if (gray.length !== W * H) throw new Error(`The help screenshot is not ${W}x${H}`);
+  const runs = Array.from({ length: W }, (_, x) => {
+    let best = { len: 0, top: 0 }, len = 0;
+    for (let y = 0; y < H; y++) {
+      len = gray[y * W + x]! > 200 ? len + 1 : 0;
+      if (len > best.len) best = { len, top: y - len + 1 };
+    }
+    return best;
+  });
+  const borders = runs.flatMap((run, x) => (run.len > H * 0.4 ? [x] : []));
+  if (borders.length < 2) throw new Error("The help screenshot has no dialog border: the Quick Start dialog was not on screen.");
+  const left = borders[0]!, right = borders[borders.length - 1]!;
+  if (right - left < W * 0.4) throw new Error(`The help dialog's borders are only ${right - left}px apart: not the Quick Start dialog.`);
+  // The vertical border stops short of the rounded corners and the title line: take a few pixels more.
+  const top = Math.max(0, runs[left]!.top - 14), bottom = Math.min(H, runs[left]!.top + runs[left]!.len + 10);
+  magick([join(work, "tui-help.png"), "-crop", `${right - left + 3}x${bottom - top}+${left - 1}+${top}`, "+repage", "-bordercolor", "#0d0e15", "-border", "16", join(work, "tui-help-dialog.png")], "the help crop");
+}
 // The analytics dashboard fills only the top of the screen on so small an archive: keep that part.
 // (The full screenshot stays in the work directory, to check what the crop leaves out.)
 magick([join(work, "tui-analytics.png"), "-crop", "1600x520+0+0", "+repage", join(work, "tui-analytics-top.png")], "the analytics crop");
 const sizes: Record<string, number[]> = { "tui-help": [1150, 575] };
-const source: Record<string, string> = { "tui-analytics": "tui-analytics-top" };
+const source: Record<string, string> = { "tui-analytics": "tui-analytics-top", "tui-help": "tui-help-dialog" };
 for (const name of ["tui-search", "tui-detail", "tui-search-2", "tui-help", "tui-analytics"])
   for (const width of sizes[name] ?? [1600, 800])
     magick([join(work, `${source[name] ?? name}.png`), "-resize", `${width}x`, "-quality", "86", join(root, "media", `${name}-${width}.webp`)], name);

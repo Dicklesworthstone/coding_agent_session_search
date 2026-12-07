@@ -1,5 +1,5 @@
 {
-  "version": "cass 0.11.0",
+  "version": "cass 0.12.0",
   "captured": "2026-12-07",
   "archive": {
     "conversations": 54,
@@ -25,7 +25,7 @@
     },
     "search": {
       "cmd": "cass search \"stale lock\" --mode lexical --robot --fields minimal --limit 3",
-      "out": "{\n  \"query\": \"stale lock\",\n  \"limit\": 3,\n  \"offset\": 0,\n  \"count\": 3,\n  \"total_matches\": 6,\n  \"hits\": [\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 1,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 11\n    },\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 2,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 11\n    },\n    {\n      \"source_path\": \"~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl\",\n      \"line_number\": 3,\n      \"agent\": \"claude_code\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 47\n    }\n  ],\n  \"max_tokens\": null,\n  \"request_id\": null,\n  \"cursor\": null,\n  \"hits_clamped\": false,\n  \"budget\": {\n    \"elapsed_ms\": 11,\n    \"budget_ms\": 120000,\n    \"timed_out\": false,\n    \"skipped_sections\": [],\n    \"recommended_next_probe\": null\n  }\n}",
+      "out": "{\n  \"query\": \"stale lock\",\n  \"limit\": 3,\n  \"offset\": 0,\n  \"count\": 3,\n  \"total_matches\": 6,\n  \"hits\": [\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 1,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 19\n    },\n    {\n      \"source_path\": \"~/.pi/agent/sessions/--Users-me-src-notes-sync--/2026-11-18T08-30-00-000Z_c4d5e6f7-1a2b-4c3d-8e9f-0a1b2c3d4e5f.jsonl\",\n      \"line_number\": 2,\n      \"agent\": \"pi_agent\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 19\n    },\n    {\n      \"source_path\": \"~/.claude/projects/-Users-me-src-notes-sync/3f1c9a2e-7b41-4d2a-9c3e-5a8f0d1e2b47.jsonl\",\n      \"line_number\": 3,\n      \"agent\": \"claude_code\",\n      \"source_id\": \"local\",\n      \"conversation_id\": 47\n    }\n  ],\n  \"max_tokens\": null,\n  \"request_id\": null,\n  \"cursor\": null,\n  \"hits_clamped\": false,\n  \"budget\": {\n    \"elapsed_ms\": 15,\n    \"budget_ms\": 120000,\n    \"timed_out\": false,\n    \"skipped_sections\": [],\n    \"recommended_next_probe\": null\n  }\n}",
       "exit": 0
     },
     "view": {
