@@ -1133,7 +1133,8 @@ fn named_local_opencode_source_is_scoped_to_its_configured_roots() -> anyhow::Re
 
 /// A named root owns its database's WAL and shared-memory files. The reader
 /// reports them beside the resolved database, also when the configured path
-/// is the database file itself or reaches it through a symlink.
+/// is the database file itself, a symlink to it, a directory holding such a
+/// symlink, or a symlink to the store's directory.
 #[cfg(unix)]
 #[test]
 fn named_local_opencode_root_owns_its_database_sidecars() -> anyhow::Result<()> {
@@ -1159,9 +1160,13 @@ fn named_local_opencode_root_owns_its_database_sidecars() -> anyhow::Result<()> 
     fs::create_dir(&linked)?;
     let alias = linked.join("opencode.db");
     std::os::unix::fs::symlink(&database, &alias)?;
+    // A configured directory that is itself a symlink to the store's directory.
+    let linked_store = dir.path().join("linked-store");
+    std::os::unix::fs::symlink(&store, &linked_store)?;
 
     let connector = OpenCodeConnector::new();
     for (path, expected) in [
+        (linked_store.clone(), linked_store.join("opencode.db")),
         (database.clone(), database.clone()),
         (alias.clone(), alias.clone()),
         (linked.clone(), alias.clone()),
@@ -1169,7 +1174,9 @@ fn named_local_opencode_root_owns_its_database_sidecars() -> anyhow::Result<()> 
         let mut root = ScanRoot::local(path.clone());
         root.origin.source_id = "local-backup".into();
         let ctx = ScanContext::with_roots(path.clone(), vec![root.clone()], None);
-        let sources = connector.discover_source_files(&ctx)?;
+        let sources = connector
+            .discover_source_files(&ctx)
+            .map_err(|error| anyhow::anyhow!("{path:?}: {error:#}"))?;
         let databases = discovered_opencode_databases(&sources)?;
         assert_eq!(databases.len(), 1, "{path:?}: {sources:?}");
         assert_eq!(databases[0].source_path, expected);
