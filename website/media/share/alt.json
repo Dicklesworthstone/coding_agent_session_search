@@ -37,5 +37,5 @@
   "docs/use-cases-workflows": "Use Cases & Workflows, a page of the cass documentation in Start here, beside the list of pages in that group.",
   "docs/watch-mode-internals": "Watch Mode Internals, a page of the cass documentation in Running cass, beside the list of pages in that group.",
   "docs/why-this-exists": "Why This Exists, a page of the cass documentation in Start here, beside the list of pages in that group.",
-  "home": "cass: every coding agent’s history, in one search. Beside the headline, cass’s own engine searches a sample archive of 54 sessions for “token refresh” in hybrid mode: 5 hits from Claude Code, Gemini CLI, Codex and Cline; the first 4 are listed, each with its rank in the lexical and semantic results."
+  "home": "cass: every coding agent’s history, in one search. Beside the headline, cass’s own engine searches a sample archive of 54 sessions for “token refresh” in hybrid mode: 5 hits from Codex, Claude Code, Gemini CLI and Cline; the first 4 are listed, each with its rank in the lexical and semantic results."
 }

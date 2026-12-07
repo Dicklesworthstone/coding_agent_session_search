@@ -330,7 +330,9 @@ export function writeSampleHome(home: string) {
     `
 # aider chat started at 2026-11-21 16:05:12
 
-> /add src/auth/session.ts
+#### /add src/auth/session.ts
+
+> Added src/auth/session.ts to the chat
 
 #### store the refresh token in an httpOnly cookie instead of localStorage
 

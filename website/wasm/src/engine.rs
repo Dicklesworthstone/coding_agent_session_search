@@ -55,7 +55,7 @@ use crate::{ms, utf16_at};
 pub const FRANKENSEARCH_REV: &str = "edccc6784f9144bd70fe56509be6cbf17a4d4e0c";
 /// What cass's Cargo.toml pins, reported beside the revision actually built.
 pub const CASS_FRANKENSEARCH_REV: &str = "bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33";
-pub const FAD_REV: &str = "bb07e086d7c1f73335e74798004ab1df92836733";
+pub const FAD_REV: &str = "7a73a3aefe3b57c75295edc613c46a908168941e";
 
 /// cass's own files this module compiles, relative to the repository root.
 pub const CASS_SOURCES: &[&str] = &[
