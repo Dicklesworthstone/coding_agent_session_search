@@ -46,7 +46,7 @@ The site reads the repository while it builds, so the numbers on the page follow
 
 The build stops if one of these can no longer be read, rather than printing a stale number.
 
-The path-mapping figure ports `PathMapping::apply` to TypeScript. `src/figures.test.ts` checks it, and the older TypeScript ports of the ranking formulas, the sixteen redaction patterns and reciprocal rank fusion, against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
+The path-mapping figure ports `PathMapping::apply` to TypeScript, and `src/figures/redact-logic.ts` keeps a TypeScript copy of the sixteen redaction patterns that `src/engine.test.ts` holds to the engine's output. `src/figures.test.ts` checks both against the cases the Rust code and README describe, and checks that the captured output contains no real home directory. If you change one of those behaviors in cass, update its port and test here.
 
 ## The live engine (WebAssembly)
 

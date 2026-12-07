@@ -4,63 +4,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import { PLANTED_SECRETS, SAMPLE_AGENTS, SAMPLE_SESSIONS } from "../capture/sample-home";
-import { corpus } from "./figures/corpus";
-import { Index, parse, structure } from "./figures/engine";
 import { captured } from "./captured";
 import demoCorpus from "./demo-corpus.json";
 import { corrections } from "./figures/forgive-rules";
-import { ranked, rrf } from "./figures/fusion-data";
 import { apply, rewrite } from "./figures/mapping-logic";
 import { plan } from "./figures/pack-data";
-import { hits, rank, recency } from "./figures/ranking-data";
 import { find, PATTERNS, redact, sampleTranscript } from "./figures/redact-logic";
-
-describe("query grammar", () => {
-  const s = (q: string) => structure(parse(q).root);
-  test("AND binds tighter than OR", () => expect(s("a OR b c")).toBe("a OR (b AND c)"));
-  test("parentheses group", () => expect(s("(a OR b) c")).toBe("(a OR b) AND c"));
-  test("NOT NOT x is x", () => expect(s("NOT NOT x")).toBe("x"));
-  test("an unclosed parenthesis is recovered", () => {
-    const p = parse("(a OR b");
-    expect(structure(p.root)).toBe("a OR b");
-    expect(p.notes).toContain("1 unclosed '(' closed at the end of the query");
-  });
-  test("punctuation separates terms", () => expect(s("foo.bar")).toBe("foo AND bar"));
-  test("a ( inside a word does not group", () => expect(s("foo(bar)")).toBe("foo AND bar"));
-});
-
-describe("demo search", () => {
-  const index = new Index(corpus);
-  test("match type is the least precise pattern", () => expect(index.search("auth* *tion").matchType).toBe("suffix"));
-  test("the last bare word also matches as a prefix", () => expect(index.search("flak").hits.length).toBeGreaterThan(0));
-  test("phrases need adjacent words in order", () => {
-    expect(index.search('"database is locked"').hits.length).toBe(2);
-    expect(index.search('"locked is database"').hits.length).toBe(0);
-  });
-  test("a query of only exclusions finds nothing", () => expect(index.search("NOT test").hits.length).toBe(0));
-});
-
-describe("ranking modes (src/ui/ranking.rs)", () => {
-  test("recency halves every 14 days", () => {
-    expect(recency(0)).toBe(1);
-    expect(recency(14)).toBeCloseTo(0.5, 10);
-    expect(recency(7)).toBeCloseTo(0.7071, 4);
-    expect(recency(null)).toBe(0);
-  });
-  test("relevance is min-max normalized over the loaded hits", () => {
-    const r = rank("balanced");
-    expect(Math.max(...r.map((x) => x.relevance))).toBe(1);
-    expect(Math.min(...r.map((x) => x.relevance))).toBe(0);
-  });
-  test("date modes put undated hits last", () => {
-    expect(rank("newest").at(-1)!.hit.age).toBeNull();
-    expect(rank("oldest").at(-1)!.hit.age).toBeNull();
-  });
-  test("relevance heavy puts the best score first", () => {
-    const best = hits.reduce((a, b) => (b.score > a.score ? b : a));
-    expect(rank("relevance")[0]!.hit).toBe(best);
-  });
-});
 
 describe("path mappings (PathMapping::apply)", () => {
   test("exact path", () => expect(apply({ from: "/a/b", to: "/x" }, "/a/b")).toBe("/x"));
@@ -152,15 +101,7 @@ describe("captured output (capture/capture.ts)", () => {
   });
 });
 
-describe("fusion and packs", () => {
-  test("reciprocal rank fusion with K = 60", () => expect(rrf({ title: "", agent: "codex", lex: 1, sem: 1 }, 60, true, true)).toBeCloseTo(2 / 61, 12));
-  test("hybrid without a model is lexical", () => expect(ranked("hybrid", 60, false).effective).toBe("lexical"));
-  test("the top row of every mode fills its bar", () => {
-    for (const mode of ["lexical", "semantic", "hybrid"] as const) {
-      const { rows } = ranked(mode, 60, true);
-      expect(Math.max(...rows.map((r) => r.score))).toBe(rows[0]!.score);
-    }
-  });
+describe("answer packs", () => {
   test("pack budget is never exceeded", () => {
     for (const budget of [1000, 2500, 4000, 8000]) expect(plan(budget, 6, null).used).toBeLessThanOrEqual(budget);
   });
