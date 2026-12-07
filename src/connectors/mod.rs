@@ -451,7 +451,7 @@ mod preflight_tests;
 
 #[cfg(test)]
 mod token_role_tests {
-    use super::*;
+    use super::{TokenDataSource, extract_tokens_for_agent};
     use serde_json::json;
 
     /// Usage blocks in each provider's stored shape, on an assistant turn.

@@ -5874,8 +5874,9 @@ mod tests {
     #[test]
     fn render_pack_lists_omitted_candidates_within_the_omitted_budget() {
         // Twelve sessions against max_sessions 8: four or more are omitted.
-        // A 300-token budget leaves 30 tokens for the omitted list, room for
-        // none of these long-path items, while count still reports them all.
+        // The minimum 1,024-token budget leaves 104 tokens for the omitted
+        // list, room for two of these long-path items (~50 tokens each),
+        // while count still reports them all.
         let long = "/work/a/very/long/session/path/that/costs/tokens/to/list";
         let candidates = (0..12)
             .map(|i| {
@@ -5890,14 +5891,12 @@ mod tests {
                 item
             })
             .collect();
-        let mut plan_request = request(candidates);
-        plan_request.limits.max_tokens = 300;
-        let plan = plan_answer_pack(plan_request).unwrap();
+        let plan = plan_answer_pack(request(candidates)).unwrap();
         assert!(plan.omitted.len() >= 4, "{:?}", plan.omitted);
         let budget = plan.diagnostics.budget.omitted_tokens;
+        assert_eq!(budget, 104);
 
-        let mut render = render_request(PackRenderFormat::Json);
-        render.limits.max_tokens = 300;
+        let render = render_request(PackRenderFormat::Json);
         let value: serde_json::Value =
             serde_json::from_str(&render_answer_pack(&plan, &render).unwrap()).unwrap();
         let items = value["omitted"]["items"].as_array().unwrap();
