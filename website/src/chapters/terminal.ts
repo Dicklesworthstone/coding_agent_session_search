@@ -72,7 +72,7 @@ const screens = () => `<div class="shots">${shot(
   "tui-analytics",
   [1600, 800],
   [520, 260],
-  "The top of the analytics dashboard for the sample archive: 916.5K API tokens, 270 messages and 26 tool calls, each with a sparkline and its change on the week before, then tokens by agent and by workspace, and tokens per day over 45 days.",
+  "The top of the analytics dashboard for the sample archive: 1.1M API tokens, 270 messages and 33 tool calls, each with a sparkline and its change on the week before, then tokens by agent and by workspace, and tokens per day over 45 days.",
   "Alt+A opens analytics: a dashboard and six more views of tokens, tools, plans and coverage.",
   "(max-width: 999px) 100vw, 1100px",
   "wide",

@@ -167,8 +167,8 @@ const replay = {
     jq: "{content_source, lines: [.lines[] | {message_index, role, content}]}",
   }),
   // A question in plain words: hybrid search finds the sessions that answered it in other words.
-  pack: shot(["pack", "sync hangs after the laptop sleeps", "--robot", "--limit", "10", "--max-tokens", "4000", "--max-evidence", "3"], {
-    jq: "{realized: (.realized | {search_mode, candidate_count, selected_evidence_count}), evidence: [.evidence[] | {excerpt, agent: .citation.agent, trust: .trust.trust_tier}], omitted: [.omitted.items[].reason], warnings}",
+  pack: shot(["pack", "sync hangs after the laptop sleeps", "--robot", "--max-tokens", "4000", "--max-evidence", "3"], {
+    jq: "{realized: (.realized | {search_mode, candidate_count, selected_evidence_count}), evidence: [.evidence[] | {excerpt, agent: .citation.agent, trust: .trust.trust_tier}], omitted: {count: .omitted.count, listed: [.omitted.items[].reason]}, warnings}",
   }),
   error: shot(["search", "rate limit", "--robot"], { stderr: true, home: FRESH }),
   capabilities: shot(["capabilities", "--json"], { jq: "keys" }),
