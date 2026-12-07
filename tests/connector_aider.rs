@@ -1,10 +1,50 @@
+//! Aider connector integration tests.
+//!
+//! Fixtures follow what aider/io.py writes to `.aider.chat.history.md`:
+//! - each run opens with `# aider chat started at <time>`;
+//! - every prompt line, the user's `/commands` included, is `#### <text>`
+//!   ending in Markdown's two-space line break;
+//! - Aider's own status and tool output (launch banner, "Added … to the
+//!   chat", "Applied edit to …", token reports) are `> ` blockquote lines;
+//! - the model's reply is plain Markdown.
+//!
+//! The parser reads `#### ` blocks as "user", `> ` blocks and the run header
+//! (with the launch banner under it) as "system", and plain text after a
+//! prompt or status block as "assistant".
+
 use coding_agent_search::connectors::aider::AiderConnector;
-use coding_agent_search::connectors::{Connector, ScanContext, ScanRoot};
+use coding_agent_search::connectors::{
+    Connector, NormalizedConversation, NormalizedMessage, ScanContext, ScanRoot,
+};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
 
 mod util;
+
+const HISTORY: &str = ".aider.chat.history.md";
+
+/// 2025-12-03T00:00:00Z in ms: a fixed, whole-second history mtime.
+const PINNED_MTIME_MS: u64 = 1_764_720_000_000;
+
+const DAY_MS: i64 = 86_400_000;
+
+/// One Aider run: the header and launch banner, one prompt, the reply, and
+/// the token report Aider prints after it.
+const ONE_TURN_RUN: &str = concat!(
+    "\n",
+    "# aider chat started at 2025-12-01 20:07:47\n",
+    "\n",
+    "> aider --model sonnet  \n",
+    "> Aider v0.86.1  \n",
+    "\n",
+    "#### Test  \n",
+    "\n",
+    "Response\n",
+    "\n",
+    "> Tokens: 1.2k sent, 40 received.  \n",
+);
 
 // Helper to create test fixtures
 fn create_aider_fixture(dir: &TempDir, filename: &str, content: &str) -> PathBuf {
@@ -16,6 +56,55 @@ fn create_aider_fixture(dir: &TempDir, filename: &str, content: &str) -> PathBuf
     path
 }
 
+/// Scans `root` as an explicit scan root. Fixtures are sources, not cass
+/// state directories, and default detection would also walk the process
+/// cwd and HOME.
+fn scan_root(root: &Path, since_ts: Option<i64>) -> Vec<NormalizedConversation> {
+    let ctx = ScanContext {
+        data_dir: root.to_path_buf(),
+        scan_roots: vec![ScanRoot::local(root.to_path_buf())],
+        since_ts,
+        progress_tick: None,
+    };
+    AiderConnector::new().scan(&ctx).expect("scan")
+}
+
+/// Writes `content` as a temp dir's only Aider history and returns its
+/// messages, after checking what every message shares: `idx` counts from 0
+/// in order, `author` repeats the role, and there is no per-message time.
+fn parse_history(content: &str) -> Vec<NormalizedMessage> {
+    let tmp = TempDir::new().unwrap();
+    create_aider_fixture(&tmp, HISTORY, content);
+    let mut convs = scan_root(tmp.path(), None);
+    assert_eq!(convs.len(), 1, "one history file is one conversation");
+    let messages = convs.remove(0).messages;
+    for (position, msg) in messages.iter().enumerate() {
+        assert_eq!(msg.idx, i64::try_from(position).unwrap(), "{msg:?}");
+        assert_eq!(msg.author.as_deref(), Some(msg.role.as_str()), "{msg:?}");
+        assert!(msg.created_at.is_none(), "{msg:?}");
+    }
+    messages
+}
+
+/// Each message as `(role, content)`, for exact transcript assertions.
+fn turns(messages: &[NormalizedMessage]) -> Vec<(&str, &str)> {
+    messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect()
+}
+
+/// Sets a history's mtime. Aider records no per-message time, so the
+/// connector dates the conversation from the file.
+fn set_mtime_ms(path: &Path, ms: u64) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_millis(ms)))
+        .unwrap();
+}
+
 // =============================================================================
 // BASIC PARSING TESTS
 // =============================================================================
@@ -23,61 +112,78 @@ fn create_aider_fixture(dir: &TempDir, filename: &str, content: &str) -> PathBuf
 #[test]
 fn aider_parses_chat_history() {
     let fixture_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/aider");
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: fixture_root.clone(),
-        // Parsing fixtures are explicit sources, not cass state directories.
-        // Default detection can otherwise fall back to the process CWD/home.
-        scan_roots: vec![ScanRoot::local(fixture_root)],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(&fixture_root, None);
 
-    assert!(!convs.is_empty(), "Should find at least one conversation");
-
+    assert_eq!(convs.len(), 1, "the fixture directory holds one history");
     let conv = &convs[0];
     assert_eq!(conv.agent_slug, "aider");
-    assert!(
-        conv.title.as_ref().unwrap().starts_with("Aider Chat:"),
-        "title should use 'Aider Chat:' prefix, got: {}",
-        conv.title.as_ref().unwrap()
+    assert_eq!(conv.title.as_deref(), Some("Aider Chat: aider"));
+    assert_eq!(conv.workspace.as_deref(), Some(fixture_root.as_path()));
+    assert_eq!(conv.source_path, fixture_root.join(HISTORY));
+
+    // One run: the header with its launch banner, `/add` and Aider's
+    // confirmation, the refactor prompt, a reply carrying a SEARCH/REPLACE
+    // block (its `>>>>>>> REPLACE` line is inside the fence, so it is not
+    // status), then the token report and edit confirmation.
+    let reply = concat!(
+        "Sure, here is the code.\n",
+        "\n",
+        "src/main.rs\n",
+        "```rust\n",
+        "<<<<<<< SEARCH\n",
+        "fn main() {\n",
+        "    println!(\"hello\");\n",
+        "}\n",
+        "=======\n",
+        "fn main() {\n",
+        "    greet();\n",
+        "}\n",
+        "\n",
+        "fn greet() {\n",
+        "    println!(\"hello\");\n",
+        "}\n",
+        ">>>>>>> REPLACE\n",
+        "```",
     );
-
-    // Check message parsing
-    // The fixture has:
-    // > /add src/main.rs
-    // ...
-    // > Please refactor.
-    // ...
-
-    // We expect at least 2 user messages and some assistant responses
-    assert!(conv.messages.len() >= 2);
-
-    let first_msg = &conv.messages[0];
-    assert_eq!(first_msg.role, "user");
-    assert!(first_msg.content.contains("/add src/main.rs"));
-
-    let second_msg = &conv.messages[1];
-    // Depending on how the parser handles the "Added src/main.rs..." text, it might be assistant
-    assert_eq!(second_msg.role, "assistant");
-    assert!(second_msg.content.contains("Added src/main.rs"));
+    assert_eq!(
+        turns(&conv.messages),
+        [
+            (
+                "system",
+                concat!(
+                    "# aider chat started at 2025-12-01 20:07:47\n",
+                    "\n",
+                    "aider --model sonnet\n",
+                    "Aider v0.86.1\n",
+                    "Main model: claude-sonnet-4-5 with diff edit format\n",
+                    "Git repo: .git with 3 files\n",
+                    "Repo-map: using 4096 tokens, auto refresh",
+                ),
+            ),
+            ("user", "/add src/main.rs"),
+            ("system", "Added src/main.rs to the chat"),
+            ("user", "Please refactor."),
+            ("assistant", reply),
+            (
+                "system",
+                concat!(
+                    "Tokens: 2.3k sent, 96 received. Cost: $0.0084 message, $0.0084 session.\n",
+                    "Applied edit to src/main.rs",
+                ),
+            ),
+        ]
+    );
+    let idx: Vec<i64> = conv.messages.iter().map(|m| m.idx).collect();
+    assert_eq!(idx, [0, 1, 2, 3, 4, 5]);
 }
 
 /// Test that `agent_slug` is always "aider"
 #[test]
 fn aider_sets_agent_slug() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Hello\n\nWorld\n");
+    create_aider_fixture(&tmp, HISTORY, "#### Hello  \n\nWorld\n");
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].agent_slug, "aider");
@@ -87,16 +193,9 @@ fn aider_sets_agent_slug() {
 #[test]
 fn aider_sets_source_path() {
     let tmp = TempDir::new().unwrap();
-    let path = create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let path = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].source_path, path);
@@ -106,16 +205,9 @@ fn aider_sets_source_path() {
 #[test]
 fn aider_sets_external_id_from_filename() {
     let tmp = TempDir::new().unwrap();
-    let path = create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let path = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert_eq!(
@@ -128,56 +220,25 @@ fn aider_sets_external_id_from_filename() {
 #[test]
 fn aider_title_includes_path() {
     let tmp = TempDir::new().unwrap();
-    let path = create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    create_aider_fixture(&tmp, "my-project/.aider.chat.history.md", ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
-    let title = convs[0].title.as_ref().unwrap();
-    assert!(title.starts_with("Aider Chat:"));
-    // Title uses parent directory name, not the full file path
-    let parent_name = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap();
-    assert!(
-        title.contains(parent_name),
-        "title should contain parent dir name '{}', got: {}",
-        parent_name,
-        title
-    );
+    // The title names the history's directory, not the full file path.
+    assert_eq!(convs[0].title.as_deref(), Some("Aider Chat: my-project"));
 }
 
 /// Test workspace is set to parent directory
 #[test]
 fn aider_sets_workspace_to_parent() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        "project/.aider.chat.history.md",
-        "> Test\n\nResponse\n",
-    );
+    create_aider_fixture(&tmp, "project/.aider.chat.history.md", ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
-    let workspace = convs[0].workspace.as_ref().unwrap();
-    assert!(workspace.ends_with("project"));
+    assert_eq!(convs[0].workspace, Some(tmp.path().join("project")));
 }
 
 // =============================================================================
@@ -188,72 +249,43 @@ fn aider_sets_workspace_to_parent() {
 #[test]
 fn aider_timestamps_from_mtime() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let path = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
+    set_mtime_ms(&path, PINNED_MTIME_MS);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
-    // Bead 7k7pl: pin that BOTH timestamps are the same plausible
-    // ms-epoch value (file mtime), not just "present". Aider uses
-    // the file's mtime for both started/ended; a regression that
-    // emitted 0 / MIN / time::now() would slip past `.is_some()`.
-    let started = convs[0]
-        .started_at
-        .expect("started_at must be set from mtime");
-    let ended = convs[0].ended_at.expect("ended_at must be set from mtime");
-    // ms-epoch sanity floor: 2001-09-09 (1_000_000_000_000 ms).
-    assert!(
-        started >= 1_000_000_000_000,
-        "started_at must be a plausible ms-epoch value; got {started}"
-    );
-    assert_eq!(
-        started, ended,
-        "aider sets started/ended from the same mtime; got started={started}, ended={ended}"
-    );
+    // Bead 7k7pl: BOTH timestamps are the file's mtime in ms, not merely
+    // present. A regression that emitted 0 / MIN / time::now(), or read the
+    // run header's zone-less "2025-12-01 20:07:47", would not match.
+    let pinned = i64::try_from(PINNED_MTIME_MS).unwrap();
+    assert_eq!(convs[0].started_at, Some(pinned));
+    assert_eq!(convs[0].ended_at, Some(pinned));
 }
 
 /// Test `since_ts` filtering excludes old files
 #[test]
 fn aider_since_ts_filters_old_files() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let path = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
+    set_mtime_ms(&path, PINNED_MTIME_MS);
+    let pinned = i64::try_from(PINNED_MTIME_MS).unwrap();
 
-    let conn = AiderConnector::new();
-    // Use a future timestamp to filter out all files
-    let future_ts = chrono::Utc::now().timestamp_millis() + 100_000_000;
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: Some(future_ts),
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    // File should be filtered out due to since_ts
-    assert!(convs.is_empty());
+    // A watermark a day after the file's last write filters it out...
+    assert!(scan_root(tmp.path(), Some(pinned + DAY_MS)).is_empty());
+    // ...and one a day before keeps it, so the cut is on the mtime.
+    assert_eq!(scan_root(tmp.path(), Some(pinned - DAY_MS)).len(), 1);
 }
 
 /// Test `since_ts=None` includes all files
 #[test]
 fn aider_no_since_ts_includes_all() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let path = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
+    // Even a history last written in 1970 is included without a watermark.
+    set_mtime_ms(&path, 100_000);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
 }
@@ -265,176 +297,144 @@ fn aider_no_since_ts_includes_all() {
 /// Test message indices are sequential
 #[test]
 fn aider_message_indices_sequential() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> First user message\n\nFirst response\n\n> Second user message\n\nSecond response\n",
-    );
+    let msgs = parse_history(concat!(
+        "# aider chat started at 2025-12-01 20:07:47\n",
+        "> Aider v0.86.1  \n",
+        "\n",
+        "#### First user message  \n",
+        "\n",
+        "First response\n",
+        "\n",
+        "#### Second user message  \n",
+        "\n",
+        "Second response\n",
+    ));
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(msgs.len() >= 2);
-
-    for (i, msg) in msgs.iter().enumerate() {
-        assert_eq!(msg.idx, i as i64, "Message index should be sequential");
-    }
+    // The run header, then two prompt/reply turns.
+    let idx: Vec<i64> = msgs.iter().map(|m| m.idx).collect();
+    assert_eq!(idx, [0, 1, 2, 3, 4]);
+    assert_eq!(msgs[1].content, "First user message");
+    assert_eq!(msgs[4].content, "Second response");
 }
 
 /// Test author field matches role
 #[test]
 fn aider_author_matches_role() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> User input\n\nAssistant output\n",
-    );
+    let msgs = parse_history(ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    for msg in &convs[0].messages {
+    // Covers every role the parser emits: run header, prompt, reply, status.
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "system"]);
+    for msg in &msgs {
         assert_eq!(msg.author, Some(msg.role.clone()));
     }
 }
 
-/// Test user messages start with > prefix
+/// `#### ` lines are the user's prompts, `/commands` included; `> ` lines are
+/// Aider's own status output, recorded as "system". Both prefixes are
+/// stripped.
 #[test]
-fn aider_user_messages_from_prefix() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> /add file.rs\n> Continue this line\n\nResponse here\n",
+fn aider_hash_prefix_is_user_and_quote_prefix_is_status() {
+    let msgs = parse_history(concat!(
+        "#### /add file.rs  \n",
+        "> Added file.rs to the chat  \n",
+        "\n",
+        "#### Continue this line  \n",
+        "\n",
+        "Response here\n",
+    ));
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "/add file.rs"),
+            ("system", "Added file.rs to the chat"),
+            ("user", "Continue this line"),
+            ("assistant", "Response here"),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(!msgs.is_empty());
-
-    let first = &msgs[0];
-    assert_eq!(first.role, "user");
-    // The "> " prefix is stripped
-    assert!(first.content.contains("/add file.rs"));
-    assert!(first.content.contains("Continue this line"));
 }
 
 /// Test multi-line user input is combined
 #[test]
 fn aider_multiline_user_input() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Line 1\n> Line 2\n> Line 3\n\nResponse\n",
+    // Aider writes each line of a multi-line prompt as its own `#### ` line.
+    let msgs = parse_history("#### Line 1  \n#### Line 2  \n#### Line 3  \n\nResponse\n");
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Line 1\nLine 2\nLine 3"),
+            ("assistant", "Response")
+        ]
     );
+}
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+/// A blank line inside a multi-line prompt is a `####` line with nothing
+/// after the marker; it stays part of the prompt.
+#[test]
+fn aider_multiline_user_input_keeps_blank_prompt_lines() {
+    let msgs = parse_history(concat!(
+        "#### first paragraph  \n",
+        "####   \n",
+        "#### second paragraph  \n",
+        "####\n",
+        "#### third paragraph  \n",
+        "\n",
+        "Reply\n",
+    ));
 
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(!msgs.is_empty());
-
-    let user_msg = &msgs[0];
-    assert_eq!(user_msg.role, "user");
-    assert!(user_msg.content.contains("Line 1"));
-    assert!(user_msg.content.contains("Line 2"));
-    assert!(user_msg.content.contains("Line 3"));
+    assert_eq!(
+        turns(&msgs),
+        [
+            (
+                "user",
+                "first paragraph\n\nsecond paragraph\n\nthird paragraph"
+            ),
+            ("assistant", "Reply"),
+        ]
+    );
 }
 
 /// Test assistant response after user block
 #[test]
 fn aider_assistant_after_user() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> User prompt\n\nThis is the assistant response.\nMultiple lines here.\n",
+    let msgs = parse_history(
+        "#### User prompt  \n\nThis is the assistant response.\nMultiple lines here.\n",
     );
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(msgs.len() >= 2);
-
-    let assistant_msg = &msgs[1];
-    assert_eq!(assistant_msg.role, "assistant");
-    assert!(assistant_msg.content.contains("assistant response"));
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "User prompt"),
+            (
+                "assistant",
+                "This is the assistant response.\nMultiple lines here."
+            ),
+        ]
+    );
 }
 
 /// Test multiple conversation turns
 #[test]
 fn aider_multiple_turns() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> First question\n\nFirst answer\n\n> Second question\n\nSecond answer\n\n> Third question\n\nThird answer\n",
+    let msgs = parse_history(concat!(
+        "#### First question  \n\nFirst answer\n\n",
+        "#### Second question  \n\nSecond answer\n\n",
+        "#### Third question  \n\nThird answer\n",
+    ));
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "First question"),
+            ("assistant", "First answer"),
+            ("user", "Second question"),
+            ("assistant", "Second answer"),
+            ("user", "Third question"),
+            ("assistant", "Third answer"),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-
-    // Should have 6 messages: 3 user + 3 assistant
-    assert_eq!(msgs.len(), 6);
-
-    // Verify alternating roles
-    assert_eq!(msgs[0].role, "user");
-    assert_eq!(msgs[1].role, "assistant");
-    assert_eq!(msgs[2].role, "user");
-    assert_eq!(msgs[3].role, "assistant");
-    assert_eq!(msgs[4].role, "user");
-    assert_eq!(msgs[5].role, "assistant");
 }
 
 // =============================================================================
@@ -445,16 +445,9 @@ fn aider_multiple_turns() {
 #[test]
 fn aider_empty_file() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "");
+    create_aider_fixture(&tmp, HISTORY, "");
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert!(convs[0].messages.is_empty());
@@ -464,73 +457,45 @@ fn aider_empty_file() {
 #[test]
 fn aider_whitespace_only_file() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "   \n\n\t\n   ");
+    create_aider_fixture(&tmp, HISTORY, "   \n\n\t\n   ");
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert!(convs[0].messages.is_empty());
 }
 
+/// Markers with nothing after them open blocks that hold no text, and an
+/// empty block is dropped rather than emitted as an empty message.
+#[test]
+fn aider_bare_markers_produce_no_messages() {
+    let msgs = parse_history("####\n>\n\n####   \n>   \n");
+
+    assert!(msgs.is_empty(), "{msgs:?}");
+}
+
 /// Test file with only user messages (no responses)
 #[test]
 fn aider_only_user_messages() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> First command\n> Second command\n",
-    );
+    // Prompts with no reply or status between them form one user message.
+    let msgs = parse_history("#### First command  \n\n#### Second command  \n");
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    // Should have one user message with combined content
-    assert!(!msgs.is_empty());
-    assert_eq!(msgs[0].role, "user");
+    assert_eq!(turns(&msgs), [("user", "First command\n\nSecond command")]);
 }
 
-/// Test file with no user prefix (all assistant-like content)
+/// Text before any prompt or status, with no run header, is the "system"
+/// preamble; markers only count at the start of a line.
 #[test]
 fn aider_no_user_prefix_content() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "This is just some text\nwithout any > prefix\n",
+    let msgs = parse_history("This is just some text\nwithout any #### or > prefix\n");
+
+    assert_eq!(
+        turns(&msgs),
+        [(
+            "system",
+            "This is just some text\nwithout any #### or > prefix"
+        )]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    // Content without > prefix starts as "system" role
-    let msgs = &convs[0].messages;
-    if !msgs.is_empty() {
-        // If there's content, it should be system role (initial state)
-        assert_eq!(msgs[0].role, "system");
-    }
 }
 
 // =============================================================================
@@ -541,32 +506,50 @@ fn aider_no_user_prefix_content() {
 #[test]
 fn aider_scans_subdirectories() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        "project1/.aider.chat.history.md",
-        "> Test 1\n\nResponse 1\n",
-    );
-    create_aider_fixture(
-        &tmp,
-        "project2/subdir/.aider.chat.history.md",
-        "> Test 2\n\nResponse 2\n",
-    );
-    create_aider_fixture(
-        &tmp,
-        "deep/nested/path/.aider.chat.history.md",
-        "> Test 3\n\nResponse 3\n",
-    );
+    for (dir, n) in [
+        ("project1", 1),
+        ("project2/subdir", 2),
+        ("deep/nested/path", 3),
+    ] {
+        create_aider_fixture(
+            &tmp,
+            &format!("{dir}/{HISTORY}"),
+            &format!("#### Test {n}  \n\nResponse {n}\n"),
+        );
+    }
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
-    assert_eq!(convs.len(), 3);
+    // Every history is found, in path order, each parsed on its own.
+    let found: Vec<(PathBuf, Vec<(&str, &str)>)> = convs
+        .iter()
+        .map(|c| {
+            (
+                c.source_path
+                    .strip_prefix(tmp.path())
+                    .unwrap()
+                    .to_path_buf(),
+                turns(&c.messages),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                Path::new("deep/nested/path").join(HISTORY),
+                vec![("user", "Test 3"), ("assistant", "Response 3")],
+            ),
+            (
+                Path::new("project1").join(HISTORY),
+                vec![("user", "Test 1"), ("assistant", "Response 1")],
+            ),
+            (
+                Path::new("project2/subdir").join(HISTORY),
+                vec![("user", "Test 2"), ("assistant", "Response 2")],
+            ),
+        ]
+    );
 }
 
 /// Test only .aider.chat.history.md files are scanned
@@ -574,23 +557,17 @@ fn aider_scans_subdirectories() {
 fn aider_only_scans_chat_history_files() {
     let tmp = TempDir::new().unwrap();
     // Valid file
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
-    // Invalid files (should be ignored)
-    create_aider_fixture(&tmp, "other.md", "> Test\n\nResponse\n");
-    create_aider_fixture(&tmp, ".aider.log", "> Test\n\nResponse\n");
-    create_aider_fixture(&tmp, "chat.md", "> Test\n\nResponse\n");
+    let history = create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
+    // Invalid files (should be ignored), including Aider's own prompt history
+    for other in ["other.md", ".aider.log", "chat.md", ".aider.input.history"] {
+        create_aider_fixture(&tmp, other, ONE_TURN_RUN);
+    }
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     // Only the .aider.chat.history.md file should be found
     assert_eq!(convs.len(), 1);
+    assert_eq!(convs[0].source_path, history);
 }
 
 /// Test multiple chat history files in different projects
@@ -600,150 +577,215 @@ fn aider_multiple_projects() {
     create_aider_fixture(
         &tmp,
         "frontend/.aider.chat.history.md",
-        "> Frontend task\n\nFrontend done\n",
+        "#### Frontend task  \n\nFrontend done\n",
     );
     create_aider_fixture(
         &tmp,
         "backend/.aider.chat.history.md",
-        "> Backend task\n\nBackend done\n",
+        "#### Backend task  \n\nBackend done\n",
     );
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
-    assert_eq!(convs.len(), 2);
-
-    // Each should have its own workspace
-    let workspaces: Vec<_> = convs
+    // Each project's history is its own conversation in its own workspace.
+    let found: Vec<(PathBuf, Vec<(&str, &str)>)> = convs
         .iter()
-        .map(|c| c.workspace.as_ref().unwrap())
+        .map(|c| (c.workspace.clone().unwrap(), turns(&c.messages)))
         .collect();
-    assert!(workspaces.iter().any(|w| w.ends_with("frontend")));
-    assert!(workspaces.iter().any(|w| w.ends_with("backend")));
+    assert_eq!(
+        found,
+        [
+            (
+                tmp.path().join("backend"),
+                vec![("user", "Backend task"), ("assistant", "Backend done")],
+            ),
+            (
+                tmp.path().join("frontend"),
+                vec![("user", "Frontend task"), ("assistant", "Frontend done")],
+            ),
+        ]
+    );
 }
 
 // =============================================================================
 // SPECIAL CONTENT TESTS
 // =============================================================================
 
-/// Test aider commands are preserved in content
+/// Aider logs the user's `/commands` as `#### ` prompts and answers them with
+/// `> ` status; each command is kept verbatim as a user message.
 #[test]
 fn aider_preserves_commands() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> /add src/main.rs\n> /drop src/test.rs\n> /run cargo build\n\nDone!\n",
+    let msgs = parse_history(concat!(
+        "#### /add src/main.rs  \n",
+        "> Added src/main.rs to the chat  \n",
+        "\n",
+        "#### /drop src/test.rs  \n",
+        "> Removed src/test.rs from the chat  \n",
+        "\n",
+        "#### /run cargo build  \n",
+        "> Add 0.1k tokens of command output to the chat? (Y)es/(N)o [Yes]: y  \n",
+        "> Added 4 lines of output to the chat.  \n",
+        "\n",
+        "#### fix the warning  \n",
+        "\n",
+        "Done!\n",
+    ));
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "/add src/main.rs"),
+            ("system", "Added src/main.rs to the chat"),
+            ("user", "/drop src/test.rs"),
+            ("system", "Removed src/test.rs from the chat"),
+            ("user", "/run cargo build"),
+            (
+                "system",
+                concat!(
+                    "Add 0.1k tokens of command output to the chat? (Y)es/(N)o [Yes]: y\n",
+                    "Added 4 lines of output to the chat.",
+                ),
+            ),
+            ("user", "fix the warning"),
+            ("assistant", "Done!"),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let user_msg = &convs[0].messages[0];
-    assert!(user_msg.content.contains("/add src/main.rs"));
-    assert!(user_msg.content.contains("/drop src/test.rs"));
-    assert!(user_msg.content.contains("/run cargo build"));
 }
 
 /// Test code blocks in responses
 #[test]
 fn aider_code_blocks_in_response() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Write hello world\n\nHere's the code:\n```rust\nfn main() {\n    println!(\"Hello, world!\");\n}\n```\n",
+    let msgs = parse_history(concat!(
+        "#### Write hello world  \n",
+        "\n",
+        "Here's the code:\n",
+        "```rust\n",
+        "fn main() {\n",
+        "    println!(\"Hello, world!\");\n",
+        "}\n",
+        "```\n",
+    ));
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Write hello world"),
+            (
+                "assistant",
+                "Here's the code:\n```rust\nfn main() {\n    println!(\"Hello, world!\");\n}\n```",
+            ),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(msgs.len() >= 2);
-
-    let assistant_msg = &msgs[1];
-    assert!(assistant_msg.content.contains("```rust"));
-    assert!(assistant_msg.content.contains("println!"));
 }
 
 /// Test markdown formatting in response
 #[test]
 fn aider_markdown_formatting() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Explain this\n\n# Heading\n\n- Item 1\n- Item 2\n\n**Bold** and *italic*\n",
+    // A reply's own headings are content: of the `#` lines, only the run
+    // header and the `#### ` prompt marker mean anything to the parser.
+    let msgs = parse_history(
+        "#### Explain this  \n\n# Heading\n\n## Subheading\n\n- Item 1\n- Item 2\n\n**Bold** and *italic*\n",
     );
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(msgs.len() >= 2);
-
-    let assistant_msg = &msgs[1];
-    assert!(assistant_msg.content.contains("# Heading"));
-    assert!(assistant_msg.content.contains("- Item 1"));
-    assert!(assistant_msg.content.contains("**Bold**"));
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Explain this"),
+            (
+                "assistant",
+                "# Heading\n\n## Subheading\n\n- Item 1\n- Item 2\n\n**Bold** and *italic*",
+            ),
+        ]
+    );
 }
 
-/// Test > in code blocks is not treated as user input
+/// `> ` and `#### ` lines inside a reply's fenced code blocks (``` or ~~~)
+/// are code, not Aider status or a new prompt.
 #[test]
-fn aider_gt_in_code_not_user_input() {
-    let tmp = TempDir::new().unwrap();
-    // The > inside code should not start a new user message
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Ask about comparisons\n\nHere's an example:\n```\nif a > b {\n    println!(\"greater\");\n}\n```\n",
+fn aider_markers_inside_code_fences_are_reply_content() {
+    let reply = concat!(
+        "Compare first, then quote:\n",
+        "```rust\n",
+        "if a > b {\n",
+        "    println!(\"greater\");\n",
+        "}\n",
+        "```\n",
+        "\n",
+        "```markdown\n",
+        "> a quoted line\n",
+        "#### a heading\n",
+        "```\n",
+        "\n",
+        "~~~text\n",
+        "> also quoted\n",
+        "~~~\n",
+        "\n",
+        "That's all.",
     );
+    let msgs = parse_history(&format!("#### Ask about comparisons  \n\n{reply}\n"));
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    assert_eq!(
+        turns(&msgs),
+        [("user", "Ask about comparisons"), ("assistant", reply)]
+    );
+}
 
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
+/// Each `# aider chat started at` header opens a new "system" preamble that
+/// takes in the launch banner under it, even when the previous run stopped
+/// inside an unclosed code fence. A run with no prompt is only its preamble.
+#[test]
+fn aider_each_run_header_starts_a_system_preamble() {
+    let msgs = parse_history(concat!(
+        "\n",
+        "# aider chat started at 2025-12-01 09:00:00\n",
+        "\n",
+        "> aider --model sonnet  \n",
+        "> Aider v0.86.1  \n",
+        "\n",
+        "# aider chat started at 2025-12-01 10:00:00\n",
+        "\n",
+        "> aider --model sonnet  \n",
+        "> Aider v0.86.1  \n",
+        "\n",
+        "#### first run prompt  \n",
+        "\n",
+        "A reply cut off inside its code block:\n",
+        "```rust\n",
+        "fn half_written() {\n",
+        "\n",
+        "# aider chat started at 2025-12-02 10:00:00\n",
+        "\n",
+        "> aider --model sonnet  \n",
+        "\n",
+        "#### second run prompt  \n",
+        "\n",
+        "Second reply.\n",
+    ));
 
-    // Note: The simple line-based parser doesn't track code block state,
-    // so "if a > b {" may be parsed as user input. This tests actual behavior.
-    // At minimum we should have user message and some content
-    assert!(!msgs.is_empty());
-    assert_eq!(msgs[0].role, "user");
-    assert!(msgs[0].content.contains("Ask about comparisons"));
+    assert_eq!(
+        turns(&msgs),
+        [
+            (
+                "system",
+                "# aider chat started at 2025-12-01 09:00:00\n\naider --model sonnet\nAider v0.86.1",
+            ),
+            (
+                "system",
+                "# aider chat started at 2025-12-01 10:00:00\n\naider --model sonnet\nAider v0.86.1",
+            ),
+            ("user", "first run prompt"),
+            (
+                "assistant",
+                "A reply cut off inside its code block:\n```rust\nfn half_written() {",
+            ),
+            (
+                "system",
+                "# aider chat started at 2025-12-02 10:00:00\n\naider --model sonnet",
+            ),
+            ("user", "second run prompt"),
+            ("assistant", "Second reply."),
+        ]
+    );
 }
 
 // =============================================================================
@@ -872,16 +914,9 @@ fn aider_detect_with_marker_file() {
 #[test]
 fn aider_metadata_is_empty() {
     let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    create_aider_fixture(&tmp, HISTORY, ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert_eq!(convs.len(), 1);
     assert_eq!(convs[0].metadata, serde_json::json!({}));
@@ -890,20 +925,10 @@ fn aider_metadata_is_empty() {
 /// Test message extra is empty JSON object
 #[test]
 fn aider_message_extra_is_empty() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let msgs = parse_history(ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    for msg in &convs[0].messages {
+    assert_eq!(msgs.len(), 4, "run header, prompt, reply and status");
+    for msg in &msgs {
         assert_eq!(msg.extra, serde_json::json!({}));
     }
 }
@@ -911,20 +936,10 @@ fn aider_message_extra_is_empty() {
 /// Test message `created_at` is None (aider doesn't store per-message timestamps)
 #[test]
 fn aider_message_created_at_is_none() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let msgs = parse_history(ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    for msg in &convs[0].messages {
+    assert_eq!(msgs.len(), 4, "run header, prompt, reply and status");
+    for msg in &msgs {
         assert!(msg.created_at.is_none());
     }
 }
@@ -932,20 +947,10 @@ fn aider_message_created_at_is_none() {
 /// Test snippets are empty (aider doesn't extract snippets)
 #[test]
 fn aider_message_snippets_empty() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(&tmp, ".aider.chat.history.md", "> Test\n\nResponse\n");
+    let msgs = parse_history(ONE_TURN_RUN);
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    for msg in &convs[0].messages {
+    assert_eq!(msgs.len(), 4, "run header, prompt, reply and status");
+    for msg in &msgs {
         assert!(msg.snippets.is_empty());
     }
 }
@@ -957,16 +962,8 @@ fn aider_message_snippets_empty() {
 /// Test scan with non-existent directory returns empty
 #[test]
 fn aider_nonexistent_directory() {
-    let conn = AiderConnector::new();
-    let nonexistent = PathBuf::from("/nonexistent/path/that/does/not/exist");
-    let ctx = ScanContext {
-        data_dir: nonexistent.clone(),
-        // Provide explicit scan_roots to disable default detection fallback to CWD/home
-        scan_roots: vec![ScanRoot::local(nonexistent)],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    // An explicit scan root disables the default fallback to cwd/HOME.
+    let convs = scan_root(Path::new("/nonexistent/path/that/does/not/exist"), None);
 
     assert!(convs.is_empty());
 }
@@ -976,14 +973,7 @@ fn aider_nonexistent_directory() {
 fn aider_empty_directory() {
     let tmp = TempDir::new().unwrap();
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
+    let convs = scan_root(tmp.path(), None);
 
     assert!(convs.is_empty());
 }
@@ -995,126 +985,75 @@ fn aider_empty_directory() {
 /// Test very long user input
 #[test]
 fn aider_long_user_input() {
-    let tmp = TempDir::new().unwrap();
-    let long_input = "> ".to_string() + &"x".repeat(10000) + "\n\nResponse\n";
-    create_aider_fixture(&tmp, ".aider.chat.history.md", &long_input);
+    let long_prompt = "x".repeat(10_000);
+    let msgs = parse_history(&format!("#### {long_prompt}  \n\nResponse\n"));
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(!msgs.is_empty());
-    assert!(msgs[0].content.len() >= 10000);
+    assert_eq!(
+        turns(&msgs),
+        [("user", long_prompt.as_str()), ("assistant", "Response")]
+    );
 }
 
 /// Test special characters in content
 #[test]
 fn aider_special_characters() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Test with émojis 🎉 and ünïcödé\n\nResponse with 日本語\n",
+    let msgs = parse_history("#### Test with émojis 🎉 and ünïcödé  \n\nResponse with 日本語\n");
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Test with émojis 🎉 and ünïcödé"),
+            ("assistant", "Response with 日本語"),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    assert!(!msgs.is_empty());
-    assert!(msgs[0].content.contains("émojis"));
-    assert!(msgs[0].content.contains("🎉"));
 }
 
 /// Test blank lines between user prompt and response
 #[test]
 fn aider_blank_lines_between_messages() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Question\n\n\n\n\nAnswer after many blank lines\n",
+    let msgs = parse_history("#### Question  \n\n\n\n\nAnswer after many blank lines\n");
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Question"),
+            ("assistant", "Answer after many blank lines"),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-    // Should still parse correctly with blank lines
-    assert!(msgs.len() >= 2);
 }
 
-/// Test consecutive > lines are combined
+/// Consecutive `#### ` lines form one user message, and consecutive `> `
+/// lines one status message.
 #[test]
-fn aider_consecutive_user_lines_combined() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Line A\n> Line B\n> Line C\n\nResponse\n",
+fn aider_consecutive_marker_lines_combined() {
+    let msgs = parse_history(concat!(
+        "#### Line A  \n",
+        "#### Line B  \n",
+        "#### Line C  \n",
+        "\n",
+        "Response\n",
+        "\n",
+        "> Applied edit to src/a.rs  \n",
+        "> Commit 1a2b3c4 refactor: split the module  \n",
+    ));
+
+    assert_eq!(
+        turns(&msgs),
+        [
+            ("user", "Line A\nLine B\nLine C"),
+            ("assistant", "Response"),
+            (
+                "system",
+                "Applied edit to src/a.rs\nCommit 1a2b3c4 refactor: split the module",
+            ),
+        ]
     );
-
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    let msgs = &convs[0].messages;
-
-    // All consecutive > lines should be in one user message
-    let user_msg = &msgs[0];
-    assert_eq!(user_msg.role, "user");
-    assert!(user_msg.content.contains("Line A"));
-    assert!(user_msg.content.contains("Line B"));
-    assert!(user_msg.content.contains("Line C"));
 }
 
 /// Test trailing whitespace is handled
 #[test]
 fn aider_trailing_whitespace() {
-    let tmp = TempDir::new().unwrap();
-    create_aider_fixture(
-        &tmp,
-        ".aider.chat.history.md",
-        "> Test   \n\nResponse   \n   \n",
-    );
+    let msgs = parse_history("#### Test   \n\nResponse   \n   \n");
 
-    let conn = AiderConnector::new();
-    let ctx = ScanContext {
-        data_dir: tmp.path().to_path_buf(),
-        scan_roots: vec![ScanRoot::local(tmp.path().to_path_buf())],
-        since_ts: None,
-        progress_tick: None,
-    };
-    let convs = conn.scan(&ctx).expect("scan");
-
-    assert_eq!(convs.len(), 1);
-    // Should parse without error
-    assert!(!convs[0].messages.is_empty());
+    assert_eq!(turns(&msgs), [("user", "Test"), ("assistant", "Response")]);
 }

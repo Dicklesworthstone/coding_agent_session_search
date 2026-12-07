@@ -35,7 +35,24 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ## [Unreleased]
 
-Nothing yet.
+### Connectors
+
+- **Aider prompts are stored as the user and Aider's own output as system
+  messages (k05sp).** The reader had Aider's markers reversed: it stored the
+  `>` lines Aider writes for its launch banner, file additions, applied edits
+  and token counts as user messages, and folded the `####` lines that hold
+  your prompts into assistant text, so filtering or searching your own Aider
+  prompts found the banner. franken-agent-detection 7a73a3a reads `#### ` as
+  the user, `> ` as system, the text after them as the reply, and each
+  `# aider chat started at` header as a new run. An Aider history archived by
+  an earlier version is re-segmented on its next scan: its messages are
+  replaced instead of merged, their usage rollups and token daily stats are
+  subtracted exactly, daily stats are rebuilt from the archive before the
+  next index run plans its work, and the lexical index is rebuilt from the
+  archive so the replaced rows stop matching. A history that only grew since
+  its last scan is merged as before: new messages are appended, and a block
+  Aider was still writing keeps its archived text. The connector scan
+  contract `aider` `chat-markers-v2` rescans idle histories once.
 
 ## [v0.12.0] -- 2026-12-07
 

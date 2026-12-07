@@ -1983,7 +1983,10 @@ pub fn is_user_data_file(path: &Path) -> bool {
 /// activity timestamps (GH #590). Version 3 also recovers mixed split/inline
 /// turns and tool errors skipped by the first session_part reader. omp and
 /// pi_agent: sub-agent transcripts nested two or more levels below a session
-/// (nhlyo) were never discovered and keep their old modification times. The
+/// (nhlyo) were never discovered and keep their old modification times.
+/// aider: the reader now takes `#### ` lines as the user and `> ` lines as
+/// Aider's own status (k05sp); an archived history is re-segmented on its
+/// next scan, which an idle history's old modification time would skip. The
 /// dependency revision invalidates
 /// durable source completions through CASS_SOURCE_INGEST_CONTRACT.
 const CONNECTOR_SCAN_CONTRACTS: &[(&str, &str)] = &[
@@ -1991,6 +1994,7 @@ const CONNECTOR_SCAN_CONTRACTS: &[(&str, &str)] = &[
     ("opencode", "session-part-v3"),
     ("omp", "nested-subagents-v1"),
     ("pi_agent", "nested-subagents-v1"),
+    ("aider", "chat-markers-v2"),
 ];
 
 /// The scan contract a connector's watermark must be recorded under.
@@ -9906,6 +9910,374 @@ struct NativeMessageRevision {
     fts: FtsEntry,
 }
 
+const MESSAGE_METRICS_ENTRY_COLUMNS: &str = "message_id, created_at_ms, hour_id, day_id, \
+     agent_slug, workspace_id, source_id, role, content_chars, content_tokens_est, model_name, \
+     model_family, model_tier, provider, api_input_tokens, api_output_tokens, \
+     api_cache_read_tokens, api_cache_creation_tokens, api_thinking_tokens, api_service_tier, \
+     api_data_source, tool_call_count, has_tool_calls, has_plan";
+
+fn message_metrics_entry_from_row(
+    row: &FrankenRow,
+) -> std::result::Result<MessageMetricsEntry, crate::franken_sync::FrankenError> {
+    Ok(MessageMetricsEntry {
+        message_id: row.get_typed(0)?,
+        created_at_ms: row.get_typed(1)?,
+        hour_id: row.get_typed(2)?,
+        day_id: row.get_typed(3)?,
+        agent_slug: row.get_typed(4)?,
+        workspace_id: row.get_typed(5)?,
+        source_id: row.get_typed(6)?,
+        role: row.get_typed(7)?,
+        content_chars: row.get_typed(8)?,
+        content_tokens_est: row.get_typed(9)?,
+        model_name: row.get_typed(10)?,
+        model_family: row.get_typed(11)?,
+        model_tier: row.get_typed(12)?,
+        provider: row.get_typed(13)?,
+        api_input_tokens: row.get_typed(14)?,
+        api_output_tokens: row.get_typed(15)?,
+        api_cache_read_tokens: row.get_typed(16)?,
+        api_cache_creation_tokens: row.get_typed(17)?,
+        api_thinking_tokens: row.get_typed(18)?,
+        api_service_tier: row.get_typed(19)?,
+        api_data_source: row.get_typed(20)?,
+        tool_call_count: row.get_typed(21)?,
+        has_tool_calls: row.get_typed::<i64>(22)? != 0,
+        has_plan: row.get_typed::<i64>(23)? != 0,
+    })
+}
+
+/// Aider appends one chat history file forever and the reader parses the
+/// whole file on every scan, while cass merges a re-read conversation by
+/// message position and keeps what it already archived. Readers before
+/// k05sp segmented that file with Aider's markers reversed: `####` prompt
+/// lines went into assistant text and Aider's `> ` status lines were stored as
+/// the user. Merging the corrected parse would keep those rows and append
+/// re-split copies of the same text, so an archived Aider conversation whose
+/// stored messages are not what the reader now produces at the same
+/// positions has its messages replaced instead.
+const AIDER_STORED_MESSAGES_SQL: &str = "SELECT idx, role, author, created_at, content
+     FROM messages WHERE conversation_id = ?1 ORDER BY idx";
+
+struct AiderStoredMessage {
+    idx: i64,
+    role: MessageRole,
+    author: Option<String>,
+    created_at: Option<i64>,
+    content: String,
+}
+
+fn aider_stored_messages(rows: Vec<FrankenRow>) -> Result<Vec<AiderStoredMessage>> {
+    rows.into_iter()
+        .map(|row| {
+            Ok(AiderStoredMessage {
+                idx: row.get_typed(0)?,
+                role: role_from_str(&row.get_typed::<String>(1)?),
+                author: row.get_typed(2)?,
+                created_at: row.get_typed(3)?,
+                content: row.get_typed(4)?,
+            })
+        })
+        .collect()
+}
+
+/// True when a stored message is missing from the parse at its position or
+/// differs from it. Aider writes its status lines one call at a time, so a
+/// scan can archive a block it is still writing: the stored last message
+/// growing, with the same role, author and timestamp, is still an append.
+fn aider_resegmentation_needed(stored: &[AiderStoredMessage], conv: &Conversation) -> bool {
+    let Some(last_idx) = stored.iter().map(|message| message.idx).max() else {
+        return false;
+    };
+    let incoming: HashMap<i64, &Message> = conv
+        .messages
+        .iter()
+        .map(|message| (message.idx, message))
+        .collect();
+    stored.iter().any(|old| {
+        let Some(new) = incoming.get(&old.idx) else {
+            return true;
+        };
+        let same_envelope =
+            new.role == old.role && new.author == old.author && new.created_at == old.created_at;
+        if same_envelope && new.content == old.content {
+            return false;
+        }
+        !(same_envelope && old.idx == last_idx && new.content.starts_with(&old.content))
+    })
+}
+
+/// Clear an archived Aider conversation's messages when the reader now
+/// segments its history differently, so the ordinary merge that follows
+/// inserts the whole parse (see [`AIDER_STORED_MESSAGES_SQL`]). The
+/// conversation row, its identity and its session count are kept. Every
+/// projection of the removed rows goes in the same transaction: semantic
+/// change tracking, usage rollups and token daily stats (exactly, from the
+/// per-message `message_metrics` and `token_usage` ledgers), the fallback
+/// FTS rows and the tail state. Daily stats have no per-message ledger, so
+/// they are marked for the canonical rebuild that index planning runs. The
+/// caller reports the reinserted messages as revisions, which makes the
+/// indexer publish a verified lexical rebuild prepared before the write.
+fn franken_clear_aider_conversation_for_resegmentation(
+    storage: &FrankenStorage,
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    conv: &Conversation,
+    defer_lexical_updates: bool,
+) -> Result<Option<i64>> {
+    if conv.agent_slug != "aider" {
+        return Ok(None);
+    }
+    let Some(conversation_id) = franken_find_existing_conversation_by_key(
+        tx,
+        &conversation_merge_key(agent_id, conv),
+        Some(conv),
+    )?
+    else {
+        return Ok(None);
+    };
+    let stored = aider_stored_messages(
+        tx.query_params(AIDER_STORED_MESSAGES_SQL, fparams![conversation_id])?,
+    )?;
+    if !aider_resegmentation_needed(&stored, conv) {
+        return Ok(None);
+    }
+    tracing::info!(
+        conversation_id,
+        stored_messages = stored.len(),
+        parsed_messages = conv.messages.len(),
+        source_path = %conv.source_path.display(),
+        "re-segmenting archived Aider conversation"
+    );
+    record_semantic_conversation_changes(tx, &[conversation_id], true)?;
+    let message_ids: Vec<i64> = tx.query_map_collect(
+        "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY idx",
+        fparams![conversation_id],
+        |row| row.get_typed(0),
+    )?;
+    franken_subtract_message_rollup_contributions(tx, &message_ids)?;
+    franken_subtract_conversation_token_daily_stats(tx, conversation_id, &conv.agent_slug)?;
+    tx.execute_compat(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+        fparams![
+            DAILY_STATS_HEALTH_GENERATION_META_KEY,
+            DAILY_STATS_CONTENT_REVISION_PENDING.to_string()
+        ],
+    )?;
+    tx.execute_compat(
+        "DELETE FROM meta WHERE key = ?1",
+        fparams![DAILY_STATS_HEALTH_META_KEY],
+    )?;
+    if !defer_lexical_updates
+        && !storage.fts_inline_writes_suspended()
+        && storage.fts_messages_present_cached(tx)
+    {
+        for message_id in &message_ids {
+            tx.execute_compat(
+                "DELETE FROM fts_messages WHERE rowid = ?1",
+                fparams![*message_id],
+            )?;
+        }
+    } else {
+        tx.execute_compat(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            fparams![
+                FTS_FRANKEN_REBUILD_META_KEY,
+                FTS_FRANKEN_CONTENT_REVISION_PENDING.to_string()
+            ],
+        )?;
+        tx.execute_compat(
+            "DELETE FROM meta WHERE key = ?1",
+            fparams![FTS_FRANKEN_REBUILD_FINGERPRINT_META_KEY],
+        )?;
+    }
+    delete_rows_by_i64_chunks(tx, "DELETE FROM snippets WHERE message_id IN", &message_ids)?;
+    tx.execute_compat(
+        "DELETE FROM token_usage WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )?;
+    delete_rows_by_i64_chunks(
+        tx,
+        "DELETE FROM message_metrics WHERE message_id IN",
+        &message_ids,
+    )?;
+    let deleted = delete_rows_by_i64_chunks(tx, "DELETE FROM messages WHERE id IN", &message_ids)?;
+    anyhow::ensure!(
+        deleted == message_ids.len(),
+        "Aider re-segmentation lost selected message rows"
+    );
+    tx.execute_compat(
+        "DELETE FROM conversation_tail_state WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )?;
+    tx.execute_compat(
+        "UPDATE conversations SET last_message_idx = NULL, last_message_created_at = NULL
+         WHERE id = ?1",
+        fparams![conversation_id],
+    )?;
+    tx.execute_compat(
+        "UPDATE conversation_external_tail_lookup SET last_message_idx = NULL,
+         last_message_created_at = NULL WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )?;
+    franken_update_conversation_token_summaries_in_tx(tx, conversation_id)?;
+    Ok(Some(conversation_id))
+}
+
+/// Remove the usage rollup contribution recorded for each message. A missing
+/// bucket was never materialized and stays due for backfill.
+fn franken_subtract_message_rollup_contributions(
+    tx: &FrankenTransaction<'_>,
+    message_ids: &[i64],
+) -> Result<()> {
+    let mut previous = AnalyticsRollupAggregator::new();
+    for chunk in message_ids.chunks(ORPHAN_FK_ID_CHUNK_SIZE) {
+        let parameters: Vec<ParamValue> = chunk.iter().map(|id| ParamValue::from(*id)).collect();
+        for entry in tx.query_map_collect(
+            &format!(
+                "SELECT {MESSAGE_METRICS_ENTRY_COLUMNS} FROM message_metrics WHERE message_id IN ({})",
+                sql_placeholders(chunk.len())
+            ),
+            &parameters,
+            message_metrics_entry_from_row,
+        )? {
+            previous.record(&entry);
+        }
+    }
+    let bucket_present = |table: &str, key: &[(&str, ParamValue)]| -> Result<bool> {
+        let predicate = key
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, _))| format!("{name} = ?{}", idx + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let parameters: Vec<ParamValue> = key.iter().map(|(_, value)| value.clone()).collect();
+        Ok(tx
+            .query_row_map(
+                &format!("SELECT 1 FROM {table} WHERE {predicate}"),
+                &parameters,
+                |row| row.get_typed::<i64>(0),
+            )
+            .optional()?
+            .is_some())
+    };
+    for (table, bucket_col, deltas) in [
+        ("usage_hourly", "hour_id", &previous.hourly),
+        ("usage_daily", "day_id", &previous.daily),
+    ] {
+        for ((bucket, agent, workspace, source), delta) in deltas {
+            let key = vec![
+                (bucket_col, ParamValue::from(*bucket)),
+                ("agent_slug", ParamValue::from(agent.as_str())),
+                ("workspace_id", ParamValue::from(*workspace)),
+                ("source_id", ParamValue::from(source.as_str())),
+            ];
+            if bucket_present(table, &key)? {
+                franken_relocate_rollup_subtract(tx, table, key, *workspace, delta)?;
+            }
+        }
+    }
+    for ((day, agent, workspace, source, family, tier), delta) in &previous.models_daily {
+        let key = vec![
+            ("day_id", ParamValue::from(*day)),
+            ("agent_slug", ParamValue::from(agent.as_str())),
+            ("workspace_id", ParamValue::from(*workspace)),
+            ("source_id", ParamValue::from(source.as_str())),
+            ("model_family", ParamValue::from(family.as_str())),
+            ("model_tier", ParamValue::from(tier.as_str())),
+        ];
+        if bucket_present("usage_models_daily", &key)? {
+            franken_relocate_rollup_subtract(tx, "usage_models_daily", key, *workspace, delta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove a conversation's Track B contribution. Ingest records one
+/// `token_usage` row for every message it counts in `token_daily_stats`, with
+/// the same day, source, model family, role, content length, token counts,
+/// tool calls and cost, so the ledger reverses the aggregate exactly (see
+/// `TokenStatsAggregator::record`). Missing buckets stay due for backfill.
+fn franken_subtract_conversation_token_daily_stats(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    agent_slug: &str,
+) -> Result<()> {
+    let mut tokens = TokenStatsAggregator::new();
+    for row in tx.query_params(
+        "SELECT day_id, source_id, model_family, role, content_chars, input_tokens,
+                output_tokens, cache_read_tokens, cache_creation_tokens, thinking_tokens,
+                total_tokens, tool_call_count, estimated_cost_usd
+         FROM token_usage INDEXED BY idx_token_usage_conv WHERE conversation_id = ?1",
+        fparams![conversation_id],
+    )? {
+        let key = (
+            row.get_typed::<i64>(0)?,
+            agent_slug.to_owned(),
+            row.get_typed::<String>(1)?,
+            row.get_typed::<Option<String>>(2)?
+                .unwrap_or_else(|| "unknown".into()),
+        );
+        let role = row.get_typed::<String>(3)?;
+        let delta = tokens.deltas.entry(key).or_default();
+        delta.api_call_count -= 1;
+        match role.as_str() {
+            "user" => delta.user_message_count -= 1,
+            "assistant" | "agent" => delta.assistant_message_count -= 1,
+            "tool" => delta.tool_message_count -= 1,
+            _ => {}
+        }
+        delta.total_content_chars -= row.get_typed::<i64>(4)?;
+        delta.total_input_tokens -= row.get_typed::<Option<i64>>(5)?.unwrap_or(0);
+        delta.total_output_tokens -= row.get_typed::<Option<i64>>(6)?.unwrap_or(0);
+        delta.total_cache_read_tokens -= row.get_typed::<Option<i64>>(7)?.unwrap_or(0);
+        delta.total_cache_creation_tokens -= row.get_typed::<Option<i64>>(8)?.unwrap_or(0);
+        delta.total_thinking_tokens -= row.get_typed::<Option<i64>>(9)?.unwrap_or(0);
+        delta.grand_total_tokens -= row.get_typed::<Option<i64>>(10)?.unwrap_or(0);
+        delta.total_tool_calls -= row.get_typed::<i64>(11)?;
+        delta.estimated_cost_usd -= row.get_typed::<Option<f64>>(12)?.unwrap_or(0.0);
+    }
+    for (day, agent, source, model, delta) in tokens.expand() {
+        tx.execute_compat(
+            "UPDATE token_daily_stats SET api_call_count = api_call_count + ?5,
+             user_message_count = user_message_count + ?6,
+             assistant_message_count = assistant_message_count + ?7,
+             tool_message_count = tool_message_count + ?8,
+             total_input_tokens = total_input_tokens + ?9,
+             total_output_tokens = total_output_tokens + ?10,
+             total_cache_read_tokens = total_cache_read_tokens + ?11,
+             total_cache_creation_tokens = total_cache_creation_tokens + ?12,
+             total_thinking_tokens = total_thinking_tokens + ?13,
+             grand_total_tokens = grand_total_tokens + ?14,
+             total_content_chars = total_content_chars + ?15,
+             total_tool_calls = total_tool_calls + ?16,
+             estimated_cost_usd = estimated_cost_usd + ?17, last_updated = ?18
+             WHERE day_id = ?1 AND agent_slug = ?2 AND source_id = ?3 AND model_family = ?4",
+            fparams![
+                day,
+                agent.as_str(),
+                source.as_str(),
+                model.as_str(),
+                delta.api_call_count,
+                delta.user_message_count,
+                delta.assistant_message_count,
+                delta.tool_message_count,
+                delta.total_input_tokens,
+                delta.total_output_tokens,
+                delta.total_cache_read_tokens,
+                delta.total_cache_creation_tokens,
+                delta.total_thinking_tokens,
+                delta.grand_total_tokens,
+                delta.total_content_chars,
+                delta.total_tool_calls,
+                delta.estimated_cost_usd,
+                FrankenStorage::now_millis()
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 fn codebuff_native_message_id(extra: &serde_json::Value) -> Result<&str> {
     let id = extra
         .get("codebuff_message_id")
@@ -10139,40 +10511,11 @@ fn franken_apply_message_revision_projections(
     }
     let old: Option<MessageMetricsEntry> = tx
         .query_row_map(
-            "SELECT message_id, created_at_ms, hour_id, day_id, agent_slug, workspace_id,
-         source_id, role, content_chars, content_tokens_est, model_name, model_family,
-         model_tier, provider, api_input_tokens, api_output_tokens, api_cache_read_tokens,
-         api_cache_creation_tokens, api_thinking_tokens, api_service_tier, api_data_source,
-         tool_call_count, has_tool_calls, has_plan FROM message_metrics WHERE message_id = ?1",
+            &format!(
+                "SELECT {MESSAGE_METRICS_ENTRY_COLUMNS} FROM message_metrics WHERE message_id = ?1"
+            ),
             fparams![message_id],
-            |row| {
-                Ok(MessageMetricsEntry {
-                    message_id: row.get_typed(0)?,
-                    created_at_ms: row.get_typed(1)?,
-                    hour_id: row.get_typed(2)?,
-                    day_id: row.get_typed(3)?,
-                    agent_slug: row.get_typed(4)?,
-                    workspace_id: row.get_typed(5)?,
-                    source_id: row.get_typed(6)?,
-                    role: row.get_typed(7)?,
-                    content_chars: row.get_typed(8)?,
-                    content_tokens_est: row.get_typed(9)?,
-                    model_name: row.get_typed(10)?,
-                    model_family: row.get_typed(11)?,
-                    model_tier: row.get_typed(12)?,
-                    provider: row.get_typed(13)?,
-                    api_input_tokens: row.get_typed(14)?,
-                    api_output_tokens: row.get_typed(15)?,
-                    api_cache_read_tokens: row.get_typed(16)?,
-                    api_cache_creation_tokens: row.get_typed(17)?,
-                    api_thinking_tokens: row.get_typed(18)?,
-                    api_service_tier: row.get_typed(19)?,
-                    api_data_source: row.get_typed(20)?,
-                    tool_call_count: row.get_typed(21)?,
-                    has_tool_calls: row.get_typed::<i64>(22)? != 0,
-                    has_plan: row.get_typed::<i64>(23)? != 0,
-                })
-            },
+            message_metrics_entry_from_row,
         )
         .optional()?;
     let message = &revision.message;
@@ -11767,6 +12110,35 @@ impl FrankenStorage {
                 || !codebuff_snippet_rows_match(&snippets, &message.snippets)?;
         }
         Ok(changed)
+    }
+
+    /// Read-only admission for an archived Aider conversation the write path
+    /// would re-segment (k05sp): the same stored rows and comparison.
+    pub(crate) fn aider_resegmentation_needed(&self, conv: &Conversation) -> Result<bool> {
+        if conv.agent_slug != "aider" {
+            return Ok(false);
+        }
+        let conv = normalized_conversation_for_storage(conv);
+        let Some(external_id) = conv.external_id.as_deref() else {
+            return Ok(false);
+        };
+        let existing: Option<i64> = self
+            .conn
+            .query_row_map(
+                "SELECT id FROM conversations WHERE source_id = ?1 AND external_id = ?2
+             AND agent_id = (SELECT id FROM agents WHERE slug = 'aider')",
+                fparams![conv.source_id.as_str(), external_id],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        let Some(conversation_id) = existing else {
+            return Ok(false);
+        };
+        let stored = aider_stored_messages(self.conn.query_with_params(
+            AIDER_STORED_MESSAGES_SQL,
+            &[SqliteValue::from(conversation_id)],
+        )?)?;
+        Ok(aider_resegmentation_needed(&stored, &conv))
     }
 
     /// Read-only admission uses the same native snapshot planner as the write path.
@@ -16430,7 +16802,8 @@ impl FrankenStorage {
         conv: &Conversation,
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
-        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt") || opencode_v2_snapshot(conv)
+        if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt" | "aider")
+            || opencode_v2_snapshot(conv)
         {
             return self
                 .insert_conversations_batched_with_analytics(
@@ -19841,6 +20214,7 @@ impl FrankenStorage {
 
         let mut outcomes = Vec::with_capacity(conversations.len());
         let mut native_revisions = Vec::new();
+        let mut resegmented_any = false;
         let mut fts_entries = Vec::new();
         let mut fts_pending_chars = 0usize;
         let mut fts_inserted_total = 0usize;
@@ -19861,6 +20235,20 @@ impl FrankenStorage {
 
         for &(agent_id, workspace_id, raw_conv) in conversations {
             let normalized_conv = normalized_conversation_for_storage(raw_conv);
+            let resegmented = franken_clear_aider_conversation_for_resegmentation(
+                self,
+                &tx,
+                agent_id,
+                normalized_conv.as_ref(),
+                defer_lexical_updates,
+            )?;
+            if let Some(conversation_id) = resegmented {
+                // An earlier packet in this batch may have cached the rows
+                // that were just removed.
+                pending_message_fingerprints.remove(&conversation_id);
+                pending_message_replay_fingerprints.remove(&conversation_id);
+                resegmented_any = true;
+            }
             let revision_start = native_revisions.len();
             let codebuff_conv = franken_reconcile_codebuff_messages(
                 &tx,
@@ -19874,7 +20262,7 @@ impl FrankenStorage {
                 codebuff_conv.as_ref(),
                 &mut native_revisions,
             )?;
-            let updated_indices = native_revisions[revision_start..]
+            let updated_indices: Vec<i64> = native_revisions[revision_start..]
                 .iter()
                 .map(|revision| revision.message.idx)
                 .collect();
@@ -20337,6 +20725,20 @@ impl FrankenStorage {
                 }
             }
 
+            // Re-segmented Aider rows replace archived messages: report them as
+            // revisions so the indexer requires a verified lexical publication
+            // and the removed rows' documents cannot outlive them.
+            let (inserted_indices, updated_indices) = if resegmented.is_some() {
+                (
+                    Vec::new(),
+                    updated_indices
+                        .into_iter()
+                        .chain(inserted_indices)
+                        .collect(),
+                )
+            } else {
+                (inserted_indices, updated_indices)
+            };
             outcomes.push(InsertOutcome {
                 conversation_id: conv_id,
                 conversation_inserted: session_count_delta > 0,
@@ -20463,8 +20865,9 @@ impl FrankenStorage {
                 )?;
             }
         }
-        if !native_revisions.is_empty() {
-            // Revisions do not advance the rowid watermark. A fresh generation
+        if !native_revisions.is_empty() || resegmented_any {
+            // Revisions do not advance the rowid watermark, and re-segmented
+            // Aider rows can reuse the freed top message ids. A fresh generation
             // also invalidates checkpoints from an interrupted earlier revision.
             let generation = format!("message_revision:{:032x}", rand::random::<u128>());
             for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
@@ -44766,6 +45169,249 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         }
     }
 
+    /// One Aider history file as a reader parsed it; Aider records no
+    /// per-message timestamps.
+    fn k05sp_aider(messages: &[(&str, &str)]) -> Conversation {
+        Conversation {
+            id: None,
+            agent_slug: "aider".into(),
+            workspace: None,
+            external_id: Some("/work/project/.aider.chat.history.md".into()),
+            title: Some("Aider Chat: project".into()),
+            source_path: PathBuf::from("/work/project/.aider.chat.history.md"),
+            started_at: Some(1_767_225_622_759),
+            ended_at: Some(1_767_225_622_759),
+            approx_tokens: None,
+            metadata_json: serde_json::json!({}),
+            messages: messages
+                .iter()
+                .enumerate()
+                .map(|(idx, (role, content))| Message {
+                    id: None,
+                    idx: idx as i64,
+                    role: role_from_str(role),
+                    author: Some((*role).into()),
+                    created_at: None,
+                    content: (*content).into(),
+                    extra_json: serde_json::json!({}),
+                    snippets: Vec::new(),
+                })
+                .collect(),
+            source_id: "local".into(),
+            origin_host: None,
+        }
+    }
+
+    /// What the reader before k05sp produced: Aider's `>` launch banner as the
+    /// user, the `####` prompt folded into the reply.
+    fn k05sp_old_parse() -> Conversation {
+        k05sp_aider(&[
+            ("user", "aider v0.86.1\nModel: sonnet with diff edit format"),
+            (
+                "assistant",
+                "#### fix the parser bug\nThe parser read the markers backwards; fixed.",
+            ),
+        ])
+    }
+
+    /// The same file as the corrected reader segments it.
+    fn k05sp_new_parse() -> Conversation {
+        k05sp_aider(&[
+            (
+                "system",
+                "# aider chat started at 2026-01-01 00:00:22\naider v0.86.1\nModel: sonnet with diff edit format",
+            ),
+            ("user", "fix the parser bug"),
+            ("assistant", "The parser read the markers backwards; fixed."),
+        ])
+    }
+
+    fn k05sp_agent(storage: &FrankenStorage) -> i64 {
+        storage
+            .ensure_agent(&Agent {
+                id: None,
+                slug: "aider".into(),
+                name: "Aider".into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })
+            .unwrap()
+    }
+
+    /// Every derived projection of the archive's messages, without row ids,
+    /// timestamps of the write itself, or buckets emptied to zero.
+    fn k05sp_projections(storage: &FrankenStorage) -> Vec<String> {
+        [
+            "SELECT idx, role, author, content FROM messages ORDER BY idx",
+            "SELECT role, day_id, hour_id, COUNT(*), SUM(content_chars), SUM(content_tokens_est)
+             FROM message_metrics GROUP BY role, day_id, hour_id ORDER BY role",
+            "SELECT role, day_id, COUNT(*), SUM(content_chars), SUM(total_tokens)
+             FROM token_usage GROUP BY role, day_id ORDER BY role",
+            "SELECT hour_id, agent_slug, source_id, message_count, user_message_count,
+                    assistant_message_count, content_tokens_est_total FROM usage_hourly
+             WHERE message_count > 0 ORDER BY 1, 2, 3",
+            "SELECT day_id, agent_slug, source_id, message_count, user_message_count,
+                    assistant_message_count, content_tokens_est_total FROM usage_daily
+             WHERE message_count > 0 ORDER BY 1, 2, 3",
+            "SELECT day_id, agent_slug, source_id, model_family, model_tier, message_count,
+                    content_tokens_est_total FROM usage_models_daily
+             WHERE message_count > 0 ORDER BY 1, 2, 3, 4, 5",
+            "SELECT day_id, agent_slug, source_id, model_family, api_call_count,
+                    user_message_count, assistant_message_count, tool_message_count,
+                    total_content_chars, grand_total_tokens, total_tool_calls, session_count
+             FROM token_daily_stats WHERE api_call_count > 0 ORDER BY 1, 2, 3, 4",
+            "SELECT day_id, agent_slug, source_id, session_count, message_count, total_chars
+             FROM daily_stats WHERE message_count > 0 ORDER BY 1, 2, 3",
+            "SELECT last_message_idx, user_message_count, assistant_message_count,
+                    grand_total_tokens FROM conversations",
+        ]
+        .iter()
+        .map(|sql| format!("{:?}", storage.raw().query(sql).unwrap()))
+        .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn k05sp_aider_resegmentation_replaces_messages_and_every_projection() {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "0");
+        // The archive an upgraded cass would have built from scratch.
+        let fresh_dir = TempDir::new().unwrap();
+        let fresh = FrankenStorage::open(&fresh_dir.path().join("fresh.db")).unwrap();
+        fresh.ensure_search_fallback_fts_consistency().unwrap();
+        let fresh_agent = k05sp_agent(&fresh);
+        fresh
+            .insert_conversations_batched_with_analytics(
+                &[(fresh_agent, None, &k05sp_new_parse())],
+                false,
+            )
+            .unwrap();
+
+        // An archive indexed by the old reader, then re-read after the upgrade.
+        let dir = TempDir::new().unwrap();
+        let storage = FrankenStorage::open(&dir.path().join("archived.db")).unwrap();
+        // With the fallback FTS shadow present, its rows are rewritten inline.
+        storage.ensure_search_fallback_fts_consistency().unwrap();
+        let agent = k05sp_agent(&storage);
+        let first = storage
+            .insert_conversations_batched_with_analytics(
+                &[(agent, None, &k05sp_old_parse())],
+                false,
+            )
+            .unwrap();
+        assert!(
+            storage
+                .aider_resegmentation_needed(&k05sp_new_parse())
+                .unwrap()
+        );
+        let outcome = storage
+            .insert_conversations_batched_with_analytics(
+                &[(agent, None, &k05sp_new_parse())],
+                false,
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(outcome.conversation_id, first[0].conversation_id);
+        assert!(!outcome.conversation_inserted);
+        assert!(outcome.inserted_indices.is_empty());
+        assert_eq!(
+            outcome.updated_indices,
+            vec![0, 1, 2],
+            "reinserted rows are reported as revisions, so lexical publication is verified"
+        );
+        assert!(storage.daily_stats_content_repair_required().unwrap());
+        storage.rebuild_daily_stats().unwrap();
+        fresh.rebuild_daily_stats().unwrap();
+        assert_eq!(k05sp_projections(&storage), k05sp_projections(&fresh));
+        let fallback = storage.inspect_search_fallback_fts_parity().unwrap();
+        assert_eq!(
+            (
+                fallback.status,
+                fallback.canonical_messages,
+                fallback.indexed_messages
+            ),
+            (FtsShadowParityStatus::Healthy, 3, Some(3)),
+            "{fallback:?}"
+        );
+        let watermarks: i64 = storage
+            .raw()
+            .query_row_map(
+                "SELECT COUNT(*) FROM meta WHERE key LIKE 'last_embedded_message_id%'",
+                fparams![],
+                |row| row.get_typed(0),
+            )
+            .unwrap();
+        assert_eq!(watermarks, 0, "freed message ids must be re-embedded");
+
+        // The next read of the unchanged file is an ordinary no-op merge.
+        let projections = k05sp_projections(&storage);
+        assert!(
+            !storage
+                .aider_resegmentation_needed(&k05sp_new_parse())
+                .unwrap()
+        );
+        let replay = storage
+            .insert_conversations_batched_with_analytics(
+                &[(agent, None, &k05sp_new_parse())],
+                false,
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(replay.inserted_indices.is_empty() && replay.updated_indices.is_empty());
+        assert_eq!(k05sp_projections(&storage), projections);
+    }
+
+    #[test]
+    #[serial]
+    fn k05sp_aider_growing_tail_and_appends_merge_without_resegmentation() {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "0");
+        let dir = TempDir::new().unwrap();
+        let storage = FrankenStorage::open(&dir.path().join("tail.db")).unwrap();
+        let agent = k05sp_agent(&storage);
+        storage
+            .insert_conversations_batched_with_analytics(
+                &[(agent, None, &k05sp_new_parse())],
+                false,
+            )
+            .unwrap();
+
+        // Aider kept writing the reply's block, then took another prompt.
+        let mut grown = k05sp_new_parse();
+        grown.messages[2]
+            .content
+            .push_str("\nApplied edit to src/parser.rs");
+        grown.messages.push(Message {
+            id: None,
+            idx: 3,
+            role: role_from_str("user"),
+            author: Some("user".into()),
+            created_at: None,
+            content: "now add a test".into(),
+            extra_json: serde_json::json!({}),
+            snippets: Vec::new(),
+        });
+        assert!(!storage.aider_resegmentation_needed(&grown).unwrap());
+        let outcome = storage
+            .insert_conversations_batched_with_analytics(&[(agent, None, &grown)], false)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(outcome.inserted_indices, vec![3]);
+        assert!(outcome.updated_indices.is_empty());
+        assert!(!storage.daily_stats_content_repair_required().unwrap());
+
+        // A history that lost a stored position (truncated, or segmented
+        // differently) is re-segmented even when its first rows still match.
+        let mut truncated = k05sp_new_parse();
+        truncated.messages.truncate(2);
+        assert!(storage.aider_resegmentation_needed(&truncated).unwrap());
+        // Another agent's conversation never is.
+        let mut other = k05sp_old_parse();
+        other.agent_slug = "claude_code".into();
+        assert!(!storage.aider_resegmentation_needed(&other).unwrap());
+    }
+
     #[test]
     #[serial]
     fn gh423_codebuff_native_revisions_are_source_and_store_scoped() {
@@ -48103,7 +48749,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     #[test]
     fn a_watermark_from_before_its_connector_scan_contract_leaves_the_contract_pending()
     -> anyhow::Result<()> {
-        for connector in ["codex", "opencode", "omp", "pi_agent"] {
+        for connector in ["codex", "opencode", "omp", "pi_agent", "aider"] {
             let dir = TempDir::new()?;
             let storage = SqliteStorage::open(&dir.path().join("test.db"))?;
             let pending = |storage: &SqliteStorage| -> anyhow::Result<bool> {

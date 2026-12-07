@@ -584,7 +584,7 @@ fn gh426_batch_fallback_sigterm_and_sigint_preserve_committed_prefix() {
                 .map(|message| {
                     format!(
                         "{}{term} exactresume{source}message{message} message {message}\n\n",
-                        if message % 2 == 0 { "> " } else { "" },
+                        if message % 2 == 0 { "#### " } else { "" },
                     )
                 })
                 .collect::<String>();

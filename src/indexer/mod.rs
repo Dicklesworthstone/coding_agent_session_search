@@ -45334,15 +45334,17 @@ pub mod persist {
         for conv in convs.iter().filter(|conv| {
             matches!(
                 conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode"
+                "codebuff" | "chatgpt" | "opencode" | "aider"
             )
         }) {
             let (source_id, _) = extract_provenance(&conv.metadata);
             let internal = map_to_internal(conv);
-            let revision_needed = if conv.agent_slug == "codebuff" {
-                storage.codebuff_message_revisions_needed(&internal)?
-            } else {
-                storage.snapshot_message_revisions_needed(&internal)?
+            let revision_needed = match conv.agent_slug.as_str() {
+                "codebuff" => storage.codebuff_message_revisions_needed(&internal)?,
+                // Re-segmentation replaces message rows (k05sp); their
+                // documents must not outlive them in the lexical index.
+                "aider" => storage.aider_resegmentation_needed(&internal)?,
+                _ => storage.snapshot_message_revisions_needed(&internal)?,
             };
             if !revision_needed
                 && !storage.provider_workspace_repair_needed(
@@ -67158,7 +67160,7 @@ mod tests {
             fs::write(
                 project.join(".aider.chat.history.md"),
                 format!(
-                    "> retained fallback prompt {source}\n\nretained fallback answer {source}\n"
+                    "#### retained fallback prompt {source}\n\nretained fallback answer {source}\n"
                 ),
             )?;
         }

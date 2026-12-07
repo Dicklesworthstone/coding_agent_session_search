@@ -2051,7 +2051,7 @@ fn watch_once_indexes_real_aider_session_with_deferred_tantivy_open() {
     let history_file = home.join(".aider.chat.history.md");
     fs::write(
         &history_file,
-        "\n> lazywatchprobe\n\nassistant says lazywatchprobe response\n",
+        "\n#### lazywatchprobe\n\nassistant says lazywatchprobe response\n",
     )
     .unwrap();
 

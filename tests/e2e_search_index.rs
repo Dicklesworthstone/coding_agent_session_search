@@ -1158,7 +1158,9 @@ mod gh472 {
         let history = include_str!("fixtures/aider/.aider.chat.history.md");
         fs::write(
             &initial,
-            format!("{history}\n> gh472aiderinitialz\n\nRetain gh472aiderinitialz discussion.\n"),
+            format!(
+                "{history}\n#### gh472aiderinitialz\n\nRetain gh472aiderinitialz discussion.\n"
+            ),
         )
         .unwrap();
         fixture.run(&["index", "--json"], &[]);
@@ -1182,7 +1184,7 @@ mod gh472 {
         fs::create_dir_all(old_source.parent().unwrap()).unwrap();
         fs::write(
             &old_source,
-            format!("{history}\n> gh472aideroldz\n\nRecover gh472aideroldz discussion.\n"),
+            format!("{history}\n#### gh472aideroldz\n\nRecover gh472aideroldz discussion.\n"),
         )
         .unwrap();
         let old_time = std::time::UNIX_EPOCH + Duration::from_secs(100);

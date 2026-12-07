@@ -200,9 +200,10 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#573 adds native ZCode SQLite sessions on the same runtime family.
         // GH#590 restores split/mixed OpenCode assistants, tool failures and API
         // usage, with coherent DB/WAL snapshots and healthy-store callbacks.
+        // k05sp reads Aider prompts from "#### " lines and its status from "> ".
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "bb07e086d7c1f73335e74798004ab1df92836733",
+        expected_rev: "7a73a3aefe3b57c75295edc613c46a908168941e",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.

@@ -106,9 +106,9 @@
       "files": [
         {
           "path": ".aider.chat.history.md",
-          "description": "Aider chat history fixture with /add command and refactoring request",
-          "message_count": 4,
-          "sha256": "898dd3f625a8a19b92315c2dea8794e81010368536b0bc5c702f14378cdb0e6e"
+          "description": "Aider chat history fixture in the format aider/io.py writes: session header and launch banner, #### prompts (/add, a refactoring request), > status lines and a reply with a fenced SEARCH/REPLACE block",
+          "message_count": 6,
+          "sha256": "3cd94e7a77b0121c45ad5773d2de506562121056caeb8103aa58c14c6cf4fb90"
         }
       ]
     }

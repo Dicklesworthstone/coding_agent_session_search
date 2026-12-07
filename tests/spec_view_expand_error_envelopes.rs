@@ -97,7 +97,7 @@ fn isolated_home() -> Result<IsolatedHome, Box<dyn Error>> {
 }
 
 /// Copy the `tests/fixtures/aider/.aider.chat.history.md` file into the
-/// isolated home, returning the destination path. This is a small (~11 line)
+/// isolated home, returning the destination path. This is a small (36 line)
 /// real file that produces deterministic line-count behavior for the
 /// out-of-range case.
 fn install_aider_fixture(iso: &IsolatedHome) -> Result<PathBuf, Box<dyn Error>> {
