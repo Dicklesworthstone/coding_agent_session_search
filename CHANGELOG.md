@@ -661,15 +661,20 @@ archive are not recorded.
 
 ### Known open at release
 
-- **Test evidence.** The last recorded gate on this code is a local
-  `scripts/gate.sh --local` run on macOS arm64 at 3dd26deb9 (40b9ffcd7):
-  fmt, all-target clippy, library build, goldens and the `connector_omp`,
-  `agent_detection_completeness`, `connector_aider` and `cli_robot` suites
-  passed; the library tests failed only on a test fixed in 40b9ffcd7. In
-  `e2e_lexical_fail_open`, one failing pack test was fixed by 05c3059f8 and
+- **Test evidence.** The release commit 1aed88089 was gated locally with
+  `scripts/gate.sh --local` on macOS arm64: fmt, all-target clippy, the
+  library build, `bookmarks_cli`, `search_metamorphic`, the cass bin tests,
+  goldens and UBS on the changed files passed. The library suite reached the
+  stage's 40-minute cap with 62 failures, and `cli_robot` (3),
+  `pages_bundle` (4) and `search_service` (4) failed. Re-run at bbaf28f8a,
+  the commit before this release's last code changes, 69 of those 73 fail
+  the same way (most need non-UTF-8 file names, which APFS cannot create,
+  or are macOS-specific); the other 4 pass in isolation at the release
+  commit three times out of three, so they are load-sensitive. The Linux
+  fleet gate could not complete: its jobs are killed at the one-hour limit.
+  In `e2e_lexical_fail_open`, one pack test was fixed by 05c3059f8 and
   `pack_semantic_and_hybrid_preserve_filters_and_canonical_citations` still
-  fails (semantic mode exits 13, not-found; bead ipltm). The full
-  integration suite was not part of that run.
+  fails (semantic mode exits 13, not-found; bead ipltm).
 - **Commits that landed untested.** Many commits in this window (for example
   fc6baed45, 51658f061, 44864e712, 47a994676, 9b0aca2ff, df800345c,
   4191e0452) state that their runtime tests had not executed when they
@@ -682,7 +687,14 @@ archive are not recorded.
   #577, #580, #586, #588, #589, #590. Beads 594o2 (census), fenc7 (forget
   fences), gh565-forget-memory and v6ysi (append latency) are in progress or
   open.
-- The strict whole-file UBS scan is still red (5v57k), as at v0.11.0.
+- The strict whole-file UBS scan is still red (5v57k), as at v0.11.0. The
+  owner asked for this release ahead of AGENTS.md's bar of holding release
+  candidates until it passes.
+- Aider: the connector reads Aider's `####` prompt lines as assistant text
+  and its `>` status lines as the user. A franken-agent-detection fix is on
+  branch `cass-0.3-aider-markers`; shipping it needs a cass migration that
+  replaces an Aider conversation's messages instead of appending (bead
+  k05sp).
 - The cross-process SIGTERM cancellation gap (FrankenSQLite #524, bead
   0m49m) is still in progress; the two `daemon_client_integration` tests
   v0.11.0 listed were not re-checked for these notes.
