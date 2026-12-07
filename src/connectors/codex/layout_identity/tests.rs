@@ -330,3 +330,116 @@ fn gh524_other_agents_and_sources_keep_their_original_ids() -> Result<()> {
     }
     Ok(())
 }
+
+/// Delivers one member of `pair` as a scan would, recording the external ID of
+/// every conversation that reaches the consumer.
+fn deliver_member(
+    data: &Path,
+    pair: &LayoutPair,
+    flat: bool,
+    delivered: &mut Vec<Option<String>>,
+) -> Result<()> {
+    let (root, mut conversation) = delivery_fixture(pair);
+    let (path, id) = if flat {
+        (&pair.flat, &pair.bare_id)
+    } else {
+        (&pair.dated, &pair.dated_id)
+    };
+    conversation.source_path = path.clone();
+    conversation.external_id = Some(id.clone());
+    let ctx = ScanContext::with_roots(data.to_owned(), vec![root.clone()], None);
+    let source = DiscoveredSourceFile::new(
+        "codex",
+        &root,
+        path.clone(),
+        DiscoveredSourceRole::PrimarySessionLog,
+        true,
+    )
+    .with_fs_metadata();
+    deliver(
+        &ctx.data_dir,
+        &ctx,
+        &source,
+        conversation,
+        &mut |conversation| {
+            delivered.push(conversation.external_id);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn gh524_unchanged_shorter_member_is_already_indexed_through_its_peer() -> Result<()> {
+    for grow_dated in [true, false] {
+        let (temp, pair, receipt) = fixture()?;
+        let data = temp.path().join("data");
+        let path = receipt_path(&data, &receipt.source_id, &pair.bare_id);
+        ReceiptLock::acquire(path.clone())?.write(&receipt)?;
+        let grown = if grow_dated { &pair.dated } else { &pair.flat };
+        append(grown, "newer history through the peer")?;
+        let mut delivered = Vec::new();
+        deliver_member(&data, &pair, !grow_dated, &mut delivered)?;
+        assert_eq!(delivered, vec![Some(pair.bare_id.clone())]);
+        let saved = ReceiptLock::load_path(&path)?.unwrap();
+        assert!(saved.head.bytes > receipt.head.bytes);
+        for _ in 0..2 {
+            deliver_member(&data, &pair, grow_dated, &mut delivered)?;
+            assert_eq!(
+                delivered.len(),
+                1,
+                "the stale copy must not be re-delivered"
+            );
+            assert_eq!(ReceiptLock::load_path(&path)?.unwrap(), saved);
+        }
+        // The copy that carries the head is not shorter, so it is delivered.
+        deliver_member(&data, &pair, !grow_dated, &mut delivered)?;
+        assert_eq!(delivered.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn gh524_shrunken_member_keeps_its_high_water_mark_and_still_meets_the_guard() -> Result<()> {
+    let (temp, pair, receipt) = fixture()?;
+    let data = temp.path().join("data");
+    let path = receipt_path(&data, &receipt.source_id, &pair.bare_id);
+    ReceiptLock::acquire(path.clone())?.write(&receipt)?;
+    append(&pair.dated, "newer history")?;
+    let mut delivered = Vec::new();
+    deliver_member(&data, &pair, false, &mut delivered)?;
+    let grown = ReceiptLock::load_path(&path)?.unwrap();
+    assert_eq!(grown.dated_snapshot, grown.head);
+    // The same path shrinks back to bytes the receipt already knows.
+    fs::write(&pair.dated, body(ID))?;
+    for attempt in 2..4 {
+        deliver_member(&data, &pair, false, &mut delivered)?;
+        assert_eq!(
+            delivered.len(),
+            attempt,
+            "a truncated path must keep reaching the canonical-history guard"
+        );
+        assert_eq!(ReceiptLock::load_path(&path)?.unwrap(), grown);
+    }
+    // The untouched flat copy is still an unchanged prefix of that head.
+    deliver_member(&data, &pair, true, &mut delivered)?;
+    assert_eq!(delivered.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn gh524_divergent_shorter_member_is_refused_before_delivery() -> Result<()> {
+    let (temp, pair, receipt) = fixture()?;
+    let data = temp.path().join("data");
+    let path = receipt_path(&data, &receipt.source_id, &pair.bare_id);
+    ReceiptLock::acquire(path.clone())?.write(&receipt)?;
+    append(&pair.dated, "second")?;
+    append(&pair.dated, "third")?;
+    let mut delivered = Vec::new();
+    deliver_member(&data, &pair, false, &mut delivered)?;
+    let saved = ReceiptLock::load_path(&path)?.unwrap();
+    fs::write(&pair.flat, format!("{}{}", body(ID), record("divergent")))?;
+    assert!(deliver_member(&data, &pair, true, &mut delivered).is_err());
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(ReceiptLock::load_path(&path)?.unwrap(), saved);
+    Ok(())
+}

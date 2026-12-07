@@ -524,3 +524,112 @@ fn migration_of_an_existing_archive_accepts_an_already_extended_destination() {
         assert_eq!(fixture.archive(), migrated);
     }
 }
+
+impl Fixture {
+    /// Runs `cass index --watch-once` on `path`, returning its exit status and
+    /// JSON report (Null when stdout is not JSON).
+    fn index_report(&self, path: &Path) -> (std::process::Output, Value) {
+        let output = self.index_command(path).output().unwrap();
+        let report = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output, report)
+    }
+
+    /// Links both copies, then grows `grown` so the canonical history comes
+    /// through it. Returns the archive after that growth.
+    fn link_and_grow(&self, grown: &Path, texts: &[&str]) -> Archive {
+        let other = if grown == self.dated {
+            &self.flat
+        } else {
+            &self.dated
+        };
+        fs::write(other, rollout()).unwrap();
+        self.index(other);
+        fs::write(grown, rollout()).unwrap();
+        self.migrate(true);
+        for text in texts {
+            append(grown, text);
+        }
+        self.index(grown);
+        let archive = self.archive();
+        assert_eq!(archive.conversations.len(), 1);
+        assert_eq!(archive.messages.len(), 1 + texts.len());
+        archive
+    }
+}
+
+fn assert_refused(output: &std::process::Output, report: &Value, what: &str) {
+    assert!(
+        !output.status.success()
+            || report["success"] == false
+            || report["indexing_stats"]["scan_had_errors"] == true,
+        "{what} must stay visible: {report} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn an_unchanged_shorter_linked_copy_is_already_indexed() {
+    for mode in ["0", "1"] {
+        for grow_dated in [true, false] {
+            let fixture = Fixture::new(mode);
+            let (grown, stale) = if grow_dated {
+                (&fixture.dated, &fixture.flat)
+            } else {
+                (&fixture.flat, &fixture.dated)
+            };
+            let appended = fixture.link_and_grow(grown, &[AFTER]);
+            for _ in 0..2 {
+                let (output, report) = fixture.index_report(stale);
+                assert!(
+                    output.status.success(),
+                    "a stale linked copy must not fail the run: {report} stderr={}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(report["success"], true, "{report}");
+                assert_ne!(
+                    report["indexing_stats"]["scan_had_errors"], true,
+                    "{report}"
+                );
+                assert_eq!(fixture.archive(), appended);
+            }
+            fixture.search(BEFORE, 1);
+            fixture.search(AFTER, 1);
+        }
+    }
+}
+
+#[test]
+fn truncating_the_copy_that_carries_the_canonical_history_is_still_refused() {
+    for mode in ["0", "1"] {
+        let fixture = Fixture::new(mode);
+        let appended = fixture.link_and_grow(&fixture.dated, &[AFTER]);
+        // The same path shrinks back to the bytes its linked copy still holds.
+        fs::write(&fixture.dated, rollout()).unwrap();
+        for _ in 0..2 {
+            let (output, report) = fixture.index_report(&fixture.dated);
+            assert_refused(&output, &report, "a truncated canonical copy");
+            assert_eq!(fixture.archive(), appended);
+        }
+        fixture.search(AFTER, 1);
+    }
+}
+
+#[test]
+fn a_diverging_shorter_linked_copy_is_still_refused() {
+    const DIVERGENT: &str = "codexlayoutdivergentshorterprobe524";
+    for mode in ["0", "1"] {
+        let fixture = Fixture::new(mode);
+        let appended = fixture.link_and_grow(&fixture.dated, &[AFTER, FINAL]);
+        // Shorter than the canonical history, and different at its second message.
+        fs::write(
+            &fixture.flat,
+            format!("{}{}", rollout(), message(DIVERGENT)),
+        )
+        .unwrap();
+        let (output, report) = fixture.index_report(&fixture.flat);
+        assert_refused(&output, &report, "a diverging linked copy");
+        assert_eq!(fixture.archive(), appended);
+        fixture.search(FINAL, 1);
+        fixture.search(DIVERGENT, 0);
+    }
+}

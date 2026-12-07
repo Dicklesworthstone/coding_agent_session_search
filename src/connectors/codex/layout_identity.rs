@@ -409,6 +409,35 @@ impl Receipt {
         Ok(())
     }
 
+    fn member_snapshot(&self, flat: bool) -> &Checkpoint {
+        if flat {
+            &self.flat_snapshot
+        } else {
+            &self.dated_snapshot
+        }
+    }
+
+    fn member_snapshot_mut(&mut self, flat: bool) -> &mut Checkpoint {
+        if flat {
+            &mut self.flat_snapshot
+        } else {
+            &mut self.dated_snapshot
+        }
+    }
+
+    /// A member is stale when it still holds exactly the bytes this receipt
+    /// last recorded for it, those bytes end before the high-water mark, and
+    /// the high-water mark was recorded through the other member. Every
+    /// recorded checkpoint was proven a prefix of the head when it was
+    /// admitted, and the head only grows by proven extension, so such a copy
+    /// carries nothing the canonical history lacks. A member that shrank, or
+    /// whose bytes changed, is not stale and keeps meeting the guards.
+    fn is_stale_member(&self, flat: bool, observed: &Checkpoint) -> bool {
+        observed == self.member_snapshot(flat)
+            && observed.bytes < self.head.bytes
+            && *self.member_snapshot(!flat) == self.head
+    }
+
     /// Adopt another snapshot only after proving its entire overlapping prefix.
     /// Unknown shorter snapshots require a still-accessible, proven longer peer.
     pub fn admit_path(
@@ -601,6 +630,7 @@ pub(super) fn deliver(
         "Codex layout source changed since discovery; retry this source"
     );
     let previous = receipt.clone();
+    let flat = receipt.pair.member(&source.source_path)?;
     receipt.admit_path(
         &source.source_path,
         franken_agent_detection::connectors::codex::codex_rollout_byte_budget(),
@@ -610,11 +640,32 @@ pub(super) fn deliver(
         !source.fs_metadata_changed(),
         "Codex layout source changed during identity proof; retry this source"
     );
+    let observed = receipt.member_snapshot(flat).clone();
+    let recorded = previous.member_snapshot(flat);
+    if observed.bytes < recorded.bytes {
+        // A member that shrank is a truncation of that path, not a stale
+        // copy. Keep its recorded high-water mark so every later read is
+        // still delivered to, and refused by, the canonical-history guard.
+        *receipt.member_snapshot_mut(flat) = recorded.clone();
+    }
     if receipt != previous {
         // Write-ahead evidence: retaining a stronger proof after a consumer
         // failure is safe and retryable. Writing it after the callback leaves
         // a crash window in which a divergent branch could be merged later.
         lock.write(&receipt)?;
+    }
+    if previous.is_stale_member(flat, &observed) {
+        // GH #524: the canonical history already holds every byte of this
+        // unchanged, shorter copy through its peer. Re-delivering it would
+        // only ask the canonical-history guard to reconcile a prefix it
+        // already contains.
+        tracing::debug!(
+            path = %source.source_path.display(),
+            bytes = observed.bytes,
+            head = previous.head.bytes,
+            "Codex layout copy is an unchanged prefix of its peer's canonical history; already indexed"
+        );
+        return Ok(());
     }
     conversation.external_id = Some(receipt.canonical_external_id.clone());
     sink(conversation)
