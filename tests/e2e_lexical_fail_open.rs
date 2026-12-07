@@ -23,6 +23,7 @@ use coding_agent_search::indexer::semantic::{
     EmbeddingInput, SemanticIndexer, SemanticShardBuildPlan,
 };
 use coding_agent_search::search::semantic_manifest::{SemanticShardManifest, TierKind};
+use coding_agent_search::search::vector_index::role_code_from_str;
 use coding_agent_search::storage::sqlite::FrankenStorage;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -552,14 +553,30 @@ fn semantic_inputs_from_db(db_path: &Path) -> Vec<EmbeddingInput> {
         panic!("open seeded cass DB {}: {err}", db_path.display());
     });
     let empty: &[ParamValue] = &[];
-    let rows: Vec<(i64, i64, String)> = storage
+    // Carry each message's conversation agent, workspace and source and its
+    // role, as `cass index --semantic` does. Semantic search applies
+    // `--agent`, `--workspace` and `--source` to these vector fields, so a
+    // vector built without them never matches those filters (ipltm).
+    type SemanticRow = (i64, i64, String, i64, i64, String, String);
+    let rows: Vec<SemanticRow> = storage
         .raw()
         .query_map_collect(
-            "SELECT id, COALESCE(created_at, 0), content
-             FROM messages
-             ORDER BY id ASC",
+            "SELECT m.id, COALESCE(m.created_at, 0), m.content, c.agent_id,
+                    COALESCE(c.workspace_id, 0), COALESCE(c.source_id, 'local'), m.role
+             FROM messages m JOIN conversations c ON c.id = m.conversation_id
+             ORDER BY m.id ASC",
             empty,
-            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                    row.get_typed(4)?,
+                    row.get_typed(5)?,
+                    row.get_typed(6)?,
+                ))
+            },
         )
         .unwrap_or_else(|err| {
             panic!(
@@ -569,14 +586,20 @@ fn semantic_inputs_from_db(db_path: &Path) -> Vec<EmbeddingInput> {
         });
 
     rows.into_iter()
-        .map(|(message_id, created_at_ms, content)| {
-            let mut input = EmbeddingInput::new(
-                u64::try_from(message_id).expect("cass message ids must be positive"),
-                content,
-            );
-            input.created_at_ms = created_at_ms;
-            input
-        })
+        .map(
+            |(message_id, created_at_ms, content, agent_id, workspace_id, source_id, role)| {
+                let mut input = EmbeddingInput::new(
+                    u64::try_from(message_id).expect("cass message ids must be positive"),
+                    content,
+                );
+                input.created_at_ms = created_at_ms;
+                input.agent_id = u32::try_from(agent_id).expect("agent id fits u32");
+                input.workspace_id = u32::try_from(workspace_id).expect("workspace id fits u32");
+                input.source_id = crc32fast::hash(source_id.as_bytes());
+                input.role = role_code_from_str(&role).expect("seeded message role is known");
+                input
+            },
+        )
         .collect()
 }
 
