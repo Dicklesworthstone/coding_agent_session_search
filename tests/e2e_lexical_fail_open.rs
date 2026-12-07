@@ -1691,7 +1691,17 @@ fn structured_pack_compacts_json_before_discarding_short_cited_evidence() {
         let evidence = payload["evidence"].as_array().unwrap();
         assert_eq!(evidence.len(), 1);
         assert_eq!(payload["realized"]["selected_evidence_count"], 1);
-        assert_eq!(payload["omitted"]["count"], 0);
+        // Since 10274e4b3 the matching user turn is offered as decision
+        // context; with --max-evidence 1 it is omitted as context_not_selected.
+        // Compaction must never turn evidence into a budget omission.
+        let omitted = payload["omitted"]["items"].as_array().unwrap();
+        assert!(payload["omitted"]["count"].as_u64().unwrap() <= 1);
+        assert!(
+            omitted
+                .iter()
+                .all(|item| item["reason"] == "context_not_selected"),
+            "budget={budget}: {omitted:?}"
+        );
         assert_eq!(payload["_meta"]["format"], "json");
         assert_eq!(evidence[0]["excerpt_truncated"], false);
         assert_eq!(evidence[0]["citation"]["verified"], true);
