@@ -932,3 +932,44 @@ record the positive result and its limits. This is controlled-fixture evidence
 for existing containment behavior, not reporter-sized archive acceptance or
 a change to the separately reported empty-success `--timeout` response.
 The issue and release remain open; the focused follow-up does not clear UBS.
+
+## v0.12.0 coverage (2026-12-06)
+
+Range: `v0.11.0..bc2ae912f` on main (v0.11.0 = 56a3cd4ed, 2026-11-05;
+bc2ae912f = 2026-12-06). 580 commits: 562 non-merge and 18 merges (merges
+were not read separately). Release date in CHANGELOG.md: 2026-12-07, the
+orchestrator's planned tag date; the tag and GitHub Release did not exist when
+this was written.
+
+Sources, in order: `git log` subjects and bodies for every non-merge commit
+(bodies read for the 368 non-test commits), `git show --stat` and diffs for
+Cargo.toml, the schema constant, the robot goldens and selected commits;
+`gh issue view` for every GH issue the commits cite; Beads records for 5hxkg,
+kdld0, nhlyo, ipltm, d32jo, gh580, 594o2, fenc7, gh565, v6ysi, 0m49m, 5v57k;
+README.md for user-facing wording.
+
+Counts (non-merge):
+- 478 touch code, tests or docs; 74 touch only `.beads/`; 10 touch only
+  `website/`. Two commits touch both (c2cb1a871, 3dd26deb9) and count as code.
+- Four early commits duplicate fixes already in v0.11.0 (f2150c5b1 ~
+  ac29a9d34, 40554d600 = bcb107aca, 68b204f65 = dc43d90c3, 9662bba26 ~
+  56a3cd4ed by patch-id or content) and are excluded.
+- Approximate split of the 478 by subject keywords: tests, lint, build and
+  harness 107; connectors and ingest 63; lexical search and indexing 62;
+  export and TUI 55; privacy, redaction and forget 53; semantic, models,
+  daemon and ANN 50; pages 25; sources, raw mirror and SSH 20; docs 12; pack
+  10; status, health, triage and doctor 9; dependencies 9; analytics 3.
+
+Excluded from the product entries: website-only commits (one summary line
+in Documentation and website), Beads-only commits, test/lint/format/build
+repair commits (several restore a main that did not compile, for example
+f85c904ff, d2bb574be, fd2e24752, 4a57dbb06), internal reality-check and
+planning docs, and e137b4b74's regression, which was introduced and fixed
+inside this window.
+
+Limits: many commits state their runtime tests had not run when they
+landed. The changelog describes the behavior each commit says it changes,
+marks issues that remain open, and cites the last recorded gate (40b9ffcd7,
+local macOS) rather than claiming release qualification. #566 was open with
+failures at 72e18f436 and was not re-run for this note. Whether v0.11.0 opens
+a schema-24 archive was not checked.

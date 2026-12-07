@@ -3317,7 +3317,7 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/coding_agent_ses
 
 Example (Linux x86_64, replace `VERSION` with an explicit release tag):
 ```bash
-VERSION=v0.11.0  # an explicit release tag from the Releases page
+VERSION=v0.12.0  # an explicit release tag from the Releases page
 curl -L -o cass-linux-amd64.tar.gz \
   "https://github.com/Dicklesworthstone/coding_agent_session_search/releases/download/${VERSION}/cass-linux-amd64.tar.gz"
 curl -L -o SHA256SUMS.txt \

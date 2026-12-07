@@ -17,8 +17,8 @@ Repository: <https://github.com/Dicklesworthstone/coding_agent_session_search>
 
 Scope window: this update covers the changes after the 2026-08-31 v0.7.1
 binary release, through the 2026-09-10 v0.8.0, 2026-09-25 v0.9.0,
-2026-10-01 v0.10.0 and 2026-11-05 v0.11.0 binary releases. Earlier version
-entries retain their existing scope.
+2026-10-01 v0.10.0, 2026-11-05 v0.11.0 and 2026-12-07 v0.12.0 binary
+releases. Earlier version entries retain their existing scope.
 Git commits, release metadata, and Beads supply
 the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
@@ -26,6 +26,7 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 | Version | Date | Publication state |
 |---------|------|-------------------|
+| [v0.12.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.12.0) | 2026-12-07 | Linux x86_64/arm64, macOS arm64, Windows x86_64. Unicode lexical search (#586, needs `cass index --full`), OpenCode 2.4 assistant turns (#590), ZCode connector (#573), Hermes profiles (#588), active-session prefix indexing, incremental SSH mirrors (#574), `cass sessions --id` (#579), `--messages-only` export (#550), bounded `cass forget` memory (#565), JSON credential redaction (#551), analytics token-role fix |
 | [v0.11.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.11.0) | 2026-11-05 | Linux x86_64/arm64, macOS arm64, Windows x86_64. Search keeps serving while a lexical rebuild runs, `cass timeline` memory fix (#521), credential-redacting exports, `cass index --watch` ingestion repairs (#538), background semantic catch-up (#458), FrankenSQLite 0.4.12 integrity fixes (#516), exclusions and re-inclusion (#537) |
 | [v0.10.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.10.0) | 2026-10-01 | Leaked-page doctor repair, robot search/pack interpretation echoes, `CASS_RAW_MIRROR=0`, OpenCode 2.x and mid-turn Claude Code prompts indexed, giant-conversation slicing, WAL-only watch-once and forget-tombstone fixes |
 | [v0.9.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.9.0) | 2026-09-25 | Published GitHub Release: Linux x86_64/arm64, macOS arm64, Windows x86_64. Sharded native ANN semantic search, bounded-admission daemon, responsive transcript pages, large-archive index and FTS repair fixes |
@@ -34,26 +35,676 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ## [Unreleased]
 
-- **Complete OpenCode 2.4 indexing (#590).** Read assistant text, reasoning,
-  and tool results from the ordered `session_part` table, retain structured
-  tool calls (including calls without output), and preserve message-level
-  model/provider and API token usage. Earlier 2.x inline content remains
-  supported. The next ordinary `cass index` revisits existing OpenCode
-  history to recover previously omitted assistant turns, preserving canonical
-  message IDs. Database/WAL changes refresh ongoing tool output and usage even
-  when the parent session timestamp stays unchanged; failed reads remain
-  retryable. Repeated indexing does not duplicate turns or token totals.
+Nothing yet.
 
+## [v0.12.0] -- 2026-12-07
+
+Changes on main after the v0.11.0 tag, through bc2ae912f (2026-12-06): 562
+non-merge commits. 478 of them touch code, tests or documentation, 74 only
+update the Beads ledger, and 10 only touch the new project website under
+`website/` (one line under Documentation and website). Four early commits
+(f2150c5b1, 40554d600, 68b204f65, 9662bba26) are the main-branch copies of
+fixes v0.11.0 already shipped and are not repeated here. Many commits say
+that their runtime tests had not run when they landed; Known open at release
+gives the test evidence recorded at the release commit.
+
+### Upgrade notes
+
+- **The archive schema moves from 23 to 24** (d10b97b83). The migration adds
+  an archive incarnation, a monotonic mutation sequence and per-conversation
+  invalidation state, each written in the same transaction as the change it
+  records. Semantic coverage certificates depend on them. These notes do not
+  establish whether v0.11.0 can still open a migrated archive.
+- **Rebuild the lexical index once with `cass index --full` (#586).** Lexical
+  indexing now keeps Unicode words, and the new schema fingerprint rejects
+  the older ASCII-only postings. The rebuild reads the canonical archive, not
+  the original transcripts, and keeps the `v9-quill` directory and document
+  identities. Until it runs, watch-once, conversation reconciliation and
+  quarantine retry leave the old generation in place and name the rebuild
+  command, instead of replacing it with an index of only the selected source
+  (51658f061).
+- **The first `cass index` re-reads every source once.** The source-ingest
+  contract hashes the source tree and the dependency pins, and both changed.
+  The OpenCode scan contract also moves to `session-part-v3` and the `omp`
+  and `pi_agent` contracts to `nested-subagents-v1`, so those stores are
+  revisited even when their files are unchanged (4191e0452, c2cb1a871).
+- **Run `cass analytics rebuild` to record API token usage that was never
+  counted** for Amp, Gemini, Qwen and other agents (see Analytics).
+- **`CASS_SEMANTIC_MAX_BACKFILL_RSS_MB` defaults to 0 (no cap) and is
+  enforced when set (#585).** v0.11.0 reported a default of 256 that no code
+  read.
+- **`--include-skills` no longer brings back injected system reminders or
+  hook metadata.** Export takes `--include-system-reminders` for those, and a
+  record that holds both needs both flags (25f76b600).
+
+### Search and indexing correctness
+
+- **Cyrillic and other Unicode words are searchable (#586).** The ASCII/CJK
+  tokenizer discarded Cyrillic and split Greek, Arabic, Hebrew and accented
+  Latin words into fragments. With the pinned Frankensearch Unicode backport
+  (bc28e5e2), words stay whole, case matches through Unicode lowercasing
+  (`сервер` finds `СЕРВЕР`), explicit prefixes such as `серв*` search the
+  full term dictionary, quoted mixed-script queries stay exact, and the
+  hyphen in `сервер-*` is kept (fc6baed45, 4eb5704b7, 10fe098d7). A
+  quarantine retry now replays canonical rows that a failed lexical publish
+  left out, instead of clearing quarantine while they were still missing from
+  search (458b08333). Needs the rebuild in Upgrade notes. #586 is still open
+  on GitHub.
+- **Accented-letter queries and empty Boolean groups (#548).** Queries go
+  through the same analyzer as the indexed text, NFC and NFD spellings no
+  longer share a cache key, and an empty group no longer drops out of its
+  expression: `NOT (backup AND ())` used to run as `NOT backup` and is now
+  refused (966ed1fe6, fb5c14400, bdb7de87c, 08aa4f139). #548 is still open.
+- **Tool-call hits survive multi-word queries in `cass serve` and
+  `--fields snippet` (#564).** The noise filter judged a hit by its cut
+  snippet. It now classifies the full text before fields are projected, and
+  an index-only reader keeps a long tool call whose closing bracket fell
+  outside the stored preview (c0de5f520, 78864d8c7). A follow-up keeps the
+  `...` marker and `content_truncated` for `--max-content-length` (e137b4b74).
+- **A successful index run reads as current.** Final metadata writes and WAL
+  checkpointing moved the archive epoch after publication, so status and
+  health could call a just-finished index unverified. Published documents
+  are now certified against the settled archive, the startup writability
+  probe runs in a rolled-back transaction instead of creating a new epoch,
+  and freshness and cached counts are bound to the archive that was observed
+  (bb3b6568e, 743c547cf, c5ad94ce9).
+- **An interrupted lexical rebuild survives archive growth (#496).** A staged
+  rebuild interrupted while the archive grew is audited against a bounded
+  canonical snapshot and continued, adding missing documents and refusing
+  changed or orphaned ones (9aa9065ff, c507db8bf). An interrupted
+  `cass index --force-rebuild` continues its own candidate instead of
+  starting over (88fc61051). #496 is still open.
+- **Incremental runs no longer burn document IDs in proportion to CPU count
+  (#556).** Quill ingestion uses one shard, so small batches stop stranding
+  65,536-ID lease tails, and a fold Quill refuses as too large for its
+  durable layout is split and retried (53a143d40, 62eeaf8aa). No index-size
+  measurement is recorded; #556 is still open.
+- **Search results:**
+  - date browsing applies exact session-path filters before ordering and
+    paging (12b1773a3);
+  - filtered pages refill across uneven lexical shards (6cb42490c);
+  - hybrid search keeps semantic matches beyond a partly published lexical
+    generation (56b22237e);
+  - `--source remote` keeps imported and host-derived sources that are no
+    longer registered (a708ee73e);
+  - SQLite fallback hits need a canonical message and conversation that
+    still exist, so a retained FTS shadow cannot return deleted messages
+    (d958bf7aa);
+  - a Quill runtime that cannot start returns an error with resource-limit
+    guidance instead of aborting the process (b411cedc0).
+- **Indexing:**
+  - a configured local source whose path covers a default root (for example
+    `paths = ["~"]`) no longer indexes every session a second time under its
+    own source ID (0304fda33);
+  - targeted repair keeps remote history under its own source and origin
+    host instead of re-deriving a local identity, and removes the exact local
+    duplicates the old projection left (baccfa1b9, 48c5abae9);
+  - stale `cass.origin` metadata no longer changes a source's registered
+    kind (05d7ea831);
+  - quarantine retry routes archived provider names such as `claude_code`
+    and `openclaw/alice` to their registered reader (813b87eb7);
+  - a raw capture refused by the storage budget, or interrupted by an I/O
+    error, stays retryable on later runs (1df4f8bfb, 93b9ec56f, ced28bc57).
+- **A torn JSONL line no longer drops the complete records after it (#553).**
+  When a partial write is followed by complete records on the same physical
+  line, the Pi/OMP, Codex and Claude Code readers and export recover those
+  records in order, with their original line numbers. BOM-prefixed lines and
+  Unicode-only blank lines are accepted the way the connectors accept them
+  (ff0d2005c, 2ca69ec9e, 36d0c8548, 81d2da5f3, a53114954, d8c46196f,
+  781dddc5f).
+- **Exclusions and one failing source no longer force full rereads (#555).**
+  With `CASS_EXCLUDE_PATHS` set, or one Codex source failing, every run
+  re-read all other rollouts for diagnostics. Diagnostics now wait until a
+  source is admitted, and a failed diagnostic read no longer marks a partly
+  read source as fully indexed (372d6f448, 1c794da18).
+- **Appends to large sessions and no-op runs do less work (#557, #558).** A
+  changed source receipt is rejected before old prefixes are hashed, raw
+  capture reuses unchanged stored chunks, and final validation reuses one
+  strict index admission instead of reopening and hashing every live segment
+  several times (913d5ad68, 4a57bc1a3, fe11412f2, d0c32f052). Both issues are
+  still open.
+- **The active-writer census no longer follows descriptors on network or
+  FUSE mounts.** On Linux it takes a writer's device and inode from
+  `/proc/<pid>/fdinfo` and mountinfo; on macOS it reads `lsof` device and
+  inode fields under a 5-second deadline and a 16 MiB output cap. `fusectl`
+  counts as a local filesystem. An identity the census cannot read is kept
+  as an inspection gap and does not clear an earlier writer observation
+  (30fa8cf5f, 298f51895, 6035299ea, bbd90536d, 1b28142d8, 8d11e5172). This
+  addresses the census item in v0.11.0's Known open; bead 594o2 is still in
+  progress.
+
+### Live sessions, watch and background indexing
+
+- **Active Codex, Claude Code and Pi/OMP sessions become searchable while
+  their writer is still open.** cass indexes the newline-terminated prefix of
+  a growing transcript, binds a receipt to those exact bytes and revalidates
+  before completing the source, so an append, rewrite, truncation or
+  replacement keeps the source retryable. A complete Codex rollout held open
+  by an idle writer is admitted the same way (f9d7a0a80, 7d1f7f213,
+  90e68ceac, 178499176, 74a4caf6c, 6029b4343). #559 and #563 are still open,
+  and so is bead v6ysi on append-to-search latency.
+- **An abandoned Codex rollout is indexed (#560).** A writer that crashed
+  mid-record left an unfinished last line, and the rollout was withheld
+  forever with exit 9. An inactive rollout now keeps its complete history,
+  and its source bytes are not edited (d28d9674f, 298717c9a). A growing,
+  unfinished, missing or malformed rollout is reported at that file instead
+  of as a permissions error at the scan root (b871f75a1).
+- **Watch-once replay debt clears on large archives (#578).** Clearing the
+  debt replayed every message of every conversation, paying at least one
+  Quill generation per conversation, and on a 3.5 GB `opencode.db` it never
+  finished. Only missing or changed documents are replayed now, and a
+  verified full scan acknowledges OpenCode debt. Status, health and triage
+  list the pending roots in `pending.lexical_replay_roots` and recommend the
+  command that clears them instead of a plain `cass index` (9ba930036,
+  c21ba19ef, a21c77dfc, ff1826fb7).
+- **`cass index --background` no longer exits 70 during semantic catch-up
+  (#581).** Background semantic work was reported as lexical progress and
+  matched the finalize-wedge check, so the stall watchdog aborted it at
+  300 seconds (d5e06378c).
+- **A stopped targeted `--watch-once` finishes its admitted batch** before it
+  exits, so the last selected turn is searchable (2e7c0a7f0). This fixes the
+  `gh515_targeted_watch_once_finishes_admitted_batch_after_stop` failure
+  listed in v0.11.0's Known open; #515 itself is still open.
+- **Other watch fixes:** a completed `--watch-once` certifies its lexical
+  checkpoint when the audit budget allows (3005d65bf); a source that becomes
+  locked between scans is deferred before its saved prefix is checked
+  (d52c4ed72); a healthy source keeps its published receipt while another
+  source holds root recovery open (d234b553d); oversized semantic catch-up is
+  checkpointed before the model loads instead of failing the same way on
+  every run (83fafd4c6).
+
+### Connectors
+
+- **Complete OpenCode 2.4 indexing (#590).** Read assistant text, reasoning
+  and tool results from the ordered `session_part` table, retain structured
+  tool calls (including calls without output and failed calls), and preserve
+  message-level model/provider and API token usage. Stores that mix saved
+  parts with inline continuations are handled. Earlier 2.x inline content
+  remains supported. The next ordinary `cass index` revisits existing
+  OpenCode history to recover previously omitted assistant turns, preserving
+  canonical message IDs. Database/WAL changes refresh ongoing tool output and
+  usage even when the parent session timestamp stays unchanged; failed reads
+  remain retryable. Repeated indexing does not duplicate turns or token
+  totals (e3455ac81, 4191e0452). #590 is still open on GitHub.
+- **OpenCode watch and exclusions.** An explicit WAL watch path indexes a
+  committed change even when the main file's contents and mtime are
+  unchanged, live WAL commits are reconciled against the selected store, and
+  a named local OpenCode source no longer imports the default database under
+  a second source ID. Any `CASS_EXCLUDE_PATHS` value used to skip every
+  OpenCode conversation, because the virtual session path under
+  `opencode.db` failed the exclusion check with ENOTDIR; those sessions are
+  indexed again and post-parse exclusions are counted in the diagnostics
+  (4c9f500f3, 14a3a125e, 223a05d76, a03d25a37). #554 is still open.
+- **ZCode CLI and Desktop are indexed (#573).** A new `zcode` connector reads
+  `~/.zcode/cli/db/db.sqlite` (`ZCODE_SESSION_DB_PATH`, `ZCODE_SESSION_DB`
+  and `ZCODE_STORAGE_DIR` override it), with token usage, `--agent zcode`,
+  watch of the database and its WAL, SHM and journal, and export. The
+  database also holds local settings, so it is never raw-mirrored or copied
+  from remote hosts (710435869).
 - **Hermes named profiles (#588).** Index the root store and immediate
   `profiles/<name>/state.db` stores into one archive, including profile-only
-  homes and custom `HERMES_HOME` paths. Preserve profile attribution and
-  separate equal native session IDs across stores. Explicit database and
-  sidecar selections stay narrow; normal indexing includes older profile
-  history and watch mode refreshes database/WAL changes.
+  homes, custom `HERMES_HOME` paths and linked or custom-named profile
+  databases. Preserve profile attribution and separate equal native session
+  IDs across stores. Explicit database and sidecar selections stay narrow;
+  normal indexing includes older profile history and watch mode refreshes
+  database/WAL changes (df800345c, d3e7ff85d). #588 is still open. `cass
+  export` no longer sends Hermes `state.db` sessions to the OpenCode
+  provider (#584, 2d76e194c).
+- **Nested OMP and Pi sub-agents are indexed.** A sub-agent that launched its
+  own sub-agents writes them one directory deeper, and those transcripts were
+  never found. The franken-agent-detection pin bb07e086 walks any depth, and
+  the scan-contract change in Upgrade notes rescans stores indexed before it
+  (c2cb1a871, 3dd26deb9, 7421d5352; bead nhlyo).
+- **Devin on Windows (#580, partial).** Default discovery selects
+  `%APPDATA%\devin\cli\sessions.db` and falls back to the legacy location
+  when it is absent (9b0aca2ff, c2cb1a871). The Windows CLI test has not run
+  on a Windows host, and #580 is still open.
+- **ChatGPT voice messages are kept (#552).** One reported export was missing
+  6,487 of 10,839 messages because `audio_transcription` parts were dropped.
+  Structured voice transcriptions are now indexed; re-importing an export
+  refreshes an existing conversation in place, keeps native message IDs and
+  history the new export omits, and accepts later model attribution
+  (3274d6cda, 852edcfd7, 65fec8aa5, e5807c1c5).
+- **Codex:** native web searches and page actions are indexed as tool calls
+  with their queries, URLs and find-in-page patterns (b80f1cc49); tool output
+  is no longer duplicated after a large session's raw extras are compacted
+  (c6a0f6774).
+- **Antigravity:** `--watch-once` on a `.system_generated/logs/transcript.jsonl`
+  file indexes its conversation instead of reporting zero (#583, c42e53584).
+- **OpenClaw explicit selections (#543).** A selected JSONL no longer widens
+  to its sibling sessions, a WAL-only or since-checkpointed selection is
+  reconciled, appends with provider timestamps older than the watch
+  watermark are picked up, and native stores under mirror roots are polled
+  (613868f84, f242b46c3, 6742fefe8, 066748cc9, 85b744bf5).
+- **Freebuff and Continue:** an absolute `FREEBUFF_CONFIG_DIR` selects its
+  projects directory (14297bbff); foreign JSON under an untyped root is no
+  longer certified as Continue, and an excluded damaged Continue store no
+  longer blocks the others (8fe0eb3c0, 01f40aabc).
 
-Main commits after e5a2e9e1, the base of v0.11.0, are not yet described
-here. One fix not in v0.11.0: the active-writer census counts fusectl (the
-kernel's FUSE control filesystem) as local rather than remote.
+### Remote sources (SSH)
+
+- **SSH mirror indexing is incremental (#574).** An incremental `cass index`
+  re-parsed every mirror root, about 4 minutes and 16 GB RSS with nothing
+  new. Receipts are now kept per root and bound to parser, exclusion and
+  Pi-family ownership settings, so changed roots parse only changed
+  transcripts; explicit `sources reingest` still re-reads. Pi and OMP mirror
+  sessions keep their remote origin (424822c00, 7e22cec92, ca26de1a3,
+  72e8eb2b1).
+- **Cline and Cursor stores inside mirror buckets are found (#576,
+  747c3cfb6).**
+- **Interrupted syncs and replaced archives.** A sync whose indexing failed
+  left copied history unsearchable through later zero-transfer syncs; the
+  pending index is now resumed. A completion receipt is bound to the
+  receiving archive's identity, so a recreated or restored archive at the
+  same path replays mirrored history (0886e42e4, ae382f90d, 23983777e).
+- **Source commands follow the selected archive.** `cass --db <path>
+  sources ...` keeps that database through sync, reingest, setup, status and
+  purge, and `--data-dir` selects split mirror and asset storage (710d0db5a,
+  6efa0d643).
+- **Setup and sync:** Kimi, Clawdbot and Kiro CLI transcript directories are
+  suggested, synced and indexed (3c4718640); automatic configuration selects
+  session directories, and Continue, Factory and Vibe discovery stays within
+  their transcript directories (42d719b0a, c62c1d3e2); a selected mirror is
+  kept until its replacement has transcripts (728a2a7ac).
+- **`cass sources agents exclude openclaw`** also purges slash-qualified
+  OpenClaw agents, and returns a retryable index-busy error instead of
+  editing config while an indexer or watcher holds the archive (15941d350,
+  840714323).
+
+### Semantic search, models and the daemon
+
+- **Semantic search keeps serving during catch-up (#458).** A certified
+  complete generation stays in use while maintenance and backfill catch up.
+  Each winning passage is checked against canonical identity, provenance and
+  invalidation state in one read transaction, so changed, forgotten, deleted
+  or reused identities are excluded, and request-local coverage is reported
+  (c72b890f2, d10b97b83, 7e1824968, 06ba06599). #458 is still open.
+- **Opt-in conversation title search (#540).** With `CASS_SEMANTIC_TITLES=1`
+  during indexing and search, a separate title vector is fused with each
+  conversation's best body match (`CASS_TITLE_FUSION`, `CASS_TITLE_WEIGHT`
+  and candidate budgets). Off by default; no relevance gain is claimed, and
+  #540 stays open for its ablation (eb1e8dfeb, f3b2dadaf, 47a994676).
+- **External embedder (#561, #481).** `cass status` probes the external
+  embedder instead of calling it unsupported; a certified external backfill
+  keeps serving its covered subset after the archive grows and reports
+  partial coverage; a published native ANN graph is used for external
+  vectors (f9b61f2f5, 50658c088, 9946b9d0c). #561 is still open.
+- **Search uses the artifacts it declares.** A failed current shard
+  generation no longer falls back to an older monolithic index while
+  freshness checks read the new shard metadata; the vector index and ANN
+  graph come from the active tier's manifest, and HNSW maintenance targets
+  that graph and protects shard files and vector WALs (5660125b7, db6383d61,
+  9219380d1, 13e9c8161, e9ebf7901, fd0bbecb1, 6fc69ab8c, 8432f6168).
+- **Query vectors come from the selected model.** A multilingual daemon and
+  an English MiniLM index both use 384 dimensions, and the daemon's vectors
+  were accepted for the wrong space. Producer identity is now checked for
+  query embeddings, daemon output and every local fallback result
+  (e54b91912, 81e12fca9, b87bb733b, ad83b4da7).
+- **Exactness and cancellation:** equal-score chunk ties are resolved the way
+  exact search resolves them, ANN candidates are rescored with the exact
+  kernels, and a cancelled request stops before inference and during
+  hydration (aa268a2c5, 605fdf952, 18179309b, a4e5ecf05, d03943d7e). An
+  explicit hash model is refused for `--quality-only` and `--two-tier`
+  (d82789f1c).
+- **`cass models`:** `install --dry-run` plans the install without
+  downloading, writing or prompting (9b65b1bb1, 0ed2b1608); an incompatible
+  revision is reported separately from corruption and a successful install
+  requires verified state (731cda6a7); `status` and `verify` honor
+  `--robot-format`, and their human output no longer hashes every model file
+  (f2362d38a, aa37c9b26); offline and network installs are staged and
+  serialized per model (54ec0c0df).
+- **Backfill memory (#585).** `CASS_SEMANTIC_MAX_BACKFILL_RSS_MB` is checked
+  after each batch; once reached, the run stops at that durable checkpoint
+  and reports `memory_budget`. It is a between-batch check, not a hard
+  ceiling (e4f7dcad5). Reconciliation holds less in memory at once
+  (c72c91262).
+- **Daemon:** two-tier jobs run the requested native fast model instead of
+  forcing hash, a completed pass publishes its verified generation before
+  reporting success, replacement embeddings stream into the writer, and a
+  retained client reconnects after a transport failure (abd24dc52,
+  3805fca6c, c2c5cc529, bdbb3db7e).
+
+### CLI and robot output
+
+- **`cass sessions --id` resolves native session IDs and harness URIs
+  (#579).** Repeatable `--id` (alias `--session-id`) matches `external_id`
+  and whole path components, never message text; exact IDs rank first,
+  `codex://threads/<id>` and `conversation://<id>` are accepted, and
+  ambiguous matches are all returned unless `--limit` is given. `--agent` and
+  `--source` narrow the lookup (18fa49ce6).
+- **`--verbose` after a subcommand reaches that command (#546).** It was
+  always hoisted to the global log level, so `cass doctor check --json
+  --verbose`, the command doctor itself suggests, still returned the capped
+  report. `diag`, `doctor`, `pages` and `sources list/sync/setup` now get it
+  (59c105254).
+- **Human `cass search` and Markdown `cass pack` honor their timeouts (#568,
+  #567).** Setup, query, planning and rendering run under the read-only
+  deadline and exit 10 on expiry; the query-fuel `Hint:` line is shown in
+  human mode again; optional reranking stays inside the request deadline
+  (3cf2d445e, eefb93a64).
+- **`cass expand` reads records the way ingestion does (#493).** BOM-prefixed
+  and recovered torn-line records keep their physical line numbers, context
+  is counted by record, and Codex events show their prompt, response or tool
+  output; literal `cass view` still shows the raw file (178b5ae61).
+- **Robot JSON additions** (each with a reviewed golden change): status and
+  health `source_scan` and `raw_mirror_capture`, `pending.lexical_replay_roots`
+  while replay debt exists, semantic `coverage`, search
+  `_meta.title_search`; capabilities list `zcode`, the new `sessions` flags,
+  export `--messages-only` and `--include-system-reminders`, and repeatable
+  `forget` selectors. `models` advice names the model in `next_command`.
+- **Stalled-rebuild hints ask for a new GitHub issue** instead of pointing
+  at closed #258 (#382, 8344f8705).
+- **Installer:** a lock directory with an empty or missing pid file no longer
+  blocks every later install; it is treated as stale after 10 minutes
+  (202044232).
+
+### Answer packs
+
+- **`cass pack` retrieves semantic and hybrid evidence.** Pack rejected
+  semantic mode and downgraded hybrid to lexical. It now uses the shared
+  semantic setup, keeps canonical citations and scope filters, and reports
+  the actual fallback cause (44864e712).
+- **The decision is ranked ahead of the repeated question (#577, partial).**
+  When search finds a user's question, the adjacent reply that states the
+  decision, including one after assistant commentary or tool output, is
+  admitted as `answer_context` and can take the first evidence slot. Unused
+  neighbors are reported as `context_not_selected` (f513ca780, 6e722099f,
+  330b498ae, 10274e4b3, f8b7b8fc1, 6b4f3224f). #577 is still open.
+- **The omitted-candidate list stays within its budget share (bead
+  kdld0).** On a 54-session archive a hybrid pack listed 170 omissions
+  (about 15k tokens) and failed `--max-tokens 4000` with exit 2. The list now
+  stops at its share; `omitted.count` still counts every omission and
+  Markdown adds "and N more". That pack now exits 0 (6b3d431ee, 40b9ffcd7).
+- **Other pack fixes:** identical question text from different sessions
+  takes one evidence slot (8f8bc719f); JSON is compacted before selected
+  evidence is shortened or dropped (4e4ebf70c); citations are verified
+  against native Claude Code JSONL and recovered Codex records (b0f888edd,
+  8d85a7e5f).
+
+### TUI
+
+- **The doctor footer no longer says "check needed" on every launch.** The
+  TUI reads the fast cached health state, which never runs the coverage
+  scan, so a healthy archive stayed in a warning no `cass doctor check` could
+  clear. A healthy archive now shows "doctor healthy" (6b3d431ee).
+- **An explicit semantic search (Alt+S) keeps its error** instead of
+  announcing semantic mode while showing lexical hits; hybrid still falls
+  back to lexical (afd8bae5f).
+- **Export dialog:** it works from the detail view and under covering
+  overlays, completion is matched to the write that started it, and the
+  export stays bound to the selected archived conversation (c21770aca,
+  639f4ad10, c765da6be, 038e5362c, c7b8d906c). A Markdown save is refused
+  while Encrypt is set (52826bced, 0e414d56c). Exports and screenshots are
+  written through the CLI's staged publisher with owner-only permissions
+  (4c20dc076).
+- **Passwords and macros:** export passwords are left out of recorded
+  macros, password reveal is bound to Alt+X in the password field and kept
+  apart from editing, and replayed events do not feed the live recorder
+  (16dd1cce1, c233d7101, 84a619978).
+- **Titles in previews and saved files** are redacted before truncation,
+  and injected or tool-derived titles are withheld the same way export
+  withholds them (e9491c8bc, 25f12b790, 293496d54, 0a30523c0, 71100e11d,
+  41862f495).
+
+### Analytics
+
+- **API token usage is recorded for Amp, Gemini and Qwen (bead 5hxkg).**
+  cass stores assistant turns with role `agent`, and these extractors read
+  usage only on role `assistant`, so their API tokens were never counted.
+  The role is translated before extraction, which also covers Copilot,
+  Cline's SDK store and Continue (only Amp, Gemini and Qwen have tests). On
+  a 54-session sample archive, `cass analytics rebuild` raised API tokens
+  from 916.5K to 1.1M and API coverage from 15% to 24% (6b3d431ee).
+- **A full Track A rebuild refreshes `daily_stats`**, so session counts no
+  longer describe sessions the archive has dropped (c116523d2).
+- **Full analytics resets run in bounded transactions** instead of one
+  archive-wide write (#565, bcbb3d246).
+- **Extreme bucket IDs no longer overflow, and negative Unix timestamps are
+  accepted as time filters** (b8cdb157f, 5637b7f18).
+- OpenCode usage buckets are recomputed from per-message rows, so an
+  appended message cannot misattribute an older assistant's tokens
+  (4191e0452).
+
+### Status, health, triage and doctor
+
+- **Source scan currency is reported separately from index health.**
+  `source_scan` gives the last completed scan's start, its age, the interval
+  and `overdue` (`null` when unknown); an overdue scan recommends
+  `cass index` on an otherwise healthy archive (1a1c9a3b1, b8d0db47a).
+- **Corruption and quarantine come before rebuild advice.** A known-bad
+  archive is never reported `healthy=true`, and status, health and triage
+  recommend read-only inspection (including `cass quarantine list --json`
+  when the ingest-quarantine breaker is open) ahead of stale-index or
+  missing-index rebuilds (1a1c9a3b1, b8d0db47a, 4b0e405df, c05bae53e).
+- **A searchable but unverified index has next steps.** After an archive
+  write such as `cass analytics rebuild`, health reported unhealthy with an
+  empty `recommended_commands`. It now offers `search-now` and
+  `build-answer-pack` while the index is searchable (c2cb1a871).
+- **Semantic asset reporting:** a missing semantic index is reported, a
+  complete shard fallback is retained, and a certified ANN declaration stays
+  visible (72b9f3f32, b6822400b, 1b1555e3d, 38aff5a18).
+- **Doctor:** raw-mirror backfill no longer copies the whole forensic bundle
+  inventory into every receipt (#545, 1e56ed3da); connector recovery staging
+  cannot escape its scratch tree, and reconstructed sessions no longer
+  overwrite each other (775a4f1e6, 8fa49c5ea).
+
+### Forget and privacy fences
+
+- **`cass forget` memory is bounded (#565, partial).** On a 21k-conversation
+  archive a one-conversation forget needed more than 40 GB. The selection is
+  validated first, delete intents are spooled to disk, conversations are
+  deleted in batches of at most 256 (about 8 MiB of payload), a retry of the
+  same selector resumes after the committed prefix, and FTS, analytics,
+  token-ledger and lexical repair run in bounded steps (f8956006b, 17cddb59e,
+  bcbb3d246, 4a3fe6d0a, 46f433f6b). A qualification harness was added
+  (8c46aa1a9); no measured result is recorded in the commits. #565 is still
+  open.
+- **Repeatable source selectors.** `--source-path` and `--source-glob` can be
+  repeated and form a union, applied in one durable transaction (0f318ccef).
+- **Readers cannot return forgotten text (bead fenc7, partial).** A durable
+  privacy epoch is published before canonical deletion. `cass serve`, retained
+  lexical readers and semantic queries (native, hash and external) check it
+  and refuse results after a forget, including through a database or index
+  symlink, an alias created after admission, or Pi-to-OMP reclassification
+  (30dc831e6, a8c51c7f6, 9e2d3a0fb, 77f7e9223, 9c337b645, e48f626ed,
+  466378dba, 46537d8c0, 3f0d5e918). Forgetting through a database symlink in
+  another directory is refused (ca5d56a6c), and hard-linked aliases and
+  late WAL, SHM or journal sidecars stay excluded (7b2bb642a, d0bac621f).
+  fenc7 is still in progress.
+
+### Export
+
+- **`--messages-only` for `cass export` and `cass export-html` (#550).** It
+  keeps user prompts and assistant prose and omits tools, reasoning, system
+  records and attachments, without changing the archive. Original source
+  positions and message ordinals are kept (763bd525f, 189bfaa67). #550 is
+  still open.
+- **Skills and system reminders are separate opt-ins.** By default a
+  recognized skill injection becomes a marker such as `[Skill loaded:
+  review]` and system reminders are omitted. The check reads the whole source
+  record before redaction, so a skill body in a tool argument, tool result or
+  metadata no longer survives; Codex skill bodies and skill-derived titles
+  are withheld too (25f76b600, fee052bef, 82102f6f4, c623e3f44, 81c3e1903,
+  470740485, 33e2af219, 69674a398).
+- **Tool visibility:** with tools hidden, tool blocks stay out of transcript
+  bodies, Pi archives and titles derived from a tool call (cd5301a3f,
+  3cdd7709a, d56538966, 9cfe94f2e, 767254e1c). TUI HTML exports use the CLI
+  converter and keep structured tool calls and results (487bb8636).
+- **Damaged sources:** export keeps valid records around torn lines and
+  invalid UTF-8, and reports the first five damaged lines with full totals
+  (becf9571f, dcb0aaefc, d440b0e81, bf236bd62).
+- **Safe output:** exports are written through a staged, synced publisher
+  that refuses a destination that is the source transcript, the provider
+  database or the canonical archive (acf52a114). The Markdown, JSON and text
+  result exporters and the TUI bulk JSON action apply the export privacy
+  policy (ea72bf9c6, 643d1a4ad).
+- HTML tool badges at the right edge are hoverable again (0ff909c9f).
+
+### Security and redaction
+
+- **Credentials inside JSON are redacted (#551).** A token in a JSON tool
+  result, a quoted or doubly encoded JSON string, a truncated payload or a
+  JSON fragment in prose reached exports with `redaction_applied: false`.
+  The field-aware policy now applies to these at index time (for content
+  indexed after upgrading) and at export, including titles; duplicate keys
+  and malformed containers withhold the payload (4013eca89, 23535030b,
+  885af4c94, 7ada48492, 9d881ea77, 7e3478f38).
+- **Prefixed and camelCase names (#547).** `DB_PASSWORD=`, `GITHUB_TOKEN=`,
+  `MY_API_KEY=` and `dbPassword`-style assignments are redacted (4013eca89,
+  ad74aaa4b).
+- **More credential shapes:** multiline quoted values including AWS secret
+  and session keys (548ed1e00), URLs with userinfo for any scheme
+  (d4fb7422f), HTTP `Authorization`, `Cookie` and `Set-Cookie` headers
+  (a8dfe6104), and name/value records such as header and environment arrays
+  (ebeb6767d). Swarm evidence redacts before rewriting paths (55639f14b,
+  9b248c80c).
+- **A FIFO cannot stall cass.** Model files and markers, Codex sources,
+  quarantine ledgers, semantic metadata and witnesses, and diagnostic reads
+  are opened non-blocking and checked as regular files before reading
+  (677c06ee8, 734d88c0e, 4d060bf9b, 00df52188, db4731d4f, 9e6da616d,
+  b6d8c2983, 62dabcad7, b317dc529).
+
+### Pages (encrypted shared archives)
+
+- **Locking clears plaintext at once.** Lock revokes database readers,
+  cancels a pending WASM start, wipes in-flight reads, retires cached
+  transcripts and pending attachment keys, and clears workspace paths and
+  viewer DOM; a malformed saved deadline can no longer restore a key without
+  expiry (438d1274d, 2ef390b64, 4c058d147, 4b39011e0, aa81b5ba3, 778179a06).
+- **Integrity and caching:** the viewer verifies published config and
+  database bytes before opening, matches the publisher fingerprint (existing
+  browser trust is migrated), and keeps offline caches from different
+  publications at one URL apart (5e5591b3e, fc9d9181d, abba34703,
+  62e2a4c2d).
+- **What a shared archive contains:** injected skill and hook records,
+  source-wide analytics and encoded credentials are kept out, JSON keys and
+  provider fields are protected, and archive metadata comes from the
+  authoritative store (b0790db07, 25d7eed7b, e115e20dc, 7000894b6,
+  5d0e58af2, c0d48f429).
+- **Viewer:** search context survives navigation, remembered sessions are
+  restored, daily and ISO-week activity are computed from the open archive,
+  and repeat GitHub deployments publish from a clean Git root (8a851f34a,
+  fcefde45b, 6bf9929e9, 4a5e7bef4).
+
+### Raw mirror
+
+- **Chunks are stored with zstd when that is smaller (#562).** A new
+  `fixed_chunks_v2` layout records physical and decoded sizes and hashes,
+  bounds decoded chunks to 4 MiB, and counts stored bytes against the mirror
+  budget. Existing captures stay readable (4e083b9ea, 42fc9dcef). #562 is
+  still open.
+- **Budget refusals are visible (#542).** Once the mirror reaches
+  `CASS_RAW_MIRROR_MAX_BYTES`, a run logs one event and one summary instead
+  of a warning per source, and status and health report the last run under
+  `raw_mirror_capture` (7c81c86d5). #542 is still open.
+
+### Storage (FrankenSQLite)
+
+- FrankenSQLite stays at 0.4.12. Schema 24 is described in Upgrade notes.
+- **Archive import accepts whole-number REAL values (#589).** FrankenSQLite
+  0.4.12 reads them as INTEGER, so the canonical digest did not match. Export
+  hashing normalizes them, and import compares against the lossless
+  canonical projection (d84636878). #589 is still open.
+- **Queries avoid 0.4.12's slow plans.** Semantic catch-up and replay use
+  primary-key seeks and point reads instead of `DISTINCT` and a two-`LEFT
+  JOIN` that loaded whole tables, and project only post-watermark messages
+  (6af39a5bd, 624711c28, a320a0e97).
+- A purged agent's identity is evicted from shared caches, so a reused
+  numeric ID cannot bind an import to the wrong agent (97f000edd).
+
+### Performance
+
+Measured in the commits on synthetic corpora; end-to-end numbers on a real
+archive are not recorded.
+
+- Full lexical rebuild: schema projection on the rayon pool, 94.7 s ->
+  87.2 s (38ef5cf37); equivalence hashing moved off the writer thread,
+  75.07 s -> 66.75 s (4945e3c16); a resumed interrupted `--force-rebuild`,
+  31.7 s -> 10.6 s p50 when stopped halfway (88fc61051).
+- End-of-rebuild fold: runs folded concurrently within available memory,
+  237.7 s -> 190.4 s for 550 segments (d73bd440b); Frankensearch's concat
+  merge without per-term allocations, 16.15 s -> 13.72 s (46e04e80e); freed
+  ingest heap returned to the OS before the fold on glibc, peak RSS p50
+  12,636 -> 10,354 MiB (065c8a70c).
+- Certifying a generation opens the index once instead of twice, 262.6 ms ->
+  126.2 ms at 512 segments (67ab76da6); the resume audit classifies retained
+  documents in parallel (e7fd01e8b).
+- SQLite fallback decodes each body and title once (770908be0); Codex
+  fingerprints stream through one buffer (d18d1446f).
+- Pages: exported archives ship ordered transcript indexes, export pages
+  source rows, transcript windows seek from the nearer end, and encrypted
+  blocks inflate straight into the archive image (0f4d2d9ae, 56903c7af,
+  dcaf2b5f9, 25dcfd994).
+
+### Windows
+
+- `cass selftest` and `cass health` drain thread-local SQLite runtimes before
+  exit, which the Windows CRT could otherwise abort (8085df84c).
+- Devin's `%APPDATA%` store (#580, partial; see Connectors).
+- Forget exclusions keep native UTF-16 sidecar names and match case aliases,
+  semantic file checks open reparse points safely, and `cass sessions --id`
+  matches Windows paths (d0bac621f, 7c81c86d5, b6d8c2983, 18fa49ce6).
+
+### Documentation and website
+
+- README sections for Unicode search and its rebuild, opt-in title search,
+  selected-archive source commands, export skill and reminder flags, and
+  answer-pack decision recovery; `docs/raw-mirror-retention.md` covers chunk
+  compression and existing automatic retention; a lexical recovery report
+  and native model verification notes (aa4f5d45d, 864b94358, 6efa0d643,
+  b7f5bf30e, 97bbe593a).
+- The project site cass-tool.com: documentation built from the README,
+  screenshots captured from the real binary, and a WebAssembly build of
+  cass's redaction, hash embedder and ranking that searches a sample archive
+  in the page (6c7155adc, 298247aee). Other website commits are not covered
+  here.
+
+### Known open at release
+
+- **Test evidence.** The last recorded gate on this code is a local
+  `scripts/gate.sh --local` run on macOS arm64 at 3dd26deb9 (40b9ffcd7):
+  fmt, all-target clippy, library build, goldens and the `connector_omp`,
+  `agent_detection_completeness`, `connector_aider` and `cli_robot` suites
+  passed; the library tests failed only on a test fixed in 40b9ffcd7. In
+  `e2e_lexical_fail_open`, one failing pack test was fixed by 05c3059f8 and
+  `pack_semantic_and_hybrid_preserve_filters_and_canonical_citations` still
+  fails (semantic mode exits 13, not-found; bead ipltm). The full
+  integration suite was not part of that run.
+- **Commits that landed untested.** Many commits in this window (for example
+  fc6baed45, 51658f061, 44864e712, 47a994676, 9b0aca2ff, df800345c,
+  4191e0452) state that their runtime tests had not executed when they
+  landed, because the build hosts were short of memory. The gate above is
+  the later evidence. #566 (release qualification) is still open; its last
+  re-qualification, at 72e18f436, listed library and integration failures,
+  and it has not been re-run on the release commit.
+- **Open GitHub issues that this release works on:** #458, #496, #515, #540,
+  #542, #548, #550, #554, #556, #557, #558, #559, #561, #562, #563, #565,
+  #577, #580, #586, #588, #589, #590. Beads 594o2 (census), fenc7 (forget
+  fences), gh565-forget-memory and v6ysi (append latency) are in progress or
+  open.
+- The strict whole-file UBS scan is still red (5v57k), as at v0.11.0.
+- The cross-process SIGTERM cancellation gap (FrankenSQLite #524, bead
+  0m49m) is still in progress; the two `daemon_client_integration` tests
+  v0.11.0 listed were not re-checked for these notes.
+
+### Dependencies
+
+- franken-agent-detection `=0.3.10` moves from git revision 6b337ba4 to
+  bb07e086, through narrow backports for OpenClaw, ChatGPT voice, torn-line
+  recovery (#553), inactive Codex tails (#560), ZCode (#573), OpenCode 2.4
+  (#590), nested sub-agents and the Windows Devin store; the `zcode` feature
+  is enabled.
+- frankensearch `=0.7.1` moves from the crates.io release to git revision
+  bc28e5e2 (through b103f2ed and d3d58a9f) for #548 and #586. Because both
+  engines are git pins, this version is not published to crates.io.
+- FrankenSQLite (`fsqlite` family) stays at `=0.4.12` and asupersync at 0.5.0.
+- toon (`tru`) 0.2.4 -> 0.3.0 with only the `serde` feature (76 fewer
+  packages in Cargo.lock), argon2 0.5.3 -> 0.6.0, qrcode 0.14.1 -> 0.15.0,
+  lru 0.18 -> 0.19, rusqlite (test fixtures only) 0.40.2 -> 0.43.0; `zstd`
+  moves from a dev-dependency to a normal dependency for the raw-mirror
+  codec. A lockfile refresh moved 263 packages within their existing
+  requirements (189b68f21); #566's re-qualification at 72e18f436 reported
+  no root `cargo audit` vulnerabilities, down from 16.
 
 ## [v0.11.0] -- 2026-11-05
 
