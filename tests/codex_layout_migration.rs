@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use coding_agent_search::connectors::codex::layout_identity::REGISTRY_DIRECTORY;
 use coding_agent_search::franken_sync::compat::{
@@ -555,6 +555,25 @@ impl Fixture {
         assert_eq!(archive.messages.len(), 1 + texts.len());
         archive
     }
+
+    /// Runs a plain `cass index` over both configured roots, after moving both
+    /// copies' mtimes out of the active-session window.
+    fn index_all(&self) -> std::process::Output {
+        let past = SystemTime::now() - Duration::from_secs(7_200);
+        for path in [&self.flat, &self.dated] {
+            fs::File::open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(past))
+                .unwrap();
+        }
+        self.command(false)
+            .arg("index")
+            .arg("--data-dir")
+            .arg(&self.data)
+            .args(["--json", "--no-progress-events"])
+            .output()
+            .unwrap()
+    }
 }
 
 fn assert_refused(output: &std::process::Output, report: &Value, what: &str) {
@@ -631,5 +650,47 @@ fn a_diverging_shorter_linked_copy_is_still_refused() {
         assert_eq!(fixture.archive(), appended);
         fixture.search(FINAL, 1);
         fixture.search(DIVERGENT, 0);
+    }
+}
+
+/// A plain `cass index` is the path that reaches layout delivery: `--watch-once`
+/// refuses a rewritten source earlier, at per-source prefix admission. When
+/// both copies held the canonical history and one of them shrinks, its
+/// recorded checkpoint must not be lowered to the shrunken bytes; otherwise,
+/// from the second run on, it would look like an unchanged older copy and be
+/// skipped as already indexed instead of refused.
+#[test]
+fn truncating_one_of_two_copies_that_hold_the_history_stays_refused_on_every_full_scan() {
+    for mode in ["0", "1"] {
+        let fixture = Fixture::new(mode);
+        let appended = fixture.link_and_grow(&fixture.dated, &[AFTER]);
+        append(&fixture.flat, AFTER);
+        assert_eq!(
+            fs::read(&fixture.flat).unwrap(),
+            fs::read(&fixture.dated).unwrap()
+        );
+        fixture.index(&fixture.flat);
+        assert_eq!(fixture.archive(), appended);
+        // The flat copy shrinks back to the bytes both copies started from.
+        fs::write(&fixture.flat, rollout()).unwrap();
+        for run in 0..2 {
+            let output = fixture.index_all();
+            let text = format!(
+                "stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(9),
+                "run {run}: a truncated copy must stay refused: {text}"
+            );
+            assert!(
+                text.contains("source prefix is shorter than canonical history"),
+                "run {run}: refused by the canonical-history guard: {text}"
+            );
+            assert_eq!(fixture.archive(), appended);
+        }
+        fixture.search(AFTER, 1);
     }
 }
