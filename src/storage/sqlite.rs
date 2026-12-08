@@ -1809,76 +1809,53 @@ fn hash_semantic_parent_field(hash: &mut Sha256, field: Option<&[u8]>) {
 }
 
 fn semantic_parent_digest_from_row(row: &FrankenRow) -> Result<(i64, [u8; 32])> {
-    let message_id: i64 = row.get_typed(0)?;
+    let values = row.values();
+    anyhow::ensure!(values.len() == 20, "unexpected semantic parent projection");
+    semantic_parent_digest(
+        [0, 1, 2, 3, 4, 8, 10].map(|index| &values[index]),
+        [5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 19].map(|index| &values[index]),
+        || Ok(franken_read_message_extra_compat(row, 17, 18)),
+    )
+}
+
+// Stable v1 encoding order shared with the point-hydrated publication stream.
+// Numeric fields are message id, conversation id, idx, start time, message
+// time, agent id, workspace id. Text fields are path, external id, title,
+// agent slug, workspace path, source id, origin host, source kind, host label,
+// machine id, raw role. A native entry id follows those fields.
+fn semantic_parent_digest(
+    numbers: [&SqliteValue; 7],
+    text: [&SqliteValue; 11],
+    native_extra: impl FnOnce() -> Result<serde_json::Value>,
+) -> Result<(i64, [u8; 32])> {
+    use crate::franken_sync::compat::FromSqliteValue;
+    let message_id = i64::from_sqlite_value(numbers[0])?;
     anyhow::ensure!(message_id > 0, "nonpositive canonical semantic message ID");
     let mut hash = Sha256::new();
     hash.update(b"cass-semantic-parent-v1\0");
-    for column in [0, 1, 2, 3, 4, 8, 10] {
-        let value: Option<i64> = row.get_typed(column)?;
+    for number in numbers {
+        let value = Option::<i64>::from_sqlite_value(number)?;
         hash_semantic_parent_field(
             &mut hash,
             value.map(i64::to_le_bytes).as_ref().map(|v| v.as_slice()),
         );
     }
-    for column in [5, 6, 7, 9, 11, 12, 13, 14, 15, 16, 19] {
-        let value: Option<String> = row.get_typed(column)?;
+    for field in text {
+        let value = Option::<String>::from_sqlite_value(field)?;
         hash_semantic_parent_field(&mut hash, value.as_deref().map(str::as_bytes));
     }
-    let agent_slug: Option<String> = row.get_typed(9)?;
+    let agent_slug = Option::<String>::from_sqlite_value(text[3])?;
     let native_identity = match agent_slug.as_deref() {
-        Some("codebuff") => {
-            let extra = franken_read_message_extra_compat(row, 17, 18);
-            Some(codebuff_native_message_id(&extra)?.to_owned())
-        }
-        Some("grok_bot") => {
-            let extra = franken_read_message_extra_compat(row, 17, 18);
-            Some(grok_bot_native_entry_id(&extra)?.to_owned())
-        }
+        Some("codebuff") => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
+        Some("grok_bot") => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
         _ => None,
     };
     hash_semantic_parent_field(&mut hash, native_identity.as_deref().map(str::as_bytes));
     Ok((message_id, hash.finalize().into()))
 }
 
-/// Visit canonical parent proofs in message-ID order with bounded metadata
-/// pages. This does not open or finish a transaction; the caller must retain
-/// its committed read snapshot across the entire visit.
-pub fn visit_semantic_parent_identities(
-    connection: &FrankenConnection,
-    mut visit: impl FnMut(i64, [u8; 32]) -> Result<()>,
-) -> Result<()> {
-    const PAGE_SIZE: usize = 1024;
-    let mut after = None;
-    loop {
-        let (sql, parameters) = if let Some(last) = after {
-            (
-                format!(
-                    "{SEMANTIC_PARENT_PROJECTION} WHERE m.id > ?1 ORDER BY m.id LIMIT {PAGE_SIZE}"
-                ),
-                vec![SqliteValue::from(last)],
-            )
-        } else {
-            (
-                format!("{SEMANTIC_PARENT_PROJECTION} ORDER BY m.id LIMIT {PAGE_SIZE}"),
-                Vec::new(),
-            )
-        };
-        let rows = connection.query_with_params(&sql, &parameters)?;
-        let exhausted = rows.len() < PAGE_SIZE;
-        for row in rows {
-            let (message_id, digest) = semantic_parent_digest_from_row(&row)?;
-            anyhow::ensure!(
-                after.is_none_or(|previous| message_id > previous),
-                "semantic parent stream is not ordered"
-            );
-            visit(message_id, digest)?;
-            after = Some(message_id);
-        }
-        if exhausted {
-            return Ok(());
-        }
-    }
-}
+mod semantic_parent_stream;
+pub use semantic_parent_stream::visit_semantic_parent_identities;
 
 fn lookup_semantic_parent_identities_with_query(
     ids: &[i64],

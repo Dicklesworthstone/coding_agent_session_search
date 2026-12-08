@@ -376,6 +376,13 @@ fn gh458_parent_native_identity_uses_canonical_binary_precedence() -> Result<()>
         ],
     )?;
     let binary_proof = fixture.proof()?;
+    let mut streamed = Vec::new();
+    visit_semantic_parent_identities(fixture.storage.raw(), |id, proof| {
+        streamed.push((id, proof));
+        Ok(())
+    })?;
+    assert_eq!(streamed, [(1, binary_proof)]);
+
     fixture
         .storage
         .raw()
