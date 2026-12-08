@@ -1029,9 +1029,7 @@ fn certified_external_damaged_proof_is_refused_before_http() -> AnyResult<()> {
 }
 
 #[cfg(unix)]
-#[test]
-fn unchanged_legacy_external_backfill_upgrades_through_canonical_reconciliation() -> AnyResult<()> {
-    let fixture = Fixture::covered()?;
+fn restore_legacy_vector_manifest(fixture: &Fixture) -> AnyResult<()> {
     let id = fixture.endpoint.config.identity();
     let mut manifest = SemanticManifest::load_or_default(fixture.dir.path())?;
     let builder_path = vector_index_path(fixture.dir.path(), &id);
@@ -1043,6 +1041,55 @@ fn unchanged_legacy_external_backfill_upgrades_through_canonical_reconciliation(
     record.size_bytes = fs::metadata(&builder_path)?.len();
     manifest.coverage.remove(&id);
     manifest.save(fixture.dir.path())?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn migrated_external_tier_only_sends_missing_passages() -> AnyResult<()> {
+    let fixture = Fixture::covered()?;
+    restore_legacy_vector_manifest(&fixture)?;
+    let id = fixture.endpoint.config.identity();
+    let builder = vector_index_path(fixture.dir.path(), &id);
+    let prior = VectorIndex::open_read_only(&builder)?;
+    let mut retained = std::collections::HashMap::new();
+    for row in 0..prior.record_count() {
+        retained.insert(prior.doc_id_at(row)?.to_owned(), prior.vector_at_f32(row)?);
+    }
+    assert_eq!(retained.len(), 2);
+    drop(prior);
+
+    let storage = FrankenStorage::open(&fixture.db)?;
+    add_conversation(&storage, 3)?;
+    let manifest = publish_external(&storage, fixture.dir.path(), &fixture.endpoint)?;
+    let record = manifest.quality_tier.as_ref().context("quality artifact")?;
+    assert!(manifest.coverage[&id].matches_artifact(record));
+    assert_eq!(record.doc_count, 3);
+    let seen = fixture.endpoint.seen.lock().unwrap();
+    let archive_requests: Vec<_> = seen
+        .iter()
+        .flatten()
+        .filter(|text| !PUBLIC_PROBES.contains(&text.as_str()))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(archive_requests, ["private original admission corpus 3"]);
+
+    let published = VectorIndex::open_read_only(&fixture.dir.path().join(&record.index_path))?;
+    for row in 0..published.record_count() {
+        if let Some(original) = retained.remove(published.doc_id_at(row)?) {
+            assert_eq!(original, published.vector_at_f32(row)?);
+        }
+    }
+    assert!(retained.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_legacy_external_backfill_upgrades_through_canonical_reconciliation() -> AnyResult<()> {
+    let fixture = Fixture::covered()?;
+    restore_legacy_vector_manifest(&fixture)?;
+    let id = fixture.endpoint.config.identity();
     let storage = FrankenStorage::open(&fixture.db)?;
     let upgraded = publish_external(&storage, fixture.dir.path(), &fixture.endpoint)?;
     let certificate = upgraded

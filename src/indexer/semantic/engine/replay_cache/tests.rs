@@ -118,17 +118,33 @@ fn select(
     caps: SemanticCheckpointCaps,
 ) -> Result<(ReconcileSelection, ReplayProof)> {
     let database_path = storage.database_path()?;
-    cache.select(
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("candidate.fsvi");
+    let mut writer =
+        FsVectorIndex::create_with_revision(&path, "test", "test-v1", 1, FsQuantization::F16)?;
+    for id in existing {
+        writer.write_record(id, &[1.0])?;
+    }
+    writer.finish()?;
+    let index = FsVectorIndex::open_read_only(&path)?;
+    let candidate = reuse_ids::CandidateIds::new(&index, || Ok(()))?;
+    let (mut result, proof) = cache.select(
         indexer,
         storage,
         database_path
             .parent()
             .context("fixture archive has no parent directory")?,
         plan,
-        existing,
+        &candidate,
         caps,
         &SemanticProgressSink::disabled(),
-    )
+    )?;
+    for row in 0..candidate.len() {
+        if result.retained_rows.contains(row) {
+            result.current_ids.insert(candidate.id(row)?.to_owned());
+        }
+    }
+    Ok((result, proof))
 }
 
 #[test]

@@ -244,7 +244,13 @@ impl Default for CanonicalReplayCache {
 
 #[derive(Default)]
 pub(super) struct ReconcileSelection {
-    pub(super) current_ids: HashSet<String>,
+    pub(super) retained_rows: retained_rows::RetainedRows,
+    // One bit per missing (message, passage) for dense message IDs. Keep the
+    // full document string only when its input belongs to this checkpoint.
+    missing_blocks: HashMap<(u64, u8), u64>,
+    pub(super) missing_count: usize,
+    #[cfg(test)]
+    current_ids: HashSet<String>,
     pub(super) selected_ids: HashSet<String>,
     pub(super) inputs: Vec<EmbeddingInput>,
     pub(super) selected_conversations: usize,
@@ -276,39 +282,46 @@ impl ReplayProof {
     }
 }
 
-fn project_conversation(
+fn visit_documents(
     indexer: &SemanticIndexer,
     storage: &FrankenStorage,
     conversation_id: i64,
-    retain_inputs: bool,
-) -> Result<(ConversationIdentity, Vec<EmbeddingInput>)> {
-    let mut documents = Vec::new();
-    let mut projected_inputs = Vec::new();
+    mut visit: impl FnMut(DocumentIdentity, EmbeddingInput) -> Result<()>,
+) -> Result<()> {
     super::super::replay::visit_packet_embedding_inputs_for_conversation(
         storage,
         conversation_id,
         |input| {
             if let Some(id) = semantic_doc_id_for_input(&input) {
-                documents.push(DocumentIdentity {
-                    id: id.into_boxed_str(),
-                    message_id: input.message_id,
-                    content_bytes: input.content.len(),
-                });
-                if retain_inputs {
-                    projected_inputs.push(input);
-                }
+                visit(
+                    DocumentIdentity {
+                        id: id.into_boxed_str(),
+                        message_id: input.message_id,
+                        content_bytes: input.content.len(),
+                    },
+                    input,
+                )?;
             }
             Ok(())
         },
         || indexer.check_external_cancelled(),
-    )?;
-    Ok((
-        ConversationIdentity {
-            conversation_id,
-            documents: documents.into_boxed_slice(),
-        },
-        projected_inputs,
-    ))
+    )
+}
+
+fn project_conversation(
+    indexer: &SemanticIndexer,
+    storage: &FrankenStorage,
+    conversation_id: i64,
+) -> Result<ConversationIdentity> {
+    let mut documents = Vec::new();
+    visit_documents(indexer, storage, conversation_id, |document, _| {
+        documents.push(document);
+        Ok(())
+    })?;
+    Ok(ConversationIdentity {
+        conversation_id,
+        documents: documents.into_boxed_slice(),
+    })
 }
 
 impl ReconcileSelection {
@@ -318,31 +331,51 @@ impl ReconcileSelection {
         indexer: &SemanticIndexer,
         storage: &FrankenStorage,
         conversation: &ConversationIdentity,
-        fresh_inputs: Option<Vec<EmbeddingInput>>,
-        existing_ids: &HashSet<String>,
+        existing_ids: &reuse_ids::CandidateIds<'_>,
         plan: &SemanticBackfillStoragePlan,
         caps: SemanticCheckpointCaps,
         sink: &SemanticProgressSink,
     ) -> Result<()> {
         let mut missing_messages = HashSet::new();
         let mut missing_bytes = 0u64;
-        let mut missing_count = 0usize;
-        for document in conversation.documents.iter() {
-            anyhow::ensure!(
-                self.current_ids.insert(document.id.to_string()),
-                "canonical semantic backfill produced duplicate document {}",
-                document.id
-            );
-            if !existing_ids.contains(document.id.as_ref()) {
-                missing_count += 1;
+        let mut missing_positions = Vec::new();
+        for (position, document) in conversation.documents.iter().enumerate() {
+            let unique = if let Some(row) = existing_ids.row(&document.id)? {
+                self.retained_rows.insert(row)
+            } else {
+                missing_positions.push(position);
                 missing_messages.insert(document.message_id);
                 missing_bytes =
                     missing_bytes.saturating_add(saturating_u64_from_usize(document.content_bytes));
-            }
+                // An archive message owns its passage ordinals. Coordinates
+                // detect duplicate missing passages but never authorize reuse.
+                let identity = crate::search::vector_index::parse_semantic_doc_id(&document.id)
+                    .context("invalid missing semantic document identity")?;
+                ensure!(
+                    identity.message_id == document.message_id,
+                    "semantic replay identity has a different message ID"
+                );
+                let word = self
+                    .missing_blocks
+                    .entry((identity.message_id / 64, identity.chunk_idx))
+                    .or_default();
+                let bit = 1 << (identity.message_id % 64);
+                let unique = *word & bit == 0;
+                *word |= bit;
+                self.missing_count += 1;
+                #[cfg(test)]
+                self.current_ids.insert(document.id.to_string());
+                unique
+            };
+            anyhow::ensure!(
+                unique,
+                "canonical semantic backfill produced duplicate document {}",
+                document.id
+            );
         }
         // Identical to the existing whole-conversation selection policy,
         // including its first-conversation exception and later-small-item fit.
-        let select = missing_count > 0
+        let select = !missing_positions.is_empty()
             && self.selected_conversations < plan.max_conversations.max(1)
             && (self.selected_conversations == 0
                 || ((!caps.message_limited()
@@ -352,48 +385,51 @@ impl ReconcileSelection {
                         <= caps.max_messages)
                     && (!caps.byte_limited()
                         || self.selected_bytes.saturating_add(missing_bytes) <= caps.max_bytes)));
-        if missing_count == 0 || select {
+        if missing_positions.is_empty() || select {
             self.covered_conversations = self.covered_conversations.saturating_add(1);
             self.last_covered_conversation = conversation.conversation_id;
         }
         if select {
-            let inputs = match fresh_inputs {
-                Some(inputs) => inputs,
-                None => {
-                    let (observed, inputs) =
-                        project_conversation(indexer, storage, conversation.conversation_id, true)?;
-                    anyhow::ensure!(
-                        observed.documents == conversation.documents,
-                        "canonical semantic projection changed since cached replay; retry backfill"
-                    );
-                    self.loaded_selected_conversations += 1;
-                    inputs
-                }
-            };
-            anyhow::ensure!(
-                inputs.len() == conversation.documents.len(),
-                "canonical semantic projection lost its input binding"
-            );
             self.selected_conversations += 1;
             self.selected_messages = self
                 .selected_messages
                 .saturating_add(missing_messages.len());
             self.selected_bytes = self.selected_bytes.saturating_add(missing_bytes);
-            for (input, document) in inputs.into_iter().zip(conversation.documents.iter()) {
-                if !existing_ids.contains(document.id.as_ref()) {
-                    let id = i64::try_from(input.message_id).unwrap_or(i64::MAX);
-                    self.last_message_id =
-                        Some(self.last_message_id.map_or(id, |prior| prior.max(id)));
-                    self.selected_ids.insert(document.id.to_string());
-                    self.inputs.push(input);
-                }
-            }
+            let mut missing = missing_positions.into_iter().peekable();
+            let mut position = 0;
+            visit_documents(
+                indexer,
+                storage,
+                conversation.conversation_id,
+                |document, input| {
+                    ensure!(
+                        conversation.documents.get(position) == Some(&document),
+                        "canonical semantic projection changed since cached replay; retry backfill"
+                    );
+                    if missing.next_if_eq(&position).is_some() {
+                        let id = i64::try_from(input.message_id).unwrap_or(i64::MAX);
+                        self.last_message_id =
+                            Some(self.last_message_id.map_or(id, |prior| prior.max(id)));
+                        self.selected_ids.insert(document.id.into_string());
+                        self.inputs.push(input);
+                    }
+                    position += 1;
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                position == conversation.documents.len(),
+                "canonical semantic projection lost its input binding"
+            );
+            self.loaded_selected_conversations += 1;
         }
         sink.emit(
             SemanticProgressEvent::PacketReplayProgress,
             SemanticProgressFields {
                 last_conversation_id: Some(conversation.conversation_id),
-                rows_processed: Some(saturating_u64_from_usize(self.current_ids.len())),
+                rows_processed: Some(saturating_u64_from_usize(
+                    self.retained_rows.count + self.missing_count,
+                )),
                 conversations_in_batch: Some(saturating_u64_from_usize(
                     self.selected_conversations,
                 )),
@@ -412,7 +448,7 @@ impl CanonicalReplayCache {
         storage: &FrankenStorage,
         data_dir: &Path,
         plan: &SemanticBackfillStoragePlan,
-        existing_ids: &HashSet<String>,
+        existing_ids: &reuse_ids::CandidateIds<'_>,
         caps: SemanticCheckpointCaps,
         sink: &SemanticProgressSink,
     ) -> Result<(ReconcileSelection, ReplayProof)> {
@@ -488,7 +524,6 @@ impl CanonicalReplayCache {
         let mut writer = None;
         let visit = |selected: &mut ReconcileSelection,
                      conversation: ConversationIdentity,
-                     fresh_inputs: Option<Vec<EmbeddingInput>>,
                      inventory: &mut Option<CachedReplay>,
                      writer: &mut Option<persist::InventoryWriter>|
          -> Result<()> {
@@ -496,7 +531,6 @@ impl CanonicalReplayCache {
                 indexer,
                 storage,
                 &conversation,
-                fresh_inputs,
                 existing_ids,
                 plan,
                 caps,
@@ -536,7 +570,7 @@ impl CanonicalReplayCache {
                     let use_changed = changed.peek().is_some_and(|id| {
                         saved.as_ref().is_none_or(|old| *id <= old.conversation_id)
                     });
-                    let (conversation, inputs) = if use_changed {
+                    let conversation = if use_changed {
                         let id = changed
                             .next()
                             .context("semantic replay lost its dirty cursor")?;
@@ -556,23 +590,17 @@ impl CanonicalReplayCache {
                         // A dirty parent may exceed caps or already be
                         // covered. Retain text only for the selected batch,
                         // just as on a full canonical replay.
-                        let (conversation, _) = project_conversation(indexer, storage, id, false)?;
+                        let conversation = project_conversation(indexer, storage, id)?;
                         selected.replayed_conversations += 1;
-                        (conversation, None)
+                        conversation
                     } else {
                         let conversation = saved
                             .take()
                             .context("semantic replay lost its saved cursor")?;
                         saved = source.next(indexer)?;
-                        (conversation, None)
+                        conversation
                     };
-                    visit(
-                        &mut selected,
-                        conversation,
-                        inputs,
-                        &mut inventory,
-                        &mut writer,
-                    )?;
+                    visit(&mut selected, conversation, &mut inventory, &mut writer)?;
                 }
                 // Disk records remain tentative until counts, checksum, and
                 // EOF agree. No partially checked inputs escape this scope.
@@ -631,15 +659,9 @@ impl CanonicalReplayCache {
                         after_id.is_none_or(|previous| id > previous),
                         "canonical semantic replay cursor did not advance"
                     );
-                    let (conversation, _) = project_conversation(indexer, storage, id, false)?;
+                    let conversation = project_conversation(indexer, storage, id)?;
                     selected.replayed_conversations += 1;
-                    visit(
-                        &mut selected,
-                        conversation,
-                        None,
-                        &mut inventory,
-                        &mut writer,
-                    )?;
+                    visit(&mut selected, conversation, &mut inventory, &mut writer)?;
                     after_id = Some(id);
                 }
             }
@@ -675,6 +697,7 @@ impl CanonicalReplayCache {
             retained_identity_bytes = retained_bytes,
             "canonical semantic replay selection complete"
         );
+        drop(std::mem::take(&mut selected.missing_blocks));
         Ok((selected, proof))
     }
 }

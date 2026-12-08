@@ -285,6 +285,44 @@ impl SemanticBuildSnapshot {
 /// Ordered digest of the actual compact document sequence, with unambiguous
 /// framing. It keeps constant auxiliary memory and preserves native tie order.
 pub(crate) fn semantic_index_document_digest(index: &FsVectorIndex) -> Result<String> {
+    document_sequence_digest(index, |_, id| require_canonical_document(id))
+}
+
+/// Validate staged and installed vectors in native order. Equal live IDs must
+/// be adjacent, so duplicate detection and the rename receipt need no ID set.
+pub(super) fn validated_semantic_index_digest(
+    index: &FsVectorIndex,
+    certified: bool,
+) -> Result<String> {
+    let mut previous = None;
+    document_sequence_digest(index, |row, id| {
+        let key = (frankensearch::core::fnv1a_hash(id.as_bytes()), id);
+        ensure!(
+            previous.is_none_or(|prior| prior < key),
+            "duplicate or unordered semantic document {id}"
+        );
+        previous = Some(key);
+        if certified {
+            require_canonical_document(id)?;
+        }
+        validate_finite_semantic_vector(index, row)
+    })
+}
+
+fn require_canonical_document(document: &str) -> Result<()> {
+    let identity = crate::search::vector_index::parse_semantic_doc_id(document)
+        .context("semantic coverage requires a canonical document identity")?;
+    ensure!(
+        identity.content_hash.is_some(),
+        "semantic coverage requires passage content hashes"
+    );
+    Ok(())
+}
+
+fn document_sequence_digest<'a>(
+    index: &'a FsVectorIndex,
+    mut validate: impl FnMut(usize, &'a str) -> Result<()>,
+) -> Result<String> {
     ensure!(
         index.wal_record_count() == 0,
         "semantic coverage requires a compact vector artifact"
@@ -298,12 +336,7 @@ pub(crate) fn semantic_index_document_digest(index: &FsVectorIndex) -> Result<St
             "semantic coverage cannot retain vector tombstones"
         );
         let document = index.doc_id_at(record)?;
-        let identity = crate::search::vector_index::parse_semantic_doc_id(document)
-            .context("semantic coverage requires a canonical document identity")?;
-        ensure!(
-            identity.content_hash.is_some(),
-            "semantic coverage requires passage content hashes"
-        );
+        validate(record, document)?;
         digest.update(u64::try_from(document.len())?.to_le_bytes());
         digest.update(document.as_bytes());
     }
