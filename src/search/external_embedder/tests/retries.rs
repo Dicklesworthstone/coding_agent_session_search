@@ -111,26 +111,148 @@ fn exhausted_retries_return_no_partial_vectors_or_later_requests() {
     );
 }
 
+fn malformed_success(mode: usize, input: &Value) -> Reply {
+    let mut body = success(input);
+    match mode {
+        0 => body["data"][0]["embedding"][0] = Value::Null,
+        1 => {
+            return Reply {
+                status: 200,
+                body: "{SECRET transcript and bearer token".into(),
+                delay: Duration::ZERO,
+                retry_after: None,
+            };
+        }
+        2 => body["data"][0]["embedding"] = json!([2.0, 0.0, 0.0]),
+        3 => {
+            body["data"].as_array_mut().unwrap().pop();
+        }
+        _ => {
+            body["data"][0]["embedding"] = json!([9.0, 0.0, 0.0]);
+            let mut reply = Reply::ok(body);
+            reply.body = reply.body.replace("9.0", "1e100");
+            return reply;
+        }
+    }
+    Reply::ok(body)
+}
+
 #[test]
-fn permanent_and_malformed_responses_are_never_retried() {
-    for mode in 0..6 {
+fn gh587_rejected_success_retries_only_failed_sub_batch_and_keeps_order() {
+    for mode in 0..5 {
+        let server = Server::new(move |call, input| {
+            if call == 3 {
+                malformed_success(mode, input)
+            } else {
+                Reply::ok(success(input))
+            }
+        });
+        let provider = ExternalEmbedder::connect(
+            server.config(&[
+                ("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "1"),
+                ("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "3"),
+            ]),
+            Arc::new(|| false),
+        )
+        .unwrap();
+        let texts = ["a", "b", "c", "d", "e", "f", "g"];
+        assert_eq!(
+            provider.embed_batch_sync(&texts).unwrap(),
+            texts.map(vector),
+            "mode {mode}"
+        );
+        let requests = server.seen.lock().unwrap();
+        assert_eq!(requests.len(), 6, "mode {mode}");
+        assert_eq!(requests[2]["input"], json!(["a", "b", "c"]));
+        assert_eq!(requests[3]["input"], json!(["d", "e", "f"]));
+        assert_eq!(requests[3], requests[4], "retry must keep the exact body");
+        assert_eq!(requests[5]["input"], json!(["g"]));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| **request == requests[2])
+                .count(),
+            1,
+            "the earlier successful sub-batch must not be resent"
+        );
+    }
+}
+
+#[test]
+fn gh587_status_and_rejected_response_share_one_retry_budget() {
+    let server = Server::new(|call, input| match call {
+        3 => busy(503, None),
+        4.. => malformed_success(0, input),
+        _ => Reply::ok(success(input)),
+    });
+    let provider = ExternalEmbedder::connect(
+        server.config(&[
+            ("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2"),
+            ("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "3"),
+        ]),
+        Arc::new(|| false),
+    )
+    .unwrap();
+    let error = provider
+        .embed_batch_sync(&["a", "b", "c", "d", "e", "f", "g"])
+        .expect_err("exhaustion must return neither prefix nor invalid vectors")
+        .to_string();
+    assert!(error.contains("external_response_json"), "{error}");
+    assert!(error.contains("after 3 attempts"), "{error}");
+    assert!(!error.contains("SECRET"));
+    assert!(!error.contains(&server.url));
+    let requests = server.seen.lock().unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[3], requests[4]);
+    assert_eq!(requests[4], requests[5]);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["input"] != json!(["g"]))
+    );
+}
+
+#[test]
+fn gh587_rejected_success_does_not_retry_without_opt_in() {
+    let server = Server::new(|call, input| {
+        if call == 2 {
+            malformed_success(0, input)
+        } else {
+            Reply::ok(success(input))
+        }
+    });
+    let error = server.connect().embed_sync("private text").unwrap_err();
+    assert!(error.to_string().contains("external_response_json"));
+    assert_eq!(server.count(), 3, "default must send no retry");
+}
+
+#[test]
+fn permanent_status_and_identity_mismatches_are_never_retried() {
+    for mode in 0..10 {
         let server = Server::new(move |call, input| {
             if call < 2 {
                 return Reply::ok(success(input));
             }
-            if mode < 3 {
-                return busy([401, 413, 302][mode], Some("0"));
+            if mode < 4 {
+                return busy([401, 403, 413, 302][mode], Some("0"));
             }
             let mut body = success(input);
             match mode {
-                3 => {
-                    body["data"].as_array_mut().unwrap().pop();
-                }
                 4 => {
                     body["data"][0]["embedding"] = json!([1.0]);
                 }
+                5 => {
+                    body["model"] = json!("wrong-model");
+                }
+                6 => body["data"][0]["index"] = json!(0),
+                7 => body["data"][0]["index"] = json!(2),
+                8 => {
+                    let extra = body["data"][0].clone();
+                    body["data"].as_array_mut().unwrap().push(extra);
+                }
                 _ => {
                     body["model"] = json!("wrong-model");
+                    body["data"][0]["embedding"][0] = Value::Null;
                 }
             }
             Reply::ok(body)
@@ -140,7 +262,10 @@ fn permanent_and_malformed_responses_are_never_retried() {
             Arc::new(|| false),
         )
         .unwrap();
-        assert!(provider.embed_sync("do not retry this").is_err(), "{mode}");
+        assert!(
+            provider.embed_batch_sync(&["first", "second"]).is_err(),
+            "{mode}"
+        );
         assert_eq!(server.count(), 3, "{mode}");
     }
 }
@@ -306,10 +431,104 @@ fn retries_do_not_reset_the_original_http_deadline() {
 }
 
 #[test]
+fn gh587_rejected_success_retry_keeps_the_original_deadline() {
+    let server = Server::new(|call, input| {
+        let mut reply = if call == 2 {
+            malformed_success(0, input)
+        } else {
+            Reply::ok(success(input))
+        };
+        reply.delay = match call {
+            2 => Duration::from_millis(200),
+            3 => Duration::from_millis(500),
+            _ => Duration::ZERO,
+        };
+        reply
+    });
+    let mut provider = ExternalEmbedder::connect(
+        server.config(&[("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2")]),
+        Arc::new(|| false),
+    )
+    .unwrap();
+    provider.config.timeout = Duration::from_millis(600);
+    let error = provider.embed_sync("one deadline").unwrap_err().to_string();
+    assert!(error.contains("external_timeout"), "{error}");
+    assert_eq!(
+        server.count(),
+        4,
+        "content retries must not restart the deadline"
+    );
+}
+
+#[test]
+fn gh587_rejected_success_retry_observes_cancellation() {
+    let waiting = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&waiting);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&polls);
+    let server_waiting = Arc::clone(&waiting);
+    let server = Server::new(move |call, input| {
+        if call == 2 {
+            server_waiting.store(true, Ordering::SeqCst);
+            malformed_success(0, input)
+        } else {
+            Reply::ok(success(input))
+        }
+    });
+    let provider = ExternalEmbedder::connect(
+        server.config(&[("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2")]),
+        Arc::new(move || {
+            observed.load(Ordering::SeqCst) && counted.fetch_add(1, Ordering::SeqCst) >= 2
+        }),
+    )
+    .unwrap();
+    let error = provider.embed_sync("cancel retry").unwrap_err().to_string();
+    assert!(error.contains("external_cancelled"), "{error}");
+    assert_eq!(
+        server.count(),
+        3,
+        "cancellation must prevent the second attempt"
+    );
+    waiting.store(false, Ordering::SeqCst);
+    assert_eq!(
+        provider.embed_sync("after cancellation").unwrap(),
+        vector("after cancellation")
+    );
+    assert_eq!(server.count(), 4);
+}
+
+#[test]
 fn preflight_retry_does_not_bypass_repeatability_validation() {
     let server = Server::new(|call, input| {
         if call == 0 {
             return busy(503, None);
+        }
+        let mut body = success(input);
+        if call == 2 {
+            for row in body["data"].as_array_mut().unwrap() {
+                row["embedding"].as_array_mut().unwrap().rotate_left(1);
+            }
+        }
+        Reply::ok(body)
+    });
+    let error = ExternalEmbedder::connect(
+        server.config(&[("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2")]),
+        Arc::new(|| false),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("external_preflight_repeatability"),
+        "{error}"
+    );
+    assert_eq!(server.count(), 3);
+}
+
+#[test]
+fn gh587_preflight_content_retry_keeps_repeatability_validation() {
+    let server = Server::new(|call, input| {
+        if call == 0 {
+            return malformed_success(0, input);
         }
         let mut body = success(input);
         if call == 2 {

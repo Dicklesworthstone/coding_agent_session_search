@@ -17177,19 +17177,22 @@ fn defer_startup_codex_canonical_refusal(
     storage: &FrankenStorage,
     data_dir: &Path,
     refusal: &crate::storage::sqlite::CodexCanonicalRefusal,
+    lexical_repair_required: bool,
 ) -> Result<NonWatchIngestOutcome> {
-    let index_path = index_dir(data_dir)?;
-    let db_path = storage.database_path()?;
-    let mut state = LexicalRebuildState::new(
-        deferred_lexical_rebuild_db_state(&db_path, 0),
-        LEXICAL_REBUILD_PAGE_SIZE,
-    );
-    state.set_execution_mode(LexicalRebuildExecutionMode::CanonicalMetadataRepair);
-    // This atomic checkpoint writer fsyncs both the file and parent directory.
-    // Its I/O failure stays terminal; it must not become a source refusal.
-    persist_lexical_rebuild_state(&index_path, &state)?;
+    if lexical_repair_required {
+        let index_path = index_dir(data_dir)?;
+        let db_path = storage.database_path()?;
+        let mut state = LexicalRebuildState::new(
+            deferred_lexical_rebuild_db_state(&db_path, 0),
+            LEXICAL_REBUILD_PAGE_SIZE,
+        );
+        state.set_execution_mode(LexicalRebuildExecutionMode::CanonicalMetadataRepair);
+        // This atomic checkpoint writer fsyncs both the file and parent directory.
+        // Its I/O failure stays terminal; it must not become a source refusal.
+        persist_lexical_rebuild_state(&index_path, &state)?;
+    }
     Ok(NonWatchIngestOutcome {
-        lexical_update_deferred: true,
+        lexical_update_deferred: lexical_repair_required,
         scan_had_errors: true,
         incomplete_remote_sources: true,
         deferred_sources: BTreeSet::from([refusal.source_path.clone()]),
@@ -17586,11 +17589,13 @@ fn run_streaming_consumer(
                         completion_written.then_some(&completion),
                     )
                 };
+                let mut source_had_oom = false;
                 let result = match first {
                     Err(error) if error_is_out_of_memory(&error) => {
                         // Preserve the ordinary split/defer/quarantine recovery.
                         // A partial retry must never certify this source as complete.
                         completion_written = false;
+                        source_had_oom = true;
                         ingest_non_watch_oom_retry_or_quarantine(
                             storage,
                             data_dir,
@@ -17614,17 +17619,29 @@ fn run_streaming_consumer(
                         ) {
                             isolated_canonical_refusal = true;
                             completion_written = false;
-                            // The failing call may have committed earlier slices.
-                            // Permanently detach this consumer from the dirty
-                            // lexical writer; pacing, interruption and later
-                            // packets must not publish its untracked additions.
-                            // run_index drops the owner and rebuilds from the
-                            // archive when lexical_update_deferred is returned.
-                            t_index = None;
-                            lexical_strategy =
-                                LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild;
-                            let deferred =
-                                defer_startup_codex_canonical_refusal(storage, data_dir, refusal);
+                            // Only persistence can prove that the failing
+                            // transaction and every earlier slice left lexical
+                            // contents unchanged. An OOM attempt may have lost
+                            // earlier commits before a clean retry refused.
+                            let lexical_repair_required = source_had_oom
+                                || error
+                                    .downcast_ref::<persist::CanonicalRefusalWithoutLexicalMutation>()
+                                    .is_none();
+                            if lexical_repair_required {
+                                // Do not publish untracked additions through
+                                // pacing, interruption, or a healthy sibling.
+                                // run_index drops the owner and rebuilds from
+                                // the archive using the durable repair debt.
+                                t_index = None;
+                                lexical_strategy =
+                                    LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild;
+                            }
+                            let deferred = defer_startup_codex_canonical_refusal(
+                                storage,
+                                data_dir,
+                                refusal,
+                                lexical_repair_required,
+                            );
                             if deferred.is_ok() {
                                 canonically_refused_connectors.insert(connector_name.to_string());
                                 connector_stats
@@ -17638,8 +17655,9 @@ fn run_streaming_consumer(
                                     connector = connector_name,
                                     source = %refusal.source_path.display(),
                                     canonical_conversation_id = refusal.conversation_id,
+                                    lexical_repair_required,
                                     error = %error,
-                                    "source requires canonical reconciliation; retaining retry and rebuilding lexical state"
+                                    "source requires canonical reconciliation; retaining retry"
                                 );
                             }
                             deferred
@@ -43423,6 +43441,50 @@ pub mod persist {
         pub lexical_update_error: Option<String>,
     }
 
+    /// Positive proof for a refused single-source ingest, carried separately
+    /// from the domain refusal so callers without this evidence stay cautious.
+    /// Keep the original diagnostic and its typed refusal in the error chain.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    pub(super) struct CanonicalRefusalWithoutLexicalMutation(String);
+
+    fn classify_canonical_refusal_without_lexical_mutation(
+        error: anyhow::Error,
+        convs: &[NormalizedConversation],
+        lexical_strategy: LexicalPopulationStrategy,
+        committed: &PersistBatchOutcome,
+        has_source_completion: bool,
+    ) -> anyhow::Error {
+        let [conversation] = convs else {
+            return error;
+        };
+        if lexical_strategy == LexicalPopulationStrategy::InlineRebuildFromScan
+            || committed.inserted_conversations != 0
+            || committed.inserted_messages != 0
+            || committed.updated_messages != 0
+            || committed.workspace_changes != 0
+            || committed.lexical_update_deferred
+            || (!has_source_completion && begin_concurrent_writes_enabled())
+            || super::source_exclusive_codex_canonical_refusal(
+                &error,
+                &conversation.agent_slug,
+                convs,
+            )
+            .is_none()
+        {
+            return error;
+        }
+        // In the serial single-conversation path, a canonical refusal rolls
+        // back the whole failing transaction before reaching the lexical sink.
+        // with_ephemeral_writer replaces this domain error if writer closure
+        // fails. Concurrent workers do not offer that guarantee; never attach
+        // this proof to their errors. Successful earlier slices must have no
+        // inserted/revised messages, title/workspace changes, or lexical debt.
+        // Inline rebuilds can stage unchanged documents and are also excluded.
+        let diagnostic = error.to_string();
+        error.context(CanonicalRefusalWithoutLexicalMutation(diagnostic))
+    }
+
     impl PersistBatchOutcome {
         fn record_insert_outcome(&mut self, outcome: &InsertOutcome) {
             self.canonical_conversation_ids
@@ -45758,7 +45820,16 @@ pub mod persist {
                 true,
                 heartbeat,
                 source_completion,
-            )?;
+            )
+            .map_err(|error| {
+                classify_canonical_refusal_without_lexical_mutation(
+                    error,
+                    received,
+                    lexical_strategy,
+                    &PersistBatchOutcome::default(),
+                    source_completion.is_some(),
+                )
+            })?;
             outcome.opencode_sqlite_coverage =
                 OpenCodeSqliteScanCoverage::from_committed_batch(received, all_retained);
             return Ok(outcome);
@@ -45843,7 +45914,16 @@ pub mod persist {
                     heartbeat,
                     completion,
                 ),
-            }?;
+            }
+            .map_err(|error| {
+                classify_canonical_refusal_without_lexical_mutation(
+                    error,
+                    received,
+                    lexical_strategy,
+                    &outcome,
+                    completion.is_some(),
+                )
+            })?;
             if let Part::Slice {
                 finishes: Some(conv),
                 ..

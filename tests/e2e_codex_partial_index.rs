@@ -65,6 +65,160 @@ fn assert_searchable(home: &Path, streaming: &str, marker: &str, source: &Path) 
     assert_eq!(hits[0]["source_path"], source.to_string_lossy().as_ref());
 }
 
+/// GH #593: a permanent, unchanged canonical conflict must remain partial
+/// without revoking and rebuilding the completed lexical generation each run.
+fn repeated_canonical_refusal_preserves_generation(streaming: &str) {
+    use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
+    use coding_agent_search::search::tantivy::expected_index_dir;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let data_dir = home.join("archive");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let source = home.join(".codex/sessions/rollout-canonical-refusal.jsonl");
+    let db_path = data_dir.join("agent_search.db");
+    let storage = SqliteStorage::open(&db_path).unwrap();
+    let agent = storage
+        .ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })
+        .unwrap();
+    let canonical = Conversation {
+        id: None,
+        agent_slug: "codex".into(),
+        workspace: None,
+        external_id: Some("permanent-canonical-refusal".into()),
+        title: Some("retained canonical history".into()),
+        source_path: source.clone(),
+        started_at: Some(1_704_067_200_000),
+        ended_at: Some(1_704_067_200_000),
+        approx_tokens: None,
+        metadata_json: json!({"source":"codex"}),
+        messages: vec![Message {
+            id: None,
+            idx: 0,
+            role: MessageRole::User,
+            author: None,
+            created_at: Some(1_704_067_200_000),
+            content: "canonicalrefusalretainedsentinel".into(),
+            extra_json: json!({}),
+            snippets: vec![],
+        }],
+        source_id: "local".into(),
+        origin_host: None,
+    };
+    storage
+        .insert_conversations_batched(&[(agent, None, &canonical)])
+        .unwrap();
+    storage.close().unwrap();
+
+    let baseline = cass(home, streaming)
+        .args(["index", "--full", "--force-rebuild", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .unwrap();
+    assert!(baseline.status.success(), "{baseline:?}");
+    let index_dir = expected_index_dir(&data_dir);
+    let manifest_path = index_dir.join("MANIFEST");
+    let checkpoint_path = index_dir.join(".lexical-rebuild-state.json");
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    let checkpoint = std::fs::read(&checkpoint_path).unwrap();
+    let completed: Value = serde_json::from_slice(&checkpoint).unwrap();
+    assert_eq!(completed["completed"], true, "{completed}");
+    let canonical_snapshot = || {
+        let storage = SqliteStorage::open_readonly(&db_path).unwrap();
+        let conversations = storage.list_conversations(10, 0).unwrap();
+        assert_eq!(conversations.len(), 1);
+        let messages = storage
+            .fetch_messages(conversations[0].id.unwrap())
+            .unwrap();
+        (
+            serde_json::to_value(conversations).unwrap(),
+            serde_json::to_value(messages).unwrap(),
+        )
+    };
+    let retained = canonical_snapshot();
+
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let source_bytes = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2024-01-01T00:00:00Z","type":"session_meta","payload":{"id":"permanent-canonical-refusal"}}),
+        json!({"timestamp":"2024-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"canonicalrefusaldivergentsentinel"}]}})
+    );
+    std::fs::write(&source, &source_bytes).unwrap();
+    for full in [false, true] {
+        for pass in 0..2 {
+            let mut command = cass(home, streaming);
+            command
+                .args(["index", "--json", "--data-dir"])
+                .arg(&data_dir);
+            if full {
+                command.arg("--full");
+            }
+            let output = command.output().unwrap();
+            let result: Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|_| panic!("full={full} pass={pass}: {output:?}"));
+            assert_eq!(output.status.code(), Some(9), "{result}");
+            assert_eq!(result["partial"], true, "{result}");
+            assert_eq!(result["coverage_status"], "incomplete", "{result}");
+            assert_eq!(
+                result["indexing_stats"]["lexical_update_deferred"], false,
+                "{result}"
+            );
+            let codex = result["indexing_stats"]["connectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|connector| connector["name"] == "codex")
+                .unwrap();
+            assert!(
+                codex["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("canonical source deferred"),
+                "{codex}"
+            );
+            assert_eq!(
+                std::fs::read(&manifest_path).unwrap(),
+                manifest,
+                "lexical generation changed on full={full} pass={pass}"
+            );
+            assert_eq!(
+                std::fs::read(&checkpoint_path).unwrap(),
+                checkpoint,
+                "completed checkpoint changed on full={full} pass={pass}"
+            );
+            let storage = SqliteStorage::open_readonly(&db_path).unwrap();
+            let conversations = storage.list_conversations(10, 0).unwrap();
+            assert_eq!(conversations.len(), 1);
+            let messages = storage
+                .fetch_messages(conversations[0].id.unwrap())
+                .unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].content, "canonicalrefusalretainedsentinel");
+            assert_eq!(storage.get_connector_last_scan_ts("codex").unwrap(), None);
+            drop(storage);
+            assert_eq!(canonical_snapshot(), retained);
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), source_bytes);
+        }
+    }
+    assert_searchable(home, streaming, "canonicalrefusalretainedsentinel", &source);
+}
+
+#[test]
+fn streaming_repeated_canonical_refusal_preserves_generation() {
+    repeated_canonical_refusal_preserves_generation("1");
+}
+
+#[test]
+fn batch_repeated_canonical_refusal_preserves_generation() {
+    repeated_canonical_refusal_preserves_generation("0");
+}
+
 fn exercise(streaming: &str) {
     let dir = tempfile::tempdir().expect("isolated archive");
     let home = dir.path();

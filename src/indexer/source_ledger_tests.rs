@@ -2721,7 +2721,7 @@ fn canonical_refusal_startup_preserves_healthy_sibling_receipts(
             assert_eq!(config.flow_limiter.bytes_in_flight(), 0);
             assert_eq!(outcome.inserted_conversations, 2);
             assert_eq!(outcome.inserted_messages, 2);
-            assert!(outcome.lexical_update_deferred);
+            assert!(!outcome.lexical_update_deferred);
             assert!(outcome.scan_had_errors);
             assert!(outcome.incomplete_remote_sources);
             assert_eq!(outcome.deferred_sources, BTreeSet::from([refused_path]));
@@ -2744,19 +2744,12 @@ fn canonical_refusal_startup_preserves_healthy_sibling_receipts(
                     .is_some_and(|error| error.contains("canonical source deferred"))
             }));
             drop(stats);
-            assert_canonical_refusal_repair_pending(&data_dir)?;
+            assert!(load_lexical_rebuild_state(&index_dir(&data_dir)?)?.is_none());
             assert_eq!(
                 index.doc_count()?,
-                1,
-                "no abandoned staged documents may publish"
+                3,
+                "a rolled-back refusal must not discard healthy sibling publication"
             );
-
-            // Mirror run_index's existing finalization boundary: drop the owner,
-            // then rebuild from actual canonical rows rather than lost counts.
-            drop(index);
-            rebuild_tantivy_from_db_deferred_startup(&db_path, &data_dir, 3, None)?;
-            let index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
-            assert_eq!(index.doc_count()?, 3);
             assert_eq!(count_total_messages_exact(&storage)?, 3);
             assert_eq!(storage.source_ingest_ledger_entries()?, saved);
         }
@@ -2820,11 +2813,11 @@ fn codex_canonical_refusal_stop_counts_only_the_later_successful_source() -> Res
         Some(&healthy_observation),
         "the refused attempt must not consume the one-successful-source limit"
     );
-    assert_canonical_refusal_repair_pending(&data_dir)?;
+    assert!(load_lexical_rebuild_state(&index_dir(&data_dir)?)?.is_none());
     assert_eq!(
         index.doc_count()?,
-        1,
-        "interruption must not commit the detached writer"
+        2,
+        "interruption must publish the tracked healthy source after a clean refusal"
     );
     Ok(())
 }
@@ -2875,6 +2868,12 @@ fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> 
     )
     .err()
     .context("late divergent slice was accepted")?;
+    assert!(
+        error
+            .downcast_ref::<persist::CanonicalRefusalWithoutLexicalMutation>()
+            .is_none(),
+        "a successful earlier slice changed canonical rows"
+    );
     let refusal =
         source_exclusive_codex_canonical_refusal(&error, "codex", std::slice::from_ref(&packet))
             .context("late conflict lost its typed source identity")?;
@@ -2883,12 +2882,12 @@ fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> 
         3,
         "the first slice committed idx 1; the failing second transaction rolled back idx 2"
     );
-    let outcome = defer_startup_codex_canonical_refusal(&storage, &data_dir, refusal)?;
+    let outcome = defer_startup_codex_canonical_refusal(&storage, &data_dir, refusal, true)?;
     assert!(outcome.lexical_update_deferred);
     assert!(outcome.scan_had_errors);
     assert_eq!(
         outcome.deferred_sources,
-        BTreeSet::from([packet.source_path])
+        BTreeSet::from([packet.source_path.clone()])
     );
     assert_eq!(
         storage.source_ingest_ledger_entries()?.get(&receipt.key),
@@ -2897,12 +2896,45 @@ fn codex_canonical_refusal_late_slice_keeps_committed_rows_and_repair_debt() -> 
     assert_canonical_refusal_repair_pending(&data_dir)?;
     drop(index);
     rebuild_tantivy_from_db_deferred_startup(&db_path, &data_dir, 1, None)?;
-    let index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
+    let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
     assert_eq!(
         index.doc_count()?,
         3,
         "authoritative repair retains the actual earlier commit"
     );
+    let checkpoint_path = lexical_rebuild_state_path(&index_dir(&data_dir)?);
+    let completed_checkpoint = fs::read(&checkpoint_path)?;
+    let repeated = persist::persist_conversations_batched_sliced(
+        &storage,
+        Some(&mut index),
+        std::slice::from_ref(&packet),
+        LexicalPopulationStrategy::IncrementalInline,
+        true,
+        false,
+        Some(&data_dir),
+        persist::PersistHeartbeat::NONE,
+        Some(&receipt),
+        persist::PersistSliceLimits {
+            messages: 2,
+            content_bytes: usize::MAX,
+        },
+    )
+    .err()
+    .context("repeated divergent slice was accepted")?;
+    assert!(
+        repeated
+            .downcast_ref::<persist::CanonicalRefusalWithoutLexicalMutation>()
+            .is_some(),
+        "the repaired prefix is now unchanged before the same rolled-back conflict"
+    );
+    let refusal =
+        source_exclusive_codex_canonical_refusal(&repeated, "codex", std::slice::from_ref(&packet))
+            .context("repeated conflict lost its typed source identity")?;
+    let outcome = defer_startup_codex_canonical_refusal(&storage, &data_dir, refusal, false)?;
+    assert!(!outcome.lexical_update_deferred);
+    assert!(outcome.scan_had_errors);
+    assert_eq!(count_total_messages_exact(&storage)?, 3);
+    assert_eq!(fs::read(checkpoint_path)?, completed_checkpoint);
     Ok(())
 }
 
@@ -2930,6 +2962,7 @@ fn codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes()
         kind: crate::model::types::AgentKind::Cli,
     })?;
     storage.insert_conversation_tree_with_analytics(agent, None, &legacy, false)?;
+    let mut index = TantivyIndex::open_or_create(&index_dir(&data_dir)?)?;
     // A directory at the file destination makes the atomic checkpoint rename
     // fail without relying on permission behavior under privileged test users.
     fs::create_dir_all(lexical_rebuild_state_path(&index_dir(&data_dir)?))?;
@@ -2942,10 +2975,10 @@ fn codex_canonical_refusal_marker_io_failure_stays_terminal_and_releases_bytes()
         1,
         &storage,
         &data_dir,
-        None,
+        Some(&mut index),
         Arc::clone(&config.flow_limiter),
         &None,
-        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+        LexicalPopulationStrategy::InlineRebuildFromScan,
         Some(123_456),
         None,
     )

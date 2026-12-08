@@ -159,6 +159,130 @@ fn edits_replacement_and_truncation_never_pass_as_appends() -> Result<()> {
 }
 
 #[test]
+fn gh597_persisted_device_change_rebinds_only_after_verifying_the_retained_prefix() -> Result<()> {
+    for provider in StablePrefixProvider::ALL {
+        let bytes = b"{\"original\":true}\n";
+        let (_directory, path) = fixture(bytes)?;
+        let captured = StablePrefixSnapshot::capture_for(provider, &path, 1024, None, None)?
+            .context("complete prefix")?;
+        let mut parsed = conversation(&path, &["original"]);
+        parsed.agent_slug = provider.slug().to_owned();
+        let current = captured.receipt_for(Some(&parsed), None)?;
+        let mut saved = current.clone();
+        saved.device ^= 1;
+        assert!(saved.validate_source().is_err());
+        let observation = serde_json::json!({provider.observation_key(): saved});
+        set_previous_prefix_receipt_for(provider, &path, Some(&observation.to_string()))?;
+        let rebound = take_previous_prefix_receipt_for(provider, &path)?
+            .context("persisted receipt was admitted")?;
+        assert_eq!(rebound, current, "only the remounted device may change");
+        assert_eq!(fs::read(&path)?, bytes);
+
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"{\"appended\":true}\n")?;
+        let next = StablePrefixSnapshot::capture_for(provider, &path, 1024, Some(&rebound), None)?
+            .context("appended source")?;
+        let mut appended = conversation(&path, &["original", "appended"]);
+        appended.agent_slug = provider.slug().to_owned();
+        let receipt = next.receipt_for(Some(&appended), Some(&rebound))?;
+        assert_eq!(receipt.device, current.device);
+        assert_eq!(receipt.inode, current.inode);
+        assert_eq!(receipt.message_count, 2);
+        assert!(receipt.committed_bytes > current.committed_bytes);
+        receipt.validate_source()?;
+        let observation = serde_json::json!({provider.observation_key(): receipt});
+        set_previous_prefix_receipt_for(provider, &path, Some(&observation.to_string()))?;
+        assert_eq!(
+            take_previous_prefix_receipt_for(provider, &path)?,
+            Some(receipt)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gh597_device_change_cannot_rebind_a_rewritten_truncated_or_replaced_source() -> Result<()> {
+    for provider in StablePrefixProvider::ALL {
+        for mutation in ["inode", "rewrite", "truncate", "replace", "symlink", "lock"] {
+            let bytes = b"{\"original\":true}\n";
+            let (_directory, path) = fixture(bytes)?;
+            let captured = StablePrefixSnapshot::capture_for(provider, &path, 1024, None, None)?
+                .context("complete prefix")?;
+            let mut saved = captured.receipt_for(None, None)?;
+            saved.device ^= 1;
+            let mut held_lock = None;
+            match mutation {
+                "inode" => saved.inode ^= 1,
+                "rewrite" => fs::write(&path, b"{\"modified\":true}\n")?,
+                "truncate" => OpenOptions::new().write(true).open(&path)?.set_len(1)?,
+                "replace" | "symlink" => {
+                    let retained = path.with_extension("retained");
+                    fs::rename(&path, &retained)?;
+                    if mutation == "replace" {
+                        fs::write(&path, bytes)?;
+                    } else {
+                        std::os::unix::fs::symlink(retained, &path)?;
+                    }
+                }
+                "lock" => {
+                    let file = File::open(&path)?;
+                    file.try_lock()?;
+                    held_lock = Some(file);
+                }
+                _ => unreachable!(),
+            }
+            let observation = serde_json::json!({provider.observation_key(): saved});
+            assert!(
+                set_previous_prefix_receipt_for(provider, &path, Some(&observation.to_string()))
+                    .is_err(),
+                "{provider:?}: {mutation}"
+            );
+            assert!(take_previous_prefix_receipt_for(provider, &path)?.is_none());
+            if let Some(file) = held_lock {
+                file.unlock()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh597_rebinding_does_not_relax_live_snapshot_or_delivery_identity() -> Result<()> {
+    let bytes = b"{\"original\":true}\n";
+    let (_directory, path) = fixture(bytes)?;
+    let mut captured = snapshot(&path)?;
+    let current = captured.receipt.clone();
+    captured.receipt.device ^= 1;
+    assert!(captured.validate(None).is_err());
+    {
+        let _delivery = PrefixDeliveryGuard::enter(captured.receipt.clone());
+        assert!(!guarded_prefix_delivery(&path));
+        assert!(
+            captured
+                .receipt
+                .validate_opened_source(&captured.file)
+                .is_err()
+        );
+    }
+    let observation = serde_json::json!({"codex_prefix": captured.receipt});
+    set_previous_prefix_receipt(&path, Some(&observation.to_string()))?;
+    let rebound = take_previous_prefix_receipt(&path)?.context("rebound receipt")?;
+    assert_eq!(rebound, current);
+
+    let admitted = StablePrefixSnapshot::capture(&path, 1024, Some(&rebound), None)?
+        .context("rebound snapshot")?;
+    fs::rename(&path, path.with_extension("retained"))?;
+    fs::write(&path, bytes)?;
+    assert!(admitted.validate(None).is_err());
+    assert!(StablePrefixSnapshot::capture(&path, 1024, Some(&rebound), None).is_err());
+    let _delivery = PrefixDeliveryGuard::enter(rebound);
+    assert!(!guarded_prefix_delivery(&path));
+    Ok(())
+}
+
+#[test]
 fn advisory_lock_revokes_prefix_admission_and_delivery() -> Result<()> {
     let (_directory, path) = fixture(b"{\"original\":true}\n")?;
     let captured = snapshot(&path)?;

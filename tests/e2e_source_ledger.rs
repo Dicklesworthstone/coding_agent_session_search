@@ -510,3 +510,109 @@ fn gh536_a_new_device_number_after_a_remount_does_not_reparse_unchanged_sources(
         }
     }
 }
+
+/// GH #597 differs from #536: the stale device is inside the content-verified
+/// prefix receipt, not the generic `primary` metadata observation. Recovery
+/// must reparse and durably replace that receipt before no-op reuse can resume.
+#[cfg(unix)]
+#[test]
+fn gh597_persisted_prefix_device_recovers_without_losing_history_or_accepting_rewrites() {
+    fn prefix_entry(home: &Path, path: &Path, field: &str) -> (String, Value) {
+        let path = path.canonicalize().unwrap();
+        source_ledger(home)
+            .into_iter()
+            .find_map(|(key, observation)| {
+                let saved: Value = serde_json::from_str(&observation).unwrap();
+                let saved_path = Path::new(saved[field]["source_path"].as_str()?);
+                (saved_path.canonicalize().unwrap() == path).then_some((key, saved))
+            })
+            .expect("the real CLI must persist a source prefix receipt")
+    }
+
+    fn change_saved_device(home: &Path, path: &Path, field: &str) -> Value {
+        let (key, mut saved) = prefix_entry(home, path, field);
+        let original = saved[field].clone();
+        saved[field]["device"] = json!(original["device"].as_u64().unwrap() ^ 1);
+        let storage = SqliteStorage::open(&home.join("data/agent_search.db")).unwrap();
+        storage
+            .raw()
+            .execute_with_params(
+                "UPDATE meta SET value = ?1 WHERE key = ?2",
+                &[
+                    SqliteValue::Text(saved.to_string().into()),
+                    SqliteValue::Text(key.into()),
+                ],
+            )
+            .unwrap();
+        original
+    }
+
+    let reusable = env!("CASS_SOURCE_INGEST_REUSE") == "true";
+    for (provider, field) in [("claude_code", "claude_prefix"), ("codex", "codex_prefix")] {
+        for streaming in ["0", "1"] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let directory = home.join(if provider == "claude_code" {
+                ".claude/projects/ledger"
+            } else {
+                ".codex/sessions/2026/08/01"
+            });
+            fs::create_dir_all(&directory).unwrap();
+            let first = transcript(&directory, provider, 0);
+            transcript(&directory, provider, 1);
+            index(home, streaming, "initial", 0, 2);
+            let initial = archive(home, 2, false);
+            let original = change_saved_device(home, &first, field);
+            let source_before = fs::read(&first).unwrap();
+
+            index(
+                home,
+                streaming,
+                "remounted-prefix",
+                usize::from(reusable),
+                if reusable { 1 } else { 2 },
+            );
+            assert_eq!(fs::read(&first).unwrap(), source_before);
+            assert_eq!(archive(home, 2, false), initial);
+            assert_eq!(prefix_entry(home, &first, field).1[field], original);
+            index(
+                home,
+                streaming,
+                "remounted-prefix-noop",
+                if reusable { 2 } else { 0 },
+                if reusable { 0 } else { 2 },
+            );
+            assert_eq!(archive(home, 2, false), initial);
+
+            let mut content = fs::read_to_string(&first).unwrap();
+            content.push_str(&format!("{}\n", row(provider, 0, 1)));
+            fs::write(&first, &content).unwrap();
+            age_closed_transcript(&first);
+            index(
+                home,
+                streaming,
+                "remounted-prefix-append",
+                usize::from(reusable),
+                if reusable { 1 } else { 2 },
+            );
+            let appended = archive(home, 2, true);
+            for (message, ids) in &initial {
+                assert_eq!(appended.get(message), Some(ids));
+            }
+            assert_searchable(home, "ghledger000message001z");
+
+            change_saved_device(home, &first, field);
+            let stale = prefix_entry(home, &first, field).1[field].clone();
+            fs::write(&first, content.replace("message000z", "message999z")).unwrap();
+            age_closed_transcript(&first);
+            for _ in 0..2 {
+                cass(home, streaming)
+                    .args(["index", "--json"])
+                    .assert()
+                    .code(9);
+                assert_eq!(archive(home, 2, true), appended);
+                assert_eq!(prefix_entry(home, &first, field).1[field], stale);
+            }
+        }
+    }
+}

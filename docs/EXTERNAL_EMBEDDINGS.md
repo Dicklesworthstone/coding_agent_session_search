@@ -65,18 +65,23 @@ defaults to 64 rows and is limited to 1–128. The serialized request byte budge
 `CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS` defaults to 30000 and is limited to 1–120000.
 
 For unattended runs, `CASS_EXTERNAL_EMBEDDING_MAX_RETRIES=2` opts into retrying
-HTTP 429, 500, 502, 503 and 504. The default is **0**; the maximum is 5 retries
-after the initial attempt. Only the failed HTTP sub-batch is resent, with the
+HTTP 429, 500, 502, 503 and 504, and successful HTTP responses rejected for
+malformed/truncated JSON, missing vectors, or non-finite/non-unit vectors.
+Each rejected response is discarded in full; only a replacement response that
+passes every validation can supply vectors. The default is **0**; the maximum
+is 5 retries after the initial attempt, shared across status and response-validation
+failures. Only the failed HTTP sub-batch is resent, with the
 same endpoint, model, authorization and inputs. A retry can cause additional
 server execution or billing. Tuning retries does not change vector identity.
 
-All attempts, backoff and response reading for one HTTP sub-batch share its
+All attempts, backoff, response reading and validation for one HTTP sub-batch share its
 original timeout; retries do not multiply the time budget. Backoff starts at
 100 ms and doubles. A valid `Retry-After` (seconds or IMF-fixdate) is a minimum
 wait, never shortened to fit the budget. Invalid, ambiguous or unsupported
 headers, or waits that cannot fit, fail explicitly without another attempt.
 Cancellation is polled during backoff. Transport errors, timeouts, redirects,
-authentication errors and malformed vectors are not retried. Exhaustion
+authentication errors, model/dimension mismatches, duplicate or out-of-range
+input indexes, and oversized responses are not retried. Exhaustion
 rejects the complete embedding call, preserving the last durable checkpoint
 and preventing later sub-batches from being sent. Fixed-probe preflight uses
 the same bounded policy and must still pass all output-contract checks.

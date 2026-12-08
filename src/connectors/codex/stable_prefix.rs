@@ -344,6 +344,26 @@ impl StablePrefixReceipt {
         self.validate_opened(&file, None)
     }
 
+    /// A mount's device number can change between runs (GH #597), unlike the
+    /// identity of a descriptor retained during one scan. Rebind only durable
+    /// evidence, never a live snapshot: the inode and entire retained prefix
+    /// must still match, and strict validation checks the current object
+    /// at the pathname before and after hashing. Reuse remains ineligible until
+    /// a successful reparse publishes its ordinary source-completion receipt.
+    fn revalidate_persisted_source(mut self) -> Result<Self> {
+        self.validate_shape()?;
+        let file = open_source(self.provider, &self.source_path)?;
+        let (device, inode) = identity(&file.metadata()?)?;
+        if device != self.device {
+            if inode != self.inode {
+                return Err(changed("Codex prefix source was truncated or replaced"));
+            }
+            self.device = device;
+        }
+        self.validate_opened(&file, None)?;
+        Ok(self)
+    }
+
     /// Recreate only the previously admitted bytes. Never consume a later EOF.
     #[cfg(test)]
     pub(crate) fn capture_view(&self) -> Result<StablePrefixSnapshot> {
@@ -854,7 +874,7 @@ pub(crate) fn set_previous_prefix_receipt_for(
     // Admission may take the legacy strict path (for example after a pathname
     // becomes a symlink). Such a transition must not bypass a prior prefix's
     // object/content proof merely because the new format is ineligible.
-    receipt.validate_source()?;
+    let receipt = receipt.revalidate_persisted_source()?;
     PREVIOUS.with(|previous| *previous.borrow_mut() = Some(receipt));
     Ok(())
 }

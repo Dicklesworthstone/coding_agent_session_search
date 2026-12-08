@@ -375,8 +375,11 @@ impl ExternalEmbedder {
         .map_err(|_| self.failure("external_request: could not encode request"))
     }
 
-    fn request(&self, body: Vec<u8>, count: usize) -> EmbedderResult<Vec<Vec<f32>>> {
-        let response = self.send_with_retry(body)?;
+    fn read_response(
+        &self,
+        response: reqwest::blocking::Response,
+        count: usize,
+    ) -> Result<Vec<Vec<f32>>, retry::ResponseFailure> {
         if !response.status().is_success() {
             // Never include the response body, URL, headers, or reqwest error:
             // servers/proxies may echo session text and credentials there.
@@ -389,13 +392,17 @@ impl ExternalEmbedder {
                 300..=399 => "redirect refused; configure the intended endpoint directly",
                 _ => "check server configuration; checkpoint retained",
             };
-            return Err(self.failure(format!("external_http_{status}: {advice}")));
+            return Err(self
+                .failure(format!("external_http_{status}: {advice}"))
+                .into());
         }
         if response
             .content_length()
             .is_some_and(|len| len > MAX_RESPONSE_BYTES)
         {
-            return Err(self.failure("external_response_too_large: response exceeds 64 MiB"));
+            return Err(self
+                .failure("external_response_too_large: response exceeds 64 MiB")
+                .into());
         }
         let mut bytes = Vec::new();
         let read = response
@@ -404,43 +411,71 @@ impl ExternalEmbedder {
         self.check_cancelled()?;
         read.map_err(|_| self.failure("external_response_read: truncated response or request deadline exceeded; checkpoint retained"))?;
         if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(self.failure("external_response_too_large: response exceeds 64 MiB"));
+            return Err(self
+                .failure("external_response_too_large: response exceeds 64 MiB")
+                .into());
         }
-        let response: EmbeddingResponse = serde_json::from_slice(&bytes)
-            .map_err(|_| self.failure("external_response_json: expected model and indexed float-vector data; malformed or truncated JSON"))?;
+        let response: EmbeddingResponse = match serde_json::from_slice(&bytes) {
+            Ok(response) => response,
+            Err(_) => {
+                // A bad numeric payload must not turn an explicit provider
+                // mismatch into a transient response. Ignore vector values
+                // without allocating them when recovering the model field.
+                #[derive(Deserialize)]
+                struct ResponseModel {
+                    model: String,
+                }
+                if let Ok(header) = serde_json::from_slice::<ResponseModel>(&bytes)
+                    && header.model != self.config.model
+                {
+                    return Err(self.failure("external_model_mismatch: response model differs from CASS_EXTERNAL_EMBEDDING_MODEL").into());
+                }
+                return Err(retry::ResponseFailure::transient(
+                    "external_response_json",
+                    "expected model and indexed float-vector data; malformed or truncated JSON; entire batch rejected",
+                ));
+            }
+        };
         if response.model != self.config.model {
-            return Err(self.failure("external_model_mismatch: response model differs from CASS_EXTERNAL_EMBEDDING_MODEL"));
-        }
-        if response.data.len() != count {
-            return Err(self.failure(format!("external_partial_response: received {} vectors for {count} inputs; entire batch rejected", response.data.len())));
+            return Err(self.failure("external_model_mismatch: response model differs from CASS_EXTERNAL_EMBEDDING_MODEL").into());
         }
         let mut ordered = vec![None; count];
         for row in response.data {
             if row.index >= count || ordered[row.index].is_some() {
-                return Err(self.failure("external_response_index: duplicate or out-of-range input index; entire batch rejected"));
+                return Err(self.failure("external_response_index: duplicate or out-of-range input index; entire batch rejected").into());
             }
             if row.embedding.len() != self.config.dimension {
-                return Err(self.failure(format!("external_dimension_mismatch: input {} has {} dimensions, expected {}; entire batch rejected", row.index, row.embedding.len(), self.config.dimension)));
-            }
-            let norm_squared: f64 = row
-                .embedding
-                .iter()
-                .map(|&value| f64::from(value).powi(2))
-                .sum();
-            if row.embedding.iter().any(|value| !value.is_finite())
-                || !norm_squared.is_finite()
-                || (norm_squared.sqrt() - 1.0).abs() > NORM_TOLERANCE
-            {
-                return Err(self.failure(format!("external_normalization: input {} is not finite and unit-normalized (tolerance {NORM_TOLERANCE}); entire batch rejected", row.index)));
+                return Err(self.failure(format!("external_dimension_mismatch: input {} has {} dimensions, expected {}; entire batch rejected", row.index, row.embedding.len(), self.config.dimension)).into());
             }
             ordered[row.index] = Some(row.embedding);
         }
-        ordered
-            .into_iter()
-            .map(|row| {
-                row.ok_or_else(|| self.failure("external_partial_response: missing input index"))
-            })
-            .collect()
+        let mut validated = Vec::with_capacity(count);
+        for (index, row) in ordered.into_iter().enumerate() {
+            self.check_cancelled()?;
+            let embedding = row.ok_or_else(|| {
+                retry::ResponseFailure::transient(
+                    "external_partial_response",
+                    "missing input index; entire batch rejected",
+                )
+            })?;
+            let norm_squared: f64 = embedding
+                .iter()
+                .map(|&value| f64::from(value).powi(2))
+                .sum();
+            if embedding.iter().any(|value| !value.is_finite())
+                || !norm_squared.is_finite()
+                || (norm_squared.sqrt() - 1.0).abs() > NORM_TOLERANCE
+            {
+                return Err(retry::ResponseFailure::transient(
+                    "external_normalization",
+                    format!(
+                        "input {index} is not finite and unit-normalized (tolerance {NORM_TOLERANCE}); entire batch rejected"
+                    ),
+                ));
+            }
+            validated.push(embedding);
+        }
+        Ok(validated)
     }
 }
 

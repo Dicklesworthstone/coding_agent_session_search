@@ -1,12 +1,31 @@
-//! Opt-in transient-status retries. A retry never acquires a new endpoint,
+//! Opt-in transient-status and rejected-response retries. A retry never acquires a new endpoint,
 //! resets a checkpoint, or extends the logical request's original deadline.
 use super::*;
 use chrono::{DateTime, Utc};
-use reqwest::blocking::Response;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
+pub(super) enum ResponseFailure {
+    Permanent(EmbedderError),
+    Transient { kind: &'static str, detail: String },
+}
+
+impl ResponseFailure {
+    pub(super) fn transient(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self::Transient {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<EmbedderError> for ResponseFailure {
+    fn from(error: EmbedderError) -> Self {
+        Self::Permanent(error)
+    }
+}
+
 impl ExternalEmbedder {
-    pub(super) fn send_with_retry(&self, body: Vec<u8>) -> EmbedderResult<Response> {
+    pub(super) fn request(&self, body: Vec<u8>, count: usize) -> EmbedderResult<Vec<Vec<f32>>> {
         let started = Instant::now();
         let mut retries = 0;
         loop {
@@ -29,7 +48,8 @@ impl ExternalEmbedder {
             let sent = request.send();
             self.check_cancelled()?;
             // A lost connection/timeout can be ambiguous about server execution.
-            // Do not retry those, nor any successfully received malformed vector.
+            // Keep those terminal. A fully received response rejected below may
+            // be retried, but none of its vectors escapes validation.
             let response = sent.map_err(|error| {
                 self.failure(if error.is_timeout() {
                     "external_timeout: request deadline exceeded; checkpoint retained, check server load or timeout configuration"
@@ -38,20 +58,49 @@ impl ExternalEmbedder {
                 })
             })?;
             let status = response.status().as_u16();
-            if self.config.max_retries == 0 || !matches!(status, 429 | 500 | 502 | 503 | 504) {
-                return Ok(response);
-            }
-            if retries >= self.config.max_retries {
-                return Err(self.failure(format!(
-                    "external_http_{status}: retry limit reached after {} attempts; checkpoint retained",
-                    retries + 1,
-                )));
-            }
-            let suggested = retry_after(response.headers(), Utc::now()).map_err(|()| {
-                self.failure(format!(
-                    "external_http_{status}: invalid or ambiguous Retry-After; not retried; checkpoint retained",
-                ))
-            })?;
+            let (reason, suggested) = if self.config.max_retries > 0
+                && matches!(status, 429 | 500 | 502 | 503 | 504)
+            {
+                if retries >= self.config.max_retries {
+                    return Err(self.failure(format!(
+                        "external_http_{status}: retry limit reached after {} attempts; checkpoint retained",
+                        retries + 1,
+                    )));
+                }
+                let suggested = retry_after(response.headers(), Utc::now()).map_err(|()| {
+                    self.failure(format!(
+                        "external_http_{status}: invalid or ambiguous Retry-After; not retried; checkpoint retained",
+                    ))
+                })?;
+                // Error bodies can echo text or credentials. Never read them.
+                drop(response);
+                (format!("external_http_{status}"), suggested)
+            } else {
+                match self.read_response(response, count) {
+                    Ok(vectors) => {
+                        self.check_cancelled()?;
+                        if started.elapsed() >= self.config.timeout {
+                            return Err(self.failure(
+                                "external_timeout: request/validation deadline exceeded; checkpoint retained",
+                            ));
+                        }
+                        return Ok(vectors);
+                    }
+                    Err(ResponseFailure::Permanent(error)) => return Err(error),
+                    Err(ResponseFailure::Transient { kind, detail }) => {
+                        if self.config.max_retries == 0 {
+                            return Err(self.failure(format!("{kind}: {detail}")));
+                        }
+                        if retries >= self.config.max_retries {
+                            return Err(self.failure(format!(
+                                "{kind}: {detail}; retry limit reached after {} attempts; checkpoint retained",
+                                retries + 1,
+                            )));
+                        }
+                        (kind.to_owned(), None)
+                    }
+                }
+            };
             // At most five retries: 100, 200, 400, 800, 1600 ms without a
             // larger server-directed delay. Zero never means a busy retry loop.
             let backoff = Duration::from_millis(100 * (1_u64 << retries.min(4)));
@@ -59,12 +108,11 @@ impl ExternalEmbedder {
             let remaining = self.config.timeout.saturating_sub(started.elapsed());
             if delay >= remaining {
                 return Err(self.failure(format!(
-                    "external_http_{status}: retry delay exceeds remaining request deadline; checkpoint retained",
+                    "{reason}: retry delay exceeds remaining request deadline; checkpoint retained",
                 )));
             }
-            // Do not read, log, retain, or parse an error body. It may echo text
-            // or credentials. Release this response before a cooperative wait.
-            drop(response);
+            // All response bodies and rejected vectors have been released.
+            // Status and response-validation retries share this one budget.
             let wait_started = Instant::now();
             loop {
                 self.check_cancelled()?;
