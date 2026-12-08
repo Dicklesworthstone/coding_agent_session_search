@@ -177,4 +177,140 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn gh565_parent_proof_pages_preserve_sparse_rows_and_missing_dimensions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let storage = FrankenStorage::open(&directory.path().join("archive.db"))?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let workspace = storage.ensure_workspace(Path::new("/fixture/東京"), None)?;
+        let connection = storage.raw();
+        // Older archives can carry unresolved foreign keys. Keep the real
+        // canonical schema and exercise its reader contract for those rows.
+        connection.execute("PRAGMA foreign_keys = OFF")?;
+        connection.execute_with_params(
+            "INSERT INTO conversations
+             (id, agent_id, workspace_id, source_id, external_id, title,
+              source_path, started_at, origin_host)
+             VALUES
+             (10, ?1, ?2, 'local', 'full-parent', 'café 東京', '/fixture/full.jsonl', 1000, 'host-a'),
+             (20, ?1, NULL, 'local', NULL, NULL, '/fixture/nullable.jsonl', NULL, NULL),
+             (30, 900001, 900002, 'missing-source', 'missing-dimensions', '', '/fixture/missing.jsonl', 0, '')",
+            &[agent.into(), workspace.into()],
+        )?;
+        let ordinals = (1_i64..=1030).collect::<Vec<_>>();
+        for chunk in ordinals.chunks(64) {
+            let mut values = Vec::with_capacity(chunk.len() * 5);
+            let mut tuples = Vec::with_capacity(chunk.len());
+            for (position, &ordinal) in chunk.iter().enumerate() {
+                // Skip a missing parent on both sides of the production page
+                // boundary. Sparse IDs must remain rowid cursors, not offsets.
+                let parent = if matches!(ordinal, 1024 | 1025) {
+                    900003_i64
+                } else {
+                    [10_i64, 20, 30][(ordinal % 3) as usize]
+                };
+                let first = position * 5 + 1;
+                tuples.push(format!(
+                    "(?{}, ?{}, ?{}, ?{}, ?{}, 'canonical body')",
+                    first,
+                    first + 1,
+                    first + 2,
+                    first + 3,
+                    first + 4
+                ));
+                values.extend([
+                    SqliteValue::from(ordinal * 11),
+                    SqliteValue::from(parent),
+                    SqliteValue::from(ordinal),
+                    SqliteValue::from(if ordinal % 2 == 0 {
+                        "assistant"
+                    } else {
+                        "user"
+                    }),
+                    if ordinal % 2 == 0 {
+                        SqliteValue::from(0_i64)
+                    } else {
+                        SqliteValue::Null
+                    },
+                ]);
+            }
+            let mut write = connection.transaction()?;
+            write.execute_with_params(
+                &format!(
+                    "INSERT INTO messages (id, conversation_id, idx, role, created_at, content) VALUES {}",
+                    tuples.join(",")
+                ),
+                &values,
+            )?;
+            write.commit()?;
+        }
+        connection.execute("PRAGMA foreign_keys = ON")?;
+
+        let mut read = connection.transaction()?;
+        let ids = ordinals
+            .iter()
+            .map(|ordinal| ordinal * 11)
+            .collect::<Vec<_>>();
+        let oracle = lookup_semantic_parent_identities_in_connection(connection, &ids)?;
+        assert_eq!(oracle.len(), 1028);
+        for orphan in [1024 * 11, 1025 * 11] {
+            assert!(!oracle.contains_key(&orphan));
+        }
+        let expected = ids
+            .iter()
+            .filter_map(|id| oracle.get(id).map(|digest| (*id, *digest)))
+            .collect::<Vec<_>>();
+        let mut streamed = Vec::new();
+        visit_semantic_parent_identities(connection, |id, digest| {
+            streamed.push((id, digest));
+            Ok(())
+        })?;
+        assert_eq!(streamed, expected);
+
+        let stop_at = 1027 * 11;
+        let mut delivered = Vec::new();
+        let error = visit_semantic_parent_identities(connection, |id, _| {
+            delivered.push(id);
+            if id == stop_at {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "stop parent proof after the page boundary",
+                )
+                .into());
+            }
+            Ok(())
+        })
+        .expect_err("the consumer's failure must abort publication");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(
+            delivered,
+            expected
+                .iter()
+                .map(|(id, _)| *id)
+                .take_while(|id| *id <= stop_at)
+                .collect::<Vec<_>>()
+        );
+        let mut retried = Vec::new();
+        visit_semantic_parent_identities(connection, |id, digest| {
+            retried.push((id, digest));
+            Ok(())
+        })?;
+        assert_eq!(retried, expected);
+        read.rollback()?;
+        drop(read);
+        storage.close_without_checkpoint()?;
+        Ok(())
+    }
 }
