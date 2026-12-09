@@ -16767,7 +16767,7 @@ where
                 .get(name)
                 .copied()
                 .unwrap_or(config.since_ts);
-            let root_since_ts = explicit_scan_root_since_ts(root, &config.data_dir, local_since_ts);
+            let root_since_ts = connector_explicit_scan_root_since_ts(name, root, &config.data_dir, local_since_ts);
             if config.since_ts.is_some() && root_since_ts.is_none() {
                 tracing::debug!(
                     connector = name,
@@ -18552,7 +18552,7 @@ where
                             .copied()
                             .unwrap_or(since_ts);
                         let root_since_ts =
-                            explicit_scan_root_since_ts(root, &data_dir, local_since_ts);
+                            connector_explicit_scan_root_since_ts(name, root, &data_dir, local_since_ts);
                         if since_ts.is_some() && root_since_ts.is_none() {
                             tracing::debug!(
                                 connector = name,
@@ -19045,17 +19045,30 @@ fn explicit_scan_root_since_ts(
     // Configured local roots are local history, including opt-in backup
     // directories. They must honor the incremental cutoff; otherwise a normal
     // `cass index` can replay multi-GB backup archives on every run.
-    if root.origin.kind == SourceKind::Local
-        && root.path != built_in_local_root
-        && root.path.join(".pi/agent/sessions").is_dir()
-    {
-        // Copied homes may receive Pi sessions with historical mtimes. A Pi
-        // watermark would permanently skip those newly transferred files.
-        None
-    } else if root.origin.kind == SourceKind::Local || root.path == built_in_local_root {
+    if root.origin.kind == SourceKind::Local || root.path == built_in_local_root {
         fallback_since_ts
     } else {
         None
+    }
+}
+
+/// Copied-home Pi stores can receive newly transferred sessions with
+/// preserved old mtimes. Rescan those roots for Pi only; other connectors
+/// retain their incremental cutoffs and canonical dedupe handles Pi repeats.
+fn connector_explicit_scan_root_since_ts(
+    connector: &str,
+    root: &ScanRoot,
+    built_in_local_root: &Path,
+    fallback_since_ts: Option<i64>,
+) -> Option<i64> {
+    if connector == "pi_agent"
+        && root.origin.kind == SourceKind::Local
+        && root.path != built_in_local_root
+        && root.path.join(".pi/agent/sessions").is_dir()
+    {
+        None
+    } else {
+        explicit_scan_root_since_ts(root, built_in_local_root, fallback_since_ts)
     }
 }
 
@@ -85026,9 +85039,15 @@ c.close()
             Some(home.clone())
         );
         assert_eq!(
-            explicit_scan_root_since_ts(&root, temp.path(), Some(1234)),
+            connector_explicit_scan_root_since_ts("pi_agent", &root, temp.path(), Some(1234)),
             None,
             "backdated arrivals in a copied Pi store must not be lost"
+        );
+
+        assert_eq!(
+            connector_explicit_scan_root_since_ts("claude", &root, temp.path(), Some(1234)),
+            Some(1234),
+            "other connectors must retain incremental scan cutoffs"
         );
 
         // A Pi-only copied home must not be fed to Claude at all.
