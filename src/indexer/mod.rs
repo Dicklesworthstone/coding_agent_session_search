@@ -16776,7 +16776,10 @@ where
                     "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                 );
             }
-            let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+            let Some(scan_path) = configured_local_store_scan_path(name, root) else {
+                continue;
+            };
+            let Some(parser_path) = editor_mirrors::scan_path(name, root, &scan_path) else {
                 continue;
             };
             let mut parser_root = root.clone();
@@ -18558,7 +18561,10 @@ where
                                 "configured scan root is using a full root scan so already-mirrored sessions can be promoted to canonical"
                             );
                         }
-                        let Some(parser_path) = editor_mirrors::scan_path(name, root, &root.path) else {
+                        let Some(scan_path) = configured_local_store_scan_path(name, root) else {
+                            continue;
+                        };
+                        let Some(parser_path) = editor_mirrors::scan_path(name, root, &scan_path) else {
                             continue;
                         };
                         let mut parser_root = root.clone();
@@ -19006,6 +19012,21 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
         })
 }
 
+/// A copied home can contain multiple native stores. Claude's upstream
+/// explicit-root fallback accepts Pi v3 message records as Claude messages,
+/// so never hand it the whole copied home when a Pi store is present.
+/// Retain the configured origin when narrowing the parser path.
+fn configured_local_store_scan_path(connector: &str, root: &ScanRoot) -> Option<PathBuf> {
+    if root.origin.kind != SourceKind::Local || connector != "claude" {
+        return Some(root.path.clone());
+    }
+    if root.path.join(".pi/agent/sessions").is_dir() {
+        let claude_store = root.path.join(".claude");
+        return claude_store.is_dir().then_some(claude_store);
+    }
+    Some(root.path.clone())
+}
+
 /// Whether `connector` scans `root`; see [`mirrored_root_owners`]. ZCode's
 /// local store also holds rollout logs and credentials, so only its schema-
 /// aware reader may inspect an explicitly configured root within that store.
@@ -19024,7 +19045,14 @@ fn explicit_scan_root_since_ts(
     // Configured local roots are local history, including opt-in backup
     // directories. They must honor the incremental cutoff; otherwise a normal
     // `cass index` can replay multi-GB backup archives on every run.
-    if root.origin.kind == SourceKind::Local || root.path == built_in_local_root {
+    if root.origin.kind == SourceKind::Local
+        && root.path != built_in_local_root
+        && root.path.join(".pi/agent/sessions").is_dir()
+    {
+        // Copied homes may receive Pi sessions with historical mtimes. A Pi
+        // watermark would permanently skip those newly transferred files.
+        None
+    } else if root.origin.kind == SourceKind::Local || root.path == built_in_local_root {
         fallback_since_ts
     } else {
         None
@@ -84980,6 +85008,44 @@ c.close()
             assert!(mirrored_root_may_hold("claude", &root));
             assert!(mirrored_root_may_hold("factory", &root));
         }
+    }
+
+    #[test]
+    fn gh598_copied_home_routes_claude_to_native_store_and_revisits_pi() -> Result<()> {
+        let temp = TempDir::new()?;
+        let home = temp.path().join("copied-home");
+        std::fs::create_dir_all(home.join(".pi/agent/sessions/project"))?;
+        std::fs::create_dir_all(home.join(".claude/projects/project"))?;
+        let root = ScanRoot::local(home.clone());
+        assert_eq!(
+            configured_local_store_scan_path("claude", &root),
+            Some(home.join(".claude"))
+        );
+        assert_eq!(
+            configured_local_store_scan_path("pi_agent", &root),
+            Some(home.clone())
+        );
+        assert_eq!(
+            explicit_scan_root_since_ts(&root, temp.path(), Some(1234)),
+            None,
+            "backdated arrivals in a copied Pi store must not be lost"
+        );
+
+        // A Pi-only copied home must not be fed to Claude at all.
+        std::fs::remove_dir_all(home.join(".claude"))?;
+        assert_eq!(configured_local_store_scan_path("claude", &root), None);
+
+        // Ordinary local history still uses its connector watermark.
+        let ordinary = ScanRoot::local(temp.path().join("ordinary"));
+        assert_eq!(
+            explicit_scan_root_since_ts(&ordinary, temp.path(), Some(1234)),
+            Some(1234)
+        );
+        assert_eq!(
+            configured_local_store_scan_path("claude", &ordinary),
+            Some(ordinary.path)
+        );
+        Ok(())
     }
 
     #[test]
