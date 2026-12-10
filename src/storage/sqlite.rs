@@ -10452,6 +10452,7 @@ fn franken_apply_message_revision_projections(
     revision: &NativeMessageRevision,
     pricing_table: &PricingTable,
     defer_lexical_updates: bool,
+    refreshes: &mut RevisionBucketRefreshes,
 ) -> Result<()> {
     let message_id = revision.fts.message_id;
     if !defer_lexical_updates
@@ -10507,7 +10508,14 @@ fn franken_apply_message_revision_projections(
         usage.has_tool_calls = usage.tool_call_count > 0;
     }
     if revision.agent_slug == "opencode" {
-        return franken_apply_opencode_revision_analytics(tx, revision, old, &usage, pricing_table);
+        return franken_apply_opencode_revision_analytics(
+            tx,
+            revision,
+            old,
+            &usage,
+            pricing_table,
+            refreshes,
+        );
     }
     // Pinned FAD estimates both native providers without model attribution.
     // A later extractor upgrade needs explicit model-bucket reconciliation.
@@ -10649,7 +10657,7 @@ fn franken_apply_message_revision_projections(
                 usage.thinking_tokens
             ],
         )?;
-        franken_update_conversation_token_summaries_in_tx(tx, revision.conversation_id)?;
+        refreshes.conversations.insert(revision.conversation_id);
     }
     if !ledger.is_empty() {
         let day = revision
@@ -10694,6 +10702,7 @@ fn franken_apply_opencode_revision_analytics(
     old_metrics: Option<MessageMetricsEntry>,
     usage: &crate::connectors::ExtractedTokenUsage,
     pricing_table: &PricingTable,
+    refreshes: &mut RevisionBucketRefreshes,
 ) -> Result<()> {
     let message_id = revision.fts.message_id;
     let content_chars = i64::try_from(revision.message.content.len())
@@ -10758,7 +10767,7 @@ fn franken_apply_opencode_revision_analytics(
                 new.api_data_source.as_str()
             ],
         )?;
-        franken_refresh_opencode_usage_buckets(tx, &old, &new)?;
+        franken_refresh_opencode_usage_buckets(tx, &old, &new, refreshes)?;
     }
 
     // Track B has its own materialization boundary. Track A metrics cannot
@@ -10814,8 +10823,9 @@ fn franken_apply_opencode_revision_analytics(
             &source,
             &old_family,
             &family,
+            refreshes,
         )?;
-        franken_update_conversation_token_summaries_in_tx(tx, revision.conversation_id)?;
+        refreshes.conversations.insert(revision.conversation_id);
         let day = revision
             .started_at
             .map(FrankenStorage::day_id_from_millis)
@@ -10857,35 +10867,33 @@ fn franken_refresh_opencode_usage_buckets(
     tx: &FrankenTransaction<'_>,
     old: &MessageMetricsEntry,
     new: &MessageMetricsEntry,
+    refreshes: &mut RevisionBucketRefreshes,
 ) -> Result<()> {
     for (table, bucket_column, bucket) in [
         ("usage_hourly", "hour_id", old.hour_id),
         ("usage_daily", "day_id", old.day_id),
         ("usage_models_daily", "day_id", old.day_id),
     ] {
-        let mut keys = vec![
-            (bucket_column, ParamValue::from(bucket)),
-            ("agent_slug", ParamValue::from(old.agent_slug.as_str())),
-            ("workspace_id", ParamValue::from(old.workspace_id)),
-            ("source_id", ParamValue::from(old.source_id.as_str())),
-        ];
-        if table == "usage_models_daily" {
-            keys.extend([
-                ("model_family", ParamValue::from(old.model_family.as_str())),
-                ("model_tier", ParamValue::from(old.model_tier.as_str())),
-            ]);
-        }
-        let old_present = franken_analytics_bucket_present(tx, table, &keys)?;
+        let mut key = RevisionUsageBucket {
+            table,
+            bucket_column,
+            bucket,
+            agent: old.agent_slug.clone(),
+            workspace: old.workspace_id,
+            source: old.source_id.clone(),
+            model: (table == "usage_models_daily")
+                .then(|| (old.model_family.clone(), old.model_tier.clone())),
+        };
+        let old_present = refreshes.usage_bucket_present(tx, &key)?;
         if old_present {
-            franken_refresh_usage_bucket(tx, table, &keys)?;
+            refreshes.usage.insert(key.clone());
         }
         if table == "usage_models_daily"
             && (old.model_family != new.model_family || old.model_tier != new.model_tier)
         {
-            keys[4].1 = ParamValue::from(new.model_family.as_str());
-            keys[5].1 = ParamValue::from(new.model_tier.as_str());
-            if old_present || franken_analytics_bucket_present(tx, table, &keys)? {
-                franken_refresh_usage_bucket(tx, table, &keys)?;
+            key.model = Some((new.model_family.clone(), new.model_tier.clone()));
+            if old_present || refreshes.usage_bucket_present(tx, &key)? {
+                refreshes.usage.insert(key);
             }
         }
     }
@@ -10897,6 +10905,8 @@ fn franken_refresh_usage_bucket(
     table: &str,
     keys: &[(&str, ParamValue)],
 ) -> Result<()> {
+    #[cfg(test)]
+    tests::record_revision_recount(table);
     let api_total = "COALESCE(api_input_tokens, 0) + COALESCE(api_output_tokens, 0) + \
         COALESCE(api_cache_read_tokens, 0) + COALESCE(api_cache_creation_tokens, 0) + \
         COALESCE(api_thinking_tokens, 0)";
@@ -10992,8 +11002,8 @@ fn franken_refresh_opencode_token_buckets(
     source: &str,
     old_family: &str,
     new_family: &str,
+    refreshes: &mut RevisionBucketRefreshes,
 ) -> Result<()> {
-    let mut selected = HashSet::new();
     for (bucket_agent, bucket_source, family) in [
         (agent, source, old_family),
         ("all", source, old_family),
@@ -11001,90 +11011,184 @@ fn franken_refresh_opencode_token_buckets(
         (agent, source, "all"),
         ("all", "all", "all"),
     ] {
-        let mut keys = vec![
-            ("day_id", ParamValue::from(day)),
-            ("agent_slug", ParamValue::from(bucket_agent)),
-            ("source_id", ParamValue::from(bucket_source)),
-            ("model_family", ParamValue::from(family)),
-        ];
-        let old_present = franken_analytics_bucket_present(tx, "token_daily_stats", &keys)?;
+        let mut key = RevisionTokenBucket {
+            day,
+            agent: bucket_agent.to_string(),
+            source: bucket_source.to_string(),
+            family: family.to_string(),
+        };
+        let old_present = refreshes.token_bucket_present(tx, &key)?;
         if old_present {
-            selected.insert((bucket_agent, bucket_source, family));
+            refreshes.tokens.insert(key.clone());
         }
         if family == old_family && old_family != new_family {
-            keys[3].1 = ParamValue::from(new_family);
-            if old_present || franken_analytics_bucket_present(tx, "token_daily_stats", &keys)? {
-                selected.insert((bucket_agent, bucket_source, new_family));
+            key.family = new_family.to_string();
+            if old_present || refreshes.token_bucket_present(tx, &key)? {
+                refreshes.tokens.insert(key);
             }
         }
     }
-    for (bucket_agent, bucket_source, family) in selected {
-        let keys = [
-            ("day_id", ParamValue::from(day)),
-            ("agent_slug", ParamValue::from(bucket_agent)),
-            ("source_id", ParamValue::from(bucket_source)),
-            ("model_family", ParamValue::from(family)),
-        ];
-        let columns = [
-            ("api_call_count", "COUNT(*)"),
-            (
-                "user_message_count",
-                "SUM(CASE WHEN t.role = 'user' THEN 1 ELSE 0 END)",
-            ),
-            (
-                "assistant_message_count",
-                "SUM(CASE WHEN t.role IN ('assistant', 'agent') THEN 1 ELSE 0 END)",
-            ),
-            (
-                "tool_message_count",
-                "SUM(CASE WHEN t.role = 'tool' THEN 1 ELSE 0 END)",
-            ),
-            ("total_input_tokens", "SUM(t.input_tokens)"),
-            ("total_output_tokens", "SUM(t.output_tokens)"),
-            ("total_cache_read_tokens", "SUM(t.cache_read_tokens)"),
-            (
-                "total_cache_creation_tokens",
-                "SUM(t.cache_creation_tokens)",
-            ),
-            ("total_thinking_tokens", "SUM(t.thinking_tokens)"),
-            ("grand_total_tokens", "SUM(t.total_tokens)"),
-            ("total_content_chars", "SUM(t.content_chars)"),
-            ("total_tool_calls", "SUM(t.tool_call_count)"),
-        ];
-        let totals = tx.query_row_map(
-            &format!(
-                "SELECT {}, COALESCE(SUM(t.estimated_cost_usd), 0.0)
-                 FROM token_usage t JOIN agents a ON a.id = t.agent_id
-                 WHERE t.day_id = ?1 AND (?2 = 'all' OR a.slug = ?2)
-                   AND (?3 = 'all' OR t.source_id = ?3)
-                   AND (?4 = 'all' OR COALESCE(t.model_family, 'unknown') = ?4)",
-                columns
-                    .iter()
-                    .map(|(_, expression)| format!("COALESCE({expression}, 0)"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
-            fparams![day, bucket_agent, bucket_source, family],
-            |row| {
-                let mut values = columns
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, (name, _))| {
-                        Ok((*name, ParamValue::from(row.get_typed::<i64>(idx)?)))
-                    })
-                    .collect::<std::result::Result<Vec<_>, crate::franken_sync::FrankenError>>()?;
-                values.push((
-                    "estimated_cost_usd",
-                    ParamValue::from(row.get_typed::<f64>(columns.len())?),
-                ));
-                Ok(values)
-            },
-        )?;
-        // Session counts are independent of message revisions. Existing counts
-        // remain intact; a newly known model does not create another session.
-        franken_write_analytics_bucket(tx, "token_daily_stats", &keys, totals)?;
-    }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RevisionUsageBucket {
+    table: &'static str,
+    bucket_column: &'static str,
+    bucket: i64,
+    agent: String,
+    workspace: i64,
+    source: String,
+    model: Option<(String, String)>,
+}
+
+impl RevisionUsageBucket {
+    fn params(&self) -> Vec<(&'static str, ParamValue)> {
+        let mut keys = vec![
+            (self.bucket_column, ParamValue::from(self.bucket)),
+            ("agent_slug", ParamValue::from(self.agent.as_str())),
+            ("workspace_id", ParamValue::from(self.workspace)),
+            ("source_id", ParamValue::from(self.source.as_str())),
+        ];
+        if let Some((family, tier)) = &self.model {
+            keys.extend([
+                ("model_family", ParamValue::from(family.as_str())),
+                ("model_tier", ParamValue::from(tier.as_str())),
+            ]);
+        }
+        keys
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RevisionTokenBucket {
+    day: i64,
+    agent: String,
+    source: String,
+    family: String,
+}
+
+impl RevisionTokenBucket {
+    fn params(&self) -> [(&'static str, ParamValue); 4] {
+        [
+            ("day_id", ParamValue::from(self.day)),
+            ("agent_slug", ParamValue::from(self.agent.as_str())),
+            ("source_id", ParamValue::from(self.source.as_str())),
+            ("model_family", ParamValue::from(self.family.as_str())),
+        ]
+    }
+}
+
+/// Recounts owed by one canonical write transaction. Per-message rows must
+/// reach their final state before any bucket or conversation is recounted
+/// (GH #600); otherwise N revisions repeatedly aggregate the same history.
+///
+/// A queued bucket is already materialized for admission purposes: an earlier
+/// revision may have moved a contribution to a new model, then a later packet
+/// moves it again. Missing tracks remain deferred. Ordered keys deduplicate
+/// work without a linear scan through every previously touched bucket.
+#[derive(Default)]
+struct RevisionBucketRefreshes {
+    usage: BTreeSet<RevisionUsageBucket>,
+    tokens: BTreeSet<RevisionTokenBucket>,
+    conversations: BTreeSet<i64>,
+}
+
+impl RevisionBucketRefreshes {
+    fn usage_bucket_present(
+        &self,
+        tx: &FrankenTransaction<'_>,
+        key: &RevisionUsageBucket,
+    ) -> Result<bool> {
+        Ok(self.usage.contains(key)
+            || franken_analytics_bucket_present(tx, key.table, &key.params())?)
+    }
+
+    fn token_bucket_present(
+        &self,
+        tx: &FrankenTransaction<'_>,
+        key: &RevisionTokenBucket,
+    ) -> Result<bool> {
+        Ok(self.tokens.contains(key)
+            || franken_analytics_bucket_present(tx, "token_daily_stats", &key.params())?)
+    }
+
+    fn flush(self, tx: &FrankenTransaction<'_>) -> Result<()> {
+        for key in &self.usage {
+            franken_refresh_usage_bucket(tx, key.table, &key.params())?;
+        }
+        for key in &self.tokens {
+            franken_recount_token_bucket(tx, key)?;
+        }
+        for conversation_id in &self.conversations {
+            franken_update_conversation_token_summaries_in_tx(tx, *conversation_id)?;
+        }
+        Ok(())
+    }
+}
+
+fn franken_recount_token_bucket(
+    tx: &FrankenTransaction<'_>,
+    key: &RevisionTokenBucket,
+) -> Result<()> {
+    #[cfg(test)]
+    tests::record_revision_recount("token_daily_stats");
+    let columns = [
+        ("api_call_count", "COUNT(*)"),
+        (
+            "user_message_count",
+            "SUM(CASE WHEN t.role = 'user' THEN 1 ELSE 0 END)",
+        ),
+        (
+            "assistant_message_count",
+            "SUM(CASE WHEN t.role IN ('assistant', 'agent') THEN 1 ELSE 0 END)",
+        ),
+        (
+            "tool_message_count",
+            "SUM(CASE WHEN t.role = 'tool' THEN 1 ELSE 0 END)",
+        ),
+        ("total_input_tokens", "SUM(t.input_tokens)"),
+        ("total_output_tokens", "SUM(t.output_tokens)"),
+        ("total_cache_read_tokens", "SUM(t.cache_read_tokens)"),
+        (
+            "total_cache_creation_tokens",
+            "SUM(t.cache_creation_tokens)",
+        ),
+        ("total_thinking_tokens", "SUM(t.thinking_tokens)"),
+        ("grand_total_tokens", "SUM(t.total_tokens)"),
+        ("total_content_chars", "SUM(t.content_chars)"),
+        ("total_tool_calls", "SUM(t.tool_call_count)"),
+    ];
+    let totals = tx.query_row_map(
+        &format!(
+            "SELECT {}, COALESCE(SUM(t.estimated_cost_usd), 0.0)
+             FROM token_usage t JOIN agents a ON a.id = t.agent_id
+             WHERE t.day_id = ?1 AND (?2 = 'all' OR a.slug = ?2)
+               AND (?3 = 'all' OR t.source_id = ?3)
+               AND (?4 = 'all' OR COALESCE(t.model_family, 'unknown') = ?4)",
+            columns
+                .iter()
+                .map(|(_, expression)| format!("COALESCE({expression}, 0)"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        fparams![key.day, key.agent.as_str(), key.source.as_str(), key.family.as_str()],
+        |row| {
+            let mut values = columns
+                .iter()
+                .enumerate()
+                .map(|(idx, (name, _))| Ok((*name, ParamValue::from(row.get_typed::<i64>(idx)?))))
+                .collect::<std::result::Result<Vec<_>, crate::franken_sync::FrankenError>>()?;
+            values.push((
+                "estimated_cost_usd",
+                ParamValue::from(row.get_typed::<f64>(columns.len())?),
+            ));
+            Ok(values)
+        },
+    )?;
+    // Session counts are independent of message revisions. Existing counts
+    // remain intact; a newly known model does not create another session.
+    franken_write_analytics_bucket(tx, "token_daily_stats", &key.params(), totals)
 }
 
 fn franken_analytics_bucket_predicate(keys: &[(&str, ParamValue)]) -> String {
@@ -20821,11 +20925,12 @@ impl FrankenStorage {
             );
         }
 
-        // Update conversation-level token summaries
+        // Appends and revisions share the final summary pass. Summarizing an
+        // appended conversation here would repeat the scan for every revised
+        // message in that same conversation.
+        let mut revision_refreshes = RevisionBucketRefreshes::default();
         if !defer_analytics_updates {
-            for conv_id in &conv_ids_to_summarize {
-                franken_update_conversation_token_summaries_in_tx(&tx, *conv_id)?;
-            }
+            revision_refreshes.conversations.extend(conv_ids_to_summarize);
         }
 
         // Canonical rows changed during planning so later packets saw their
@@ -20839,9 +20944,11 @@ impl FrankenStorage {
                     revision,
                     &pricing_table,
                     defer_lexical_updates,
+                    &mut revision_refreshes,
                 )?;
             }
         }
+        revision_refreshes.flush(&tx)?;
         if !native_revisions.is_empty() || resegmented_any {
             // Revisions do not advance the rowid watermark, and re-segmented
             // Aider rows can reuse the freed top message ids. A fresh generation
@@ -24524,6 +24631,8 @@ fn franken_update_conversation_token_summaries_in_tx(
     tx: &FrankenTransaction<'_>,
     conversation_id: i64,
 ) -> Result<()> {
+    #[cfg(test)]
+    tests::record_revision_recount("conversation_summary");
     tx.execute_compat(
         "UPDATE conversations SET
             total_input_tokens = (SELECT SUM(input_tokens) FROM token_usage WHERE conversation_id = ?1),
@@ -55535,6 +55644,316 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             })
             .unwrap();
         assert_eq!(metrics_after, 0);
+    }
+
+    std::thread_local! {
+        static REVISION_RECOUNTS: std::cell::RefCell<std::collections::BTreeMap<String, usize>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+
+    pub(super) fn record_revision_recount(table: &str) {
+        REVISION_RECOUNTS.with(|counts| {
+            *counts.borrow_mut().entry(table.to_owned()).or_default() += 1;
+        });
+    }
+
+    pub(super) fn take_revision_recounts() -> std::collections::BTreeMap<String, usize> {
+        REVISION_RECOUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
+    }
+
+    fn gh600_opencode_agent(storage: &FrankenStorage) -> i64 {
+        storage
+            .ensure_agent(&Agent {
+                id: None,
+                slug: "opencode".into(),
+                name: "OpenCode".into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })
+            .unwrap()
+    }
+
+    fn gh600_opencode_message(idx: i64, model: &str, input: i64, output: i64) -> Message {
+        Message {
+            id: None,
+            idx,
+            role: MessageRole::Agent,
+            author: Some(model.into()),
+            created_at: Some(1_767_225_622_759 + idx * 1_000),
+            content: format!("turn {idx} from {model}, input {input}"),
+            extra_json: serde_json::json!({
+                "message_id": format!("msg-{idx}"), "session_id": "ses-batch",
+                "type": "assistant", "seq": idx + 1, "modelID": model,
+                "tokens": {"input": input, "output": output, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}},
+            }),
+            snippets: Vec::new(),
+        }
+    }
+
+    fn gh600_opencode_conversation(messages: Vec<Message>) -> Conversation {
+        Conversation {
+            id: None,
+            agent_slug: "opencode".into(),
+            workspace: None,
+            external_id: Some("ses-batch".into()),
+            title: Some("OpenCode batch revision".into()),
+            source_path: PathBuf::from("/opencode/opencode.db/ses-batch"),
+            started_at: Some(1_767_225_622_759),
+            ended_at: Some(1_767_225_622_759),
+            approx_tokens: None,
+            metadata_json: serde_json::json!({"opencode_schema": "v2"}),
+            source_id: "local".into(),
+            origin_host: None,
+            messages,
+        }
+    }
+
+    fn gh600_token_buckets(
+        storage: &FrankenStorage,
+    ) -> Vec<(String, String, String, i64, i64, i64)> {
+        storage
+            .raw()
+            .query_map_collect(
+                "SELECT agent_slug, source_id, model_family, api_call_count,
+                 total_input_tokens, total_output_tokens FROM token_daily_stats
+                 WHERE api_call_count <> 0 ORDER BY agent_slug, source_id, model_family",
+                fparams![],
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                        row.get_typed(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn gh600_opencode_batch_revisions_and_append_recount_each_bucket_once() {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        let dir = TempDir::new().unwrap();
+        let storage = FrankenStorage::open(&dir.path().join("opencode-batch.db")).unwrap();
+        let agent = gh600_opencode_agent(&storage);
+        let mut conv = gh600_opencode_conversation(
+            (0..4)
+                .map(|idx| gh600_opencode_message(idx, "gpt-4o", 1, 1))
+                .collect(),
+        );
+        let first = storage
+            .insert_conversation_tree_with_analytics(agent, None, &conv, false)
+            .unwrap();
+        let original_ids: Vec<_> = storage
+            .fetch_messages(first.conversation_id)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.id)
+            .collect();
+        conv.messages = vec![
+            gh600_opencode_message(0, "claude-sonnet-4-latest", 100, 10),
+            gh600_opencode_message(1, "claude-sonnet-4-latest", 200, 20),
+            gh600_opencode_message(2, "gpt-4o", 300, 30),
+            gh600_opencode_message(3, "gpt-4o", 400, 40),
+            gh600_opencode_message(4, "gpt-4o", 10, 1),
+        ];
+        take_revision_recounts();
+        let revised = storage
+            .insert_conversation_tree_with_analytics(agent, None, &conv, false)
+            .unwrap();
+        assert_eq!(revised.updated_indices, [0, 1, 2, 3]);
+        assert_eq!(revised.inserted_indices, [4]);
+        assert_eq!(
+            take_revision_recounts(),
+            [
+                ("conversation_summary".to_owned(), 1),
+                ("token_daily_stats".to_owned(), 8),
+                ("usage_daily".to_owned(), 1),
+                ("usage_hourly".to_owned(), 1),
+                ("usage_models_daily".to_owned(), 2),
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+            "recount work depends on distinct buckets, not revised messages"
+        );
+        let saved = storage.fetch_messages(first.conversation_id).unwrap();
+        assert_eq!(saved.len(), 5);
+        assert_eq!(
+            saved[..4].iter().map(|message| message.id).collect::<Vec<_>>(),
+            original_ids
+        );
+        assert_eq!(
+            saved.iter().map(|message| &message.content).collect::<Vec<_>>(),
+            conv.messages.iter().map(|message| &message.content).collect::<Vec<_>>()
+        );
+        let bucket = |agent: &str, source: &str, family: &str, calls, input, output| {
+            (agent.to_owned(), source.to_owned(), family.to_owned(), calls, input, output)
+        };
+        let expected = vec![
+            bucket("all", "all", "all", 5, 1010, 101),
+            bucket("all", "local", "claude", 2, 300, 30),
+            bucket("all", "local", "gpt", 3, 710, 71),
+            bucket("opencode", "all", "claude", 2, 300, 30),
+            bucket("opencode", "all", "gpt", 3, 710, 71),
+            bucket("opencode", "local", "all", 5, 1010, 101),
+            bucket("opencode", "local", "claude", 2, 300, 30),
+            bucket("opencode", "local", "gpt", 3, 710, 71),
+        ];
+        assert_eq!(gh600_token_buckets(&storage), expected);
+        for (family, count, input, output) in [("claude", 2, 300, 30), ("gpt", 3, 710, 71)] {
+            let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                "SELECT SUM(message_count), SUM(api_input_tokens_total), SUM(api_output_tokens_total)
+                 FROM usage_models_daily WHERE model_family = ?1",
+                fparams![family],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            ).unwrap();
+            assert_eq!(totals, (count, input, output), "model family {family}");
+        }
+        for table in ["usage_hourly", "usage_daily"] {
+            let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                &format!("SELECT SUM(message_count), SUM(api_input_tokens_total), SUM(api_output_tokens_total) FROM {table}"),
+                fparams![],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            ).unwrap();
+            assert_eq!(totals, (5, 1010, 101), "{table}");
+        }
+        let summary: (i64, i64, i64) = storage.raw().query_row_map(
+            "SELECT total_input_tokens, total_output_tokens, api_call_count FROM conversations WHERE id = ?1",
+            fparams![first.conversation_id],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        ).unwrap();
+        assert_eq!(summary, (1010, 101, 5));
+        let sessions: i64 = storage.raw().query_row_map(
+            "SELECT session_count FROM token_daily_stats WHERE agent_slug = 'all' AND source_id = 'all' AND model_family = 'all'",
+            fparams![], |row| row.get_typed(0),
+        ).unwrap();
+        assert_eq!(sessions, 1, "revisions and appends do not create a session");
+
+        storage.rebuild_token_daily_stats().unwrap();
+        assert_eq!(
+            gh600_token_buckets(&storage),
+            expected,
+            "incremental revision totals equal a full replay of the token ledger"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn gh600_opencode_repeated_native_revisions_preserve_materialization_and_rollback() {
+        let _lexical = set_env_var("CASS_DEFER_LEXICAL_UPDATES", "1");
+        // Full analytics, absent rollups, fully deferred, and Track A only.
+        for mode in 0..4 {
+            let dir = TempDir::new().unwrap();
+            let storage = FrankenStorage::open(&dir.path().join("opencode-chain.db")).unwrap();
+            let agent = gh600_opencode_agent(&storage);
+            let first = gh600_opencode_conversation(vec![gh600_opencode_message(0, "gpt-4o", 1, 1)]);
+            let initial = storage
+                .insert_conversation_tree_with_analytics(agent, None, &first, mode >= 2)
+                .unwrap();
+            if mode == 1 {
+                for table in ["usage_hourly", "usage_daily", "usage_models_daily", "token_daily_stats"] {
+                    storage.raw().execute(&format!("DELETE FROM {table}")).unwrap();
+                }
+            } else if mode == 3 {
+                storage.rebuild_analytics().unwrap();
+            }
+            let middle = gh600_opencode_conversation(vec![gh600_opencode_message(
+                0, "claude-sonnet-4-latest", 200, 20,
+            )]);
+            let last = gh600_opencode_conversation(vec![gh600_opencode_message(
+                0, "gemini-2.5-pro", 300, 30,
+            )]);
+            let mut invalid = last.clone();
+            invalid.messages[0].role = MessageRole::User;
+            let canonical_before = serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap()).unwrap();
+            let analytics_before = gh423_analytics_snapshot(&storage);
+            assert!(
+                storage.insert_conversations_batched_with_analytics(
+                    &[(agent, None, &middle), (agent, None, &invalid)], true,
+                ).is_err(),
+                "a later invalid packet must roll back the earlier revision"
+            );
+            assert_eq!(gh423_analytics_snapshot(&storage), analytics_before);
+            assert_eq!(
+                serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap()).unwrap(),
+                canonical_before
+            );
+
+            take_revision_recounts();
+            let outcomes = storage.insert_conversations_batched_with_analytics(
+                &[(agent, None, &middle), (agent, None, &last), (agent, None, &last)], true,
+            ).unwrap();
+            assert_eq!(outcomes[0].updated_indices, [0]);
+            assert_eq!(outcomes[1].updated_indices, [0]);
+            assert!(outcomes[2].updated_indices.is_empty());
+            assert!(outcomes.iter().all(|outcome| outcome.inserted_indices.is_empty()));
+            let mut expected_counts = std::collections::BTreeMap::new();
+            if mode == 0 || mode == 3 {
+                expected_counts.insert("usage_hourly".to_owned(), 1);
+                expected_counts.insert("usage_daily".to_owned(), 1);
+                expected_counts.insert("usage_models_daily".to_owned(), 3);
+            }
+            if mode == 0 {
+                expected_counts.insert("token_daily_stats".to_owned(), 11);
+            }
+            if mode <= 1 {
+                expected_counts.insert("conversation_summary".to_owned(), 1);
+            }
+            assert_eq!(take_revision_recounts(), expected_counts, "mode={mode}");
+            let saved = storage.fetch_messages(initial.conversation_id).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].content, last.messages[0].content);
+            for table in ["usage_hourly", "usage_daily", "usage_models_daily"] {
+                let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                    &format!("SELECT COALESCE(SUM(message_count),0), COALESCE(SUM(api_input_tokens_total),0), COALESCE(SUM(api_output_tokens_total),0) FROM {table}"),
+                    fparams![],
+                    |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                ).unwrap();
+                assert_eq!(
+                    totals,
+                    if mode == 0 || mode == 3 { (1, 300, 30) } else { (0, 0, 0) },
+                    "{table}, mode={mode}"
+                );
+            }
+            if mode == 0 {
+                let final_bucket: (i64, i64, i64) = storage.raw().query_row_map(
+                    "SELECT api_call_count, total_input_tokens, total_output_tokens FROM token_daily_stats
+                     WHERE agent_slug = 'opencode' AND source_id = 'local' AND model_family = 'gemini'",
+                    fparams![],
+                    |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                ).unwrap();
+                assert_eq!(final_bucket, (1, 300, 30), "queued middle family admits the final family");
+                let intermediate: (i64, i64) = storage.raw().query_row_map(
+                    "SELECT SUM(api_call_count), SUM(total_input_tokens) FROM token_daily_stats
+                     WHERE model_family IN ('gpt', 'claude')",
+                    fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                ).unwrap();
+                assert_eq!(intermediate, (0, 0));
+            } else {
+                let buckets: i64 = storage.raw().query_row_map(
+                    "SELECT COUNT(*) FROM token_daily_stats", fparams![], |row| row.get_typed(0),
+                ).unwrap();
+                assert_eq!(buckets, 0, "deferred token buckets stay absent, mode={mode}");
+            }
+            if mode <= 1 {
+                let summary: (i64, i64, i64) = storage.raw().query_row_map(
+                    "SELECT total_input_tokens, total_output_tokens, api_call_count FROM conversations WHERE id = ?1",
+                    fparams![initial.conversation_id],
+                    |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                ).unwrap();
+                assert_eq!(summary, (300, 30, 1));
+            }
+            let settled = gh423_analytics_snapshot(&storage);
+            take_revision_recounts();
+            let replay = storage.insert_conversation_tree_with_analytics(agent, None, &last, true).unwrap();
+            assert!(replay.updated_indices.is_empty() && replay.inserted_indices.is_empty());
+            assert!(take_revision_recounts().is_empty(), "an unchanged replay does no recount work");
+            assert_eq!(gh423_analytics_snapshot(&storage), settled);
+        }
     }
 
     #[test]
