@@ -37,7 +37,8 @@ class HarnessTests(unittest.TestCase):
         # Keep test artifacts for inspection; never touch a real checkout.
         self.root = Path(tempfile.mkdtemp(prefix="cass-harness-proof-")) / "repo with spaces 🔑"
         for directory in (
-            "scripts", "tests", "src/connectors/codex", "src/indexer/source_writer_probe",
+            "scripts", "tests", "src/connectors/codex", "src/connectors/claude_code",
+            "src/indexer/source_writer_probe",
             "tests/fixtures/codex_real/sessions/2025/11/26",
         ):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
@@ -54,6 +55,8 @@ class HarnessTests(unittest.TestCase):
         self.real_fixture = self.root / "tests/fixtures/codex_real/sessions/2025/11/26/rollout-tool-call.jsonl"
         self.real_fixture.write_text('{"role":"user","content":"fixture 🔑"}\n', encoding="utf-8")
         (self.root / "src/connectors/codex.rs").write_text('mod nested;\n', encoding="utf-8")
+        (self.root / "src/connectors/claude_code.rs").write_text('mod prefix;\n', encoding="utf-8")
+        (self.root / "src/connectors/claude_code/prefix.rs").write_text('// shared budget\n', encoding="utf-8")
         (self.root / "src/connectors/codex/nested.rs").write_text('// byte-identical source 🔑\n', encoding="utf-8")
         (self.root / "src/indexer/source_writer_probe.rs").write_text('// real activity policy fixture\n', encoding="utf-8")
         (self.root / "src/indexer/source_writer_probe/tests.rs").write_text('// real writer-probe tests fixture\n', encoding="utf-8")
@@ -112,7 +115,7 @@ class HarnessTests(unittest.TestCase):
 
     def test_staged_facade_exposes_current_codex_identity_test_imports(self):
         self.run_harness()
-        for identity in ("DiscoveredSourceRole", "Origin", "SourceKind"):
+        for identity in ("DiscoveredSourceRole", "Origin", "Platform", "SourceKind", "claude_code"):
             self.assertIn(identity, self.library.split("pub mod connectors")[0])
             self.assertIn(identity, self.library.split("pub mod connectors")[1])
 

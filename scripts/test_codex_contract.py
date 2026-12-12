@@ -20,11 +20,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 import tomllib
+from pathlib import Path
 
 
 # APIs that exist only in the full CASS crate. A staged test that uses one can
@@ -151,8 +151,11 @@ def main() -> None:
 #![allow(dead_code)]
 pub use franken_agent_detection::{
     Connector, DetectionResult, DiscoveredSourceFile, DiscoveredSourceRole, NormalizedConversation,
-    NormalizedMessage, Origin, ScanContext, ScanRoot, SourceKind, parse_timestamp, reindex_messages,
+    NormalizedMessage, Origin, Platform, ScanContext, ScanRoot, SourceKind, parse_timestamp, reindex_messages,
 };
+// The shared stable-prefix reader checks each provider's actual byte budget.
+#[forbid(unsafe_code)]
+pub mod claude_code;
 #[forbid(unsafe_code)]
 pub mod codex;
 pub(crate) mod indexer {
@@ -162,8 +165,11 @@ pub(crate) mod indexer {
 pub mod connectors {
     pub use super::{
         Connector, DetectionResult, DiscoveredSourceFile, DiscoveredSourceRole, NormalizedConversation,
-        NormalizedMessage, Origin, ScanContext, ScanRoot, SourceKind, codex,
+        NormalizedMessage, Origin, Platform, ScanContext, ScanRoot, SourceKind, claude_code, codex,
     };
+    // The full indexer consumes these two Claude re-exports.
+    const _: fn(&std::path::Path) -> bool = claude_code::can_attempt_active_jsonl_source;
+    const _: fn(&std::path::Path) -> bool = claude_code::guarded_active_jsonl_source;
 }
 '''
     cargo = shutil.which("cargo")
@@ -173,6 +179,7 @@ pub mod connectors {
     indexer_dir = root / "src/indexer"
     source_files = [
         source_dir / "codex.rs", *sorted((source_dir / "codex").rglob("*.rs")),
+        source_dir / "claude_code.rs", *sorted((source_dir / "claude_code").rglob("*.rs")),
         indexer_dir / "source_writer_probe.rs",
         *sorted((indexer_dir / "source_writer_probe").rglob("*.rs")),
     ]
@@ -215,17 +222,16 @@ pub mod connectors {
             original = root / name
             if original.is_file():
                 shutil.copyfile(original, work / name)
-        env = os.environ.copy()
-        # The ordinary unit tests must not inherit operator scan exclusions.
-        # Integration tests supply each child's own real exclusion value.
-        env["CASS_EXCLUDE_PATHS"] = ""
         # The reduced crate needs its own root entry in the copied lockfile.
         # Normalize once, verify the actual source (including the resolved Git
         # commit), then disallow resolution changes during tests and Clippy.
-        metadata = json.loads(subprocess.check_output(
-            [cargo, "metadata", "--manifest-path", str(project), "--format-version", "1"],
-            cwd=root, env=env, text=True,
-        ))
+        try:
+            metadata = json.loads(subprocess.check_output(
+                [cargo, "metadata", "--manifest-path", str(project), "--format-version", "1"],
+                cwd=root, text=True, timeout=600,
+            ))
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"invalid cargo metadata output: {error}") from error
         verify_fad_selection(metadata, lockfile, fad_checkout)
         commands = [
             # A failing unit-test binary must not prevent the public connector
@@ -235,7 +241,7 @@ pub mod connectors {
         ]
         for command in commands:
             print("+ " + " ".join(command), flush=True)
-            subprocess.run(command, cwd=root, env=env, check=True)
+            subprocess.run(command, cwd=root, check=True, timeout=2400)
         # Each file is checked individually, so do not resolve its children as
         # if that file were a crate root. Never reformat the actual working tree.
         rustfmt = shutil.which("rustfmt")
@@ -247,8 +253,11 @@ pub mod connectors {
             *(str(root / f"tests/{test}.rs") for test in tests),
         ]
         print("+ " + " ".join(command), flush=True)
-        subprocess.run(command, cwd=root, env=env, check=True)
+        subprocess.run(command, cwd=root, check=True, timeout=300)
 
 
 if __name__ == "__main__":
+    # The ordinary unit tests must not inherit operator scan exclusions.
+    # Integration tests supply each child's own real exclusion value.
+    os.environ["CASS_EXCLUDE_PATHS"] = ""
     main()
