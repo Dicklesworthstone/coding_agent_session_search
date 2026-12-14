@@ -42,7 +42,7 @@ class HarnessTests(unittest.TestCase):
             "tests/fixtures/codex_real/sessions/2025/11/26",
         ):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
-        dependencies = ["anyhow", "blake3", "chrono", "dirs", "dotenvy", "libc", "serde_json", "tempfile", "thiserror", "tracing", "walkdir"]
+        dependencies = ["anyhow", "asupersync", "blake3", "chrono", "dirs", "dotenvy", "frankensqlite", "fsqlite-types", "libc", "serde_json", "tempfile", "thiserror", "tracing", "walkdir"]
         manifest = '[package]\nname="fixture"\nversion="0.0.0"\n[dependencies]\n'
         manifest += ''.join(f'{name}="1"\n' for name in dependencies)
         manifest += f'{FAD}={{version="=0.3.10",git="{GIT}",rev="{REV}",features=["connectors","cursor","codex-zstd"]}}\n'
@@ -50,7 +50,7 @@ class HarnessTests(unittest.TestCase):
         manifest += '[dev-dependencies]\nzstd={version="0.13",default-features=false}\n'
         (self.root / "Cargo.toml").write_text(manifest, encoding="utf-8")
         (self.root / "Cargo.lock").write_text(f'version=4\n[[package]]\nname="{FAD}"\nversion="0.3.10"\nsource="{SOURCE}"\n', encoding="utf-8")
-        for test in ("connector_codex", "connector_codex_exclusions", "codex_source_containment", "codex_stable_prefix"):
+        for test in ("connector_codex", "connector_codex_exclusions", "codex_source_containment", "codex_stable_prefix", "connector_codex_sqlite_recovery"):
             (self.root / f"tests/{test}.rs").write_text('// unchanged integration fixture\n', encoding="utf-8")
         self.real_fixture = self.root / "tests/fixtures/codex_real/sessions/2025/11/26/rollout-tool-call.jsonl"
         self.real_fixture.write_text('{"role":"user","content":"fixture 🔑"}\n', encoding="utf-8")
@@ -60,6 +60,7 @@ class HarnessTests(unittest.TestCase):
         (self.root / "src/connectors/codex/nested.rs").write_text('// byte-identical source 🔑\n', encoding="utf-8")
         (self.root / "src/indexer/source_writer_probe.rs").write_text('// real activity policy fixture\n', encoding="utf-8")
         (self.root / "src/indexer/source_writer_probe/tests.rs").write_text('// real writer-probe tests fixture\n', encoding="utf-8")
+        (self.root / "src/franken_sync.rs").write_text('// real SQLite bridge fixture\n', encoding="utf-8")
         self.before = {path: path.read_bytes() for path in self.root.rglob('*') if path.is_file()}
         self.calls = []
         self.generated = None
@@ -77,6 +78,7 @@ class HarnessTests(unittest.TestCase):
                     self.assertEqual((project.parent / original.relative_to(self.root / "src/connectors")).read_bytes(), original.read_bytes())
                 for original in (self.root / "src/indexer").rglob("*.rs"):
                     self.assertEqual((project.parent / "indexer" / original.relative_to(self.root / "src/indexer")).read_bytes(), original.read_bytes())
+                self.assertEqual((project.parent / "franken_sync.rs").read_bytes(), (self.root / "src/franken_sync.rs").read_bytes())
                 self.staged_fixtures = {
                     path.relative_to(project.parent).as_posix(): path.read_bytes()
                     for path in (project.parent / "tests/fixtures/codex_real").rglob("*")
@@ -113,6 +115,21 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(selected["zstd"], {"version": "0.13", "default-features": False})
         self.assertEqual(selected["serde"], {"version": "1", "default-features": False, "features": ["std", "derive"]})
 
+    def test_sqlite_runtime_retains_exact_source_and_test_internals_without_tls(self):
+        specification = {
+            "version": "=0.5.0", "default-features": True,
+            "features": ["test-internals", "tls-native-roots"],
+        }
+        before = copy.deepcopy(specification)
+        staged = tomllib.loads(self.harness.dependency_for_harness(
+            "asupersync", specification, self.root, None, "",
+        ))["asupersync"]
+        self.assertEqual(staged, {
+            "version": "=0.5.0", "default-features": True,
+            "features": ["test-internals"],
+        })
+        self.assertEqual(specification, before)
+
     def test_staged_facade_exposes_current_codex_identity_test_imports(self):
         self.run_harness()
         for identity in ("DiscoveredSourceRole", "Origin", "Platform", "SourceKind", "claude_code"):
@@ -122,7 +139,7 @@ class HarnessTests(unittest.TestCase):
     def test_public_codex_routes_run_with_byte_identical_real_fixtures(self):
         self.run_harness()
         targets = {target["name"]: target["path"] for target in self.generated["test"]}
-        self.assertEqual(set(targets), {"connector_codex", "connector_codex_exclusions", "codex_source_containment", "codex_stable_prefix"})
+        self.assertEqual(set(targets), {"connector_codex", "connector_codex_exclusions", "codex_source_containment", "codex_stable_prefix", "connector_codex_sqlite_recovery"})
         self.assertEqual(targets["connector_codex"], str(self.root / "tests/connector_codex.rs"))
         self.assertEqual(self.staged_fixtures, {
             self.real_fixture.relative_to(self.root).as_posix(): self.real_fixture.read_bytes(),

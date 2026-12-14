@@ -855,3 +855,6 @@ fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission
 
 #[path = "codex_prefix_tests/preflight_tests.rs"]
 mod preflight_tests;
+
+#[path = "codex_prefix_tests/sqlite_recovery_tests.rs"]
+mod sqlite_recovery_tests;

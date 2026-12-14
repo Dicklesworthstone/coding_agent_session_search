@@ -9350,6 +9350,7 @@ fn chatgpt_message_identity(extra: &serde_json::Value) -> Option<&str> {
 fn native_messages_are_reconciled(conv: &Conversation) -> bool {
     matches!(conv.agent_slug.as_str(), "grok_bot" | "codebuff")
         || opencode_v2_snapshot(conv)
+        || codex_recovery::snapshot(conv)
         || (conv.agent_slug == "chatgpt"
             && conv
                 .messages
@@ -9463,7 +9464,9 @@ fn plan_opencode_snapshot(
 }
 
 fn plan_native_snapshot(existing: &[Message], conv: &Conversation) -> Result<Option<Vec<Message>>> {
-    if opencode_v2_snapshot(conv) {
+    if codex_recovery::snapshot(conv) {
+        codex_recovery::plan_snapshot(existing, conv)
+    } else if opencode_v2_snapshot(conv) {
         plan_opencode_snapshot(existing, conv)
     } else {
         plan_chatgpt_snapshot(existing, conv)
@@ -9741,7 +9744,10 @@ fn franken_reconcile_snapshot_messages<'a>(
     conv: &'a Conversation,
     revisions: &mut Vec<NativeMessageRevision>,
 ) -> Result<Cow<'a, Conversation>> {
-    if conv.agent_slug != "chatgpt" && !opencode_v2_snapshot(conv) {
+    if conv.agent_slug != "chatgpt"
+        && !opencode_v2_snapshot(conv)
+        && !codex_recovery::snapshot(conv)
+    {
         return Ok(Cow::Borrowed(conv));
     }
     let existing_id = if let Some(external_id) = conv.external_id.as_deref() {
@@ -9755,6 +9761,7 @@ fn franken_reconcile_snapshot_messages<'a>(
         )?
     };
     let existing = if let Some(id) = existing_id {
+        codex_recovery::validate_snapshot_identity(tx, id, conv)?;
         chatgpt_canonical_messages(
             tx.query_params(CHATGPT_CANONICAL_MESSAGES_SQL, fparams![id])?,
             tx.query_params(CHATGPT_CANONICAL_SNIPPETS_SQL, fparams![id])?,
@@ -10032,6 +10039,26 @@ fn franken_clear_aider_conversation_for_resegmentation(
         source_path = %conv.source_path.display(),
         "re-segmenting archived Aider conversation"
     );
+    franken_clear_conversation_for_resegmentation(
+        storage,
+        tx,
+        conversation_id,
+        conv,
+        defer_lexical_updates,
+    )?;
+    Ok(Some(conversation_id))
+}
+
+/// Remove a superseded message projection while retaining its conversation
+/// identity. The caller must first prove that replacing this projection is
+/// allowed, then insert the authoritative messages in the same transaction.
+fn franken_clear_conversation_for_resegmentation(
+    storage: &FrankenStorage,
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+    defer_lexical_updates: bool,
+) -> Result<()> {
     record_semantic_conversation_changes(tx, &[conversation_id], true)?;
     let message_ids: Vec<i64> = tx.query_map_collect(
         "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY idx",
@@ -10087,7 +10114,7 @@ fn franken_clear_aider_conversation_for_resegmentation(
     let deleted = delete_rows_by_i64_chunks(tx, "DELETE FROM messages WHERE id IN", &message_ids)?;
     anyhow::ensure!(
         deleted == message_ids.len(),
-        "Aider re-segmentation lost selected message rows"
+        "conversation re-segmentation lost selected message rows"
     );
     tx.execute_compat(
         "DELETE FROM conversation_tail_state WHERE conversation_id = ?1",
@@ -10104,7 +10131,7 @@ fn franken_clear_aider_conversation_for_resegmentation(
         fparams![conversation_id],
     )?;
     franken_update_conversation_token_summaries_in_tx(tx, conversation_id)?;
-    Ok(Some(conversation_id))
+    Ok(())
 }
 
 /// Remove the usage rollup contribution recorded for each message. A missing
@@ -12058,7 +12085,8 @@ impl FrankenStorage {
     /// None means no known refusal, never admission or publication authority.
     /// Only the exact source/agent/external-ID identity can yield a conclusion.
     /// A missing external ID is left to the existing authoritative write path;
-    /// no source-path, fuzzy, promotion or derived-cache repair is attempted.
+    /// no source-path identity lookup, re-key or derived-cache repair is attempted.
+    /// A partial SQLite projection can be superseded only within that exact key.
     /// The write transaction must always repeat its own overlap validation.
     pub(crate) fn codex_canonical_preflight_refusal(
         &self,
@@ -12123,6 +12151,9 @@ impl FrankenStorage {
                     crate::connectors::codex::StablePrefixProvider::Codex,
                 )?;
                 let metadata = franken_source_integrity_metadata(&tx, conversation_id)?;
+                if codex_recovery::preflight(&tx, conversation_id, conv, &metadata)? {
+                    return Ok(());
+                }
                 if let Some(receipt) = &receipt {
                     let _ = source_prefix_metadata_update(&metadata, receipt.provider)?;
                 }
@@ -12144,6 +12175,41 @@ impl FrankenStorage {
                 Err(error) => Err(error),
             },
         }
+    }
+
+    /// A restored rollout supersedes an explicitly partial SQLite projection.
+    /// The indexer must revoke lexical authority before this replacement can
+    /// commit, including when opt-in recovery is no longer enabled.
+    pub(crate) fn codex_sqlite_recovery_promotion_needed(
+        &self,
+        conv: &Conversation,
+    ) -> Result<bool> {
+        if conv.agent_slug != "codex" {
+            return Ok(false);
+        }
+        let conv = normalized_conversation_for_storage(conv);
+        let Some(external_id) = conv.external_id.as_deref() else {
+            return Ok(false);
+        };
+        let mut tx = self.conn.transaction()?;
+        let result = (|| -> Result<bool> {
+            let existing: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM conversations WHERE source_id = ?1 AND external_id = ?2
+                     AND agent_id = (SELECT id FROM agents WHERE slug = 'codex') LIMIT 1",
+                    fparams![conv.source_id.as_str(), external_id],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let Some(id) = existing else {
+                return Ok(false);
+            };
+            let metadata = franken_source_integrity_metadata(&tx, id)?;
+            codex_recovery::admit(&tx, id, conv.as_ref(), &metadata)
+        })();
+        tx.rollback()
+            .context("roll back Codex SQLite recovery promotion preflight")?;
+        result
     }
 
     /// Compare the normalized, redacted packet before the indexer admits a
@@ -12242,7 +12308,10 @@ impl FrankenStorage {
 
     /// Read-only admission uses the same native snapshot planner as the write path.
     pub(crate) fn snapshot_message_revisions_needed(&self, conv: &Conversation) -> Result<bool> {
-        if conv.agent_slug != "chatgpt" && !opencode_v2_snapshot(conv) {
+        if conv.agent_slug != "chatgpt"
+            && !opencode_v2_snapshot(conv)
+            && !codex_recovery::snapshot(conv)
+        {
             return Ok(false);
         }
         let conv = normalized_conversation_for_storage(conv);
@@ -12260,6 +12329,13 @@ impl FrankenStorage {
         let Some(id) = existing else {
             return Ok(false);
         };
+        if codex_recovery::snapshot(&conv) {
+            let mut tx = self.conn.transaction()?;
+            let validation = codex_recovery::validate_snapshot_identity(&tx, id, &conv);
+            tx.rollback()
+                .context("roll back Codex recovery snapshot preflight")?;
+            validation?;
+        }
         let messages = chatgpt_canonical_messages(
             self.conn
                 .query_with_params(CHATGPT_CANONICAL_MESSAGES_SQL, &[SqliteValue::from(id)])?,
@@ -16903,6 +16979,8 @@ impl FrankenStorage {
     ) -> Result<InsertOutcome> {
         if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt" | "aider")
             || opencode_v2_snapshot(conv)
+            || codex_recovery::snapshot(conv)
+            || self.codex_sqlite_recovery_promotion_needed(conv)?
         {
             return self
                 .insert_conversations_batched_with_analytics(
@@ -20334,13 +20412,24 @@ impl FrankenStorage {
 
         for &(agent_id, workspace_id, raw_conv) in conversations {
             let normalized_conv = normalized_conversation_for_storage(raw_conv);
+            let codex_promoted = codex_recovery::promote(
+                self,
+                &tx,
+                agent_id,
+                workspace_id,
+                normalized_conv.as_ref(),
+                defer_lexical_updates,
+                pending_conversation_ids
+                    .contains_key(&conversation_merge_key(agent_id, normalized_conv.as_ref())),
+            )?;
             let resegmented = franken_clear_aider_conversation_for_resegmentation(
                 self,
                 &tx,
                 agent_id,
                 normalized_conv.as_ref(),
                 defer_lexical_updates,
-            )?;
+            )?
+            .or(codex_promoted);
             if let Some(conversation_id) = resegmented {
                 // An earlier packet in this batch may have cached the rows
                 // that were just removed.
@@ -20810,7 +20899,7 @@ impl FrankenStorage {
                     metrics_entries.push(mm);
                 }
 
-                if session_count_delta > 0 {
+                if session_count_delta > 0 || codex_promoted.is_some() {
                     token_stats.record_session(
                         &conv.agent_slug,
                         &conv.source_id,
@@ -20824,7 +20913,7 @@ impl FrankenStorage {
                 }
             }
 
-            // Re-segmented Aider rows replace archived messages: report them as
+            // Re-segmented rows replace archived messages: report them as
             // revisions so the indexer requires a verified lexical publication
             // and the removed rows' documents cannot outlive them.
             let (inserted_indices, updated_indices) = if resegmented.is_some() {
@@ -20969,7 +21058,7 @@ impl FrankenStorage {
         revision_refreshes.flush(&tx)?;
         if !native_revisions.is_empty() || resegmented_any {
             // Revisions do not advance the rowid watermark, and re-segmented
-            // Aider rows can reuse the freed top message ids. A fresh generation
+            // rows can reuse the freed top message ids. A fresh generation
             // also invalidates checkpoints from an interrupted earlier revision.
             let generation = format!("message_revision:{:032x}", rand::random::<u128>());
             for tier in [SemanticIdentityTier::Fast, SemanticIdentityTier::Quality] {
@@ -23033,6 +23122,14 @@ pub(crate) enum CodexCanonicalRefusalReason {
     HistoryBeyondPrefix,
     #[error("source prefix differs from canonical message idx {0}; reconciliation is required")]
     ProjectionMismatch(i64),
+    #[error("partial Codex SQLite history requires its proved rollout from the beginning")]
+    RecoveryRolloutRequired,
+    #[error("recovered Codex SQLite history cannot modify a canonical rollout")]
+    RecoveryCannotReplaceRollout,
+    #[error("recovered Codex SQLite history differs from its canonical virtual source")]
+    RecoveryIdentityMismatch,
+    #[error("Codex SQLite recovery and rollout restoration require separate canonical batches")]
+    RecoveryBatchBoundaryRequired,
 }
 
 impl CodexCanonicalRefusal {
@@ -23053,6 +23150,7 @@ impl CodexCanonicalRefusal {
 }
 
 mod codex_compression;
+mod codex_recovery;
 
 fn source_prefix_packet(conv: &Conversation) -> bool {
     conv.metadata_json.pointer("/cass").is_some_and(|cass| {
@@ -23235,6 +23333,7 @@ fn franken_plan_source_prefix_overlap<'a>(
 ) -> Result<Option<ExistingConversationNewMessages<'a>>> {
     use crate::connectors::codex::StablePrefixProvider;
     let receipt = source_prefix_receipt(conv)?;
+    codex_recovery::validate_recovered_packet(tx, conversation_id, conv, canonical_metadata)?;
     let Some(provider) = StablePrefixProvider::from_slug(&conv.agent_slug) else {
         return Ok(None);
     };

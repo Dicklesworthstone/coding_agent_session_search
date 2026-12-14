@@ -1,4 +1,4 @@
-//! Codex history from active and archived rollout collections.
+//! Codex history from rollout collections and explicitly requested SQLite recovery.
 
 mod archives;
 mod discovery;
@@ -6,6 +6,7 @@ mod discovery;
 mod implementation;
 #[doc(hidden)]
 pub mod layout_identity;
+mod sqlite_recovery;
 pub(crate) mod stable_prefix;
 // Also consumed by raw-mirror admission, including the legacy fallback route.
 pub(crate) mod path_policy;
@@ -43,11 +44,26 @@ pub(crate) use implementation::{
 #[allow(unused_imports)]
 pub(crate) use implementation::{compressed_rollout_message_count, modern_codex_message};
 
+#[allow(unused_imports)]
+pub(crate) use sqlite_recovery::enabled as sqlite_recovery_enabled;
+#[allow(unused_imports)]
+pub(crate) use sqlite_recovery::matches_rollout as sqlite_recovery_rollout_matches;
+
+pub(crate) fn is_sqlite_recovery(metadata: &serde_json::Value) -> bool {
+    metadata.get("source").and_then(serde_json::Value::as_str) == Some("codex_sqlite")
+        && metadata.get("partial").and_then(serde_json::Value::as_bool) == Some(true)
+        && metadata
+            .pointer("/recovery/kind")
+            .and_then(serde_json::Value::as_str)
+            == Some("codex_sqlite")
+}
+
 /// Archive-aware public surface; parsing and enrichment live in implementation.
 #[derive(Default)]
 pub struct CodexConnector {
     inner: implementation::CodexConnector,
     archive_data_dir: Option<PathBuf>,
+    sqlite_recovery: Option<bool>,
 }
 
 impl CodexConnector {
@@ -63,11 +79,29 @@ impl CodexConnector {
         self.archive_data_dir = Some(data_dir.to_path_buf());
         self
     }
+
+    /// Explicitly permit recovery of partial Codex history whose rollout is
+    /// absent. Without an override, only CASS_CODEX_SQLITE_RECOVERY=1 permits it.
+    /// An existing, unreadable or excluded rollout is never a recovery request.
+    #[must_use]
+    pub fn with_sqlite_recovery(mut self, enabled: bool) -> Self {
+        self.sqlite_recovery = Some(enabled);
+        self
+    }
+
+    fn recover_sqlite(&self) -> bool {
+        self.sqlite_recovery
+            .unwrap_or_else(sqlite_recovery::enabled)
+    }
 }
 
 impl Connector for CodexConnector {
     fn detect(&self) -> DetectionResult {
-        archives::detect(&self.inner)
+        let mut detection = archives::detect(&self.inner);
+        if self.recover_sqlite() {
+            sqlite_recovery::detect(&mut detection);
+        }
+        detection
     }
 
     fn scan(&self, ctx: &ScanContext) -> Result<Vec<NormalizedConversation>> {
@@ -85,7 +119,11 @@ impl Connector for CodexConnector {
 
     fn discover_source_files(&self, ctx: &ScanContext) -> Result<Vec<DiscoveredSourceFile>> {
         path_policy::ScanExclusions::from_env().validate()?;
-        archives::discover(ctx)
+        let mut sources = archives::discover(ctx)?;
+        if self.recover_sqlite() {
+            sources.extend(sqlite_recovery::discover(ctx)?);
+        }
+        Ok(sources)
     }
 
     fn scan_with_callback(
@@ -149,6 +187,13 @@ impl Connector for CodexConnector {
                 on_source_complete: Some(&mut complete),
             },
             &mut deliver,
-        )
+        )?;
+        // SQLite recovery owns virtual per-thread sources, not rollout files.
+        // Keep their IDs out of layout migration, and never turn a failed
+        // rollout scan or consumer callback into permission to recover it.
+        if self.recover_sqlite() {
+            sqlite_recovery::scan(ctx, hooks, on_conversation)?;
+        }
+        Ok(())
     }
 }

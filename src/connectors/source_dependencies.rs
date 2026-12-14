@@ -64,6 +64,10 @@ impl SourceDependencyCapability for super::claude_code::ClaudeCodeConnector {
 }
 
 impl SourceDependencyCapability for super::codex::CodexConnector {
+    // Physical rollout sources remain self-contained. Opt-in SQLite recovery
+    // supplies virtual per-thread sources without filesystem observations;
+    // source_observations_after_scan cannot certify those for unchanged-file
+    // reuse. Their reader instead validates both database/sidecar snapshots.
     const SOURCE_DEPENDENCIES: SourceDependencyPolicy = SourceDependencyPolicy::SelfContained;
     // The CASS budget/exclusion adapter rejects the rollout before either
     // parser pass or the host hook. Archived rollouts use the same admission.

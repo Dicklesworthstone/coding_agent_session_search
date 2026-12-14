@@ -154,7 +154,7 @@ pub(super) fn session_id(ctx: &ScanContext, source: &DiscoveredSourceFile) -> Op
         .map(str::to_owned)
 }
 
-fn native_session_id(path: &Path) -> Option<String> {
+pub(super) fn native_session_id(path: &Path) -> Option<String> {
     // A compressed rollout (GH #513) names the same session as its plain form.
     let session = rollout_session_path(path);
     let stem = session.file_name()?.to_str()?;

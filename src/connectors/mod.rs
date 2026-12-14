@@ -117,6 +117,18 @@ pub fn preflight_codex_explicit_file_roots(
     roots: &[ScanRoot],
     since_ts: Option<i64>,
 ) -> CodexScanPreflight {
+    preflight_codex_explicit_file_roots_with_recovery(
+        roots,
+        since_ts,
+        codex::sqlite_recovery_enabled(),
+    )
+}
+
+fn preflight_codex_explicit_file_roots_with_recovery(
+    roots: &[ScanRoot],
+    since_ts: Option<i64>,
+    sqlite_recovery: bool,
+) -> CodexScanPreflight {
     let mut scan_roots = Vec::new();
     let mut explicit_file_roots = 0usize;
     let mut fallback_roots = 0usize;
@@ -126,6 +138,15 @@ pub fn preflight_codex_explicit_file_roots(
             if is_codex_rollout_file(&root.path) {
                 explicit_file_roots = explicit_file_roots.saturating_add(1);
             }
+            scan_roots.push(root.clone());
+            continue;
+        }
+
+        // Recovery reads only an explicitly selected Codex home. Narrowing
+        // it to the rollouts that still exist would discard that selection.
+        // File roots stay exact, even when recovery is opted in.
+        if sqlite_recovery {
+            fallback_roots = fallback_roots.saturating_add(1);
             scan_roots.push(root.clone());
             continue;
         }

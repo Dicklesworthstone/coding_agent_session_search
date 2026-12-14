@@ -466,7 +466,7 @@ cass export-html session.jsonl --json
 
 ### 🔗 Universal Connectors
 Ingests history from 35 local agent connectors, normalizing them into a unified `Conversation -> Message -> Snippet` model. `cass capabilities --json | jq .connectors` is the canonical machine-readable inventory (kept in lockstep with the runtime registry):
-- **Codex**: `~/.codex/sessions` and `~/.codex/archived_sessions` (Rollout JSONL, plain or zstd-compressed `.jsonl.zst`)
+- **Codex**: `~/.codex/sessions` and `~/.codex/archived_sessions` (Rollout JSONL, plain or zstd-compressed `.jsonl.zst`), plus explicitly requested partial recovery from SQLite-only history
 - **Cline**: VS Code global storage (Task directories)
 - **Gemini CLI**: `~/.gemini/tmp` (Chat JSON)
 - **Claude Code**: `~/.claude/projects` (Session JSONL), plus macOS Desktop metadata sidecars under
@@ -510,6 +510,43 @@ CLI JSONL body, cass can still index searchable sidecar metadata while reporting
 that the conversation body is unavailable.
 
 #### Connector Details
+
+**Codex SQLite-only recovery** is disabled by default. To recover projected
+history for threads whose plain and compressed rollouts are both missing:
+
+```bash
+CASS_CODEX_SQLITE_RECOVERY=1 cass index --full
+```
+
+This reads `state_5.sqlite` and `thread_history_1.sqlite` in the selected local
+Codex home (`CODEX_HOME`, default `~/.codex`) using read-only FrankenSQLite
+connections. It recovers user text and agent responses in rollout order,
+preserves the native thread, turn and item IDs, and records `partial: true`
+plus `recovery.kind: "codex_sqlite"` in conversation metadata. Projected items
+are not complete rollout logs: tool events, reasoning, images, and missing
+fork/revert ancestry are not reconstructed.
+
+Recovered conversation titles begin with `[Partial SQLite recovery]`. When
+the real rollout returns, its proved transcript replaces the partial projection
+under the same CASS conversation identity, including when recovery is now off.
+Repeated recovery scans reconcile native item IDs: distinct identical prompts
+remain separate and edited replies update in place. Items absent from a later
+partial SQLite snapshot remain archived until a real rollout replaces it.
+
+A present plain or compressed rollout always takes precedence, including an
+empty, malformed, unreadable, or excluded file. Missing-path exclusions and
+database/sidecar exclusions also block recovery. Narrow file or session-directory
+selections are not expanded to a whole home. Remote mirrors are not recovered:
+their stored absolute rollout paths describe another machine, whose missing
+files cannot be established locally. Shared source databases are not copied
+into the raw mirror.
+
+Opt-in is necessary because Codex can remove a rollout before clearing SQLite;
+leftover rows can therefore belong to an intentionally deleted thread. Unsetting
+the variable stops future recovery. History already recovered remains in the
+CASS archive, subject to the usual `cass forget` controls. Recovery is bounded
+to 1 MiB per projected item, 100 MiB and 100,000 items per thread; exceeding a
+bound returns an error instead of silently certifying truncated history.
 
 **Pi-Agent** parses JSONL session files with rich event structure:
 - **Location**: `~/.pi/agent/sessions/` (override the agent home with `PI_CODING_AGENT_DIR`, or the sessions directory directly with `PI_SESSIONS_DIR`)
@@ -4009,6 +4046,7 @@ Forgetting is always an explicit operation. CASS does not automatically delete o
 | `CASS_DATA_DIR` | Platform default | Override data directory |
 | `CASS_DB_PATH` | `$CASS_DATA_DIR/agent_search.db` | Same as `--db` (the flag wins): path of the canonical database. When it lies outside the data dir, derived assets (lexical index, checkpoints, locks) follow its directory unless `--data-dir` is given |
 | `CASS_EXCLUDE_PATHS` | unset | Comma/newline-delimited files or directory prefixes to skip without advancing scan/watch watermarks |
+| `CASS_CODEX_SQLITE_RECOVERY` | unset | Set to `1` to recover partial user/agent history from a local Codex home's SQLite stores only when both rollout representations are confirmed missing. Existing or excluded rollouts never trigger recovery; see Connector Details. |
 | `CASS_OUTPUT_FORMAT` | unset | `json`, `jsonl`, `compact`, `sessions` or `toon` makes robot output the default, as if `--robot-format` were given |
 | `CASS_SSH_CONFIG` | unset | SSH config file passed as `ssh -F <path>` for remote sources (cass also sets `BatchMode=yes` and `StrictHostKeyChecking=yes`) |
 | `CASS_RAW_MIRROR` | `1` | Raw-mirror capture of session source files into `raw-mirror/v1/`. `0`, `false`, `no` or `off` stops capturing (GH #506). Indexing is unchanged, and existing captures stay until `cass mirror prune`. Doctor reports `raw_mirror_capture_disabled`, because a file its provider deletes then survives only in the archive DB. |

@@ -16767,7 +16767,8 @@ where
                 .get(name)
                 .copied()
                 .unwrap_or(config.since_ts);
-            let root_since_ts = connector_explicit_scan_root_since_ts(name, root, &config.data_dir, local_since_ts);
+            let root_since_ts =
+                connector_explicit_scan_root_since_ts(name, root, &config.data_dir, local_since_ts);
             if config.since_ts.is_some() && root_since_ts.is_none() {
                 tracing::debug!(
                     connector = name,
@@ -45460,7 +45461,7 @@ pub mod persist {
         for conv in convs.iter().filter(|conv| {
             matches!(
                 conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode" | "aider"
+                "codebuff" | "chatgpt" | "opencode" | "aider" | "codex"
             )
         }) {
             let (source_id, _) = extract_provenance(&conv.metadata);
@@ -45470,6 +45471,10 @@ pub mod persist {
                 // Re-segmentation replaces message rows (k05sp); their
                 // documents must not outlive them in the lexical index.
                 "aider" => storage.aider_resegmentation_needed(&internal)?,
+                "codex" => {
+                    storage.codex_sqlite_recovery_promotion_needed(&internal)?
+                        || storage.snapshot_message_revisions_needed(&internal)?
+                }
                 _ => storage.snapshot_message_revisions_needed(&internal)?,
             };
             if !revision_needed
@@ -45692,6 +45697,8 @@ pub mod persist {
             conv.agent_slug.as_str(),
             "grok_bot" | "codebuff" | "chatgpt"
         ) && !(conv.agent_slug == "opencode" && conv.metadata["opencode_schema"] == "v2")
+            && !(conv.agent_slug == "codex"
+                && crate::connectors::codex::is_sqlite_recovery(&conv.metadata))
             && conv
                 .messages
                 .iter()
@@ -46086,7 +46093,7 @@ pub mod persist {
         if convs.iter().any(|conv| {
             matches!(
                 conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode"
+                "codebuff" | "chatgpt" | "opencode" | "codex"
             )
         }) {
             let canonical_index_path = raw_mirror_data_dir
@@ -47746,6 +47753,16 @@ pub mod persist {
                     messages,
                 }
             };
+            let mut recovery = conversation(std::path::Path::new("."), true);
+            recovery.metadata = serde_json::json!({
+                "source": "codex_sqlite", "partial": true,
+                "recovery": {"kind": "codex_sqlite"}
+            });
+            assert_eq!(persist_slice_ranges(&recovery, limits).len(), 8);
+            assert!(
+                !should_slice_conversation(&recovery, limits),
+                "native SQLite snapshots must reconcile their complete ID set"
+            );
             let stored = |storage: &FrankenStorage| {
                 let rows: Vec<(i64, Option<i64>)> = storage
                     .raw()

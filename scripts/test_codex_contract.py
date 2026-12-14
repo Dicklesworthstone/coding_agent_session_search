@@ -10,7 +10,9 @@ By default dependency sources, versions and the initial lockfile come from CASS.
 The resolved FAD source must match CASS's lockfile before tests may start.
 --fad-checkout tests an upstream change before publication, verifies Cargo
 selected that checkout, and changes only the temporary crate's dependency.
-Only FAD's unrelated SQLite/crypto features are omitted. The integration
+Unrelated FAD SQLite/crypto and Asupersync TLS features are omitted. SQLite
+recovery uses the real CASS sync bridge and the pinned FrankenSQLite engine,
+with Asupersync's runtime and test internals retained. The integration
 tests also remain normal CASS cargo test targets.
 Requires Python 3.11+ and the repository's Rust toolchain.
 """
@@ -57,9 +59,16 @@ def dependency_for_harness(
             for key in ("git", "rev", "tag", "branch", "path", "registry", "registry-index"):
                 spec.pop(key, None)
             spec.update(version="=" + fad_version, path=str(fad_checkout))
-        # The only deliberate feature reduction: unrelated FAD SQLite/crypto.
+        # Deliberately omit unrelated FAD SQLite/crypto integrations.
         # Keep its git/rev (or registry/path) source, not just its version.
         spec.update({"default-features": False, "features": ["connectors", "codex-zstd"]})
+    elif name == "asupersync" and "features" in spec:
+        # The synchronous SQLite bridge exercises no network/TLS APIs. Keep
+        # the pinned source, runtime defaults and test-internals unchanged.
+        spec["features"] = [
+            feature for feature in spec["features"]
+            if feature not in {"tls", "tls-native-roots", "tls-webpki-roots"}
+        ]
     elif name == "serde":
         spec["features"] = list(dict.fromkeys([*spec.get("features", []), "derive"]))
     if "path" in spec:
@@ -101,6 +110,7 @@ def refuse_full_crate_tests(root: Path, tests: tuple[str, ...]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fad-checkout", type=Path, help="Test this local FAD checkout without changing CASS's published dependency pin")
+    parser.add_argument("--check-only", action="store_true", help="Compile-check all connector and test targets without running tests or Clippy")
     args = parser.parse_args()
     fad_checkout = None
     fad_version = ""
@@ -119,12 +129,13 @@ def main() -> None:
     lockfile = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
     dependencies = manifest["dependencies"]
     names = (
-        "anyhow", "blake3", "chrono", "dirs", "dotenvy", "franken-agent-detection", "libc", "walkdir",
+        "anyhow", "asupersync", "blake3", "chrono", "dirs", "dotenvy", "franken-agent-detection",
+        "frankensqlite", "fsqlite-types", "libc", "walkdir",
         "serde", "serde_json", "tempfile", "thiserror", "tracing", "zstd",
     )
     tests = (
         "connector_codex", "connector_codex_exclusions", "codex_source_containment",
-        "codex_stable_prefix",
+        "codex_stable_prefix", "connector_codex_sqlite_recovery",
     )
     refuse_full_crate_tests(root, tests)
     lines = [
@@ -158,6 +169,7 @@ pub use franken_agent_detection::{
 pub mod claude_code;
 #[forbid(unsafe_code)]
 pub mod codex;
+pub mod franken_sync;
 pub(crate) mod indexer {
     mod source_writer_probe;
     pub(crate) use source_writer_probe::source_can_recover_incomplete_tail;
@@ -182,6 +194,7 @@ pub mod connectors {
         source_dir / "claude_code.rs", *sorted((source_dir / "claude_code").rglob("*.rs")),
         indexer_dir / "source_writer_probe.rs",
         *sorted((indexer_dir / "source_writer_probe").rglob("*.rs")),
+        root / "src/franken_sync.rs",
     ]
     fixture_files = sorted(
         path for path in (root / "tests/fixtures/codex_real").rglob("*") if path.is_file()
@@ -198,10 +211,12 @@ pub mod connectors {
         # Tail recovery uses the same real activity classifier as the indexer;
         # include its process/lock tests instead of supplying a harness policy.
         for original in source_files:
-            relative = (
-                original.relative_to(source_dir) if original.is_relative_to(source_dir)
-                else Path("indexer") / original.relative_to(indexer_dir)
-            )
+            if original.is_relative_to(source_dir):
+                relative = original.relative_to(source_dir)
+            elif original.is_relative_to(indexer_dir):
+                relative = Path("indexer") / original.relative_to(indexer_dir)
+            else:
+                relative = original.relative_to(root / "src")
             staged = work / relative
             staged.parent.mkdir(parents=True, exist_ok=True)
             source = original.read_bytes()
@@ -234,6 +249,8 @@ pub mod connectors {
             raise SystemExit(f"invalid cargo metadata output: {error}") from error
         verify_fad_selection(metadata, lockfile, fad_checkout)
         commands = [
+            [cargo, "check", "--locked", "--manifest-path", str(project), "--all-targets"],
+        ] if args.check_only else [
             # A failing unit-test binary must not prevent the public connector
             # regressions from executing; any failure still fails this command.
             [cargo, "test", "--locked", "--manifest-path", str(project), "--all-targets", "--no-fail-fast"],
@@ -260,4 +277,5 @@ if __name__ == "__main__":
     # The ordinary unit tests must not inherit operator scan exclusions.
     # Integration tests supply each child's own real exclusion value.
     os.environ["CASS_EXCLUDE_PATHS"] = ""
+    os.environ.pop("CASS_CODEX_SQLITE_RECOVERY", None)
     main()

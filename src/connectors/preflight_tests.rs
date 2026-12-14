@@ -214,3 +214,33 @@ fn uncertain_archive_entries_keep_the_authoritative_home_scope() {
     assert_eq!(preflight.fallback_roots, 1);
     assert_eq!(preflight.scan_roots[0].path, home);
 }
+
+#[test]
+fn sqlite_recovery_preserves_directory_selection_without_widening_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("custom-profile");
+    let rollout = home.join("sessions/rollout-present.jsonl");
+    seed(&rollout, false);
+    let root = ScanRoot::local(home.clone());
+
+    let ordinary =
+        preflight_codex_explicit_file_roots_with_recovery(std::slice::from_ref(&root), None, false);
+    assert_eq!(ordinary.scan_roots[0].path, rollout);
+    assert_eq!(ordinary.explicit_file_roots, 1);
+
+    let recovery = preflight_codex_explicit_file_roots_with_recovery(&[root], None, true);
+    assert_eq!(recovery.scan_roots.len(), 1);
+    assert_eq!(recovery.scan_roots[0].path, home);
+    assert_eq!(recovery.explicit_file_roots, 0);
+    assert_eq!(recovery.fallback_roots, 1);
+
+    let selected = preflight_codex_explicit_file_roots_with_recovery(
+        &[ScanRoot::local(rollout.clone())],
+        None,
+        true,
+    );
+    assert_eq!(selected.scan_roots.len(), 1);
+    assert_eq!(selected.scan_roots[0].path, rollout);
+    assert_eq!(selected.explicit_file_roots, 1);
+    assert_eq!(selected.fallback_roots, 0);
+}

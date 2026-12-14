@@ -273,7 +273,7 @@ fn optional_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
+pub(super) fn source_roots(ctx: &ScanContext) -> Vec<ScanRoot> {
     if ctx.use_default_detection() {
         return vec![ScanRoot::local(super::archives::default_home(ctx))];
     }
