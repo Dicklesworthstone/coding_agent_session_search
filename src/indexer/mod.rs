@@ -45175,6 +45175,20 @@ pub mod persist {
         t_index: &mut TantivyIndex,
         conv: &NormalizedConversation,
     ) -> Result<()> {
+        if compressed_codex_packet(conv) {
+            return persist_conversations_batched_inner(
+                storage,
+                Some(t_index),
+                std::slice::from_ref(conv),
+                LexicalPopulationStrategy::IncrementalInline,
+                false,
+                false,
+                None,
+                PersistHeartbeat::NONE,
+                None,
+            )
+            .map(|_| ());
+        }
         if retain_admitted_conversations(storage, std::slice::from_ref(conv))?
             .as_ref()
             .is_some_and(Vec::is_empty)
@@ -45995,6 +46009,51 @@ pub mod persist {
         Ok(outcome)
     }
 
+    fn compressed_codex_packet(conv: &NormalizedConversation) -> bool {
+        conv.agent_slug == "codex"
+            && conv
+                .metadata
+                .pointer("/cass/codex_compressed_rollout")
+                .is_some()
+    }
+
+    /// A path move changes every Quill identity, even on an equal-count
+    /// replay. Revoke the previous generation before SQLite can commit. Only
+    /// this batch's own checkpoint can be retired by a targeted publication.
+    fn prepare_codex_compression(
+        storage: &FrankenStorage,
+        index_path: Option<&Path>,
+        conversations: &[Conversation],
+    ) -> Result<bool> {
+        for conv in conversations {
+            if conv.agent_slug != "codex"
+                || conv
+                    .metadata_json
+                    .pointer("/cass/codex_compressed_rollout")
+                    .is_none()
+                || !storage.codex_canonical_preflight(conv)?.1
+            {
+                continue;
+            }
+            let Some(path) = index_path else {
+                // Storage-only callers have no live generation. The outcome
+                // still requires authoritative publication.
+                return Ok(false);
+            };
+            if super::load_lexical_rebuild_state(path)?.is_some_and(|state| state.is_incomplete()) {
+                return Ok(false);
+            }
+            let mut state = super::LexicalRebuildState::new(
+                super::deferred_lexical_rebuild_db_state(&storage.database_path()?, 0),
+                super::LEXICAL_REBUILD_PAGE_SIZE,
+            );
+            state.set_execution_mode(super::LexicalRebuildExecutionMode::CanonicalMetadataRepair);
+            super::persist_lexical_rebuild_state(path, &state)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn persist_conversations_batched_whole(
         storage: &FrankenStorage,
@@ -46041,8 +46100,10 @@ pub mod persist {
             );
         }
 
+        // Keep a compression handoff and its publication on one writer.
+        let compressed = convs.iter().any(compressed_codex_packet);
         let begin_concurrent_enabled =
-            source_completion.is_none() && begin_concurrent_writes_enabled();
+            !compressed && source_completion.is_none() && begin_concurrent_writes_enabled();
         let duplicate_keys_present =
             begin_concurrent_enabled && duplicate_conversation_keys_present(convs);
 
@@ -46083,7 +46144,20 @@ pub mod persist {
         // many-core hosts. This is the hot path for ingest batches.
         let internal_convs: Vec<Conversation> = map_batch_to_internal(convs, heartbeat);
 
-        let outcomes = with_ephemeral_writer(
+        let compression_checkpoint = if compressed {
+            let path = raw_mirror_data_dir
+                .map(crate::search::tantivy::index_dir)
+                .transpose()?;
+            prepare_codex_compression(
+                storage,
+                path.as_deref()
+                    .or_else(|| t_index.as_deref().map(TantivyIndex::path)),
+                &internal_convs,
+            )?
+        } else {
+            false
+        };
+        let mut outcomes = with_ephemeral_writer(
             storage,
             defer_checkpoints,
             "serial batched indexing",
@@ -46183,6 +46257,29 @@ pub mod persist {
         let defer_lexical_updates = defer_lexical_updates_enabled();
         let mut batch_outcome = PersistBatchOutcome::default();
         record_persisted_raw_mirror_db_links(link_data_dir, convs, &outcomes);
+        let mut republished = HashSet::new();
+        if compression_checkpoint
+            && !defer_lexical_updates
+            && lexical_strategy != LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild
+            && let Some(index) = t_index.as_deref_mut()
+        {
+            for (conv, outcome) in convs.iter().zip(&mut outcomes) {
+                if !outcome.workspace_changed || !compressed_codex_packet(conv) {
+                    continue;
+                }
+                let id = outcome.conversation_id;
+                // An ambiguous witness or interrupted publication leaves
+                // the repair flag and checkpoint for the canonical rebuild.
+                if let Err(error) =
+                    super::lexical_reconcile::reconcile_codex_compression(storage, index, id)
+                {
+                    tracing::warn!(conversation_id = id, %error, "Codex path publication requires canonical rebuild");
+                    break;
+                }
+                outcome.workspace_changed = false;
+                republished.insert(id);
+            }
+        }
         if !defer_lexical_updates {
             let rebuild_inline = !outcomes.is_empty()
                 && lexical_strategy == LexicalPopulationStrategy::InlineRebuildFromScan;
@@ -46202,13 +46299,16 @@ pub mod persist {
             // from outcome.inserted_indices).
             let mut rebuilt_conversation_ids = HashSet::new();
             let mut skip_inline_lexical_updates = false;
-            for outcome in &outcomes {
+            for (conv, outcome) in convs.iter().zip(&outcomes) {
                 batch_outcome.record_insert_outcome(outcome);
                 // gh373/oeu5a: per-conversation liveness through the inline
                 // lexical sink (packet build + Tantivy add can be slow for a
                 // giant conversation).
                 heartbeat.tick();
-                if skip_inline_lexical_updates {
+                if skip_inline_lexical_updates
+                    || republished.contains(&outcome.conversation_id)
+                    || (outcome.workspace_changed && compressed_codex_packet(conv))
+                {
                     continue;
                 }
                 match lexical_strategy {
@@ -46269,6 +46369,7 @@ pub mod persist {
             }
             if rebuild_inline {
                 t_index
+                    .as_deref_mut()
                     .expect("inline rebuild requires Tantivy writer")
                     .commit()?;
             }
@@ -46278,6 +46379,12 @@ pub mod persist {
             }
         }
 
+        if !republished.is_empty() && !batch_outcome.lexical_update_deferred {
+            // The ordinary final refresh will bind the successor generation.
+            // Never restore a completed checkpoint for the retired paths.
+            let path = t_index.expect("published Codex compression").path();
+            super::clear_lexical_rebuild_state(path)?;
+        }
         if capture_semantic_delta {
             for outcome in outcomes.iter() {
                 let (inputs, max_message_id) = packet_semantic_delta_for_outcome(storage, outcome)?;

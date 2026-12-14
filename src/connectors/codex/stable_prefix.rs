@@ -281,7 +281,7 @@ fn hash_prefix(file: &File, bytes: u64, tick: Option<&(dyn Fn() + Send + Sync)>)
 }
 
 impl StablePrefixReceipt {
-    fn validate_shape(&self) -> Result<()> {
+    pub(crate) fn validate_shape(&self) -> Result<()> {
         anyhow::ensure!(
             self.schema_version == RECEIPT_VERSION
                 && self.committed_bytes > 0

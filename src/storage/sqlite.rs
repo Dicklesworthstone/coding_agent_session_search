@@ -8304,7 +8304,7 @@ pub struct InsertOutcome {
     pub inserted_indices: Vec<i64>,
     /// Native messages whose payload changed without allocating another row.
     pub updated_indices: Vec<i64>,
-    /// Existing messages need new derived workspace associations or titles,
+    /// Existing messages need new derived workspace associations, paths or titles,
     /// not reinsertion. Provider metadata alone does not set this flag.
     pub workspace_changed: bool,
 }
@@ -8702,6 +8702,12 @@ fn franken_reconcile_provider_workspace(
     workspace_id: Option<i64>,
     conv: &Conversation,
 ) -> Result<bool> {
+    // This runs after the overlap check and message inserts, in the same
+    // transaction. A changed path, like a changed title, invalidates search
+    // documents even when no messages were added.
+    if codex_compression::has_proof(conv) {
+        return codex_compression::publish(tx, conversation_id, conv);
+    }
     if shelley_metadata_is_authoritative(conv) {
         return franken_reconcile_shelley_metadata(
             tx,
@@ -12058,16 +12064,26 @@ impl FrankenStorage {
         &self,
         conv: &Conversation,
     ) -> Result<Option<CodexCanonicalRefusal>> {
+        Ok(self.codex_canonical_preflight(conv)?.0)
+    }
+
+    /// The second result identifies only the final, compatible slice of
+    /// a move. This tells the indexer when to protect the old lexical keys.
+    pub(crate) fn codex_canonical_preflight(
+        &self,
+        conv: &Conversation,
+    ) -> Result<(Option<CodexCanonicalRefusal>, bool)> {
         if conv.agent_slug != "codex" {
-            return Ok(None);
+            return Ok((None, false));
         }
         let normalized = normalized_conversation_for_storage(conv);
         let conv = normalized.as_ref();
         let receipt = source_prefix_receipt(conv)?;
         let Some(external_id) = conv.external_id.as_deref() else {
-            return Ok(None);
+            return Ok((None, false));
         };
 
+        let mut moving = false;
         let mut tx = self.conn.transaction()?;
         let result = (|| -> Result<()> {
             let agent_id: Option<i64> = tx
@@ -12110,7 +12126,9 @@ impl FrankenStorage {
                 if let Some(receipt) = &receipt {
                     let _ = source_prefix_metadata_update(&metadata, receipt.provider)?;
                 }
-                let _ = franken_plan_source_prefix_overlap(&tx, conversation_id, conv, &metadata)?;
+                let guarded =
+                    franken_plan_source_prefix_overlap(&tx, conversation_id, conv, &metadata)?;
+                moving = guarded.is_some() && codex_compression::finishes_move(conv, &metadata);
             }
             Ok(())
         })();
@@ -12120,9 +12138,9 @@ impl FrankenStorage {
         tx.rollback()
             .context("roll back Codex canonical preflight read snapshot")?;
         match result {
-            Ok(()) => Ok(None),
+            Ok(()) => Ok((None, moving)),
             Err(error) => match error.downcast::<CodexCanonicalRefusal>() {
-                Ok(refusal) => Ok(Some(refusal)),
+                Ok(refusal) => Ok((Some(refusal), false)),
                 Err(error) => Err(error),
             },
         }
@@ -22536,12 +22554,15 @@ fn franken_append_insert_new_messages<'a>(
 ) -> Result<Vec<(i64, &'a Message)>> {
     let mut inserted = Vec::with_capacity(messages.len());
     for msg in messages {
-        if native_messages_are_reconciled(conv) || source_prefix_packet(conv) {
+        if native_messages_are_reconciled(conv)
+            || source_prefix_packet(conv)
+            || codex_compression::has_proof(conv)
+        {
             // Native-ID reconciliation proved this index new in this
             // transaction. A conflicting writer must abort/retry the packet,
             // never silently discard its new native entry via OR IGNORE.
-            // Codex prefixes have likewise checked every occupied incoming
-            // index against canonical content in this transaction.
+            // Prefix and compression reconciliation must likewise never lose
+            // a new index to a conflicting insert.
             inserted.push((franken_insert_new_message(tx, conversation_id, msg)?, *msg));
             continue;
         }
@@ -23031,6 +23052,8 @@ impl CodexCanonicalRefusal {
     }
 }
 
+mod codex_compression;
+
 fn source_prefix_packet(conv: &Conversation) -> bool {
     conv.metadata_json.pointer("/cass").is_some_and(|cass| {
         crate::connectors::codex::StablePrefixProvider::ALL
@@ -23045,6 +23068,10 @@ fn source_prefix_receipt(
     if !source_prefix_packet(conv) {
         return Ok(None);
     }
+    anyhow::ensure!(
+        !codex_compression::has_proof(conv),
+        "conflicting plain and compressed Codex admission evidence"
+    );
     let metadata_context = match conv.agent_slug.as_str() {
         "codex" => "invalid Codex prefix metadata at canonical admission",
         "claude_code" => "invalid Claude prefix metadata at canonical admission",
@@ -23224,19 +23251,23 @@ fn franken_plan_source_prefix_overlap<'a>(
             .any(|candidate| *candidate != provider && requires_prefix(*candidate)),
         "canonical source prefix provider differs; reconciliation is required"
     );
-    let Some(receipt) = receipt else {
-        if requires_prefix(provider) {
-            return Err(CodexCanonicalRefusal::new(
+    let message_count = if let Some(receipt) = receipt {
+        receipt.message_count
+    } else if requires_prefix(provider) {
+        // GH #602: whole-file decoding has different evidence from a live
+        // JSONL prefix. Both must pass the exact same canonical comparisons.
+        codex_compression::admit(tx, conversation_id, conv, canonical_metadata)?.ok_or_else(|| {
+            CodexCanonicalRefusal::new(
                 provider,
                 conv,
                 conversation_id,
                 CodexCanonicalRefusalReason::PrefixRequired,
             )
-            .into());
-        }
+        })?
+    } else {
         return Ok(None);
     };
-    let projection_len = i64::try_from(receipt.message_count)
+    let projection_len = i64::try_from(message_count)
         .context("source prefix message count exceeds canonical index range")?;
     // A packet may be one bounded slice of a larger admitted projection. Its
     // final idx is not the source boundary; the unchanged receipt carries it.

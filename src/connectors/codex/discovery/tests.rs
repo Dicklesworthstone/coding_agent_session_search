@@ -97,6 +97,31 @@ fn healthy_inventory_matches_pinned_fad_selection_order_cutoff_and_provenance() 
 
 #[cfg(unix)]
 #[test]
+fn gh602_local_compression_with_old_mtime_survives_batch_cutoff() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let sessions = temp.path().join("sessions");
+    let packed = sessions.join("rollout-compressed.jsonl.zst");
+    let old = sessions.join("rollout-unrelated.jsonl");
+    for path in [&old, &packed] {
+        seed(path, "history")?;
+        fs::File::open(path)?.set_modified(UNIX_EPOCH + Duration::from_secs(10))?;
+    }
+    let mut ctx = ScanContext::with_roots(
+        temp.path().join("archive"),
+        vec![ScanRoot::local(sessions)],
+        Some(60_000),
+    );
+    let connector = CodexConnector::new();
+    let retained = connector.scan(&ctx)?;
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].source_path, packed);
+    ctx.since_ts = Some(i64::MAX);
+    assert!(connector.scan(&ctx)?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn nested_symlinks_do_not_widen_directory_selection() -> Result<()> {
     use std::os::unix::fs::symlink;
     let temp = tempfile::tempdir()?;

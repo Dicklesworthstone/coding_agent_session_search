@@ -65,6 +65,129 @@ fn assert_searchable(home: &Path, streaming: &str, marker: &str, source: &Path) 
     assert_eq!(hits[0]["source_path"], source.to_string_lossy().as_ref());
 }
 
+/// GH #602: Codex compresses a closed rollout without advancing its mtime.
+/// Verify the first transition before a full scan can mask stale search hits.
+#[cfg(unix)]
+fn compressed_after_admission(
+    streaming: &str,
+    append: bool,
+    passes: &[bool],
+) -> anyhow::Result<()> {
+    use std::fs::{self, File};
+    use std::time::SystemTime;
+
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let data = home.join("archive");
+    let sessions = home.join(".codex/sessions/2026/12/01");
+    fs::create_dir_all(&sessions)?;
+    let plain =
+        sessions.join("rollout-2026-12-01T10-00-00-01a00000-0000-7000-8000-000000000001.jsonl");
+    let packed = plain.with_extension("jsonl.zst");
+    let mut text = r#"{"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"01a00000-0000-7000-8000-000000000001","cwd":"/tmp/demo"}}
+{"timestamp":"2026-12-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello repro"}}
+{"timestamp":"2026-12-01T10:00:02Z","type":"event_msg","payload":{"type":"agent_message","message":"compressionoriginalsentinel"}}
+"#.to_owned();
+    fs::write(&plain, &text)?;
+    File::open(&plain)?.set_modified(SystemTime::now() - Duration::from_secs(3600))?;
+    let mtime = fs::metadata(&plain)?.modified()?;
+
+    let run = |full: bool| -> anyhow::Result<_> {
+        let mut command = cass(home, streaming);
+        command
+            .env("CASS_RAW_MIRROR", "0")
+            .args(["index", "--json", "--no-progress-events", "--data-dir"])
+            .arg(&data);
+        if full {
+            command.arg("--full");
+        }
+        let output = command.output()?;
+        assert!(
+            output.status.success(),
+            "streaming={streaming} full={full}: {output:?}"
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            report["indexing_stats"]["scan_had_errors"], false,
+            "{report}"
+        );
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))?;
+        let mut rows = storage.list_conversations(2, 0)?;
+        assert_eq!(rows.len(), 1);
+        let conversation = rows.pop().unwrap();
+        let messages = storage.fetch_messages(conversation.id.unwrap())?;
+        if streaming == "1" && env!("CASS_SOURCE_INGEST_REUSE") == "true" {
+            let ledger = storage.source_ingest_ledger_entries()?;
+            let receipt = ledger
+                .values()
+                .map(|entry| serde_json::from_str::<Value>(entry).unwrap())
+                .find(|entry| {
+                    entry["primary"]["path"] == conversation.source_path.to_str().unwrap()
+                })
+                .expect("completion for the current physical source");
+            assert_eq!(
+                receipt.get("codex_prefix").is_some(),
+                conversation.source_path == plain
+            );
+        }
+        Ok((conversation, messages))
+    };
+    let (original, before) = run(false)?;
+    assert_eq!(original.source_path, plain);
+    assert_eq!(
+        original.metadata_json["cass"]["codex_stable_prefix"]["partial"],
+        false
+    );
+    assert_eq!(before.len(), 2);
+    if append {
+        text.push_str(r#"{"timestamp":"2026-12-01T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"compressiontailsentinel"}}
+"#);
+    }
+    fs::write(&packed, zstd::bulk::compress(text.as_bytes(), 3)?)?;
+    File::open(&packed)?.set_modified(mtime)?;
+    fs::rename(&plain, home.join("retained-original"))?;
+
+    for &full in passes {
+        let (current, after) = run(full)?;
+        assert_eq!(current.id, original.id);
+        assert_eq!(current.source_path, packed);
+        assert!(
+            current
+                .metadata_json
+                .pointer("/cass/codex_stable_prefix")
+                .is_none()
+        );
+        assert_eq!(after.len(), before.len() + usize::from(append));
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.content, new.content);
+        }
+        assert_searchable(home, streaming, "compressionoriginalsentinel", &packed);
+        if append {
+            assert_searchable(home, streaming, "compressiontailsentinel", &packed);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gh602_streaming_incremental_accepts_compressed_extension() -> anyhow::Result<()> {
+    compressed_after_admission("1", true, &[false, true, false])
+}
+
+#[cfg(unix)]
+#[test]
+fn gh602_batch_full_accepts_identical_compression() -> anyhow::Result<()> {
+    compressed_after_admission("0", false, &[true, false])
+}
+
+#[cfg(unix)]
+#[test]
+fn gh602_batch_incremental_detects_preserved_mtime() -> anyhow::Result<()> {
+    compressed_after_admission("0", true, &[false, false])
+}
+
 /// GH #593: a permanent, unchanged canonical conflict must remain partial
 /// without revoking and rebuilding the completed lexical generation each run.
 fn repeated_canonical_refusal_preserves_generation(streaming: &str) {

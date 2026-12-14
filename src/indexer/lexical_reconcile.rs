@@ -491,6 +491,153 @@ fn canary_token(content: &str) -> Option<String> {
         .map(str::to_lowercase)
 }
 
+fn canonical_reconcile_identity(
+    storage: &FrankenStorage,
+    conversation_id: i64,
+) -> Result<(
+    LexicalRebuildConversationRow,
+    super::LexicalRebuildPacketProvenance,
+)> {
+    let (agent_slugs, workspace_paths) = storage
+        .build_lexical_rebuild_lookups()
+        .context("loading agent/workspace lookups for reconcile")?;
+    let row = storage
+        .list_conversations_for_lexical_rebuild_after_id(
+            1,
+            conversation_id.saturating_sub(1),
+            &agent_slugs,
+            &workspace_paths,
+        )?
+        .into_iter()
+        .find(|row| row.id == Some(conversation_id))
+        .ok_or_else(|| {
+            anyhow!("canonical conversation {conversation_id} not found in the archive")
+        })?;
+    let source_map: HashMap<_, _> = storage
+        .list_sources()
+        .context("loading canonical source provenance for reconcile")?
+        .into_iter()
+        .map(|source| (source.id, (source.kind, source.host_label)))
+        .collect();
+    let (provenance, _) =
+        super::lexical_rebuild_packet_provenance_from_canonical(&row, &source_map);
+    Ok((row, provenance))
+}
+
+/// GH #602: the path is part of each Quill key. The caller holds the writer
+/// lock and owns recovery until both the new and old identities are verified.
+pub(super) fn reconcile_codex_compression(
+    storage: &FrankenStorage,
+    index: &mut TantivyIndex,
+    conversation_id: i64,
+) -> Result<()> {
+    use canary::exact::{ContentMatch, PublishedSnapshot};
+
+    let snapshot = snapshot::CanonicalSnapshot::begin(storage.raw())?;
+    let (row, provenance) = canonical_reconcile_identity(storage, conversation_id)?;
+    anyhow::ensure!(
+        row.agent_slug == "codex"
+            && franken_agent_detection::connectors::codex::is_compressed_rollout(&row.source_path),
+        "expected canonical compressed Codex rollout"
+    );
+    let old_path = row.source_path.with_extension("");
+    let plain = old_path.to_str().context("invalid Codex rollout path")?;
+    // Also bound the old keys retained for deletion when a long path
+    // accompanies many short messages.
+    let key_bytes = plain
+        .len()
+        .saturating_add(provenance.source_id.len())
+        .saturating_add(43);
+    let byte_limit =
+        super::responsiveness::effective_inflight_byte_limit(RECONCILE_BATCH_MAX_CONTENT_BYTES);
+    let projection = CanonicalProjection {
+        storage,
+        row: &row,
+        provenance: &provenance,
+        conversation_id,
+        max_content_bytes: byte_limit,
+        max_messages: (byte_limit / key_bytes).clamp(1, RECONCILE_BATCH_MAX_MESSAGES),
+    };
+    index.commit()?;
+    let summary = projection.visit(|docs| {
+        let before = PublishedSnapshot::from_keeper(index.committed_snapshot()?)?;
+        let mut expected = before.doc_count();
+        for doc in docs {
+            match before.classify_content_ref(doc.as_ref())? {
+                ContentMatch::Matching => {}
+                ContentMatch::Missing => {
+                    expected = expected.checked_add(1).context("document count overflow")?;
+                }
+                ContentMatch::Different => bail!("conflicting compressed Codex document"),
+            }
+        }
+        let missing = expected != before.doc_count();
+        drop(before);
+        if missing {
+            index.upsert_prebuilt_documents_slice(docs)?;
+            index.commit()?;
+        }
+
+        // Never tombstone by path alone. V9 separator collisions can resolve
+        // another document even when the opaque ID is byte-for-byte equal.
+        let published = PublishedSnapshot::from_keeper(index.committed_snapshot()?)?;
+        anyhow::ensure!(
+            published.doc_count() == expected,
+            "unexpected Codex publication count"
+        );
+        let mut removals = Vec::new();
+        for doc in docs {
+            anyhow::ensure!(
+                published.verify_content(doc)?,
+                "compressed Codex document not published"
+            );
+            let old = CassDocumentRef {
+                source_path: plain,
+                ..doc.as_ref()
+            };
+            match published.classify_content_ref(old)? {
+                ContentMatch::Missing => {}
+                ContentMatch::Different => bail!("conflicting plain Codex document"),
+                ContentMatch::Matching => removals.push(cass_document_identity(
+                    old.source_id,
+                    CassConversationKey::for_document(old),
+                    old.msg_idx,
+                )),
+            }
+        }
+        drop(published);
+        if !removals.is_empty() {
+            let deleted = index.delete_witnessed_document_ids(&removals)?;
+            anyhow::ensure!(
+                deleted == removals.len()
+                    && index.doc_count()?.checked_add(u64::try_from(deleted)?) == Some(expected),
+                "unexpected Codex removal count"
+            );
+        }
+        Ok(())
+    })?;
+    let final_view = PublishedSnapshot::from_keeper(index.committed_snapshot()?)?;
+    let verified = projection.visit(|docs| {
+        for doc in docs {
+            let old = CassDocumentRef {
+                source_path: plain,
+                ..doc.as_ref()
+            };
+            anyhow::ensure!(
+                final_view.verify_content(doc)?
+                    && final_view.classify_content_ref(old)? == ContentMatch::Missing,
+                "Codex compression publication did not converge"
+            );
+        }
+        Ok(())
+    })?;
+    anyhow::ensure!(
+        verified == summary && summary.message_count > 0,
+        "invalid Codex projection"
+    );
+    snapshot.release()
+}
+
 /// Run the targeted reconcile for one canonical conversation.
 ///
 /// Holds the index-run lock for the whole operation (never races the
@@ -524,31 +671,7 @@ pub(crate) fn run_lexical_conversation_reconcile(
     let snapshot = snapshot::CanonicalSnapshot::begin(storage.raw())?;
 
     // 1. Bind the conversation identity.
-    let (agent_slugs, workspace_paths) = storage
-        .build_lexical_rebuild_lookups()
-        .context("loading agent/workspace lookups for reconcile")?;
-    let row = storage
-        .list_conversations_for_lexical_rebuild_after_id(
-            1,
-            conversation_id.saturating_sub(1),
-            &agent_slugs,
-            &workspace_paths,
-        )?
-        .into_iter()
-        .find(|row| row.id.is_some_and(|id| id.cmp(&conversation_id).is_eq()))
-        .ok_or_else(|| {
-            anyhow!("canonical conversation {conversation_id} not found in the archive")
-        })?;
-
-    let source_map: HashMap<String, (crate::sources::provenance::SourceKind, Option<String>)> =
-        storage
-            .list_sources()
-            .context("loading canonical source provenance for reconcile")?
-            .into_iter()
-            .map(|source| (source.id, (source.kind, source.host_label)))
-            .collect();
-    let (provenance, _mode) =
-        super::lexical_rebuild_packet_provenance_from_canonical(&row, &source_map);
+    let (row, provenance) = canonical_reconcile_identity(&storage, conversation_id)?;
     let projection = CanonicalProjection {
         storage: &storage,
         row: &row,
@@ -808,6 +931,60 @@ mod tests {
             },
             docs,
         ))
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn gh602_compression_rekeys_only_matching_documents_and_retries_safely() -> Result<()> {
+        use canary::exact::{ContentMatch, PublishedSnapshot};
+        let tmp = TempDir::new()?;
+        let (storage, row, provenance) = stored_projection(
+            &tmp,
+            vec![message(0, "original beacon"), message(1, "new tail beacon")],
+        )?;
+        let id = row.id.context("test identity")?;
+        storage
+            .raw()
+            .execute("UPDATE conversations SET source_path = '/tmp/rollout-reconcile.jsonl.zst'")?;
+        let (current, _) = canonical_reconcile_identity(&storage, id)?;
+        let (_, docs) = bound_projection(&CanonicalProjection {
+            storage: &storage,
+            row: &current,
+            provenance: &provenance,
+            conversation_id: id,
+            max_content_bytes: 1024,
+            max_messages: 2,
+        })?;
+        assert_eq!(docs.len(), 2);
+        let mut original = docs[0].clone();
+        original.source_path = "/tmp/rollout-reconcile.jsonl".into();
+        let mut unrelated = original.clone();
+        unrelated.conversation_id = Some(id + 1);
+        let mut index = TantivyIndex::open_or_create(&tmp.path().join("index"))?;
+        index.add_prebuilt_documents_slice(&[original.clone(), unrelated.clone()])?;
+        index.commit()?;
+        for _ in 0..2 {
+            reconcile_codex_compression(&storage, &mut index, id)?;
+            let view = PublishedSnapshot::from_keeper(index.committed_snapshot()?)?;
+            assert_eq!(view.doc_count(), 3);
+            assert_eq!(
+                view.classify_content_ref(original.as_ref())?,
+                ContentMatch::Missing
+            );
+            assert!(view.verify_content(&unrelated)?);
+            for doc in &docs {
+                assert!(view.verify_content(doc)?);
+            }
+        }
+
+        // A stale or colliding key cannot establish ownership for deletion.
+        original.content = "conflicting history".into();
+        index.add_prebuilt_documents_slice(std::slice::from_ref(&original))?;
+        index.commit()?;
+        assert!(reconcile_codex_compression(&storage, &mut index, id).is_err());
+        let view = PublishedSnapshot::from_keeper(index.committed_snapshot()?)?;
+        assert!(view.verify_content(&original)?);
+        Ok(())
     }
 
     #[test]

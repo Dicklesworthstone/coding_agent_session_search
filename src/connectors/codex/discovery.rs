@@ -1,6 +1,7 @@
 //! Fallible Codex metadata discovery with useful work retained after failures.
 //!
-//! Match the pinned FAD root, file-selection and cutoff rules. Its directory
+//! Follow FAD's root and selection rules, also checking local compression
+//! time when the original rollout mtime has been preserved. FAD's directory
 //! walker discards traversal errors, so parsing remains in FAD while this
 //! inventory owns enumeration. This is not an atomic directory snapshot;
 //! discovered files still pass the existing admission and snapshot guards.
@@ -176,7 +177,9 @@ impl Inventory {
                         continue;
                     }
                 };
-                if !modified_since(&metadata, ctx.since_ts) {
+                if !modified_since(&metadata, ctx.since_ts)
+                    && !recent_local_compression(&root, &file, &metadata, ctx.since_ts)
+                {
                     continue;
                 }
                 // Archive discovery has always resolved physical aliases at
@@ -326,6 +329,35 @@ fn leaf_key(path: &Path) -> PathBuf {
             fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         }
         _ => path.to_path_buf(),
+    }
+}
+
+// GH #602: a legacy batch scan has no per-source ledger. Codex can preserve
+// the old mtime on compression, but the new local inode has a fresh ctime.
+// A mirror's ctime tracks local synchronization, not the remote rollout.
+fn recent_local_compression(
+    root: &ScanRoot,
+    file: &Path,
+    metadata: &fs::Metadata,
+    since_ts: Option<i64>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        !root.origin.is_remote()
+            && is_compressed_rollout(file)
+            && since_ts.is_some_and(|timestamp| {
+                metadata
+                    .ctime()
+                    .saturating_mul(1_000)
+                    .saturating_add(metadata.ctime_nsec() / 1_000_000)
+                    >= timestamp.saturating_sub(1_000)
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, file, metadata, since_ts);
+        false
     }
 }
 

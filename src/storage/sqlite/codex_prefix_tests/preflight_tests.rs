@@ -147,6 +147,221 @@ fn codex_preflight_returns_only_typed_exact_history_refusals() -> Result<()> {
     Ok(())
 }
 
+fn scan_compressed(fixture: &Fixture, packed: &Path, decoded: &str) -> Result<Conversation> {
+    std::fs::write(packed, zstd::bulk::compress(decoded.as_bytes(), 3)?)?;
+    let ctx = ScanContext::with_roots(
+        fixture._directory.path().join("cass"),
+        vec![ScanRoot::local(packed.to_owned())],
+        None,
+    );
+    let scanned = crate::connectors::codex::CodexConnector::new().scan(&ctx)?;
+    assert_eq!(scanned.len(), 1);
+    let incoming = crate::indexer::persist::map_to_internal(&scanned[0]);
+    assert_eq!(incoming.source_path, packed);
+    assert!(
+        incoming
+            .metadata_json
+            .pointer("/cass/codex_compressed_rollout")
+            .is_some()
+    );
+    Ok(incoming)
+}
+
+#[test]
+fn gh602_compression_refusals_preserve_history_and_publication_state() -> Result<()> {
+    use std::fs;
+
+    for case in [
+        "rewritten",
+        "shorter",
+        "wrong-path",
+        "plain-returned",
+        "dangling-link",
+        "missing-proof",
+        "canonical-changed",
+    ] {
+        let fixture = Fixture::new(3, false, true)?;
+        let id = fixture.seed(&fixture.conversation)?;
+        let plain = &fixture.conversation.source_path;
+        let retained = plain.with_extension("retained");
+        fs::rename(plain, &retained)?;
+        let original = fs::read_to_string(&retained)?;
+        let decoded = match case {
+            "rewritten" => original.replace("canonical prefix message 2", "changed final turn"),
+            "shorter" => original.split_inclusive('\n').take(2).collect(),
+            _ => original,
+        };
+        let packed = if case == "wrong-path" {
+            plain.with_file_name("rollout-unrelated.jsonl.zst")
+        } else {
+            plain.with_extension("jsonl.zst")
+        };
+        let mut incoming = scan_compressed(&fixture, &packed, &decoded)?;
+        assert_eq!(
+            incoming.messages.len(),
+            if case == "shorter" { 2 } else { 3 }
+        );
+        if case == "wrong-path" {
+            // A different rollout filename must fail even with the same external key.
+            incoming
+                .external_id
+                .clone_from(&fixture.conversation.external_id);
+        } else {
+            assert_eq!(incoming.external_id, fixture.conversation.external_id);
+        }
+        if matches!(
+            case,
+            "plain-returned" | "dangling-link" | "missing-proof" | "canonical-changed"
+        ) {
+            assert!(read_only_probe(&fixture, &incoming)?.is_none(), "{case}");
+            match case {
+                "plain-returned" => fs::rename(&retained, plain)?,
+                "dangling-link" => std::os::unix::fs::symlink("missing-rollout", plain)?,
+                "missing-proof" => {
+                    incoming.metadata_json["cass"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("codex_compressed_rollout");
+                }
+                "canonical-changed" => {
+                    fixture.storage.raw().execute_compat(
+                        "UPDATE messages SET content = 'changed after preflight'
+                         WHERE conversation_id = ?1 AND idx = 2",
+                        fparams![id],
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let refusal = read_only_probe(&fixture, &incoming)?
+            .with_context(|| format!("{case}: preflight missed compressed history conflict"))?;
+        let check_refusal = |refusal: &CodexCanonicalRefusal| {
+            use CodexCanonicalRefusalReason::{
+                HistoryBeyondPrefix, PrefixRequired, ProjectionMismatch,
+            };
+            assert_eq!(refusal.provider, StablePrefixProvider::Codex);
+            assert_eq!(refusal.conversation_id, id);
+            assert_eq!(refusal.source_path, packed);
+            assert_eq!(refusal.external_id, fixture.conversation.external_id);
+            match case {
+                "rewritten" | "canonical-changed" => {
+                    assert!(matches!(refusal.reason, ProjectionMismatch(2)), "{case}");
+                }
+                "shorter" => assert!(matches!(refusal.reason, HistoryBeyondPrefix)),
+                _ => assert!(matches!(refusal.reason, PrefixRequired), "{case}"),
+            }
+        };
+        check_refusal(&refusal);
+        let before = persisted_snapshot(&fixture.storage)?;
+        for batched in [false, true] {
+            let error = fixture
+                .ingest(&incoming, batched)
+                .err()
+                .with_context(|| format!("{case}: writer accepted invalid compression"))?;
+            let rejected = error
+                .downcast_ref::<CodexCanonicalRefusal>()
+                .with_context(|| format!("{case}: lost typed refusal: {error:#}"))?;
+            check_refusal(rejected);
+            assert_eq!(persisted_snapshot(&fixture.storage)?, before, "{case}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh602_compression_requires_contiguous_slices_and_guards_future_replays() -> Result<()> {
+    use std::fs;
+
+    let fixture = Fixture::new(3, false, true)?;
+    let id = fixture.seed(&fixture.conversation)?;
+    let plain = &fixture.conversation.source_path;
+    let packed = plain.with_extension("jsonl.zst");
+    let mut decoded = fs::read_to_string(plain)?;
+    fs::rename(plain, plain.with_extension("retained"))?;
+    decoded.push_str(r#"{"type":"response_item","timestamp":"2026-11-23T12:00:03Z","payload":{"role":"user","content":"appended turn"}}
+"#);
+    let mut first = scan_compressed(&fixture, &packed, &decoded)?;
+    assert_eq!(first.external_id, fixture.conversation.external_id);
+    assert_eq!(first.messages.len(), 4);
+    let mut last = first.clone();
+    last.messages = first.messages.split_off(2);
+
+    // A final slice that agrees locally cannot attest to the skipped rows.
+    // Even its brand-new message and completion must roll back.
+    let before = persisted_snapshot(&fixture.storage)?;
+    for batched in [false, true] {
+        let error = fixture
+            .ingest(&last, batched)
+            .err()
+            .context("final slice alone changed the canonical path")?;
+        assert!(matches!(
+            error
+                .downcast_ref::<CodexCanonicalRefusal>()
+                .map(|refusal| &refusal.reason),
+            Some(CodexCanonicalRefusalReason::PrefixRequired)
+        ));
+        assert_eq!(persisted_snapshot(&fixture.storage)?, before);
+    }
+
+    let part = fixture.ingest(&first, false)?;
+    assert!(!part.workspace_changed);
+    assert!(part.inserted_indices.is_empty());
+    assert_eq!(
+        &fixture.storage.list_conversations(2, 0)?[0].source_path,
+        plain
+    );
+    let result = fixture
+        .storage
+        .insert_conversations_batched_with_analytics(&[(fixture.agent, None, &last)], false)?;
+    assert!(result[0].workspace_changed);
+    assert_eq!(result[0].conversation_id, id);
+    assert_eq!(result[0].inserted_indices, [3]);
+    assert_eq!(
+        fixture.storage.list_conversations(2, 0)?[0].source_path,
+        packed
+    );
+    let metadata = fixture.metadata(id)?;
+    assert!(metadata.pointer("/cass/codex_stable_prefix").is_none());
+    assert!(
+        metadata
+            .pointer("/cass/codex_compression_progress")
+            .is_none()
+    );
+    assert_eq!(metadata["cass"]["codex_prefix_required"], true);
+    assert_eq!(
+        metadata["cass"]["codex_compressed_rollout"],
+        last.metadata_json["cass"]["codex_compressed_rollout"]
+    );
+
+    // Once migrated, compressed scans must still agree with the new tail.
+    let changed = scan_compressed(
+        &fixture,
+        &packed,
+        &decoded.replace("appended turn", "rewritten turn"),
+    )?;
+    let before = persisted_snapshot(&fixture.storage)?;
+    let refusal =
+        read_only_probe(&fixture, &changed)?.context("rewritten replay passed preflight")?;
+    assert!(matches!(
+        refusal.reason,
+        CodexCanonicalRefusalReason::ProjectionMismatch(3)
+    ));
+    for batched in [false, true] {
+        let error = fixture
+            .ingest(&changed, batched)
+            .err()
+            .context("rewritten compressed transcript was accepted")?;
+        assert!(matches!(
+            error
+                .downcast_ref::<CodexCanonicalRefusal>()
+                .map(|refusal| &refusal.reason),
+            Some(CodexCanonicalRefusalReason::ProjectionMismatch(3))
+        ));
+        assert_eq!(persisted_snapshot(&fixture.storage)?, before);
+    }
+    Ok(())
+}
+
 #[test]
 fn codex_preflight_uses_exact_external_identity_and_allows_path_aliases() -> Result<()> {
     let fixture = Fixture::new(3, false, true)?;
