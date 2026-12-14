@@ -5,6 +5,7 @@
 //! every connector factory exposed to the indexer.
 
 pub(crate) mod source_dependencies;
+pub mod transcript;
 
 use std::fs;
 use std::io;

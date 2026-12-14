@@ -6,6 +6,7 @@ mod discovery;
 mod implementation;
 #[doc(hidden)]
 pub mod layout_identity;
+mod modern_projection;
 mod sqlite_recovery;
 pub(crate) mod stable_prefix;
 // Also consumed by raw-mirror admission, including the legacy fallback route.
@@ -33,6 +34,8 @@ use super::{
 // Keep the existing crate-internal message projection entry point available.
 // These re-exports serve consumers outside this module (ingest diagnostics),
 // which the standalone Codex/raw-mirror contract crates do not stage.
+#[allow(unused_imports)]
+pub(crate) use implementation::compressed_rollout_message_count;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use implementation::over_budget_scan_error;
@@ -41,8 +44,12 @@ pub(crate) use implementation::{
     SourceAdmissionFailures, SourceFailureReason, can_attempt_active_jsonl_source,
     for_each_source_failure, guarded_active_jsonl_source, over_budget_sources, source_read_budget,
 };
-#[allow(unused_imports)]
-pub(crate) use implementation::{compressed_rollout_message_count, modern_codex_message};
+pub(crate) use modern_projection::modern_codex_message;
+
+/// The caller-owned boundary applies byte admission before this projection.
+pub(crate) fn modern_codex_message_unbounded(raw: &serde_json::Value) -> Option<NormalizedMessage> {
+    modern_projection::modern_codex_message_unbounded(raw)
+}
 
 #[allow(unused_imports)]
 pub(crate) use sqlite_recovery::enabled as sqlite_recovery_enabled;
