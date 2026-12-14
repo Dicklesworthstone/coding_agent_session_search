@@ -330,37 +330,117 @@ fn oversized_local_request_sends_nothing_and_preserves_the_live_connection() -> 
 }
 
 #[test]
-fn peer_overload_is_bounded_and_does_not_poison_the_next_exchange() -> io::Result<()> {
-    let (client, mut peer) = pair(Duration::from_secs(2))?;
+fn peer_errors_preserve_categories_and_reuse_without_echoing_private_text() -> io::Result<()> {
+    for (code, expected) in [
+        (ErrorCode::Internal, "daemon reported an internal error"),
+        (
+            ErrorCode::ModelNotFound,
+            "requested daemon model was not found",
+        ),
+        (ErrorCode::InvalidInput, "daemon rejected the request input"),
+        (ErrorCode::Overloaded, "daemon is overloaded"),
+        (ErrorCode::Timeout, "daemon reported a request timeout"),
+        (
+            ErrorCode::ModelLoadFailed,
+            "daemon could not load the requested model",
+        ),
+        (
+            ErrorCode::VersionMismatch,
+            "daemon rejected the protocol version",
+        ),
+    ] {
+        let (client, mut peer) = pair(Duration::from_secs(2))?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let first = receive(&mut peer)?;
+            reply(
+                &mut peer,
+                FramedMessage::new(
+                    first.request_id,
+                    Response::Error(ErrorResponse {
+                        code,
+                        message: "private-peer-secret-é\u{1b}[31m\n".repeat(1100),
+                        retryable: true,
+                        retry_after_ms: Some(17),
+                    }),
+                ),
+            )?;
+            let next = receive(&mut peer)?;
+            reply(&mut peer, health(next.request_id))
+        });
+        let error = client.health().expect_err("peer returned a protocol error");
+        let message = match (code, &error) {
+            (
+                ErrorCode::Overloaded,
+                DaemonError::Overloaded {
+                    retry_after,
+                    message,
+                },
+            ) => {
+                assert_eq!(*retry_after, Some(Duration::from_millis(17)));
+                message
+            }
+            (ErrorCode::Timeout, DaemonError::Timeout(message))
+            | (ErrorCode::InvalidInput, DaemonError::InvalidInput(message))
+            | (
+                ErrorCode::Internal
+                | ErrorCode::ModelNotFound
+                | ErrorCode::ModelLoadFailed
+                | ErrorCode::VersionMismatch,
+                DaemonError::Failed(message),
+            ) => message,
+            _ => return Err(io::Error::other("peer error changed its protocol category")),
+        };
+        assert_eq!(message, expected);
+        for diagnostic in [error.to_string(), format!("{error:?}")] {
+            assert!(!diagnostic.contains("private-peer-secret"));
+            assert!(!diagnostic.contains('\u{1b}'));
+        }
+        assert!(client.connection.lock().is_some());
+        assert!(client.available.load(Ordering::SeqCst));
+        assert!(client.health().is_ok());
+        server
+            .join()
+            .map_err(|_| io::Error::other("peer responder panicked"))??;
+        assert_eq!(client.request_counter.load(Ordering::SeqCst), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn mismatched_embedding_model_closes_without_echoing_the_peer_identity() -> io::Result<()> {
+    let (mut client, mut peer) = pair(Duration::from_secs(2))?;
+    client.config.expected_embedder_id = Some("minilm-384".into());
     let server = std::thread::spawn(move || -> io::Result<()> {
-        let first = receive(&mut peer)?;
+        let request = receive(&mut peer)?;
         reply(
             &mut peer,
             FramedMessage::new(
-                first.request_id,
-                Response::Error(ErrorResponse {
-                    code: ErrorCode::Overloaded,
-                    message: "é".repeat(1100),
-                    retryable: true,
-                    retry_after_ms: Some(17),
+                request.request_id,
+                Response::Embed(EmbedResponse {
+                    embeddings: vec![vec![0.5; 384]],
+                    model: "private-peer-model\u{1b}[31m\n".into(),
+                    elapsed_ms: 0,
                 }),
             ),
-        )?;
-        let next = receive(&mut peer)?;
-        reply(&mut peer, health(next.request_id))
+        )
     });
-    match client.health() {
-        Err(DaemonError::Overloaded {
-            retry_after,
-            message,
-        }) => {
-            assert_eq!(retry_after, Some(Duration::from_millis(17)));
-            assert_eq!(message, "é".repeat(1024) + " [truncated]");
-        }
-        other => panic!("wrong overload response: {other:?}"),
+    let error = client
+        .embed("private-input", "request")
+        .expect_err("foreign embedding model must be rejected");
+    assert!(matches!(error, DaemonError::InvalidInput(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the selected embedding profile")
+    );
+    for diagnostic in [error.to_string(), format!("{error:?}")] {
+        assert!(!diagnostic.contains("private-peer-model"));
+        assert!(!diagnostic.contains('\u{1b}'));
     }
-    assert!(client.health().is_ok());
-    server.join().unwrap()?;
+    invalidated(&client);
+    server
+        .join()
+        .map_err(|_| io::Error::other("peer responder panicked"))??;
     Ok(())
 }
 

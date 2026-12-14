@@ -54,8 +54,10 @@ fn connection_not_established() -> DaemonError {
     DaemonError::Unavailable("connection not established".to_string())
 }
 
-fn unexpected_response(response: Response) -> DaemonError {
-    DaemonError::Failed(format!("unexpected response: {response:?}"))
+fn unexpected_response(_response: Response) -> DaemonError {
+    // A response can contain query text, source paths or credentials. Even this
+    // defensive path must never format the peer's payload into diagnostics.
+    DaemonError::Failed("unexpected daemon response type".into())
 }
 
 /// Configuration for the daemon client.
@@ -178,9 +180,9 @@ impl UdsDaemonClient {
         if let Some(expected) = self.config.expected_embedder_id.as_deref()
             && actual != expected
         {
-            return Err(DaemonError::InvalidInput(format!(
-                "daemon embedder mismatch: expected {expected}, received {actual}"
-            )));
+            return Err(DaemonError::InvalidInput(
+                "daemon embedder does not match the selected embedding profile".into(),
+            ));
         }
         Ok(())
     }
@@ -1339,8 +1341,12 @@ mod tests {
             .validate_embedder_id("hash-384")
             .expect_err("a hash vector must never enter the MiniLM index");
         assert!(matches!(error, DaemonError::InvalidInput(_)));
-        assert!(error.to_string().contains("expected minilm-384"));
-        assert!(error.to_string().contains("received hash-384"));
+        assert!(
+            error
+                .to_string()
+                .contains("does not match the selected embedding profile")
+        );
+        assert!(!error.to_string().contains("hash-384"));
     }
 
     #[test]
@@ -1536,7 +1542,7 @@ mod tests {
             decode_message::<Request>(&payload).map_err(std::io::Error::other)?;
 
             let response = FramedMessage::new(
-                "different-request",
+                "private-peer-request-id\u{1b}[31m\n",
                 Response::Health(HealthStatus {
                     uptime_secs: 1,
                     version: PROTOCOL_VERSION,
@@ -1563,8 +1569,8 @@ mod tests {
         )?;
         ensure(message.contains("expected cass-0"), "missing expected ID")?;
         ensure(
-            message.contains("got different-request"),
-            "missing received ID",
+            !message.contains("private-peer-request-id") && !message.contains('\u{1b}'),
+            "request ID mismatch echoed peer-controlled text",
         )?;
         ensure(
             client.connection.lock().is_none(),
@@ -1715,13 +1721,13 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_response_error_text_is_stable() {
+    fn unexpected_response_error_omits_the_peer_payload() {
         assert_eq!(
             unexpected_response(Response::Shutdown {
-                message: "bye".to_string()
+                message: "private-peer-payload\u{1b}[31m\n".to_string()
             })
             .to_string(),
-            "daemon failed: unexpected response: Shutdown { message: \"bye\" }"
+            "daemon failed: unexpected daemon response type"
         );
     }
 

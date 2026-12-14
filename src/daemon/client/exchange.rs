@@ -252,9 +252,8 @@ impl UdsDaemonClient {
                 )));
             }
             if response.request_id != request_id {
-                let observed = response.request_id.chars().take(128).collect::<String>();
                 return Err(DaemonError::Failed(format!(
-                    "response request ID mismatch: expected {request_id}, got {observed}"
+                    "response request ID mismatch: expected {request_id}"
                 )));
             }
             validate_response_kind(&message.payload, &response.payload)?;
@@ -288,11 +287,20 @@ impl UdsDaemonClient {
         drop(guard);
         match response {
             Response::Error(error) => {
-                let mut characters = error.message.chars();
-                let mut message = characters.by_ref().take(1024).collect::<String>();
-                if characters.next().is_some() {
-                    message.push_str(" [truncated]");
+                // The peer's free-form message can echo the input or contain
+                // terminal controls. Truncation is not a privacy boundary.
+                // Keep actionable protocol categories and retry timing without
+                // exposing any response text to callers, logs or robot output.
+                let message = match error.code {
+                    ErrorCode::Internal => "daemon reported an internal error",
+                    ErrorCode::ModelNotFound => "requested daemon model was not found",
+                    ErrorCode::InvalidInput => "daemon rejected the request input",
+                    ErrorCode::Overloaded => "daemon is overloaded",
+                    ErrorCode::Timeout => "daemon reported a request timeout",
+                    ErrorCode::ModelLoadFailed => "daemon could not load the requested model",
+                    ErrorCode::VersionMismatch => "daemon rejected the protocol version",
                 }
+                .to_string();
                 Err(match error.code {
                     ErrorCode::Overloaded => DaemonError::Overloaded {
                         retry_after: error.retry_after_ms.map(Duration::from_millis),

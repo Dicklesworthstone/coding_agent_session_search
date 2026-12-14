@@ -77,8 +77,12 @@ fn issue_347_uds_client_rejects_same_width_wrong_model() {
         .embed("daemon contract probe", "issue-347")
         .expect_err("a hash response must be rejected for the MiniLM index");
     assert!(matches!(error, DaemonError::InvalidInput(_)));
-    assert!(error.to_string().contains("expected minilm-384"));
-    assert!(error.to_string().contains("received hash-384"));
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the selected embedding profile")
+    );
+    assert!(!error.to_string().contains("hash-384"));
     server.join().expect("daemon fixture thread");
 }
 
