@@ -300,7 +300,7 @@ fn flatten(value: &Value) -> Cow<'_, str> {
 /// Match the actual pinned FAD tool-output flattening, including structured
 /// Responses-API output. Serializing an object as JSON would be a different
 /// primary identity after raw-extra compaction.
-fn tool_output(payload: &Value) -> Option<Cow<'_, str>> {
+pub(super) fn tool_output(payload: &Value) -> Option<Cow<'_, str>> {
     let output = payload.get("output")?;
     if let Some(text) = output.as_str() {
         return Some(Cow::Borrowed(text));

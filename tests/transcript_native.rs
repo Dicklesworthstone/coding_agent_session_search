@@ -165,6 +165,130 @@ fn codex_custom_input_stays_literal_and_cli_version_is_opaque() {
 }
 
 #[test]
+fn codex_custom_tool_results_keep_call_identity_order_and_physical_coordinates() {
+    let records = [
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call", "id": "custom-input", "call_id": "patch-call",
+                "name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"
+            }
+        }),
+        json!({
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output", "id": "custom-output",
+                "call_id": "patch-call", "output": "  patch accepted 🦀\n"
+            }
+        }),
+    ];
+    let decoded = decode(TranscriptFormat::Codex, &records);
+    assert!(decoded.is_complete());
+    assert_eq!(decoded.records.len(), 2);
+    let messages = decoded.messages().collect::<Vec<_>>();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].role, "assistant");
+    assert_eq!(messages[1].role, "tool");
+    assert_eq!(
+        messages[0].invocations[0].call_id.as_deref(),
+        Some("patch-call")
+    );
+    assert_eq!(messages[1].extra["payload"]["call_id"], "patch-call");
+    assert_eq!(messages[1].idx, 1);
+    assert_eq!(
+        messages[1].content,
+        "[Tool output: patch-call]\n  patch accepted 🦀\n"
+    );
+    assert_eq!(
+        decoded.records[1].native_id.as_deref(),
+        Some("custom-output")
+    );
+    assert_eq!(decoded.records[1].raw, records[1]);
+    let start = serde_json::to_vec(&records[0]).unwrap().len() + 1;
+    assert_eq!(decoded.records[1].span.start_byte, start);
+    assert_eq!(
+        decoded.records[1].span.end_byte,
+        start + serde_json::to_vec(&records[1]).unwrap().len()
+    );
+    assert_eq!(decoded.records[1].span.line, 2);
+    assert_eq!(decoded.source.owner.as_deref(), Some("caller-owner"));
+    assert_eq!(decoded.source.session_id.as_deref(), Some("caller-session"));
+    let packet = decoded.conversation_packet();
+    assert_eq!(packet.payload.messages[1].role, "tool");
+    assert_eq!(
+        packet.payload.metadata_json["transcript"]["message_coordinates"][1]["span"],
+        serde_json::to_value(decoded.records[1].span).unwrap()
+    );
+}
+
+#[test]
+fn codex_structured_tool_outputs_preserve_text_item_order_and_empty_items() {
+    for payload_type in ["function_call_output", "custom_tool_call_output"] {
+        let record = json!({
+            "type": "response_item",
+            "payload": {
+                "type": payload_type, "id": "structured-output", "call_id": "structured-call",
+                "output": [
+                    {"type": "input_text", "text": "  first\n"},
+                    {"type": "input_text", "text": ""},
+                    {"type": "input_text", "text": "🦀 last  "}
+                ]
+            }
+        });
+        let decoded = decode(TranscriptFormat::Codex, std::slice::from_ref(&record));
+        assert!(decoded.is_complete());
+        let messages = decoded.messages().collect::<Vec<_>>();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, "tool");
+        assert_eq!(
+            messages[0].content,
+            "[Tool output: structured-call]\n  first\n\n\n🦀 last  "
+        );
+        assert_eq!(
+            decoded.records[0].native_id.as_deref(),
+            Some("structured-output")
+        );
+        assert_eq!(messages[0].extra, record);
+        assert_eq!(decoded.records[0].raw, record);
+    }
+}
+
+#[test]
+fn codex_mixed_tool_output_keeps_unprojected_evidence_and_an_exact_gap() {
+    for payload_type in ["function_call_output", "custom_tool_call_output"] {
+        let record = json!({
+            "type": "response_item",
+            "payload": {
+                "type": payload_type, "id": "multimodal-output", "call_id": "mixed-call",
+                "output": [
+                    {"type": "input_text", "text": "text before unprojected image"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,synthetic"}
+                ]
+            }
+        });
+        let decoded = decode(TranscriptFormat::Codex, std::slice::from_ref(&record));
+        assert!(!decoded.is_complete());
+        assert_eq!(decoded.records.len(), 1);
+        assert_eq!(decoded.records[0].raw, record);
+        assert_eq!(decoded.messages().count(), 0);
+        assert_eq!(decoded.gaps.len(), 1);
+        assert_eq!(decoded.gaps[0].kind, TranscriptGapKind::UnsupportedRecord);
+        assert_eq!(decoded.gaps[0].span, decoded.records[0].span);
+        assert!(
+            !serde_json::to_string(&decoded.gaps)
+                .unwrap()
+                .contains("synthetic")
+        );
+        let packet = decoded.conversation_packet();
+        assert!(packet.payload.messages.is_empty());
+        assert_eq!(
+            packet.payload.metadata_json["transcript"]["complete"],
+            false
+        );
+    }
+}
+
+#[test]
 fn pi_and_omp_keep_all_branches_in_file_order_and_independent_provider_identity() {
     for format in [TranscriptFormat::PiAgent, TranscriptFormat::Omp] {
         let decoded = decode(

@@ -12,6 +12,7 @@ pub(crate) use source_budget::{
     for_each_source_failure, guarded_active_jsonl_source, over_budget_sources, source_read_budget,
 };
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
@@ -655,21 +656,23 @@ fn modern_codex_message_signature(message: &NormalizedMessage) -> ModernCodexMes
     }
 }
 
-/// This response form is emitted by both parsers with different display text.
-/// Match the primary parser's exact string, before labels or truncation. It
-/// drops blank outputs; event-only results must remain eligible for enrichment.
-fn primary_codex_tool_output(raw: &Value) -> Option<&str> {
+/// These response forms are emitted by both parsers with different display
+/// text. Match the primary parser's exact flattening, before labels or
+/// truncation. It drops blank outputs; event-only results remain eligible for
+/// enrichment. Reuse the physical-order matcher so compacted rows have the
+/// same identity in every scan route.
+fn primary_codex_tool_output(raw: &Value) -> Option<Cow<'_, str>> {
     if raw.get("type").and_then(Value::as_str) != Some("response_item") {
         return None;
     }
     let payload = raw.get("payload")?;
-    if payload.get("type").and_then(Value::as_str) != Some("function_call_output") {
+    if !matches!(
+        payload.get("type").and_then(Value::as_str),
+        Some("function_call_output" | "custom_tool_call_output")
+    ) {
         return None;
     }
-    payload
-        .get("output")
-        .and_then(Value::as_str)
-        .filter(|output| !output.trim().is_empty())
+    message_order::tool_output(payload).filter(|output| !output.trim().is_empty())
 }
 
 fn is_compacted_codex_message_extra(extra: &Value) -> bool {
@@ -1112,32 +1115,52 @@ mod tests {
         let path = dir.path().join("rollout-compacted-outputs.jsonl");
         let repeated_output = " \tunchanged café 🦀\r\n ";
         let long_output = format!("  {}\n", "🦀".repeat(MAX_INDEXED_TOOL_OUTPUT_CHARS + 1));
-        let records = [
-            response(serde_json::json!({
-                "type": "function_call_output", "call_id": "first", "output": repeated_output
-            })),
-            response(serde_json::json!({
-                "type": "function_call_output", "call_id": "second", "output": repeated_output
-            })),
-            response(serde_json::json!({
-                "type": "function_call_output", "call_id": "long", "output": long_output
-            })),
-        ];
+        let mut records = Vec::new();
+        for output_type in ["function_call_output", "custom_tool_call_output"] {
+            for call_id in ["first", "second"] {
+                records.push((
+                    response(serde_json::json!({
+                        "type": output_type, "call_id": call_id, "output": repeated_output
+                    })),
+                    repeated_output.to_string(),
+                ));
+            }
+            records.push((
+                response(serde_json::json!({
+                    "type": output_type, "call_id": "long", "output": long_output
+                })),
+                long_output.clone(),
+            ));
+            records.push((
+                response(serde_json::json!({
+                    "type": output_type,
+                    "call_id": "structured",
+                    "output": [
+                        {"type": "input_text", "text": repeated_output},
+                        {"type": "input_text", "text": ""},
+                        {"type": "input_text", "text": "second block\n"}
+                    ]
+                })),
+                // FAD skips empty content items. Matching the unbounded
+                // transcript display instead would create a duplicate row.
+                format!("{repeated_output}\nsecond block\n"),
+            ));
+        }
         let body = records
             .iter()
-            .map(|raw| format!("{raw}\n"))
+            .map(|(raw, _)| format!("{raw}\n"))
             .collect::<String>();
         std::fs::write(&path, &body)?;
         let mut conversation = conversation_at(&path);
-        for (index, raw) in records.iter().enumerate() {
+        for (index, (raw, primary_text)) in records.iter().enumerate() {
             let mut canonical = modern_codex_message(raw).expect("tool output");
             canonical.idx = index as i64;
             // These are the primary parser's exact text and two compact forms.
-            canonical.content = raw["payload"]["output"].as_str().unwrap().to_string();
-            canonical.extra = if index == 1 {
-                serde_json::json!({"cass": {"model": "fixture-model"}})
-            } else {
-                serde_json::json!({})
+            canonical.content.clone_from(primary_text);
+            canonical.extra = match index % 3 {
+                0 => serde_json::json!({}),
+                1 => serde_json::json!({"cass": {"model": "fixture-model"}}),
+                _ => raw.clone(),
             };
             conversation.messages.push(canonical);
         }

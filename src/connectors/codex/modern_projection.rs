@@ -1,6 +1,8 @@
 //! Pure Codex record projection shared by rollout enrichment and caller-owned
 //! transcript decoding. This module performs no discovery or filesystem reads.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use super::{NormalizedMessage, parse_timestamp};
@@ -115,14 +117,14 @@ fn response_item_message(
             ))
         }
         Some("web_search_call") => web_search_message(payload, created_at, "web_search_call"),
-        Some("function_call_output") => {
-            let output = payload.get("output").and_then(Value::as_str)?;
+        Some("function_call_output" | "custom_tool_call_output") => {
+            let output = tool_output_text(payload.get("output")?)?;
             let call_id = payload.get("call_id").and_then(Value::as_str);
             Some(normalized_message(
                 "tool".to_string(),
                 None,
                 created_at,
-                tool_output_content(call_id, output, output_policy),
+                tool_output_content(call_id, output.as_ref(), output_policy),
                 raw.clone(),
                 Vec::new(),
             ))
@@ -356,6 +358,28 @@ fn tool_call_content(tool_name: &str, arguments: Option<&Value>) -> String {
     content
 }
 
+/// Function and custom tools share the native output wire format: a string or
+/// an ordered array of content items. Preserve text boundaries and whitespace;
+/// the caller's existing output policy decides whether to apply an index cap.
+/// An unsupported item refuses the whole text projection rather than silently
+/// dropping an image, audio item or future content kind from a mixed result.
+fn tool_output_text(output: &Value) -> Option<Cow<'_, str>> {
+    if let Some(text) = output.as_str() {
+        return Some(Cow::Borrowed(text));
+    }
+    let parts = output
+        .as_array()?
+        .iter()
+        .map(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("input_text") {
+                return None;
+            }
+            item.get("text").and_then(Value::as_str)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Cow::Owned(parts.join("\n")))
+}
+
 fn tool_output_content(
     call_id: Option<&str>,
     output: &str,
@@ -420,6 +444,7 @@ mod tests {
         let output = format!("  {}\n", "🦀".repeat(MAX_INDEXED_TOOL_OUTPUT_CHARS + 1));
         for (entry_type, payload_type, output_key) in [
             ("response_item", "function_call_output", "output"),
+            ("response_item", "custom_tool_call_output", "output"),
             ("event_msg", "tool_result", "result"),
         ] {
             let raw = json!({
@@ -441,6 +466,84 @@ mod tests {
             );
             assert_eq!(indexed.extra, raw);
             assert_eq!(transcript.extra, raw);
+        }
+    }
+
+    #[test]
+    fn structured_tool_output_uses_the_index_budget_and_preserves_transcript_text() {
+        let first = "🦀".repeat(MAX_INDEXED_TOOL_OUTPUT_CHARS);
+        for payload_type in ["function_call_output", "custom_tool_call_output"] {
+            let raw = json!({
+                "type": "response_item",
+                "payload": {
+                    "type": payload_type,
+                    "call_id": "structured-call",
+                    "output": [
+                        {"type": "input_text", "text": format!("  {first}")},
+                        {"type": "input_text", "text": "trailing\n"}
+                    ]
+                }
+            });
+            let indexed = modern_codex_message(&raw).expect("indexed structured output");
+            let transcript =
+                modern_codex_message_unbounded(&raw).expect("complete structured output");
+            assert_eq!(
+                indexed.content,
+                format!(
+                    "[Tool output: structured-call]\n{first}\n[truncated 9 additional chars from tool output]"
+                )
+            );
+            assert_eq!(
+                transcript.content,
+                format!("[Tool output: structured-call]\n  {first}\ntrailing\n")
+            );
+            assert_eq!(indexed.role, "tool");
+            assert_eq!(transcript.role, "tool");
+            assert_eq!(indexed.extra, raw);
+            assert_eq!(transcript.extra, raw);
+        }
+    }
+
+    #[test]
+    fn unsupported_structured_tool_output_is_not_partially_projected() {
+        let outputs = [
+            json!([
+                {"type": "input_text", "text": "before image"},
+                {"type": "input_image", "image_url": "data:image/png;base64,synthetic"}
+            ]),
+            json!([
+                {"type": "input_text", "text": "before audio"},
+                {"type": "input_audio", "audio_url": "synthetic-audio"}
+            ]),
+            json!([{ "type": "future_output", "text": "unknown semantics" }]),
+            json!([{ "type": "input_text", "text": 7 }]),
+            json!(["not a native content item"]),
+            json!({"text": "not a native output body"}),
+            Value::Null,
+        ];
+        for payload_type in ["function_call_output", "custom_tool_call_output"] {
+            for output in &outputs {
+                let raw = json!({
+                    "type": "response_item",
+                    "payload": {"type": payload_type, "output": output}
+                });
+                assert!(modern_codex_message(&raw).is_none());
+                assert!(modern_codex_message_unbounded(&raw).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn empty_structured_tool_output_is_a_complete_tool_result() {
+        for payload_type in ["function_call_output", "custom_tool_call_output"] {
+            let raw = json!({
+                "type": "response_item",
+                "payload": {"type": payload_type, "call_id": "empty-call", "output": []}
+            });
+            let output = modern_codex_message_unbounded(&raw).expect("empty content-item output");
+            assert_eq!(output.role, "tool");
+            assert_eq!(output.content, "[Tool output: empty-call]");
+            assert_eq!(output.extra, raw);
         }
     }
 
