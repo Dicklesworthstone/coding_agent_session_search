@@ -260,6 +260,16 @@ impl Fixture {
         )
     }
 
+    fn compress_source(&self, source: usize) -> Result<PathBuf> {
+        let plain = &self.paths[source];
+        let packed = plain.with_extension("jsonl.zst");
+        let modified = fs::metadata(plain)?.modified()?;
+        fs::write(&packed, zstd::bulk::compress(&fs::read(plain)?, 3)?)?;
+        File::open(&packed)?.set_modified(modified)?;
+        fs::rename(plain, plain.with_extension("retained"))?;
+        Ok(packed)
+    }
+
     fn receipt(&self, source: usize) -> Result<serde_json::Value> {
         let entries = self
             .storage
@@ -435,6 +445,134 @@ fn raw_paths(data_dir: &Path) -> Result<BTreeSet<PathBuf>> {
             ))
         })
         .collect()
+}
+
+#[test]
+#[serial]
+fn gh602_watch_identical_compression_reports_publication_and_refreshes_checkpoint() -> Result<()> {
+    let _environment = Environment::watch("1");
+    let fixture = Fixture::new(false, 2, 2)?;
+    assert_eq!(fixture.run(false)?.published_conversations, 2);
+    let original = source_snapshot(&fixture.storage.lock().unwrap(), &fixture.paths[0])?;
+    let unaffected = source_snapshot(&fixture.storage.lock().unwrap(), &fixture.paths[1])?;
+    let old_ids = body_ids(&fixture.index_path, "preflightmarker0message1")?;
+    let unaffected_ids = body_ids(&fixture.index_path, "preflightmarker1message1")?;
+    assert_eq!(old_ids.len(), 1);
+    {
+        let storage = fixture.storage.lock().unwrap();
+        storage.set_last_indexed_at(1234)?;
+        let index = fixture.index.lock().unwrap();
+        assert!(refresh_completed_watch_lexical_checkpoint(
+            &storage,
+            index.as_ref().context("seed lexical writer")?,
+            &fixture.opts.db_path,
+            &fixture.index_path,
+            true,
+        )?);
+    }
+    let packed = fixture.compress_source(0)?;
+    let outcome = fixture.run(false)?;
+    assert_eq!(outcome.indexed, 1);
+    assert_eq!(
+        outcome.published_conversations, 1,
+        "the live watcher must schedule checkpoint and semantic maintenance after a path change"
+    );
+    assert!(outcome.retry_sources.is_empty());
+    let new_ids = body_ids(&fixture.index_path, "preflightmarker0message1")?;
+    assert_eq!(new_ids.len(), 1);
+    assert!(new_ids.is_disjoint(&old_ids));
+    assert_eq!(
+        body_ids(&fixture.index_path, "preflightmarker1message1")?,
+        unaffected_ids
+    );
+    {
+        let storage = fixture.storage.lock().unwrap();
+        let current = source_snapshot(&storage, &packed)?;
+        assert_eq!(current.0, original.0);
+        assert_eq!(current.1[0].0, original.1[0].0);
+        assert_eq!(source_snapshot(&storage, &fixture.paths[1])?, unaffected);
+        assert_eq!(count_total_conversations_exact(&storage)?, 2);
+        assert_eq!(count_total_messages_exact(&storage)?, 4);
+        assert!(storage.get_last_indexed_at()?.is_some_and(|at| at > 1234));
+        assert!(
+            watch_lexical_replay_debt_for_root(
+                &storage,
+                ConnectorKind::Codex,
+                &fixture.root,
+            )?
+            .is_empty()
+        );
+        // A successful targeted move consumes its private repair checkpoint.
+        // A fallback archive rebuild would already have created a completed
+        // state here. The normal live-watch refresh follows publication count.
+        assert!(load_lexical_rebuild_state(&fixture.index_path)?.is_none());
+        let index = fixture.index.lock().unwrap();
+        let index = index.as_ref().context("published lexical writer")?;
+        assert_eq!(index.doc_count()?, 4);
+        assert!(refresh_completed_watch_lexical_checkpoint(
+            &storage,
+            index,
+            &fixture.opts.db_path,
+            &fixture.index_path,
+            false,
+        )?);
+    }
+    let completed = load_lexical_rebuild_state(&fixture.index_path)?
+        .context("watch checkpoint was not refreshed after compression")?;
+    assert!(completed.completed);
+    assert_eq!(completed.indexed_docs, 4);
+    assert_eq!(fixture.run(false)?.published_conversations, 0);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn gh602_sliced_compression_preserves_verified_publication_accounting() -> Result<()> {
+    let _environment = Environment::watch("1");
+    let fixture = Fixture::new(false, 1, 3)?;
+    assert_eq!(fixture.run(false)?.published_conversations, 1);
+    let packed = fixture.compress_source(0)?;
+    let (_, packets) = fixture.scan()?;
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].source_path, packed);
+    let limits = persist::PersistSliceLimits {
+        messages: 1,
+        content_bytes: 1024,
+    };
+    let storage = fixture.storage.lock().unwrap();
+    // Full-source preflight compares every slice before any progress exists.
+    assert!(
+        persist::preflight_codex_canonical_source(
+            &storage,
+            &packets[0],
+            persist::PersistHeartbeat::NONE,
+            limits,
+        )?
+        .is_none()
+    );
+    let mut index = fixture.index.lock().unwrap();
+    let index = index.as_mut().context("sliced lexical writer")?;
+    let outcome = persist::persist_conversations_batched_sliced(
+        &storage,
+        Some(index),
+        &packets,
+        LexicalPopulationStrategy::IncrementalInline,
+        false,
+        false,
+        Some(&fixture.opts.data_dir),
+        persist::PersistHeartbeat::NONE,
+        None,
+        limits,
+    )?;
+    assert_eq!(outcome.republished_conversations, 1);
+    assert_eq!(outcome.inserted_conversations, 0);
+    assert_eq!(outcome.inserted_messages, 0);
+    assert_eq!(outcome.updated_messages, 0);
+    assert_eq!(outcome.workspace_changes, 0);
+    assert!(!outcome.lexical_update_deferred);
+    assert_eq!(index.doc_count()?, 3);
+    assert_eq!(storage.list_conversations(2, 0)?[0].source_path, packed);
+    Ok(())
 }
 
 #[test]

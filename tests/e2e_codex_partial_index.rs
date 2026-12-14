@@ -92,10 +92,19 @@ fn compressed_after_admission(
     File::open(&plain)?.set_modified(SystemTime::now() - Duration::from_secs(3600))?;
     let mtime = fs::metadata(&plain)?.modified()?;
 
-    let run = |full: bool| -> anyhow::Result<_> {
+    let mut run_number = 0;
+    let mut run = |full: bool, expect_reuse: bool| -> anyhow::Result<_> {
+        let trace = home.join(format!("compression-{run_number}.trace.jsonl"));
+        run_number += 1;
         let mut command = cass(home, streaming);
         command
             .env("CASS_RAW_MIRROR", "0")
+            .env(
+                "CASS_TRACE_FILTER",
+                "warn,coding_agent_search::indexer=debug",
+            )
+            .arg("--trace-file")
+            .arg(&trace)
             .args(["index", "--json", "--no-progress-events", "--data-dir"])
             .arg(&data);
         if full {
@@ -117,6 +126,11 @@ fn compressed_after_admission(
         let conversation = rows.pop().unwrap();
         let messages = storage.fetch_messages(conversation.id.unwrap())?;
         if streaming == "1" && env!("CASS_SOURCE_INGEST_REUSE") == "true" {
+            // A current receipt must actually prevent the next unchanged
+            // source from being parsed. A retained row alone cannot prove reuse.
+            if !full {
+                assert_eq!(source_skips(&trace), [expect_reuse]);
+            }
             let ledger = storage.source_ingest_ledger_entries()?;
             let receipt = ledger
                 .values()
@@ -132,7 +146,7 @@ fn compressed_after_admission(
         }
         Ok((conversation, messages))
     };
-    let (original, before) = run(false)?;
+    let (original, before) = run(false, false)?;
     assert_eq!(original.source_path, plain);
     assert_eq!(
         original.metadata_json["cass"]["codex_stable_prefix"]["partial"],
@@ -147,8 +161,9 @@ fn compressed_after_admission(
     File::open(&packed)?.set_modified(mtime)?;
     fs::rename(&plain, home.join("retained-original"))?;
 
-    for &full in passes {
-        let (current, after) = run(full)?;
+    let mut reconciled_messages = None;
+    for (pass, &full) in passes.iter().enumerate() {
+        let (current, after) = run(full, pass > 0 && !full)?;
         assert_eq!(current.id, original.id);
         assert_eq!(current.source_path, packed);
         assert!(
@@ -162,6 +177,12 @@ fn compressed_after_admission(
             assert_eq!(old.id, new.id);
             assert_eq!(old.content, new.content);
         }
+        let saved = serde_json::to_value(&after)?;
+        if let Some(expected) = &reconciled_messages {
+            assert_eq!(&saved, expected, "replay changed canonical rows");
+        } else {
+            reconciled_messages = Some(saved);
+        }
         assert_searchable(home, streaming, "compressionoriginalsentinel", &packed);
         if append {
             assert_searchable(home, streaming, "compressiontailsentinel", &packed);
@@ -173,7 +194,13 @@ fn compressed_after_admission(
 #[cfg(unix)]
 #[test]
 fn gh602_streaming_incremental_accepts_compressed_extension() -> anyhow::Result<()> {
-    compressed_after_admission("1", true, &[false, true, false])
+    compressed_after_admission("1", true, &[false, false, true, false])
+}
+
+#[cfg(unix)]
+#[test]
+fn gh602_streaming_incremental_accepts_identical_compression() -> anyhow::Result<()> {
+    compressed_after_admission("1", false, &[false, false, true, false])
 }
 
 #[cfg(unix)]

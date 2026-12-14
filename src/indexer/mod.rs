@@ -38833,7 +38833,8 @@ fn reindex_paths_with_semantic_delta(
                 || chunk_outcome.batch_outcome.inserted_conversations > 0
                 || chunk_outcome.batch_outcome.inserted_messages > 0
                 || chunk_outcome.batch_outcome.updated_messages > 0
-                || chunk_outcome.batch_outcome.workspace_changes > 0;
+                || chunk_outcome.batch_outcome.workspace_changes > 0
+                || chunk_outcome.batch_outcome.republished_conversations > 0;
             if chunk_outcome.batch_outcome.workspace_changes > 0
                 || chunk_outcome.batch_outcome.updated_messages > 0
             {
@@ -43476,6 +43477,10 @@ pub mod persist {
         pub inserted_messages: usize,
         pub updated_messages: usize,
         pub workspace_changes: usize,
+        /// Verified document replacements already committed by this batch.
+        /// An identical compressed rollout changes no message rows, but watch
+        /// must still refresh its lexical checkpoint and semantic coverage.
+        pub republished_conversations: usize,
         pub semantic_delta_max_message_id: Option<i64>,
         pub semantic_delta_inputs: Vec<EmbeddingInput>,
         pub lexical_update_deferred: bool,
@@ -43504,6 +43509,7 @@ pub mod persist {
             || committed.inserted_messages != 0
             || committed.updated_messages != 0
             || committed.workspace_changes != 0
+            || committed.republished_conversations != 0
             || committed.lexical_update_deferred
             || (!has_source_completion && begin_concurrent_writes_enabled())
             || super::source_exclusive_codex_canonical_refusal(
@@ -43589,6 +43595,9 @@ pub mod persist {
             self.workspace_changes = self
                 .workspace_changes
                 .saturating_add(other.workspace_changes);
+            self.republished_conversations = self
+                .republished_conversations
+                .saturating_add(other.republished_conversations);
             self.inserted_conversations = self
                 .inserted_conversations
                 .saturating_add(other.inserted_conversations);
@@ -46280,6 +46289,7 @@ pub mod persist {
                 republished.insert(id);
             }
         }
+        batch_outcome.republished_conversations = republished.len();
         if !defer_lexical_updates {
             let rebuild_inline = !outcomes.is_empty()
                 && lexical_strategy == LexicalPopulationStrategy::InlineRebuildFromScan;

@@ -14,9 +14,21 @@ pub(super) fn has_proof(conv: &Conversation) -> bool {
 pub(super) fn finishes_move(conv: &Conversation, metadata: &serde_json::Value) -> bool {
     has_proof(conv)
         && metadata["cass"].get(PROOF).is_none()
+        && prior_slices_complete(conv, metadata)
         && conv.messages.last().is_some_and(|msg| {
             msg.idx.checked_add(1) == conv.metadata_json["cass"][PROOF]["message_count"].as_i64()
         })
+}
+
+// Full-source read-only preflight compares all slices before any write. It
+// may check a suffix without progress, but cannot authorize moving its path.
+fn prior_slices_complete(conv: &Conversation, metadata: &serde_json::Value) -> bool {
+    conv.messages.first().is_some_and(|first| {
+        first.idx == 0
+            || (first.idx > 0
+                && metadata["cass"][PROGRESS]["snapshot"] == conv.metadata_json["cass"][PROOF]
+                && metadata["cass"][PROGRESS]["next"].as_i64() == Some(first.idx))
+    })
 }
 
 /// None retains the ordinary typed PrefixRequired refusal. Bad evidence,
@@ -111,14 +123,16 @@ pub(super) fn publish(tx: &FrankenTransaction<'_>, id: i64, conv: &Conversation)
     let first = usize::try_from(conv.messages[0].idx)?;
     let next = first + conv.messages.len();
     let proof = &conv.metadata_json["cass"][PROOF];
-    if first != 0
-        && (cass[PROGRESS]["snapshot"] != *proof
-            || cass[PROGRESS]["next"].as_u64() != Some(first as u64))
-    {
+    if !prior_slices_complete(conv, &metadata) {
         return Err(refused().into());
     }
     let moved = finishes_move(conv, &metadata);
-    if !moved && first == 0 && next == count && cass.get(PROOF) == Some(proof) {
+    if !moved
+        && first == 0
+        && next == count
+        && cass.get(PROOF) == Some(proof)
+        && cass.get(PROGRESS).is_none()
+    {
         return Ok(false);
     }
     let cass = metadata["cass"]

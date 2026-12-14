@@ -283,11 +283,18 @@ fn gh602_compression_requires_contiguous_slices_and_guards_future_replays() -> R
     let mut first = scan_compressed(&fixture, &packed, &decoded)?;
     assert_eq!(first.external_id, fixture.conversation.external_id);
     assert_eq!(first.messages.len(), 4);
+    let whole = first.clone();
     let mut last = first.clone();
     last.messages = first.messages.split_off(2);
 
     // A final slice that agrees locally cannot attest to the skipped rows.
     // Even its brand-new message and completion must roll back.
+    // The read-only overlap pass still needs to check later slices before
+    // any write, but must not authorize a lexical checkpoint for this one.
+    assert!(read_only_probe(&fixture, &last)?.is_none());
+    let (refusal, moving) = fixture.storage.codex_canonical_preflight(&last)?;
+    assert!(refusal.is_none());
+    assert!(!moving);
     let before = persisted_snapshot(&fixture.storage)?;
     for batched in [false, true] {
         let error = fixture
@@ -310,6 +317,9 @@ fn gh602_compression_requires_contiguous_slices_and_guards_future_replays() -> R
         &fixture.storage.list_conversations(2, 0)?[0].source_path,
         plain
     );
+    let (refusal, moving) = fixture.storage.codex_canonical_preflight(&last)?;
+    assert!(refusal.is_none());
+    assert!(moving);
     let result = fixture
         .storage
         .insert_conversations_batched_with_analytics(&[(fixture.agent, None, &last)], false)?;
@@ -332,6 +342,61 @@ fn gh602_compression_requires_contiguous_slices_and_guards_future_replays() -> R
         metadata["cass"]["codex_compressed_rollout"],
         last.metadata_json["cass"]["codex_compressed_rollout"]
     );
+
+    let rows = fixture.rows(id)?;
+    let write_replay = |conversation: &Conversation, batched: bool| -> Result<InsertOutcome> {
+        if batched {
+            fixture
+                .storage
+                .insert_conversations_batched_with_analytics(
+                    &[(fixture.agent, None, conversation)],
+                    false,
+                )?
+                .pop()
+                .context("compressed replay outcome missing")
+        } else {
+            fixture.ingest(conversation, false)
+        }
+    };
+    for batched in [false, true] {
+        // An interrupted replay can be retried in one packet. Its completed
+        // proof is unchanged, but its unfinished slice progress must clear.
+        write_replay(&first, batched)?;
+        assert_eq!(
+            fixture.metadata(id)?["cass"]["codex_compression_progress"]["next"],
+            2
+        );
+        let replayed = write_replay(&whole, batched)?;
+        assert!(!replayed.workspace_changed);
+        assert!(replayed.inserted_indices.is_empty());
+        assert!(
+            fixture
+                .metadata(id)?
+                .pointer("/cass/codex_compression_progress")
+                .is_none()
+        );
+
+        // Restarting from zero replaces the previous boundary even if the
+        // next run uses smaller slices. The matching suffix then completes.
+        write_replay(&first, batched)?;
+        let mut restart = whole.clone();
+        restart.messages.truncate(1);
+        write_replay(&restart, batched)?;
+        let mut remainder = whole.clone();
+        remainder.messages = remainder.messages.split_off(1);
+        assert!(read_only_probe(&fixture, &remainder)?.is_none());
+        let replayed = write_replay(&remainder, batched)?;
+        assert_eq!(replayed.conversation_id, id);
+        assert!(!replayed.workspace_changed);
+        assert!(replayed.inserted_indices.is_empty());
+        assert!(
+            fixture
+                .metadata(id)?
+                .pointer("/cass/codex_compression_progress")
+                .is_none()
+        );
+        assert_eq!(fixture.rows(id)?, rows);
+    }
 
     // Once migrated, compressed scans must still agree with the new tail.
     let changed = scan_compressed(
