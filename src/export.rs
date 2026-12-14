@@ -1994,6 +1994,57 @@ mod tests {
     }
 
     #[test]
+    fn export_privacy_protects_yaml_block_scalars_and_honors_consent() -> Result<(), String> {
+        let original = serde_json::json!({
+            "role": "tool",
+            "message_index": 8,
+            "content": "DB_PASSWORD: |\n  opaque-first\n  opaque-second\npublic: café\n",
+            "metadata": {"note": "visible"}
+        });
+        let original_title = "API_TOKEN: >-\n  opaque-title\npublic: visible";
+        let mut messages = [original.clone()];
+        let mut title = Some(original_title.to_owned());
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_messages(&mut messages);
+        privacy.redact_optional_text(&mut title);
+        if messages[0]["content"] != "DB_PASSWORD: |\n  [REDACTED]\npublic: café\n"
+            || messages[0]["metadata"]["note"] != "visible"
+            || messages[0]["message_index"] != 8
+            || messages[0]["role"] != "tool"
+            || title.as_deref() != Some("API_TOKEN: >-\n  [REDACTED]\npublic: visible")
+            || privacy.metadata()["redaction_applied"] != true
+            || privacy.metadata()["sensitive_output"] != false
+        {
+            return Err("default export did not protect YAML bodies and public identity".into());
+        }
+        let protected = messages.clone();
+        let protected_title = title.clone();
+        let mut repeated = ExportPrivacy::new(false);
+        repeated.redact_messages(&mut messages);
+        repeated.redact_optional_text(&mut title);
+        if messages != protected
+            || title != protected_title
+            || repeated.metadata()["redaction_applied"] != false
+        {
+            return Err("already-protected YAML export was changed again".into());
+        }
+
+        let mut raw = [original.clone()];
+        let mut raw_title = Some(original_title.to_owned());
+        let mut consented = ExportPrivacy::new(true);
+        consented.redact_messages(&mut raw);
+        consented.redact_optional_text(&mut raw_title);
+        if raw[0] != original
+            || raw_title.as_deref() != Some(original_title)
+            || consented.metadata()["redaction_applied"] != false
+            || consented.metadata()["sensitive_output"] != true
+        {
+            return Err("explicit YAML include-secrets policy was not preserved".into());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn export_privacy_preserves_benign_text_and_marks_explicit_raw_output() {
         let benign = serde_json::json!({"content": "Discuss password rotation; café 界", "idx": 3});
         let mut messages = [benign.clone()];

@@ -320,12 +320,89 @@ static SECRET_REGEX_SET: Lazy<RegexSet> = Lazy::new(|| {
     RegexSet::new(SECRET_PATTERNS.iter().map(|pattern| pattern.pattern)).expect("secret regex set")
 });
 
+// YAML block scalars put the credential on later, indented lines. A regex
+// cannot bind an arbitrary indentation depth to its following body. Recognize
+// the explicit header here, then walk the body once with constant retained
+// state. Plain, quoted and sequence-entry keys use the JSON field policy.
+static YAML_BLOCK_SCALAR_HEADER: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(concat!(
+        r"(?m)^ *(?:- +)*",
+        r#"(?P<key>[A-Za-z_][A-Za-z0-9_.-]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*')"#,
+        r":[ \t]*(?:(?:!|&)[^ \t\r\n]+[ \t]+)*[|>]",
+        r"(?P<modifiers>(?:[1-9][+-]?|[+-][1-9]?)?)[ \t]*(?:#[^\r\n]*)?\r?$",
+    ))
+    .expect("YAML block scalar header regex")
+});
+
+/// Credential-bearing YAML scalar bodies in source order. The spans exclude
+/// the header and required indentation, and never consume the following
+/// sibling field. Scanners reuse these exact spans before slicing contexts.
+pub(crate) fn yaml_secret_spans(input: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let enabled = input.contains('\n') && input.contains(['|', '>']);
+    let mut consumed_until = 0;
+    YAML_BLOCK_SCALAR_HEADER
+        .captures_iter(if enabled { input } else { "" })
+        .filter_map(move |captures| {
+            let header = captures.get(0)?;
+            if header.start() < consumed_until {
+                return None;
+            }
+            let key = captures.name("key")?;
+            let decoded_key = if key.as_str().starts_with('"') {
+                Cow::Owned(serde_json::from_str::<String>(key.as_str()).ok()?)
+            } else if let Some(quoted) = key
+                .as_str()
+                .strip_prefix('\'')
+                .and_then(|key| key.strip_suffix('\''))
+            {
+                Cow::Owned(quoted.replace("''", "'"))
+            } else {
+                Cow::Borrowed(key.as_str())
+            };
+            if !is_sensitive_json_field(&decoded_key)
+                || input.as_bytes().get(header.end()) != Some(&b'\n')
+            {
+                return None;
+            }
+
+            let key_indent = key.start() - header.start();
+            let explicit_indent = captures
+                .name("modifiers")?
+                .as_str()
+                .bytes()
+                .find(u8::is_ascii_digit)
+                .map(|digit| key_indent + usize::from(digit - b'0'));
+            let mut content_indent = explicit_indent;
+            let mut cursor = header.end() + 1;
+            let mut span: Option<std::ops::Range<usize>> = None;
+            for line in input[cursor..].split_inclusive('\n') {
+                let body = line.trim_end_matches(['\r', '\n']);
+                if !body.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
+                    let indent = body.bytes().take_while(|&byte| byte == b' ').count();
+                    if indent <= key_indent || content_indent.is_some_and(|depth| indent < depth) {
+                        break;
+                    }
+                    let depth = *content_indent.get_or_insert(indent);
+                    let end = cursor + body.len();
+                    if let Some(span) = span.as_mut() {
+                        span.end = end;
+                    } else {
+                        span = Some(cursor + depth..end);
+                    }
+                }
+                cursor += line.len();
+            }
+            consumed_until = cursor;
+            span.filter(|span| input[span.start..span.end].trim() != REDACTED)
+        })
+}
+
 /// Redact secrets from a plain-text string.
 ///
 /// Returns the input unchanged if no secrets are detected.
 pub fn redact_text(input: &str) -> Cow<'_, str> {
     let matches = SECRET_REGEX_SET.matches(input);
-    if !matches.matched_any() {
+    if !matches.matched_any() && !(input.contains('\n') && input.contains(['|', '>'])) {
         return Cow::Borrowed(input);
     }
     apply_replacements(input, &matches)
@@ -367,7 +444,8 @@ fn apply_match_streams<'a, 'r>(
     mut streams: Vec<std::iter::Peekable<regex::Matches<'r, 'a>>>,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
-    if streams.iter_mut().all(|stream| stream.peek().is_none()) {
+    let mut yaml = yaml_secret_spans(input).peekable();
+    if streams.iter_mut().all(|stream| stream.peek().is_none()) && yaml.peek().is_none() {
         return Cow::Borrowed(input);
     }
     let mut output = String::with_capacity(input.len());
@@ -375,17 +453,25 @@ fn apply_match_streams<'a, 'r>(
     let mut pending: Option<std::ops::Range<usize>> = None;
 
     loop {
-        let next = streams
+        let next_regex = streams
             .iter_mut()
             .enumerate()
             .filter_map(|(idx, stream)| {
                 stream.peek().map(|found| (idx, found.start(), found.end()))
             })
             .min_by_key(|&(_, start, end)| (start, end));
-        let Some((idx, start, end)) = next else {
+        let (start, end) = if let Some(span) = yaml.peek()
+            && next_regex.is_none_or(|(_, start, end)| (span.start, span.end) < (start, end))
+        {
+            let (start, end) = (span.start, span.end);
+            let _ = yaml.next();
+            (start, end)
+        } else if let Some((idx, start, end)) = next_regex {
+            let _ = streams[idx].next();
+            (start, end)
+        } else {
             break;
         };
-        let _ = streams[idx].next();
         if let Some(range) = pending.as_mut()
             && start < range.end
         {
@@ -1139,10 +1225,11 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v5:<blake3-hex>` where the hash covers
-/// every pattern source string concatenated with NUL separators and the
-/// replacement marker. The `v5` epoch also covers credential labels paired
-/// with a sibling value and cookies stored as name/value records.
+/// The fingerprint is `redact-v6:<blake3-hex>` where the hash covers
+/// every credential and YAML-header pattern source string concatenated with
+/// NUL separators and the replacement marker. The `v6` epoch also covers
+/// indentation-aware YAML block scalars, credential labels paired with a
+/// sibling value, and cookies stored as name/value records.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> = Lazy::new(|| {
@@ -1151,8 +1238,10 @@ pub fn redaction_algorithm_fingerprint() -> String {
             hasher.update(pattern.pattern.as_bytes());
             hasher.update(&[0]);
         }
+        hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
+        hasher.update(&[0]);
         hasher.update(REDACTED.as_bytes());
-        format!("redact-v5:{}", hasher.finalize().to_hex())
+        format!("redact-v6:{}", hasher.finalize().to_hex())
     });
     FINGERPRINT.clone()
 }
@@ -1316,9 +1405,10 @@ impl MemoizingRedactor {
         // replace_all passes are genuinely expensive) consult the
         // cache. Consequence: cache hit/miss/insert audit telemetry now
         // describes candidate-bearing content only; clean content is
-        // silent by design.
+        // silent by design. YAML block bodies have no token-shaped regex
+        // match, so the field-aware detector must admit them as candidates.
         let matches = SECRET_REGEX_SET.matches(input);
-        if !matches.matched_any() {
+        if !matches.matched_any() && yaml_secret_spans(input).next().is_none() {
             return (input.to_owned(), Vec::new());
         }
         // Oversized candidate-bearing inputs: redact directly, never
@@ -1483,6 +1573,102 @@ mod tests {
     use super::*;
     use serde_json::json;
     use serial_test::serial;
+
+    #[test]
+    fn yaml_block_scalar_redacts_complete_body_and_preserves_siblings() {
+        for style in ["|", ">", "|-", ">+", "|2", ">-2", "|2+"] {
+            let input = format!(
+                "config:\n  dbPassword: {style}\n    opaque-first\n      opaque-second\n  public: café\n"
+            );
+            let expected =
+                format!("config:\n  dbPassword: {style}\n    [REDACTED]\n  public: café\n");
+            assert_eq!(redact_text(&input), expected, "style {style}");
+            assert_eq!(redact_text(&expected), expected, "idempotence {style}");
+        }
+    }
+
+    #[test]
+    fn yaml_block_scalar_honors_quotes_sequences_and_explicit_indentation() {
+        for (input, expected) in [
+            (
+                "creds:\n  - 'GITHUB_TOKEN': >-\n\n      opaque-first\n      opaque-second\n    endpoint: /safe\n  - name: ordinary\n",
+                "creds:\n  - 'GITHUB_TOKEN': >-\n\n      [REDACTED]\n    endpoint: /safe\n  - name: ordinary\n",
+            ),
+            (
+                "- password: |2\n    opaque-first\n    opaque-second\n  public: visible\n",
+                "- password: |2\n    [REDACTED]\n  public: visible\n",
+            ),
+            (
+                "password: |2\n    leading-space-secret\n  tail-secret\npublic: visible",
+                "password: |2\n  [REDACTED]\npublic: visible",
+            ),
+            (
+                "\"DB_\\u0050ASSWORD\": |2\r\n  opaque-first\r\n  opaque-second\r\npublic: visible",
+                "\"DB_\\u0050ASSWORD\": |2\r\n  [REDACTED]\r\npublic: visible",
+            ),
+            (
+                "password: &credential !!str >- # keep header\n  opaque-first\n  opaque-second",
+                "password: &credential !!str >- # keep header\n  [REDACTED]",
+            ),
+        ] {
+            assert_eq!(redact_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn yaml_block_scalar_preserves_benign_empty_and_redacted_values() {
+        for input in [
+            "script: |\n  echo ordinary\npublic: visible\n",
+            "token_count: >\n  forty-two\npassword_length: |\n  sixteen\n",
+            "password: |\n\npublic: visible\n",
+            "password: |\n  [REDACTED]\npublic: visible\n",
+            "password: |",
+        ] {
+            assert!(matches!(redact_text(input), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn yaml_block_scalar_unions_overlapping_token_and_custom_matches() {
+        let input = "password: |\n  ghp_0123456789abcdefghijABCDEFGHIJ012345\n  opaque-tail\npublic: visible\n";
+        let expected = "password: |\n  [REDACTED]\npublic: visible\n";
+        assert_eq!(redact_text(input), expected);
+        let extra = Regex::new("opaque-tail").expect("literal custom match");
+        assert_eq!(
+            redact_text_with_additional_patterns(input, [&extra], |_| REDACTED),
+            expected
+        );
+    }
+
+    #[test]
+    fn yaml_block_scalar_protects_json_tool_content_and_memoized_ingestion() {
+        let source = "DB_PASSWORD: |\n  opaque-first\n  opaque-second\npublic: visible\n";
+        let protected = "DB_PASSWORD: |\n  [REDACTED]\npublic: visible\n";
+        let original = json!({"content": source, "tool": {"output": source}, "note": "visible"});
+        let expected =
+            json!({"content": protected, "tool": {"output": protected}, "note": "visible"});
+        assert_eq!(redact_json(&original), expected);
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        assert_eq!(memo.redact_json(&original), expected);
+        assert_eq!(memo.redact_json(&original), expected);
+    }
+
+    #[test]
+    fn yaml_block_scalar_memoized_audit_admits_regex_free_credentials() {
+        let source = "DB_PASSWORD: >-\n  opaque-first\n  opaque-second\npublic: visible\n";
+        let expected = "DB_PASSWORD: >-\n  [REDACTED]\npublic: visible\n";
+        assert!(!SECRET_REGEX_SET.matches(source).matched_any());
+        let mut memo = MemoizingRedactor::with_capacity(8);
+        let (first, first_audit) = memo.redact_text_with_audit(source);
+        assert_eq!(first, expected);
+        assert_eq!(first_audit.len(), 2);
+        let (second, second_audit) = memo.redact_text_with_audit(source);
+        assert_eq!(second, expected);
+        assert_eq!(second_audit.len(), 1);
+        assert_eq!(memo.stats().misses, 1);
+        assert_eq!(memo.stats().hits, 1);
+        assert_eq!(memo.stats().inserts, 1);
+    }
 
     /// A Unicode `\b` in any pattern drops the whole RegexSet onto the PikeVM
     /// for every non-ASCII message (26x slower on real session text); see the
@@ -3138,17 +3324,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v5:<hex>`) guards against an
+    /// fingerprint structure (`redact-v6:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v5:"),
+            fingerprint.starts_with("redact-v6:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v5:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v6:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -3320,7 +3506,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v5:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v6:"));
         }
     }
 

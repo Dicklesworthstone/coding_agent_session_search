@@ -8,7 +8,7 @@ use crate::indexer::redact_secrets::{
     GENERIC_SECRET_ASSIGNMENT_PATTERN, GITHUB_TOKEN_PATTERN, HTTP_AUTHORIZATION_PATTERN,
     HTTP_COOKIE_PATTERN, JWT_PATTERN, JsonPrivacyEvent, JsonSourceSpan, OPENAI_API_KEY_PATTERN,
     PRIVATE_KEY_BLOCK_PATTERN, SLACK_TOKEN_PATTERN, STRIPE_KEY_PATTERN, URL_USERINFO_PATTERN,
-    inspect_json_content,
+    inspect_json_content, yaml_secret_spans,
 };
 use anyhow::{Context, Result, bail};
 use console::{Term, style};
@@ -1721,6 +1721,26 @@ fn visit_text_candidates<'a>(
         }
     }
 
+    // Field semantics protect opaque YAML credentials even when the body
+    // has no known token prefix or enough entropy for a heuristic finding.
+    for span in yaml_secret_spans(text) {
+        if is_fully_allowlisted(text[span.start..span.end].trim(), config) {
+            continue;
+        }
+        if !visit(FindingCandidate {
+            severity: SecretSeverity::High,
+            kind: "sensitive_yaml_field",
+            pattern: "yaml_block_scalar",
+            text,
+            start: span.start,
+            end: span.end,
+            location: location.clone(),
+            ctx,
+        }) {
+            return;
+        }
+    }
+
     // Entropy-based detection
     for mat in ENTROPY_BASE64_RE.find_iter(text) {
         let candidate = &text[mat.start()..mat.end()];
@@ -1954,6 +1974,7 @@ fn structured_report_needs_mask(text: &str, config: &SecretScanConfig) -> bool {
                 // Reports mask allowlisted values as well as admitted
                 // findings; allowlisting never grants display permission.
                 config.denylist.iter().any(|pattern| pattern.is_match(text))
+                    || yaml_secret_spans(text).next().is_some()
                     || BUILTIN_PATTERNS
                         .iter()
                         .any(|pattern| pattern.regex.is_match(text))
@@ -2005,6 +2026,16 @@ fn collect_context_redactions(
                 }),
         );
     }
+
+    ranges.extend(
+        yaml_secret_spans(text)
+            .take_while(|span| span.start < context_end)
+            .filter(|span| span.end > context_start)
+            .map(|span| RedactionRange {
+                start: span.start,
+                end: span.end,
+            }),
+    );
 
     ranges.extend(
         ENTROPY_BASE64_RE
@@ -3169,6 +3200,134 @@ mod tests {
     // =========================================================================
     // Edge case tests — malformed input robustness (br-ig84)
     // =========================================================================
+
+    #[test]
+    fn scan_field_reports_yaml_block_scalars_without_exposing_them() -> Result<(), String> {
+        let config = SecretScanConfig::from_inputs_with_env(&[], &[], false)
+            .map_err(|error| error.to_string())?;
+        let ctx = ScanContext {
+            agent: None,
+            workspace: None,
+            source_path: Some("fixture.jsonl".into()),
+            conversation_id: Some(1),
+            message_id: Some(1),
+            message_idx: Some(0),
+        };
+        for style in ["|", ">-", "|2+", ">+2"] {
+            let text =
+                format!("DB_PASSWORD: {style}\n  opaque-first\n  opaque-second\npublic: visible\n");
+            let mut findings = Vec::new();
+            let mut truncated = false;
+            scan_field(
+                &text,
+                SecretLocation::MessageContent,
+                &ctx,
+                &config,
+                &mut findings,
+                &mut truncated,
+            );
+            let [finding] = findings.as_slice() else {
+                return Err("expected one YAML credential occurrence".into());
+            };
+            if truncated
+                || finding.kind != "sensitive_yaml_field"
+                || finding.severity != SecretSeverity::High
+                || !finding.context.contains("public: visible")
+                || finding.context.contains("opaque-first")
+                || finding.context.contains("opaque-second")
+            {
+                return Err("YAML finding leaked its body or lost the public sibling".into());
+            }
+            let protected = crate::indexer::redact_secrets::redact_content(&text);
+            let mut protected_findings = Vec::new();
+            scan_field(
+                &protected,
+                SecretLocation::MessageContent,
+                &ctx,
+                &config,
+                &mut protected_findings,
+                &mut truncated,
+            );
+            if truncated || !protected_findings.is_empty() {
+                return Err("redacted YAML was reported as a remaining credential".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn yaml_block_scalar_context_masks_allowlisted_body_without_its_header() -> Result<(), String> {
+        let mut config =
+            SecretScanConfig::from_inputs_with_env(&["^s+$".into()], &["marker".into()], false)
+                .map_err(|error| error.to_string())?;
+        config.context_bytes = 64;
+        let ctx = ScanContext {
+            agent: None,
+            workspace: None,
+            source_path: None,
+            conversation_id: None,
+            message_id: None,
+            message_idx: None,
+        };
+        let text = format!("PASSWORD: |\n  {}\nmarker\n", "s".repeat(256));
+        let mut findings = Vec::new();
+        let mut truncated = false;
+        scan_field(
+            &text,
+            SecretLocation::MessageContent,
+            &ctx,
+            &config,
+            &mut findings,
+            &mut truncated,
+        );
+        let [finding] = findings.as_slice() else {
+            return Err("expected only the denylisted marker finding".into());
+        };
+        if truncated || finding.kind != "denylist" || finding.context != "[redacted]\n[redacted]\n"
+        {
+            return Err("context window exposed an allowlisted YAML credential suffix".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn yaml_block_scalar_in_encoded_json_is_scanned_once() -> Result<(), String> {
+        let mut config = SecretScanConfig::from_inputs_with_env(&[], &[], false)
+            .map_err(|error| error.to_string())?;
+        config.max_findings = 1;
+        let ctx = ScanContext {
+            agent: None,
+            workspace: None,
+            source_path: None,
+            conversation_id: None,
+            message_id: None,
+            message_idx: None,
+        };
+        let text = serde_json::json!({
+            "content": "DB_PASSWORD: |\n  opaque-first\n  opaque-second\npublic: visible"
+        })
+        .to_string();
+        let mut findings = Vec::new();
+        let mut truncated = false;
+        scan_field(
+            &text,
+            SecretLocation::MessageContent,
+            &ctx,
+            &config,
+            &mut findings,
+            &mut truncated,
+        );
+        let [finding] = findings.as_slice() else {
+            return Err("expected one decoded YAML credential occurrence".into());
+        };
+        if truncated
+            || finding.kind != "sensitive_yaml_field"
+            || finding.context != REDACTED_METADATA_CONTEXT
+        {
+            return Err("decoded YAML was repeated, truncated, or displayed in a report".into());
+        }
+        Ok(())
+    }
 
     #[test]
     fn scan_text_reports_http_credentials_without_exposing_them() -> Result<(), String> {
