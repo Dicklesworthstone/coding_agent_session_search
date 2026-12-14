@@ -2658,3 +2658,74 @@ fn opencode_handles_deeply_nested_project_dirs() {
             .contains("Content from nested project")
     );
 }
+
+/// GH #601: OpenCode 1.14.x creates a `session_message` table with no `seq`
+/// column next to its authoritative 1.x `message`/`part` tables (OpenCode's own
+/// later migration empties that table before adding `seq`). Such a store, empty
+/// or populated, must index cleanly from the 1.x tables instead of failing every
+/// run with `no such column: seq` (exit 9).
+#[test]
+fn gh601_opencode_1x_store_with_seqless_session_message_indexes_cleanly() -> anyhow::Result<()> {
+    for populated in [false, true] {
+        let dir = TempDir::new()?;
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data)?;
+        let source = home.join(".local/share/opencode/opencode.db");
+        fs::create_dir_all(source.parent().expect("opencode dir"))?;
+        let conn = create_drizzle_opencode_db(&source);
+        conn.execute_batch(
+            "CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                type TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );",
+        )?;
+        if populated {
+            conn.execute_compat(
+                "INSERT INTO session (
+                    id, project_id, slug, directory, title, version, time_created, time_updated
+                 ) VALUES ('ses_gh601', 'proj_gh601', 'gh601', '/work/gh601', 'gh601 session',
+                           '1.14.48', 1769920193873, 1769920194000)",
+                params![],
+            )?;
+            conn.execute_compat(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data)
+                 VALUES ('msg_gh601', 'ses_gh601', 1769920193900, 1769920193950,
+                         '{\"role\":\"user\",\"path\":{\"cwd\":\"/work/gh601\",\"root\":\"/work/gh601\"}}')",
+                params![],
+            )?;
+            conn.execute_compat(
+                "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data)
+                 VALUES ('prt_gh601', 'msg_gh601', 'ses_gh601', 1769920193910, 1769920193910,
+                         '{\"id\":\"prt_gh601\",\"type\":\"text\",\"text\":\"gh601seqlessneedle\"}')",
+                params![],
+            )?;
+        }
+        drop(conn);
+
+        for args in [vec!["index", "--full", "--json"], vec!["index", "--json"]] {
+            let output = gh590_cass(&home, &data, "1")
+                .args(&args)
+                .output()
+                .expect("run cass index");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "populated={populated} {args:?} exited {:?}\nstdout: {stdout}\nstderr: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                !stdout.contains("no such column"),
+                "populated={populated} {args:?}: {stdout}"
+            );
+        }
+        let hits = gh590_hits(&home, &data, "1", "gh601seqlessneedle")?;
+        assert_eq!(hits.len(), usize::from(populated), "populated={populated}: {hits:?}");
+    }
+    Ok(())
+}

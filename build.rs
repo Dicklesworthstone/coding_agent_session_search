@@ -201,9 +201,11 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#590 restores split/mixed OpenCode assistants, tool failures and API
         // usage, with coherent DB/WAL snapshots and healthy-store callbacks.
         // k05sp reads Aider prompts from "#### " lines and its status from "> ".
+        // GH#601 inspects OpenCode SQLite schemas before choosing a transcript
+        // layout, so a 1.x store whose session_message has no seq column indexes.
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "7a73a3aefe3b57c75295edc613c46a908168941e",
+        expected_rev: "42dc7bd00efe967d76c44d952ccd2fd89fed6f14",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.

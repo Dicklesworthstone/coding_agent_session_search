@@ -178,7 +178,8 @@ frankensearch = { version = "=0.7.1", git = "https://github.com/Dicklesworthston
 # GH#573 adds schema-aware native ZCode indexing without a SQLite/runtime upgrade.
 # GH#590 restores split/mixed OpenCode assistants, tool failures, coherent snapshots and healthy-store delivery.
 # k05sp reads Aider prompts from "#### " lines and its status from "> " lines.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "7a73a3aefe3b57c75295edc613c46a908168941e", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
+# GH#601 inspects OpenCode SQLite schemas before choosing a transcript layout.
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "42dc7bd00efe967d76c44d952ccd2fd89fed6f14", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
 wide = "1.4.0"  # Portable SIMD for P0 Opt 2: SIMD dot product
 arrayvec = "0.7.6"  # Stack-based arrays for P1 Opt 1.4: Edge N-gram optimization
 bloomfilter = "3.0.1"  # Probabilistic membership testing for P2 Opt 3.3: Workspace Cache
