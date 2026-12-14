@@ -814,6 +814,26 @@ fn gh513_a_compressed_rollout_scans_and_enriches_like_its_plain_form() {
                 assert_eq!(conversation.source_path, written);
                 let mut value = serde_json::to_value(conversation).unwrap();
                 value.as_object_mut().unwrap().remove("source_path");
+                // Physical admission evidence is specific to the opened
+                // file. Check it independently of the conversation payload.
+                #[cfg(unix)]
+                if enrich {
+                    let key = if compressed {
+                        "codex_compressed_rollout"
+                    } else {
+                        "codex_stable_prefix"
+                    };
+                    let proof = value["metadata"]["cass"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .unwrap();
+                    assert_eq!(proof["source_path"], written.to_str().unwrap());
+                    assert_eq!(
+                        proof["message_count"],
+                        value["messages"].as_array().unwrap().len()
+                    );
+                }
                 value
             })
             .collect()

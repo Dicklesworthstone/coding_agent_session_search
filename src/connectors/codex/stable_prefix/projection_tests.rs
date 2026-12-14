@@ -201,6 +201,63 @@ fn enrichment_occurrences_keep_source_order_across_equal_and_older_timestamps() 
 }
 
 #[test]
+fn compressed_rollout_preserves_physical_projection_and_rechecks_its_snapshot() -> Result<()> {
+    use super::super::compressed_rollout_message_count;
+
+    let bytes = response("first", SAME)
+        + &line(
+            "event_msg",
+            EARLY,
+            json!({"type":"agent_message", "message":"backdated event"}),
+        )
+        + &response("last", LATE);
+    let (directory, plain, ctx) = fixture(&bytes)?;
+    let (original, prefix) = scan(&ctx, None)?;
+    assert_eq!(contents(&original), ["first", "backdated event", "last"]);
+    assert_eq!(
+        compressed_rollout_message_count(&original.metadata, &plain)?,
+        None
+    );
+
+    let packed = plain.with_extension("jsonl.zst");
+    fs::rename(&plain, plain.with_extension("parked"))?;
+    let encoded = zstd::bulk::compress(bytes.as_bytes(), 3)?;
+    fs::write(&packed, &encoded)?;
+    let ctx = ScanContext::with_roots(
+        directory.path().join("archive"),
+        vec![ScanRoot::local(packed.clone())],
+        None,
+    );
+    let mut conversations = CodexConnector::new().scan(&ctx)?;
+    assert_eq!(conversations.len(), 1);
+    let parsed = conversations.remove(0);
+    assert_eq!(parsed.external_id, original.external_id);
+    assert_eq!(messages_digest(&parsed.messages)?, prefix.messages_blake3);
+    assert!(metadata_receipt(&parsed.metadata)?.is_none());
+    assert_eq!(
+        compressed_rollout_message_count(&parsed.metadata, &packed)?,
+        Some(3)
+    );
+    let mut malformed = parsed.metadata.clone();
+    malformed["cass"]["codex_compressed_rollout"]["message_count"] = json!(0);
+    assert!(compressed_rollout_message_count(&malformed, &packed).is_err());
+
+    // A link to the original object still has the same size, time and inode
+    // when followed. A different regular file can match size and time too.
+    let stamp = fs::metadata(&packed)?.modified()?;
+    let saved = directory.path().join("rollout-saved.jsonl.zst");
+    fs::rename(&packed, &saved)?;
+    assert!(compressed_rollout_message_count(&parsed.metadata, &saved).is_err());
+    std::os::unix::fs::symlink(&saved, &packed)?;
+    assert!(compressed_rollout_message_count(&parsed.metadata, &packed).is_err());
+    fs::rename(&packed, packed.with_extension("link"))?;
+    fs::write(&packed, encoded)?;
+    File::open(&packed)?.set_modified(stamp)?;
+    assert!(compressed_rollout_message_count(&parsed.metadata, &packed).is_err());
+    Ok(())
+}
+
+#[test]
 fn inactive_policy_can_finalize_an_unpaired_user_event_without_altering_earlier_messages()
 -> Result<()> {
     let bytes = response("before prompt", EARLY) + &user_event("standalone prompt", SAME);

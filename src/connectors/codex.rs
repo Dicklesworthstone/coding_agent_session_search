@@ -32,8 +32,6 @@ use super::{
 // Keep the existing crate-internal message projection entry point available.
 // These re-exports serve consumers outside this module (ingest diagnostics),
 // which the standalone Codex/raw-mirror contract crates do not stage.
-#[allow(unused_imports)]
-pub(crate) use implementation::modern_codex_message;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use implementation::over_budget_scan_error;
@@ -42,6 +40,8 @@ pub(crate) use implementation::{
     SourceAdmissionFailures, SourceFailureReason, can_attempt_active_jsonl_source,
     for_each_source_failure, guarded_active_jsonl_source, over_budget_sources, source_read_budget,
 };
+#[allow(unused_imports)]
+pub(crate) use implementation::{compressed_rollout_message_count, modern_codex_message};
 
 /// Archive-aware public surface; parsing and enrichment live in implementation.
 #[derive(Default)]

@@ -189,7 +189,111 @@ fn augment_modern_codex_messages(
         )
         .into());
     }
+    #[cfg(unix)]
+    if compressed && conversation.source_path.to_str().is_some() {
+        let entry = std::fs::symlink_metadata(&conversation.source_path)?;
+        // Explicit symlinks retain the strict parser, but cannot authorize
+        // migration of a previously prefix-admitted plain source.
+        if entry.is_file() {
+            anyhow::ensure!(
+                same_rollout_snapshot(&before, &entry)?,
+                "compressed Codex rollout changed before delivery"
+            );
+            let proof = CompressedRollout::new(
+                &conversation.source_path,
+                &before,
+                conversation.messages.len(),
+            );
+            let metadata = &mut conversation.metadata;
+            if metadata.is_null() {
+                *metadata = serde_json::json!({});
+            }
+            let cass = metadata
+                .as_object_mut()
+                .context("invalid compressed Codex metadata")?
+                .entry("cass")
+                .or_insert_with(|| serde_json::json!({}));
+            cass.as_object_mut()
+                .context("invalid compressed Codex CASS metadata")?
+                .insert(
+                    "codex_compressed_rollout".into(),
+                    serde_json::to_value(proof)?,
+                );
+        }
+    }
     Ok(())
+}
+
+/// GH #602: evidence of a complete strict parse, distinct from a plain
+/// prefix receipt. The count spans every slice of the delivered projection.
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CompressedRollout {
+    schema_version: u32,
+    source_path: std::path::PathBuf,
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    message_count: usize,
+}
+
+#[cfg(unix)]
+impl CompressedRollout {
+    fn new(path: &std::path::Path, file: &std::fs::Metadata, message_count: usize) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            schema_version: 1,
+            source_path: path.to_owned(),
+            device: file.dev(),
+            inode: file.ino(),
+            bytes: file.len(),
+            mtime: file.mtime(),
+            mtime_nsec: file.mtime_nsec(),
+            message_count,
+        }
+    }
+}
+
+/// Recheck the actual named object after queuing and before relying on the
+/// complete projection boundary. This grants no active-source exemption.
+pub(crate) fn compressed_rollout_message_count(
+    metadata: &Value,
+    path: &std::path::Path,
+) -> Result<Option<usize>> {
+    let Some(value) = metadata.pointer("/cass/codex_compressed_rollout") else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        anyhow::ensure!(
+            value.is_object(),
+            "invalid compressed Codex rollout evidence"
+        );
+        let proof: CompressedRollout = serde_json::from_value(value.clone())
+            .context("invalid compressed Codex rollout evidence")?;
+        anyhow::ensure!(
+            codex_rollouts::is_compressed_rollout(path)
+                && proof.source_path == path
+                && proof.bytes > 0
+                && proof.message_count > 0
+                && i64::try_from(proof.message_count).is_ok(),
+            "invalid compressed Codex rollout path or projection"
+        );
+        let entry = std::fs::symlink_metadata(path).context("recheck compressed Codex rollout")?;
+        anyhow::ensure!(
+            entry.is_file() && proof == CompressedRollout::new(path, &entry, proof.message_count),
+            "compressed Codex rollout changed after parsing"
+        );
+        Ok(Some(proof.message_count))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (value, path);
+        anyhow::bail!("compressed Codex rollout identity unavailable on this platform")
+    }
 }
 
 /// Detect observable rewrites/replacements, not malicious timestamp-preserving
@@ -219,7 +323,11 @@ fn augment_modern_codex_reader(
     // The primary parser keeps exact output text but compacts raw extras on
     // large rollouts. Match source occurrences against this initial inventory;
     // newly enriched rows must never replenish it.
-    let mut source_order = if super::stable_prefix::guarded_parser_view(&conversation.source_path) {
+    // Codex can compress the very same rollout after a prefix scan. Keep
+    // event-only rows in physical order even when timestamps go backwards.
+    let mut source_order = if super::stable_prefix::guarded_parser_view(&conversation.source_path)
+        || codex_rollouts::is_compressed_rollout(&conversation.source_path)
+    {
         Some(message_order::SourceOrder::new(&conversation.messages)?)
     } else {
         None
