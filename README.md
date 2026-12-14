@@ -2796,6 +2796,15 @@ classDiagram
 - **Polymorphic Scanning**: The indexer runs connector factories in parallel via rayon, creating fresh `Box<dyn Connector>` instances that are unaware of each other's underlying file formats (JSONL, SQLite, specialized JSON).
 - **Resilient Parsing**: Connectors handle legacy formats (e.g., integer vs ISO timestamps) and flatten complex tool-use blocks into searchable text.
 
+### Normalize caller-supplied transcripts
+
+The library's `connectors::transcript::decode_jsonl` API normalizes supplied
+JSONL bytes without discovery, an archive, indexing or a daemon. It preserves
+caller-owned source identity, record byte ranges, message ordering and explicit
+gaps, and converts directly to the existing `ConversationPacket` representation.
+See [the transcript API and stdin example](docs/transcript-normalization.md)
+for native formats, resource limits, tail policies and consumer checks.
+
 ---
 
 ## 🧠 Architecture & Engineering
