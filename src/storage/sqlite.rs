@@ -8298,6 +8298,7 @@ impl OrphanFkCleanupReport {
     }
 }
 
+#[derive(Debug)]
 pub struct InsertOutcome {
     pub conversation_id: i64,
     pub conversation_inserted: bool,
