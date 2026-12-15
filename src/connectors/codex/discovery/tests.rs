@@ -277,6 +277,16 @@ fn run_permission_cases(
     } else {
         std::env::current_exe()?
     };
+    // The Codex scan copies each admitted prefix into a private directory
+    // under TMPDIR (f9d7a0a8). The inherited TMPDIR can be private to root
+    // (rch jobs use <project>/.rch-tmp, mode 1700); the unprivileged child
+    // can create nothing there, and every readable neighbour then fails as
+    // unreadable. Give the child a temporary directory it owns.
+    let child_tmp = temp.join("discovery-test-tmp");
+    if drop_root_privileges {
+        fs::create_dir(&child_tmp)?;
+        std::os::unix::fs::chown(&child_tmp, Some(65534), Some(65534))?;
+    }
     let run = |(mode, policy): (&str, String)| -> Result<std::process::Output> {
         let mut command = Command::new(&executable);
         command
@@ -287,7 +297,7 @@ fn run_permission_cases(
             .env_remove("CASS_CODEX_MAX_SOURCE_BYTES")
             .env("CASS_EXCLUDE_PATHS", policy);
         if drop_root_privileges {
-            command.gid(65534).uid(65534);
+            command.gid(65534).uid(65534).env("TMPDIR", &child_tmp);
         }
         Ok(command.output()?)
     };
