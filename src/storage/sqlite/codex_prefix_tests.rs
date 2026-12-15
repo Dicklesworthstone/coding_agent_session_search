@@ -281,8 +281,11 @@ fn claude_prefix_redaction_requires_complete_source_and_exact_original_projectio
         "digest",
         "same mask",
         "sibling",
+        "role",
+        "order",
         "author",
         "timestamp",
+        "partial",
         "slice",
         "append",
     ] {
@@ -302,8 +305,17 @@ fn claude_prefix_redaction_requires_complete_source_and_exact_original_projectio
                 );
             }
             "sibling" => legacy.messages[1].content.push_str(" actual edit"),
+            "role" => legacy.messages[1].role = MessageRole::System,
+            "order" => {
+                legacy.messages.swap(0, 1);
+                legacy.messages[0].idx = 0;
+                legacy.messages[1].idx = 1;
+            }
             "author" => legacy.messages[1].author = Some("another writer".to_string()),
             "timestamp" => legacy.messages[0].created_at = Some(0),
+            "partial" => {
+                incoming.metadata_json["cass"]["claude_stable_prefix"]["partial"] = true.into();
+            }
             "slice" => incoming.messages.truncate(1),
             "append" => {
                 use std::io::Write;
@@ -333,6 +345,36 @@ fn claude_prefix_redaction_requires_complete_source_and_exact_original_projectio
         assert_eq!(fixture.metadata_columns(id)?, metadata);
         assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_checks_each_proof_and_preserves_benign_assignments() -> Result<()> {
+    let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+    legacy.metadata_json = fixture.conversation.metadata_json.clone();
+    let id = fixture.seed(&legacy)?;
+    let outcome = fixture.ingest(&fixture.conversation, true)?;
+    assert_eq!(outcome.conversation_id, id);
+    assert_eq!(outcome.updated_indices, [0]);
+
+    let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+    let key = StablePrefixProvider::ClaudeCode.metadata_key();
+    legacy.metadata_json["cass"][key] = fixture.conversation.metadata_json["cass"][key].clone();
+    legacy.metadata_json["cass"][key]["messages_blake3"] = serde_json::json!("0".repeat(64));
+    let id = fixture.seed(&legacy)?;
+    let before = fixture.rows(id)?;
+    assert!(fixture.ingest(&fixture.conversation, true).is_err());
+    assert_eq!(fixture.rows(id)?, before);
+    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+
+    let benign = CLAUDE_ASSIGNMENT.replace("DB_PASSWORD", "DB_PARAMETER");
+    let (fixture, legacy) = Fixture::claude_legacy(&benign)?;
+    let id = fixture.seed(&legacy)?;
+    let before = fixture.rows(id)?;
+    let outcome = fixture.ingest(&fixture.conversation, true)?;
+    assert!(outcome.updated_indices.is_empty() && outcome.inserted_indices.is_empty());
+    assert_eq!(fixture.rows(id)?, before);
+    assert_eq!(fixture.storage.fetch_messages(id)?[0].content, benign);
     Ok(())
 }
 
