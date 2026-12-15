@@ -1,4 +1,365 @@
-# Reality Check and Bridge Plan — refreshed 2026-11-21
+# Reality Check and Bridge Plan — refreshed 2026-12-15
+
+## Assessment for 2026-12-15 by StormyGlen
+
+**Local lexical search works. Hold the next release and treat existing
+archives and their outputs as sensitive.** On Linux the published binary
+indexed two providers and retrieved a decision with one evidence slot.
+It also returned a synthetic multiline credential in five outputs. An
+upgrade exposed an older assignment even when full indexing and health
+both returned success. Changing a Codex rollout to zstd caused repeatable
+indexing failures. Main contains YAML and compression fixes, but the
+recovery tests fail to compile and legacy privacy remains unproven.
+
+The safest immediate changes to user practice are small.
+
+1. For future-only exclusion, use `cass sources agents exclude openclaw
+   --keep-indexed-data`. The quickstart omits the flag. The default also
+   removes archived conversations for the connector, including named agents.
+   Re-including the connector does not recreate a missing source.
+2. For a search hit use its `source_path`, `source_id`, `conversation_id` and
+   one-based `line_number` with `view` or `expand`. For example, the tested
+   archive selector was `--source local --conversation-id 2 --message-index 2
+   -C 0 --json`. Use `-n` only for a physical line in the source.
+3. Treat output from existing archives as sensitive. A redaction flag alone
+   cannot establish that an artifact is safe. Check the actual bytes and
+   avoid sharing affected output. Preserve the only copy of historical data.
+
+### Evidence boundary
+
+This updates the November assessment below. The full governing files were
+read first (suite instructions, 1,392 project instruction lines and 4,338
+README lines). The survey included 93 planning, specification and related
+documents. Historical documents were inventoried and examined selectively,
+with the current README, contracts, release record and runtime taking
+precedence. In particular, the early design's six providers, automatic model
+acquisition and superseded installer plans are historical context. Current
+targets include opt-in models, the 35-provider registry, the answer-pack
+conformance matrix, swarm operations, logical archives and the Pages viewer.
+
+| What was measured | Identity and limits |
+|---|---|
+| Published executable | [v0.12.0](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.12.0), published Dec 7, commit `1aed88089927`. The Linux release archive SHA-256 was `c30cb7db027279622759f84eb382277e83e78119f443fe0f016dcdf8a08c82de`. Its extracted executable matched the installed binary, SHA-256 `ea407d986aba4ee9c2e245ae366f7a7c12129b26110002c64732b75cde62b744`. |
+| Distribution | [Homebrew](https://github.com/Dicklesworthstone/homebrew-tap/blob/main/Formula/cass.rb) and [Scoop](https://github.com/Dicklesworthstone/scoop-bucket/blob/main/cass.json) also listed 0.12.0. [crates.io](https://crates.io/crates/coding-agent-search) listed 0.7.0. Matching version strings alone cannot identify the code tested. |
+| Candidate | Clean `main` and remote `main` at `7471467ba61b8d44f3519c64c3c942860977c104`, also labeled 0.12.0, **34 commits and 174 changed files after the tag**. Static inspection and a distinct DSR/RCH gate apply to this source. Released-binary observations below do not qualify it. |
+| Scope | DSR probes used fresh private HOME, XDG, CASS and Codex directories, synthetic inputs, disabled refresh and update checks, robot output and a fixed executable digest. No user archive, destructive exclusion, live remote transport, external model, real terminal, browser deployment or multi-million-row performance test was exercised. |
+
+### What worked and what failed in the release
+
+**Fresh archive, repeat and append.** In 37 invocations, selftest left the
+archive absent, initial health returned 1, full indexing created two
+conversations with eight messages and health became 0. An unchanged pass
+preserved counts. Appending one complete Codex turn, with the fixture mtime
+aged past the writer window, gave nine messages and one matching new hit.
+Independent read-only SQLite checks found schema 24 and `quick_check=ok` at
+each step. The original input hashes survived the first index and reads.
+This isolates completed files. It says little about an active writer.
+
+The default two-provider query realized lexical search with
+`semantic_context_unavailable`. Explicit semantic returned 15, malformed
+date returned 2. Boolean, phrase, NOT, a miss, a provider filter and Cyrillic
+prefix `серв*` (including uppercase content) matched expected cardinalities.
+Sessions, timeline, doctor check, source inventory, schedule dry run and
+literal-path forget preview exited successfully. Those exits prove only the
+sampled operations. Model verification reported `not_acquired` and
+`all_valid=false` even though the command returned 0.
+
+Observed single samples were 1,290 ms full, 442 ms unchanged, 1,044 ms
+append, 30.64 ms for the first default CLI search including 4 ms search time,
+and 30–44 ms for healthy probes. No speedup or percentile follows. README
+distinguishes sub-60 ms engine time from roughly a second of CLI preflight on
+a 10 GB archive. The 50 ms health goal and the 30 s deadline are different
+quantities. Measure both successful latency and deadline failures.
+
+**Wrong evidence despite success.** README quickstart step 4 fed a search
+ordinal to `-n`. With Codex metadata in row 1, the question was physical
+row 2 and the answer row 3. The hit was message 2. Both raw commands exited
+0 on the question, both canonical commands returned the answer, and the
+pack cited message 2 and line 3. See `src/lib.rs` around 959 and 1548.
+The exclusion warning above follows `src/lib.rs` around 2956 and 134651 and
+README lines 964–973. The suggested named-agent preview
+`forget --agent openclaw/alice --json` returned usage exit 2. No purge ran.
+
+**Privacy across surfaces.** A fresh second archive repeated the issue with
+a Claude message containing a control word, a synthetic `DB_PASSWORD=`
+assignment, an inert indented value under YAML `password: |-` and a benign
+sibling. Search, canonical view, pack, ordinary HTML and messages-only HTML
+kept the control, removed the assignment value and **exposed the YAML value**.
+The first HTML export reported `policy=redact-secrets`,
+`redaction_applied=true` and `sensitive_output=false`. This narrows the
+November finding about prefixed assignments. The first runner also passed
+incompatible `--format json --json` flags to generic export. Its usage error
+and missing output are harness errors. Discard every dependent assertion,
+including negative scans of the empty output. Generic export stays unproven.
+
+`7471467b` changes the index-time and export redactor and Pages scanner.
+See `src/indexer/redact_secrets.rs`, `src/indexer/mod.rs` around 45050,
+`src/export.rs` and `src/pages/secret_scan.rs`. A new parser and memo
+fingerprint alone give no assurance about old canonical rows, snippets,
+retained services or old exports. Test **the first read after upgrade with
+the original source unavailable**, before allowing any repair. The presence
+of a fix in source makes this a qualification question for main.
+
+**Two reported regressions with different outcomes.** In the
+[Codex compression case](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/602),
+one two-message rollout indexed successfully. After preserving the plain
+fixture outside discovery and placing its zstd equivalent at the expected
+path, both incremental and full runs exited 9 with a prefix admission and
+parser reconciliation error. The old hit remained searchable. A separate
+compressed-from-start archive exited 0 for all three runs. Check
+`92746e72`, `8558228c` and `85eaf14a` against the same transition.
+
+For the [one-slot decision case](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/577),
+two Codex sessions repeated a question. One assistant supplied the CSV
+encoding decision, the other deferred. Swapping which session answered and
+using either the full question or two keywords yielded the correct cited
+answer in **four of four** runs. A first check incorrectly expected a clear
+home path. A second check verified redaction, the unique filename, the
+source turn, SHA-256, message index and archived text using the fixture's
+known local path. It did not establish that a masked path can be pasted
+directly. Verified citation identity and the truth of a claim remain separate.
+
+### Where the implementation stops
+
+The critical path is provider discovery and CASS projection, the source
+ledger and canonical transaction, derived publication, query admission, then
+the CLI, service or TUI consumer. Check every handoff against the same
+message identities. The lock and source show the uniform 20-package
+FrankenSQLite 0.4.12 family, asupersync 0.5.0, FAD at `42dc7bd0` and
+Frankensearch at `bc28e5e2` with the explicit `legacy_v9` policy. The
+production archive uses FrankenSQLite. C SQLite remains a development
+oracle and the external utility has recovery uses. CASS still owns
+provider-specific projection and search policy. Concurrent engine support
+does not certify throughput with multiple writers. The default writer is
+serialized. The Codex second-parse TODO is a cost concern.
+
+The most consequential incomplete wiring is visible without searching for
+TODOs. All seven sampled live swarm commands returned exit 0. The live
+branches in `src/lib.rs` around 13296–13601 route to these inputs.
+
+| Command | Released observation and source explanation |
+|---|---|
+| `swarm context-pack` | Zero candidates and no complete citation. `src/context_pack.rs:407` starts with an empty list and both readiness flags false. This differs from the working ordinary `pack`. |
+| `workflow-analytics`, `macros`, `resource-plan` | Zero records, seven macros with zero ready, six plans with two partial inputs. `workflow_analytics.rs:448`, `workflow_macros.rs:338` and `resource_plan.rs:489` lack live facts. Host observations are real. |
+| `replay-fixture`, `repro-capsule` | Zero events with `all_assertions_pass=true` and zero evidence references. `swarm_replay_fixture.rs:442` and `repro_capsule.rs:346` lack a selected incident. Empty assertions cannot verify a failure. |
+| `dashboard` | `observations_complete=false` and two unavailable sections. `operations_dashboard/projection.rs:41` supplies placeholders. `operations_dashboard.rs:25` subtracts two. Local repository intake is implemented. |
+
+Other consequential boundaries are explicit. The ordinary vector artifact
+has `owner_backed_progressive_reader=false` in `src/search/vector_index.rs:302`.
+`src/search/asset_state.rs` conservatively reports HNSW readiness false
+without admission. The TUI gates progressive use on runtime eligibility.
+Library APIs alone cannot prove that ordinary clients ever see a quality
+update. In `src/analytics/validate.rs:230` some missing tracks cannot be
+rebuilt from rollups. The tiny validation run returned two warnings and
+checked zero buckets. In `src/lib.rs:74192` cleanup may already have been
+applied when journal append fails. That crash window still needs a drill.
+
+### Upgrade test with the previous release
+
+**The most important additional result is an unsafe upgrade even for a
+credential pattern that fresh v0.12.0 indexing handles correctly.** I
+downloaded the [v0.11.0 Linux release](https://github.com/Dicklesworthstone/coding_agent_session_search/releases/tag/v0.11.0)
+and verified the archive and executable against the November digests below.
+A mixed two-provider upgrade retained all nine message IDs, indexes and
+bodies at schema 24, while two incremental runs returned 9 on the Claude
+prefix. A smaller controlled experiment used independent homes, one Claude
+conversation, a marker and configuration example with an ordinary sibling
+in the user message, and one assistant reply. All source bytes stayed fixed.
+
+| Input and writer | First incremental, repeat, full on v0.12.0 | What the reader saw |
+|---|---|---|
+| Benign `DB_PARAMETER` on v0.11.0 | 0, 0, 0 | Ordinary text retained |
+| Synthetic `DB_PASSWORD` on fresh v0.12.0 | 0, 0, 0 | Search, canonical view and pack hid the assignment value |
+| Same assignment indexed on v0.11.0 | **9, 9, 9** | Prefix mismatch at index 0. Search and canonical view exposed it. Pack hid it. Search still exposed it after full indexing. |
+| Same legacy assignment with original outside discovery | **0, 0, 0** | The same exposure in search and view. Pack hid it. Full indexing left the exposure intact. |
+| YAML block indexed on v0.11.0 | 0, 0, 0 | Search, canonical view and pack exposed the scalar. Full indexing left it visible. |
+
+All five health checks returned 0. A control marker remained visible in the
+tested reads. `franken_plan_source_prefix_overlap` in
+`src/storage/sqlite.rs:23322–23420` expects an already-redacted packet and
+requires exact equality of the stored and incoming message, including
+content. A changed redaction projection can therefore look like an edit to
+history. This provides a small reproducible case for investigating
+[issue 593](https://github.com/Dicklesworthstone/coding_agent_session_search/issues/593).
+It does not diagnose all 7,437 reported deferrals. Preserve the genuine edit
+guard. Test a versioned privacy migration separately from prefix admission.
+
+Read-only search with `--no-maintenance` returned 5 on the older Unicode
+schema sentinel with unchanged canonical bytes. A different neutral archive
+allowed ordinary lexical search before explicit migration. Moving the
+frozen copy also triggered a checkpoint path mismatch. Restoring a complete
+quiescent copy at its original path with v0.11.0 succeeded. Distinguish
+path binding, lexical schema and storage migration in recovery advice.
+
+The mixed archive also exercised bookmark add, tagged list, note search,
+file export and import into an isolated home. A v3 logical archive exported,
+verified and imported 58 records to a new destination. Independent readback
+confirmed schema, integrity and all nine message identities and bodies. This
+round trip preserves private data. An attempted retention example with an
+extra `--json` flag was rejected before mutation. The keep flag advice is
+based on the parser and implementation, with CLI acceptance still pending.
+
+### Numbered vision checklist and bridge
+
+**Working** means that the specified behavior ran end to end here.
+**Partial** includes a known limitation, an incomplete live input or a
+failing control. **Unproven** identifies implemented behavior requiring
+stronger evidence. **Stub** identifies a specific missing live input,
+even when the fixture renderer works. **Proposed** covers scope outside
+the current promise. References beginning with a dot are children of
+`coding_agent_session_search-2l1b0`. Other suffixes use the repository prefix.
+The last column gives the next decisive experiment or change and its owner.
+
+| # | User outcome | Evidence and status | What closes the remaining gap |
+|---|---|---|---|
+| 1 | Discover advertised providers | Partial. Release inventory 35, two exercised. README 468 says 35, line 2815 says 34. FAD plus CASS adapters in `src/connectors`. | Reconcile generated tables, compare per-provider real discovery, explicit file, watch, alias and exclusion fixtures against the inventory. `cooow`, .69 |
+| 2 | Preserve a provider's actual history | Partial. OpenCode and Aider fixes and opt-in Codex SQLite recovery exist in main. Child prompts, OMP forks and representation changes require independent checks. | Preserve identities and usage across checkpoints, collisions, changing formats and fallback. `gh590-opencode-session-parts`, `gh612-sqlite-recovery`, .92, .95, .98 |
+| 3 | Add requested providers responsibly | Proposed. DeepSeek Harness, Maka, Craft Agents, Alma, T3 and MiniMax Code are requests outside the 35. | Decide scope per provider. Require bounded parsing and privacy acceptance before advertising one. .112–.117 |
+| 4 | Store canonical history durably | Working for fresh, repeat and append on small input. `src/storage/sqlite.rs:4237` and 6825 set schema 24, semantic coverage. README 3101 still says 23. | Restore from a preserved old copy, migrate, interrupt and resume, compare logical identities and offline integrity. .4, .94, `scohn` |
+| 5 | Survive everyday upgrades | Partial. Reproduced #602. #593 reports 7,437 of 21,555 deferred after upgrade. #603 reports unchanged APFS data lost verification. | Account for every source and every publication disposition, then repeat with a quiet writer and a real append. .93–.96, `gh600-upgrade-index-stalls` |
+| 6 | Keep indexing work proportional | Unproven at scale. Source reuse, checkpoints and Quill publication exist. Reports #556–558 describe sparse IDs and repeated reads. | Count opened files, hashes, bytes, peak RSS and work to first result under varying CPU counts, interruption and a no-op. .46, .72, .86, `gh558-lexical-admissions` |
+| 7 | Keep watch and scheduled scans fresh | Partial. The schedule preview worked. Debounce, idle descriptors and active tails are different conditions. | Track append to searchable stable prefix and incomplete tail to completion. Measure stalled mounts, daemon overlap, restart and missed events. `watch-stable-prefix-ingest-v6ysi`, `quiet-writer-freshness-12p1f` |
+| 8 | Mirror only approved data | Partial. `src/raw_mirror*` captures chunks. Capacity exhaustion and visibility remain separate from compression. | Fill a bounded mirror and verify truthful coverage, resumption and exclusions. Round-trip old and compressed chunks before changing the format. `raw-mirror-paused-truth-i4cmb`, `mirror-chunk-compression-29ux5` |
+| 9 | Exclude or forget without losing unrelated history | Partial. Literal preview succeeded. Future-only and named-agent advice fail their contracts. Reports include very high memory on forget. | Fix the examples first. Exercise shared stores, missing originals, scoped tombstones, retained readers, restart and bounded rebuilds. .89, `fx9fd`, `gh565-forget-memory`, `fenc7` |
+| 10 | Diagnose and undo safely | Partial. Doctor check succeeded. Journal durability and damaged-archive recovery remain unqualified. | Fault-inject at intent, mutation, journal and restart. Compare recoverable outcomes on a disposable copy with independent integrity evidence. .107, `scohn`, .2–.6 |
+| 11 | Move a logical archive | Working for one 58-record v3 export, verification and new-destination restore. See `src/logical_archive`. | Extend the identity check to high watermarks, cross-version ordering, unknown versions and malformed input refusal. .34, .85 |
+| 12 | Find words, phrases and filters | Working on the sampled grammar. Fresh Cyrillic passed. Prior ASCII postings and accented queries need distinct checks. | Compare rebuilt and clean v9 postings and snippets with exact expected IDs. .97, `accented-lexical-proof-82z2k` |
+| 13 | Recover lexical assets atomically | Partial. `src/indexer` and `src/search/quill_bridge.rs` own replay and publication. | Test missing and damaged segments, interrupted publication, long-lived readers and a genuine stale witness. .46, .96, `h3jnv` |
+| 14 | Explain hybrid degradation | Working for absent assets. No implicit model acquisition observed. | Exercise corrupt, mismatched, offline and explicitly installed assets with requested and realized modes across CLI, service and TUI. .11, `ds7uy.4` |
+| 15 | Retrieve semantically and improve relevance | Unproven here. Native MiniLM, external models, title signals and reranking have separate entry points. | Verify opt-in installation, fingerprint, model-backed results, relevance by query class and same-model title ablation. `jyfuq.2`, .87, `gh467-native-attestation-mkx2b` |
+| 16 | See progressive updates and acceleration | Partial. Vector artifact and status admission limits described above. | Exercise ordinary clients with quality late, canceled and unavailable. Compare ANN recall with exact neighbors, shards and restart. `ds7uy`, `of9i7` |
+| 17 | Keep embeddings current and private | Partial. #587 reports 60+ frozen replays. #594 reports exhaustion at 12, 24 and 40 GB. #595 and #599 raise setup and density questions. | Separate actual input mutation from self-writes. Measure before-first-request cost, revoke while serving and compare spans. .99–.102, `962e8`, `gh561-external-coverage` |
+| 18 | Reuse a low-latency service | Unproven here. `src/search_service*` has persistent transports, pooling and page handling. | Compare cold CLI to warm stdio, MCP and socket results, deadline, cancellation, generation change and client disconnect. .11, .32, `o9ixv` |
+| 19 | Automate safely with robot output | Partial. Discovery and sampled errors work. An invalid forget preview suggested unrelated view help. | Check schema, actionable error kinds, effective filters, budget truncation, goldens and guide across accepted and rejected forms. .19, .26, .69, .85 |
+| 20 | Navigate, cite and trust evidence | Partial. Correct decision selection in four trials, wrong quickstart coordinates. The answer-pack matrix still lists partial work. | Reopen real minimal hits, masked citations with authorized context, and archive-only results. Verify omissions, scope and independent corroboration. .20, .90, .103 |
+| 21 | Use live swarm operations | Stub inputs and partial coverage detailed above. Repository and host observation have substance. | Exercise positive, empty, unavailable, stale and denied live input independently. .16–.18, .108–.111 |
+| 22 | Run guided actions and collect support evidence | Partial. Guided adapters, diagnostic receipts and trust metadata exist. | Compare preview, allowed application, refusal, verification and redacted support output. Verify no accidental mutation from advice. .19, .107, `5u82n` |
+| 23 | Work interactively | CLI bookmark round trip working. Real terminal behavior unproven here. `src/ui/app.rs` contains the event, rendering and worker paths. | Measure first frame, typing to paint, resize, stale-worker cancellation, detail, shared bookmarks, recording privacy and terminal restoration on named hosts. .22, .54, `tyvd1` |
+| 24 | Count usage and repair drift | Partial. Empty-track warnings and rollup limits above. | Establish independent token/cost truth on known revisions. Rebuild recoverable tracks in isolation and retain unknowns. Measure filtered memory. .21, .106, `xn5a4` |
+| 25 | Share redacted evidence | Partial with confirmed fresh and upgrade defects. Raw and archive paths can carry the same sensitive input. | Compare first upgrade read, post-reindex, revoked, source-gone, service and export cases with byte-level positive and negative controls. .84, .88, .119, .128, `gh551-json-tool-result-redaction-3awos` |
+| 26 | Share encrypted HTML and Pages | Partial. 53 worker tests passed with zero skips. No browser or end-to-end cryptographic lifecycle claim. | Use the named DSR browser lane with candidate-built artifacts. Verify password, recovery, revoked key, corruption, mobile memory, offline reload and search. .23, `browser-e2e-lane-bnueb` |
+| 27 | Sync multiple machines safely | Unproven in this run. `src/sources` and transports implement additive ingestion. | Test two hosts with colliding paths, scoped identity, interrupted transfer, fallback transport, no-op, deletions and exclusions. .24, `av59c` |
+| 28 | Control network use and startup | Partial. README line 216 promises no calls home. Lines 3870 onward and `src/ui/app.rs:5773` describe a release check. | Explain the request and `CASS_SKIP_UPDATE`, prove disabled and offline paths, separate explicit model and remote operations. No evidence here of session uploads. .26, .69 |
+| 29 | Consume standalone transcripts | Partial. `862e9d39`, `bab61342` and `b7a3a8f4` add caller-owned decoding, a bounded consumer and structured Codex parts. | Prove principal isolation and bounded replay in a separate consumer with no ambient discovery or network. Audit resolved runtime features per target. `fos-ucr-32-1my`, .104–.105 |
+| 30 | Meet responsiveness and concurrency goals | Unproven. Tiny elapsed times do not settle archive-scale latency or writer scaling. | On 10k+ conversations test term and prefix under 100 ms, suffix and Boolean under 500 ms, nested under 2 s per `docs/PERFORMANCE.md`. Measure TUI and whole-job latency independently. .11, .22, .29 |
+| 31 | Install and update a qualified build | Partial. Public release exists. Candidate has red gates. | Reproduce the exact package per platform, verify installed digest and offline selftest, upgrade a copy and retain every stage receipt. .25, `5v57k`, `release-regressions-32lfj` |
+
+### Gate status and reproducible evidence
+
+The candidate is **red**. DSR recorded identical source snapshots before
+and after the run. Its private quality registry invoked `scripts/gate.sh`
+through RCH with remote execution required, baseline `v0.12.0`, the default
+integrations plus `cli_view_archive`, `no_github_actions` and
+`spec_connector_enumeration_completeness`. Job `30153579805278256` on
+`hz3` reported source content SHA-256
+`fe3b123ea0cf5a70523c2ee5c7a218d997cd08ff40b9ccb3921ae70315e66e13`.
+
+- The captured **stream** showed `STAGE=source-identity EXIT=0`,
+  `STAGE=source-freshness EXIT=0`, `STAGE=fmt EXIT=1` and
+  `STAGE=clippy EXIT=101`. The formatter reported 17 differences across
+  `src/indexer/watch_codex_preflight_tests.rs`, `src/storage/sqlite.rs`
+  and `tests/connector_opencode.rs`.
+- All-target Clippy failed while compiling the library tests. Four E0277
+  diagnostics point to `src/storage/sqlite/codex_prefix_tests/sqlite_recovery_tests.rs`
+  lines 185, 253, 364 and 417. Calling `unwrap_err()` requires a debug
+  representation of the success value. `InsertOutcome` at
+  `src/storage/sqlite.rs:8301` lacks it. The last case returns a vector of
+  that type. Preserve all the rejection assertions when fixing the tests.
+- A local quota error left the separate gate receipt empty. RCH then
+  stopped during the next build with E330, `monitor_unavailable`, and
+  unconfirmed completion. It did not establish actual free space on the
+  worker. The final collector reported `STAGE=rch EXIT=1` and
+  `EXIT=missing` for the inner stages. The stream diagnoses failures but
+  cannot replace a complete receipt. **No candidate Rust test counts,
+  goldens or UBS pass can be credited.** No local build fallback ran.
+- DSR host health reported errors for hetzner1, mmini, trj and wlap. This
+  snapshot concerns configured DSR hosts. The RCH admission above was
+  separate. The older macOS failures and Linux timeout in `CHANGELOG.md`
+  around 679–710 describe prior qualification and cannot be projected onto
+  this revision. The strict UBS hold in project instructions still applies.
+- The DSR Node run of `tests/pages/crypto-worker-admission.test.mjs`,
+  `tests/pages_crypto_prefetch.mjs` and
+  `tests/pages/crypto-worker-unlock.test.mjs` passed all 53 tests.
+  It exercised worker logic independently of the Rust failure.
+
+DSR check-log SHA-256 values identify the observations. The fixture logs
+are private, machine-local and temporary. The linked tasks carry inputs,
+controls and expected outcomes so replication does not depend on their
+retention. A red harness can still contain useful individual observations.
+
+| Run | Exit | Log SHA-256 |
+|---|---|---|
+| Release lifecycle with locator and privacy failures | 1 | `cd05b2da1a5401da06c4cd7cf8c6563c008f1b87caaeb3557162e2de4a14c9b6` |
+| Five-surface privacy and live observations | 1 | `fe47a677c5b6ad5dfefa79982955e31f444ae598d21b36a0ddeb115dcc8ebb58` |
+| Compression and original literal-path assertion | 1 | `d3aceba120b75235309b9368a3392132259ee69e24f065be71186d591f945c6b` |
+| Independent decision and citation checks | 0 | `c0b5220c4b33c4feed1664cd560e1eb11db09c20db13f986d0547f953bdd538b` |
+| Mixed upgrade, bookmarks and logical archive | 1 | `dc9c0ca6e8e9f26e5e14dee386a15cca276e8301c411e36a5e6972b40c7997a6` |
+| Five controlled redaction and upgrade branches | 1 | `71e664113a438ce732df0310dba8a37d998e1e0bb9c083a17c4547e31667cb1c` |
+| Neutral upgrade and same-path rollback, matching exact turn rather than hit count | 0 | `935d9699da32993184f9f1cd434928ab195f94cd40372786ddfc1662d74e8421` |
+| Pages worker tests | 0 | `03b44fdce1bae075d20d2829ef7bb0625c5f3238a0d4a03bc2de311d2eff7836` |
+| Candidate DSR/RCH diagnostic stream | 1 | `243be35039793cfe6c607d8123704af897884ca9600446c7db2c655539380a8a` |
+
+### Would completing the existing tracker deliver the vision?
+
+**No.** The original 2,534 records comprised 2,306 closed, 80 open, 107 in
+progress, 40 blocked and one tombstone. The tracker already covered most
+subsystems, including raw export safety, metadata generation, scaled retrieval,
+real terminals, fleet sync, browser qualification and exact release artifacts.
+Some tasks still describe older releases or dependency pins. A task count
+cannot prove that the same artifact survives the transitions between them.
+
+The clearest **NO_BEAD** cases were the specific first-read privacy test on
+old data, a changed redaction projection that blocks reconciliation, the
+future-only example that selects a purge, the canonical/physical quickstart
+mismatch and the newly observed compiler and formatting failures. The prior
+broad tasks did not explicitly own these reproductions. The live context,
+preflight, incident and dashboard inputs also needed concrete acceptance
+criteria distinct from renderer work.
+
+Of 48 open GitHub reports at the snapshot, 22 had a direct number in a
+tracker ID, title, description or external reference. The remaining 26 are
+now linked explicitly. A missing number did not always mean missing work.
+For #604 the upstream report already named `fos-ucr-32-1my`. The new task
+checks its consumer. For #577 an older comment and the successful release
+test argue for regression coverage before changes to ranking. For #602 and
+#586 the question is behavior across versions. No GitHub issue was closed.
+
+### Execution order and handoff
+
+| Order and size | Work that can start | Evidence required to advance |
+|---|---|---|
+| P0, small | .89 correct exclusion advice, .118 restore test compilation. In parallel fix .90 locators and .91 formatting. | Execute the real examples in isolated homes (.120). Demand a complete, positive test receipt on the repaired digest (.127). |
+| P0, large | .88 protect first reads and .128 reconcile changed protection without authorizing genuine edits. Coordinate with .84 and #547. | .119 must show no exposed control secret on current or legacy paths, with and without source, through interrupted repair, revocation and restart. Preserve benign siblings and historical evidence. |
+| P1, large | .92–.97 preserve upgrade identities and lexical publication. .107 make maintenance outcomes durable. | .121 compares a frozen manifest to canonical and indexed identities. .125 includes the independent doctor crash and analytics recovery drill. |
+| P1, large | .99–.102 isolate frozen replay, memory, setup and span counts. Keep a separate fresh control. | .122 exercises interrupted and live mutation cases with retained readers. Require measured resource bounds, safe degradation and no disclosure to readers or embedders after revocation. |
+| P2, medium to large | .98, .103–.106 and .108–.111 cover OpenCode prompt scope, decision retrieval, consumer isolation, analytics and live evidence. | .123–.125 require explicit observations, deterministic failure controls and absence of unauthorized effects. Preview and an actually empty observation must remain distinguishable. |
+| P3, per-provider decision | .112–.117 are independent proposals. | .126 defines reusable provider proof. A proposal never blocks the current release merely by existing. |
+| Release decision, large | .11, .22–.25, `release-regressions-32lfj`, `release-infra-dsr-capacity-ytp3b` and `5v57k` retain their responsibilities. | Re-run the unchanged gates against one exact digest. Require terminal counts and platform receipts. Publish failures, timeouts and skips separately. Hold the candidate until required evidence exists. |
+
+Two revisions strengthened the plan. The first replaced feature presence
+with outcomes for an actual person reopening, sharing or recovering a turn.
+The second paired fresh and upgraded archives with controlled changes in
+source availability, version and authority. Five reviews checked issue
+coverage, proof quality, dependencies, negative controls and final graph
+consistency. They added the redaction-transition reproduction and kept
+unrelated proposals off the release path.
+
+The authoritative JSONL now contains **41 new open tasks** (.88–.128,
+label `reality-check-20261215`), including nine cross-feature test tasks,
+24 blocking edges and 42 related links. All 2,534 prior records are
+byte-identical in the same order. The existing local database reported a
+recovery error, so a private import, `br` edits and `br sync --flush-only`
+produced the new records. Only the two additive hunks were published. The
+original database was left in place. `br --no-db ready --label
+reality-check-20261215 --json` returned 33 ready tasks. `br --no-db dep
+cycles --include-closed --json` found zero cycles. Final `bv` JSONL triage
+reported 121 open, 107 in progress, 40 blocked and 194 actionable across
+268 unfinished items. Its plan identified 89 tracks. Its insights skipped
+cycle enumeration above 2,000 nodes, so the explicit `br` result matters.
+No existing status, quality gate, production implementation or release
+changed in this assessment.
+
+---
 
 ## Assessment: 2026-11-21 (GreenCondor)
 
