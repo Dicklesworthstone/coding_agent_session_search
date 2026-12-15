@@ -729,31 +729,44 @@ impl StablePrefixSnapshot {
 /// bodies. Raw extras can be compacted at a size threshold; they are not stable
 /// indexed-message identities and cannot authorize append-only storage.
 pub(crate) fn messages_digest(messages: &[NormalizedMessage]) -> Result<String> {
-    struct HashWriter(blake3::Hasher);
-    impl Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = HashWriter(blake3::Hasher::new());
+    let mut digest = ProjectionDigest::default();
     for message in messages {
-        serde_json::to_writer(
-            &mut writer,
-            &(
-                message.idx,
-                &message.role,
-                &message.author,
-                message.created_at,
-                &message.content,
-            ),
+        digest.push(
+            message.idx,
+            &message.role,
+            message.author.as_deref(),
+            message.created_at,
+            &message.content,
         )?;
-        writer.write_all(b"\0")?;
     }
-    Ok(writer.0.finalize().to_hex().to_string())
+    Ok(digest.finish())
+}
+
+/// Stream the same projection from a parser packet or from bounded archive
+/// rows. The receipt format is the JSON tuple followed by one NUL per row.
+#[derive(Default)]
+pub(crate) struct ProjectionDigest(blake3::Hasher);
+
+impl ProjectionDigest {
+    pub(crate) fn push(
+        &mut self,
+        idx: i64,
+        role: &str,
+        author: Option<&str>,
+        created_at: Option<i64>,
+        content: &str,
+    ) -> Result<()> {
+        serde_json::to_writer(
+            &mut self.0,
+            &(idx, role, author, created_at, content),
+        )?;
+        self.0.update(&[0]);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
 }
 
 thread_local! {

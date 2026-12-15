@@ -16984,6 +16984,7 @@ impl FrankenStorage {
         defer_analytics_updates: bool,
     ) -> Result<InsertOutcome> {
         if matches!(conv.agent_slug.as_str(), "codebuff" | "chatgpt" | "aider")
+            || claude_redaction_candidate(conv)
             || opencode_v2_snapshot(conv)
             || codex_recovery::snapshot(conv)
             || self.codex_sqlite_recovery_promotion_needed(conv)?
@@ -20444,6 +20445,14 @@ impl FrankenStorage {
                 resegmented_any = true;
             }
             let revision_start = native_revisions.len();
+            if claude_redaction_candidate(&normalized_conv) {
+                franken_repair_claude_redaction(
+                    &tx,
+                    agent_id,
+                    &normalized_conv,
+                    &mut native_revisions,
+                )?;
+            }
             let codebuff_conv = franken_reconcile_codebuff_messages(
                 &tx,
                 agent_id,
@@ -23319,6 +23328,217 @@ fn franken_check_source_canonical_identity(
         matches == Some(1),
         "source canonical target disagrees with its exact external identity"
     );
+    Ok(())
+}
+
+fn claude_redaction_candidate(conv: &Conversation) -> bool {
+    conv.agent_slug == "claude_code"
+        && source_prefix_packet(conv)
+        && conv.external_id.as_deref().is_some_and(|id| !id.is_empty())
+        && conv.messages.iter().any(|m| m.content.contains("[REDACTED]"))
+        && crate::indexer::redact_secrets::redaction_enabled()
+}
+
+impl FrankenStorage {
+    /// The indexer must withdraw the previous lexical generation before a
+    /// same-ID revision. Repeat the proof inside the canonical transaction.
+    pub(crate) fn claude_redaction_repair_needed(&self, conv: &Conversation) -> Result<bool> {
+        if !claude_redaction_candidate(conv) {
+            return Ok(false);
+        }
+        let conv = normalized_conversation_for_storage(conv);
+        let mut tx = self.conn.transaction()?;
+        let plan = claude_redaction_plan(&tx, &conv);
+        tx.rollback().context("roll back Claude redaction preflight")?;
+        Ok(plan?.is_some())
+    }
+}
+
+struct ClaudeRedactionPlan {
+    conversation_id: i64,
+    agent_id: i64,
+    started_at: Option<i64>,
+    // Packet position, canonical message ID and original byte length.
+    changed: Vec<(usize, i64, i64)>,
+}
+
+/// A legacy projection may be replaced only when it proves the complete
+/// unredacted parser tuple stream AND the original source bytes. In particular,
+/// two different secrets mapping to the same marker are not interchangeable.
+/// Missing evidence falls through to the ordinary strict prefix comparison.
+fn claude_redaction_plan(
+    tx: &FrankenTransaction<'_>,
+    conv: &Conversation,
+) -> Result<Option<ClaudeRedactionPlan>> {
+    use crate::connectors::codex::stable_prefix::ProjectionDigest;
+    use crate::indexer::redact_secrets::redact_content;
+
+    let Some(receipt) = source_prefix_receipt(conv)? else {
+        return Ok(None);
+    };
+    if receipt.partial
+        || receipt.admitted_bytes != receipt.committed_bytes
+        || receipt.message_count != conv.messages.len()
+    {
+        return Ok(None);
+    }
+    let Some((id, agent_id, started_at)) = tx
+        .query_row_map(
+            "SELECT id, agent_id, started_at FROM conversations
+             WHERE source_id = ?1 AND external_id = ?2 AND source_path = ?3
+               AND agent_id = (SELECT id FROM agents WHERE slug = 'claude_code')",
+            fparams![
+                conv.source_id.as_str(),
+                conv.external_id.as_deref(),
+                path_to_string(&conv.source_path)
+            ],
+            |row| Ok((row.get_typed::<i64>(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    // The common replay needs neither a second source read nor unbounded
+    // hydration. Check just the rows carrying the current replacement marker.
+    let mut drift = false;
+    for msg in &conv.messages {
+        if msg.content.contains("[REDACTED]")
+            && tx
+                .query_row_map(
+                    "SELECT 1 FROM messages WHERE conversation_id = ?1 AND idx = ?2
+                     AND content IS NOT ?3",
+                    fparams![id, msg.idx, msg.content.as_str()],
+                    |row| row.get_typed::<i64>(0),
+                )
+                .optional()?
+                .is_some()
+        {
+            drift = true;
+            break;
+        }
+    }
+    if !drift {
+        return Ok(None);
+    }
+    let metadata = franken_source_integrity_metadata(tx, id)?;
+    let mirror = &metadata["cass"]["raw_mirror"];
+    if mirror["schema_version"].as_u64() != Some(1)
+        || mirror["source_size_bytes"].as_u64() != Some(receipt.committed_bytes)
+        || mirror["source_content_blake3"].as_str() != Some(receipt.blake3.as_str())
+    {
+        return Ok(None);
+    }
+    if let Some(old) = crate::connectors::codex::metadata_receipt(&metadata)?
+        && (old.partial
+            || old.provider != receipt.provider
+            || old.source_path != receipt.source_path
+            || old.committed_bytes != receipt.committed_bytes
+            || old.blake3 != receipt.blake3
+            || old.messages_blake3 != receipt.messages_blake3)
+    {
+        return Ok(None);
+    }
+    let mut digest = ProjectionDigest::default();
+    let mut changed = Vec::new();
+    for (position, msg) in conv.messages.iter().enumerate() {
+        if i64::try_from(position)? != msg.idx {
+            return Ok(None);
+        }
+        let Some((message_id, body)) = tx
+            .query_row_map(
+                "SELECT id, content FROM messages INDEXED BY sqlite_autoindex_messages_1
+                 WHERE conversation_id = ?1 AND idx = ?2
+                   AND (CASE WHEN role = 'assistant' THEN 'agent' ELSE role END) IS ?3
+                   AND author IS ?4 AND created_at IS ?5 AND typeof(content) = 'text'
+                   AND length(CAST(content AS BLOB)) <= ?6",
+                fparams![
+                    id,
+                    msg.idx,
+                    role_as_str(&msg.role),
+                    msg.author.as_deref(),
+                    msg.created_at,
+                    LEXICAL_MAX_MESSAGE_CONTENT_BYTES_DEFAULT as i64
+                ],
+                |row| Ok((row.get_typed::<i64>(0)?, row.get_typed::<String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let role = match msg.role {
+            MessageRole::Agent => "assistant",
+            _ => role_as_str(&msg.role),
+        };
+        digest.push(msg.idx, role, msg.author.as_deref(), msg.created_at, &body)?;
+        if body != msg.content {
+            if redact_content(&body) != msg.content {
+                return Ok(None);
+            }
+            changed.push((position, message_id, i64::try_from(body.len())?));
+        }
+    }
+    if changed.is_empty() || digest.finish() != receipt.messages_blake3 {
+        return Ok(None);
+    }
+    receipt.validate_source()?;
+    if fs::symlink_metadata(&receipt.source_path)?.len() != receipt.committed_bytes {
+        return Ok(None);
+    }
+    Ok(Some(ClaudeRedactionPlan {
+        conversation_id: id,
+        agent_id,
+        started_at,
+        changed,
+    }))
+}
+
+/// Preserve message IDs, coordinate identity and the source mirror. The normal
+/// prefix planner still validates the complete packet after these revisions.
+/// Any refusal rolls back the bodies, projections and source completion.
+fn franken_repair_claude_redaction(
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    conv: &Conversation,
+    revisions: &mut Vec<NativeMessageRevision>,
+) -> Result<()> {
+    let Some(plan) = claude_redaction_plan(tx, conv)? else {
+        return Ok(());
+    };
+    anyhow::ensure!(plan.agent_id == agent_id, "Claude agent identity changed");
+    let id = plan.conversation_id;
+    for (position, message_id, previous_content_chars) in plan.changed {
+        let message = &conv.messages[position];
+        let (json, bin) = franken_message_insert_payload(message)?;
+        let updated = tx.execute_compat(
+            "UPDATE messages SET content = ?1, extra_json = ?2, extra_bin = ?3
+             WHERE conversation_id = ?4 AND idx = ?5 AND id = ?6",
+            fparams![
+                message.content.as_str(),
+                json.as_deref(),
+                bin.as_deref(),
+                id,
+                message.idx,
+                message_id
+            ],
+        )?;
+        anyhow::ensure!(updated == 1, "Claude redaction target disappeared");
+        // Excerpts may consist of only the value, with no identifying key.
+        tx.execute_compat(
+            "UPDATE snippets SET snippet_text = NULL WHERE message_id = ?1",
+            fparams![message_id],
+        )?;
+        revisions.push(NativeMessageRevision {
+            agent_slug: conv.agent_slug.clone(),
+            projection_needed: true,
+            conversation_id: id,
+            started_at: plan.started_at,
+            source_id: conv.source_id.clone(),
+            previous_content_chars,
+            fts: FtsEntry::from_message(message_id, message, conv),
+            message: message.clone(),
+        });
+    }
+    record_semantic_conversation_changes(tx, &[id], true)?;
     Ok(())
 }
 
