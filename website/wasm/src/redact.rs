@@ -9,10 +9,9 @@
 //!
 //! cass keeps its compiled pattern table private, so this module lists the sixteen public pattern
 //! constants under their names, and proves the list complete and in cass's order: it recomputes
-//! `redaction_algorithm_fingerprint` (blake3 over the pattern sources and the marker) from this list,
-//! and the reply says whether the two agree.
+//! the policy fingerprint over this list with the indexer's YAML header and marker. The YAML
+//! matcher also checks indentation, so its evidence comes directly from the native span iterator.
 
-use std::cell::RefCell;
 use std::time::Instant;
 
 use once_cell::sync::Lazy;
@@ -51,17 +50,6 @@ pub const PATTERNS: [(&str, &str); 16] = [
 static COMPILED: Lazy<Vec<Regex>> =
     Lazy::new(|| PATTERNS.iter().map(|(_, source)| Regex::new(source).expect("cass's pattern compiles")).collect());
 
-/// `redaction_algorithm_fingerprint`'s construction (redact_secrets.rs:1147) over [`PATTERNS`].
-fn fingerprint_of_this_list() -> String {
-    let mut hasher = blake3::Hasher::new();
-    for (_, source) in PATTERNS {
-        hasher.update(source.as_bytes());
-        hasher.update(&[0]);
-    }
-    hasher.update(REDACTED.as_bytes());
-    format!("redact-v5:{}", hasher.finalize().to_hex())
-}
-
 #[derive(Deserialize)]
 struct Input {
     text: String,
@@ -76,11 +64,11 @@ pub fn redact(input: &str) -> Result<Value, String> {
     let started = Instant::now();
 
     // The plain-text pass, recording each span it replaces.
-    let spans: RefCell<Vec<(usize, usize)>> = RefCell::new(Vec::new());
+    let mut spans = Vec::new();
     let base = text.as_ptr() as usize;
     let plain = redact_text_with_additional_patterns(text, std::iter::empty::<&Regex>(), |span| {
         let start = span.as_ptr() as usize - base;
-        spans.borrow_mut().push((start, start + span.len()));
+        spans.push((start, start + span.len()));
         REDACTED
     })
     .into_owned();
@@ -89,16 +77,22 @@ pub fn redact(input: &str) -> Result<Value, String> {
     let plain_ms = ms(started);
 
     let mut shift = 0isize;
+    let mut yaml = rs::yaml_secret_spans(text).peekable();
     let spans: Vec<Value> = spans
-        .into_inner()
         .into_iter()
         .map(|(start, end)| {
-            let patterns: Vec<&str> = COMPILED
+            let mut patterns: Vec<&str> = COMPILED
                 .iter()
                 .zip(PATTERNS)
                 .filter(|(regex, _)| regex.find_iter(text).any(|m| m.start() < end && m.end() > start))
                 .map(|(_, (name, _))| name)
                 .collect();
+            while yaml.peek().is_some_and(|span| span.end <= start) {
+                yaml.next();
+            }
+            if yaml.peek().is_some_and(|span| span.start < end) {
+                patterns.push("yaml_block_scalar");
+            }
             let (s16, e16) = (utf16_at(text, start), utf16_at(text, end));
             let out_start = s16 as isize - shift;
             shift += (e16 - s16) as isize - REDACTED.len() as isize;
@@ -122,7 +116,7 @@ pub fn redact(input: &str) -> Result<Value, String> {
         "structured": stored != plain,
         "spans": spans,
         "fingerprint": fingerprint,
-        "fingerprint_matches": fingerprint == fingerprint_of_this_list(),
+        "fingerprint_matches": fingerprint == rs::fingerprint_for_patterns(PATTERNS.map(|(_, source)| source)),
         "ms": plain_ms,
     });
     if request.sources {

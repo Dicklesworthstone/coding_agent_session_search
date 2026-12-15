@@ -2725,7 +2725,11 @@ fn gh601_opencode_1x_store_with_seqless_session_message_indexes_cleanly() -> any
             );
         }
         let hits = gh590_hits(&home, &data, "1", "gh601seqlessneedle")?;
-        assert_eq!(hits.len(), usize::from(populated), "populated={populated}: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            usize::from(populated),
+            "populated={populated}: {hits:?}"
+        );
     }
     Ok(())
 }

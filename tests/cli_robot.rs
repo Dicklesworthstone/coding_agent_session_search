@@ -6331,6 +6331,41 @@ fn pack_echoes_the_effective_interpretation() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[test]
+fn pack_keeps_structured_values_out_of_output_and_diagnostics() -> Result<(), Box<dyn Error>> {
+    let data_dir = shared_search_demo_data();
+    for flags in [&["--json"][..], &["--json", "--timeout", "1"], &[]] {
+        let output = base_cmd()
+            .args([
+                "pack",
+                r#"{"pin":"cobaltnewt","note":"visiblequery"}"#,
+                "--mode",
+                "lexical",
+                "--request-id",
+                "DB_PASSWORD=rivercrossing",
+                "--data-dir",
+                data_dir,
+            ])
+            .args(flags)
+            .env("RUST_LOG", "info")
+            .output()?;
+        assert!(output.status.success(), "pack failed with {flags:?}");
+        let stdout = String::from_utf8(output.stdout)?;
+        let stderr = String::from_utf8(output.stderr)?;
+        for marker in ["cobaltnewt", "rivercrossing"] {
+            assert!(!stdout.contains(marker), "stdout leaked {marker}");
+            assert!(!stderr.contains(marker), "stderr leaked {marker}");
+        }
+        assert!(stdout.contains("visiblequery"));
+        if !flags.is_empty() {
+            let payload: Value = serde_json::from_str(&stdout)?;
+            assert_eq!(payload["privacy"]["redaction_applied"], true);
+            assert!(payload["budget"]["recommended_next_probe"].is_null());
+        }
+    }
+    Ok(())
+}
+
 /// 2l1b0.68: the database path's source distinguishes `--db`,
 /// `CASS_DB_PATH` and the data dir, and a preset window names its flag on
 /// both bounds it sets.

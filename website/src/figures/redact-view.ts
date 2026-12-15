@@ -17,10 +17,10 @@ export const MARKER = "[REDACTED]";
 
 type Span = RedactReply["spans"][number];
 
-/** One redaction as the output shows it: the secret it replaced (seen only while it collapses), the marker, and the patterns that caught it. */
+/** Animate a fixed mask. Even hidden output markup and animation keys must be independent of the secret. */
 function mark(s: Span) {
   const tag = s.patterns.length ? s.patterns.join(" · ") : "redacted";
-  return `<span class="rx-x" data-k="${signature(`${s.text}\u0000${s.patterns.join()}`)}"><mark class="rx-m"><span class="rx-was" aria-hidden="true">${escape(s.text)}</span><span class="rx-r">${MARKER}</span></mark><span class="rx-tag"><span class="sr"> caught by </span>${escape(tag)}</span></span>`;
+  return `<span class="rx-x" data-k="${signature(tag)}"><mark class="rx-m"><span class="rx-was" aria-hidden="true">••••••••</span><span class="rx-r">${MARKER}</span></mark><span class="rx-tag"><span class="sr"> caught by </span>${escape(tag)}</span></span>`;
 }
 
 /**
@@ -81,10 +81,10 @@ export function countHtml(r: RedactReply) {
   return `<b>${n}</b> redacted<span class="rx-by"> · <b>${fired}</b> ${fired === 1 ? "pattern" : "patterns"}${r.structured ? " · JSON by field" : ""}</span>`;
 }
 
-/** The sixteen patterns, each with its count: lit when it caught something here. */
+/** The native YAML matcher also checks indentation, independently of the regex list. */
 export function tallyHtml(names: string[], r: RedactReply) {
   const counts = tally(r);
-  return names
+  return [...names, "yaml_block_scalar"]
     .map((name) => {
       const n = counts.get(name) ?? 0;
       return `<li data-p="${escape(name)}"${n ? " data-on" : ""}><code>${escape(name)}</code><b>${n}</b></li>`;

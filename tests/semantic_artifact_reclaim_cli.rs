@@ -123,6 +123,11 @@ fn stale_approval_and_live_writer_fail_without_deleting_any_candidate() -> Resul
     let stale = command(data, &["--apply", "--plan-fingerprint", fingerprint])?;
     assert_eq!(stale.status.code(), Some(1));
     assert!(stale.stdout.is_empty());
+    let failure: Value = serde_json::from_slice(&stale.stderr)?;
+    assert_eq!(failure["error"]["code"], 1);
+    assert_eq!(failure["error"]["kind"], "recovery_failed");
+    assert_eq!(failure["error"]["retryable"], false);
+    assert!(failure["error"]["hint"].is_string());
     assert!(
         serde_json::from_slice::<Value>(&stale.stderr)?["error"]["message"]
             .as_str()

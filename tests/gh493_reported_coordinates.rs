@@ -122,10 +122,25 @@ impl Fixture {
         }
     }
 
-    fn follow(&self, command: &str, number: usize, context: usize) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_cass"))
-            .arg("--db")
+    fn cli(&self) -> Command {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_cass"));
+        cli.arg("--db")
             .arg(&self.db)
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_VIEW_BUDGET_MS", "30000")
+            .env_remove("CASS_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .env_remove("CASS_TEST_VIEW_SLOW_MS");
+        cli
+    }
+
+    fn follow(&self, command: &str, number: usize, context: usize) -> Output {
+        self.cli()
             .arg(command)
             .arg(&self.path)
             .args([
@@ -141,16 +156,6 @@ impl Fixture {
                 &context.to_string(),
                 "--json",
             ])
-            .env("HOME", self.root.path())
-            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
-            .env("XDG_DATA_HOME", self.root.path().join("data"))
-            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
-            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
-            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
-            .env("CASS_VIEW_BUDGET_MS", "30000")
-            .env_remove("CASS_OUTPUT_FORMAT")
-            .env_remove("TOON_DEFAULT_FORMAT")
-            .env_remove("CASS_TEST_VIEW_SLOW_MS")
             .output()
             .unwrap()
     }
@@ -236,6 +241,56 @@ fn pretty_printed_json_is_not_treated_as_a_message_numbered_file() {
         assert_eq!(result[0]["message_index"], 541);
         assert_eq!(result[0]["is_target"], true);
     }
+}
+
+#[test]
+fn printed_history_examples_open_the_archived_answer() -> anyhow::Result<()> {
+    let fixture = Fixture::new(false);
+    let output = fixture
+        .cli()
+        .args(["--color=never", "robot-docs", "examples"])
+        .output()?;
+    assert!(output.status.success());
+    let docs = String::from_utf8(output.stdout)?;
+    let section = docs
+        .split_once("# Quick project history")
+        .expect("history recipes")
+        .1
+        .split("\n# ")
+        .next()
+        .expect("history body");
+    assert!(section.contains("source_path,line_number,agent,source_id,conversation_id"));
+    for command in ["view", "expand"] {
+        let recipe = section
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(&format!("cass {command} ")))
+            .expect("history follow-up");
+        for field in ["SOURCE_PATH", "SOURCE_ID", "CONVERSATION_ID", "LINE_NUMBER"] {
+            assert!(recipe.contains(&format!("\"${field}\"")), "{recipe}");
+        }
+        // Substitute a single argument per quoted field. Never run help text in a shell.
+        let mut cli = fixture.cli();
+        for arg in recipe.split_whitespace().skip(1) {
+            match arg {
+                "\"$SOURCE_PATH\"" => cli.arg(&fixture.path),
+                "\"$SOURCE_ID\"" => cli.arg("local"),
+                "\"$CONVERSATION_ID\"" => cli.arg(fixture.conversation_id.to_string()),
+                "\"$LINE_NUMBER\"" => cli.arg("541"),
+                literal => cli.arg(literal),
+            };
+        }
+        let results = rows(cli.output()?, command);
+        let mut targets = results.iter().filter(|row| row["is_target"] == true);
+        let answer = targets.next().expect("one targeted message");
+        assert!(targets.next().is_none());
+        assert_eq!(answer["content"], ASSISTANT_TEXT);
+        assert_eq!(answer["message_index"], 541);
+        assert_eq!(answer["conversation_id"], fixture.conversation_id);
+        assert_eq!(answer["source_id"], "local");
+        assert_eq!(answer["content_source"], "archive");
+    }
+    Ok(())
 }
 
 #[test]

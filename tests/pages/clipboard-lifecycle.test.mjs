@@ -464,12 +464,14 @@ test("fresh authentication keeps the default deadline when persistence changes",
   assert.equal([...f.timers.values()][0].delay, deadline - f.now());
 });
 
-for (const denial of ["getter", "methods"]) {
+for (const denial of ["getter", "methods", "missing"]) {
   test(`fresh memory-only authentication works when unused storage ${denial} access is denied`, async () => {
     const f = await authFixture({ storageMode: "memory" });
     for (const name of ["sessionStorage", "localStorage"]) {
       if (denial === "getter") {
         f.api.blockBrowserStorage(name);
+      } else if (denial === "missing") {
+        f.api.allowBrowserStorage(name, undefined);
       } else {
         f[name].getItem = () => { throw new Error("browser storage is blocked"); };
         f[name].removeItem = () => { throw new Error("browser storage is blocked"); };
@@ -487,6 +489,21 @@ for (const denial of ["getter", "methods"]) {
     assert.match(f.node("auth-error:.error-message").textContent, /could not clear.*saved session/i);
   });
 }
+
+test("a missing store cannot certify cleanup or prevent revoking the other store", async () => {
+  const f = await authFixture({ storageMode: "local" });
+  f.seedSession(String(f.now() + 60_000));
+  assert.equal(f.localStorage.getItem(f.keys.DEK), AUTH_DEK);
+  f.api.allowBrowserStorage("sessionStorage", undefined);
+  const result = f.api.clearStoredSession();
+  assert.equal(result.cleared, false);
+  assert.equal(result.knownResidue, false);
+  assert.equal(f.localStorage.getItem(f.keys.DEK), null);
+  assert.equal(f.localStorage.getItem(f.keys.UNLOCKED), null);
+  assert.equal(f.localStorage.getItem(f.keys.EXPIRY), null);
+  f.api.allowBrowserStorage("sessionStorage", f.sessionStorage);
+  assert.equal(f.api.clearStoredSession().cleared, true);
+});
 
 test("verified empty storage does not prevent memory-only use when removal is disabled", async () => {
   const f = await authFixture({ storageMode: "memory" });

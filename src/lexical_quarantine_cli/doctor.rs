@@ -43,6 +43,12 @@ pub(super) fn run(args: Vec<String>) -> CliResult<()> {
         Ok(matches) => matches,
         Err(error) => {
             let code = error.exit_code();
+            if code != 0 && crate::is_robot_mode_args() {
+                return Err(CliError::recovery_usage(
+                    error.kind(),
+                    "cass doctor quarantine",
+                ));
+            }
             error.print().map_err(super::failure)?;
             return if code == 0 {
                 Ok(())

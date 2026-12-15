@@ -43,7 +43,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use thiserror::Error;
 
-use super::export::PathMode;
+use super::export::{ExportFilter, PathMode};
 use super::profiles::ShareProfile;
 use super::wizard::{DeployTarget, WizardState};
 use crate::ui::time_parser::parse_time_input;
@@ -134,6 +134,7 @@ pub struct ResolvedDeployment {
 
 /// Root pages configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PagesConfig {
     /// Filter configuration for content selection.
     #[serde(default)]
@@ -154,9 +155,14 @@ pub struct PagesConfig {
 
 /// Filter configuration for content selection.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FilterConfig {
     /// Filter by agent slugs (e.g., "claude-code", "codex").
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "selectors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub agents: Vec<String>,
 
     /// Filter entries since this time (ISO date or relative like "30 days ago").
@@ -168,7 +174,11 @@ pub struct FilterConfig {
     pub until: Option<String>,
 
     /// Filter by workspace paths.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "selectors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub workspaces: Vec<String>,
 
     /// Path mode: relative (default), basename, full, hash.
@@ -176,8 +186,20 @@ pub struct FilterConfig {
     pub path_mode: Option<String>,
 }
 
+// Omission means unrestricted. Never promote an explicit empty list to all.
+fn selectors<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    let values = Vec::<String>::deserialize(input)?;
+    if values.is_empty() || values.iter().any(|s| s.trim().is_empty()) {
+        return Err(serde::de::Error::custom(
+            "expected nonempty selectors, omit the filter to include all",
+        ));
+    }
+    Ok(values)
+}
+
 /// Encryption and security configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncryptionConfig {
     /// Password for encryption. Supports "env:VAR_NAME" syntax for env var resolution.
     /// If None and no_encryption is false, will error.
@@ -228,6 +250,7 @@ impl Default for EncryptionConfig {
 
 /// Bundle/site configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BundleConfig {
     /// Site title.
     #[serde(default = "default_title")]
@@ -261,6 +284,7 @@ impl Default for BundleConfig {
 
 /// Deployment configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeploymentConfig {
     /// Deployment target: local (default), github, cloudflare.
     #[serde(default = "default_target")]
@@ -443,18 +467,88 @@ impl PagesConfig {
         Ok(())
     }
 
+    /// CLI selectors may narrow a configured selection but never widen it.
+    pub(crate) fn narrow_filters(
+        &mut self,
+        agents: Option<Vec<String>>,
+        workspaces: Option<Vec<String>>,
+        since: Option<String>,
+        until: Option<String>,
+        path_mode: Option<PathMode>,
+    ) -> anyhow::Result<()> {
+        for (name, configured, requested) in [
+            ("agents", &mut self.filters.agents, agents),
+            ("workspaces", &mut self.filters.workspaces, workspaces),
+        ] {
+            if let Some(values) = requested {
+                if values.is_empty()
+                    || (!configured.is_empty() && values.iter().any(|v| !configured.contains(v)))
+                {
+                    anyhow::bail!("--{name} must select a nonempty subset of filters.{name}");
+                }
+                *configured = values;
+            }
+        }
+        for (name, configured, requested) in [
+            ("since", &mut self.filters.since, since),
+            ("until", &mut self.filters.until, until),
+        ] {
+            if let Some(value) = requested {
+                if configured.as_ref().is_some_and(|old| old != &value) {
+                    anyhow::bail!("--{name} conflicts with filters.{name}");
+                }
+                *configured = Some(value);
+            }
+        }
+        if let Some(mode) = path_mode {
+            if self.filters.path_mode.is_some() || self.bundle.hide_metadata {
+                if mode != self.path_mode() {
+                    anyhow::bail!("--path-mode conflicts with the configured path policy");
+                }
+            } else {
+                self.filters.path_mode = Some(mode.as_meta_str().into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn export_filter(&self) -> anyhow::Result<ExportFilter> {
+        if self.filters.path_mode.is_some()
+            && !matches!(
+                self.normalized_path_mode().as_deref(),
+                Some("relative" | "basename" | "full" | "hash")
+            )
+        {
+            anyhow::bail!("Invalid filters.path_mode. Choose relative, basename, full or hash.");
+        }
+        let filters = &self.filters;
+        ExportFilter::from_inputs(
+            (!filters.agents.is_empty()).then(|| filters.agents.clone()),
+            (!filters.workspaces.is_empty()).then(|| filters.workspaces.clone()),
+            filters.since.as_deref(),
+            filters.until.as_deref(),
+            self.path_mode(),
+        )
+    }
+
     /// Validate the configuration and return any errors/warnings.
     pub fn validate(&self) -> ConfigValidationResult {
+        self.validate_with_filter().0
+    }
+
+    /// Use the same resolved instants for validation and execution.
+    pub(crate) fn validate_with_filter(&self) -> (ConfigValidationResult, Option<ExportFilter>) {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
         // Validate encryption config
         if !self.encryption.no_encryption {
-            match self.encryption.password.as_deref().map(str::trim) {
-                Some(password) if !password.is_empty() => {}
-                Some(_) => errors.push(
-                    "encryption.password must not be empty when encryption is enabled.".to_string(),
-                ),
+            match self.encryption.password.as_deref() {
+                Some(password) => {
+                    if let Err(reason) = super::encrypt::validate_new_password(password) {
+                        errors.push(format!("encryption.password: {reason}"));
+                    }
+                }
                 None => errors.push(
                     "encryption.password is required when encryption is enabled. \
                      Use \"env:VAR_NAME\" syntax to read from environment variable, \
@@ -472,18 +566,13 @@ impl PagesConfig {
             );
         }
 
-        // Validate path_mode if specified
-        if let Some(mode) = self.normalized_path_mode() {
-            match mode.as_str() {
-                "relative" | "basename" | "full" | "hash" => {}
-                _ => {
-                    errors.push(format!(
-                        "Invalid filters.path_mode: '{}'. Must be one of: relative, basename, full, hash",
-                        self.filters.path_mode.as_deref().unwrap_or_default()
-                    ));
-                }
+        let filter = match self.export_filter() {
+            Ok(filter) => Some(filter),
+            Err(error) => {
+                errors.push(error.to_string());
+                None
             }
-        }
+        };
 
         if self.bundle.share_profile == Some(ShareProfile::Custom) {
             errors.push(
@@ -542,27 +631,6 @@ impl PagesConfig {
             );
         }
 
-        // Validate time formats
-        if let Some(ref since) = self.filters.since
-            && parse_time_input(since).is_none()
-        {
-            errors.push(format!(
-                "Invalid filters.since time format: '{}'. \
-                 Use ISO 8601 (2025-01-06), relative (30 days ago), or keywords (today, yesterday).",
-                since
-            ));
-        }
-
-        if let Some(ref until) = self.filters.until
-            && parse_time_input(until).is_none()
-        {
-            errors.push(format!(
-                "Invalid filters.until time format: '{}'. \
-                 Use ISO 8601 (2025-01-06), relative (30 days ago), or keywords (today, yesterday).",
-                until
-            ));
-        }
-
         match self.encryption.chunk_size {
             Some(0) => errors.push("encryption.chunk_size must be greater than 0 bytes.".into()),
             Some(chunk_size) if chunk_size > crate::pages::encrypt::MAX_CHUNK_SIZE as u64 => errors.push(format!(
@@ -615,28 +683,27 @@ impl PagesConfig {
         }
 
         let valid = errors.is_empty();
-        let resolved = if valid {
-            Some(self.to_resolved())
-        } else {
-            None
-        };
-
-        ConfigValidationResult {
-            valid,
-            errors,
-            warnings,
-            resolved,
-        }
+        let filter = filter.filter(|_| valid);
+        let resolved = filter.as_ref().map(|selection| self.to_resolved(selection));
+        (
+            ConfigValidationResult {
+                valid,
+                errors,
+                warnings,
+                resolved,
+            },
+            filter,
+        )
     }
 
     /// Convert to resolved config (with defaults applied).
-    fn to_resolved(&self) -> ResolvedConfig {
+    fn to_resolved(&self, filter: &ExportFilter) -> ResolvedConfig {
         ResolvedConfig {
             filters: ResolvedFilters {
                 agents: self.filters.agents.clone(),
                 workspaces: self.filters.workspaces.iter().map(PathBuf::from).collect(),
-                since_ts: self.filters.since.as_deref().and_then(parse_time_input),
-                until_ts: self.filters.until.as_deref().and_then(parse_time_input),
+                since_ts: filter.since.map(|ts| ts.timestamp_millis()),
+                until_ts: filter.until.map(|ts| ts.timestamp_millis()),
                 path_mode: self.resolved_path_mode(),
             },
             encryption: ResolvedEncryption {
@@ -738,7 +805,6 @@ pub fn example_config() -> &'static str {
     "agents": ["claude-code", "codex"],
     "since": "30 days ago",
     "until": null,
-    "workspaces": [],
     "path_mode": "relative"
   },
   "encryption": {
@@ -775,6 +841,43 @@ mod tests {
         let mut config = PagesConfig::default();
         config.encryption.password = Some("test123".to_string());
         config
+    }
+
+    #[test]
+    fn scope_rejects_unknown_keys_empty_lists_and_invalid_bounds() {
+        for input in [
+            r#"{"filter":{"agents":["codex"]}}"#,
+            r#"{"filters":{"agent":["codex"]}}"#,
+            r#"{"filters":{"agents":[]}}"#,
+            r#"{"filters":{"workspaces":[]}}"#,
+            r#"{"filters":{"agents":["codex"," "]}}"#,
+            r#"{"bundle":{"hide_metdata":true}}"#,
+        ] {
+            assert!(PagesConfig::from_reader(input.as_bytes()).is_err());
+        }
+        let mut config = config_with_password();
+        for (since, until) in [
+            ("today", "yesterday"),
+            ("not-a-date", "today"),
+            ("0", "9223372036854775807"),
+        ] {
+            config.filters.since = Some(since.into());
+            config.filters.until = Some(until.into());
+            assert!(!config.validate().valid);
+            assert!(config.export_filter().is_err());
+        }
+    }
+
+    #[test]
+    fn config_password_limit_counts_untrimmed_bytes() {
+        let mut config = config_with_password();
+        config.encryption.password = Some("🔑".repeat(16_384));
+        assert!(config.validate().valid);
+        config.encryption.password = Some(format!("{} ", "🔑".repeat(16_384)));
+        let result = config.validate();
+        assert!(!result.valid);
+        assert!(result.errors.iter().any(|e| e.contains("65536")));
+        assert!(!result.errors.join(" ").contains('🔑'));
     }
 
     #[test]

@@ -1471,7 +1471,7 @@ pub fn key_add_password(
     current_password: &str,
     new_password: &str,
 ) -> Result<u8> {
-    validate_password_input(new_password)?;
+    super::encrypt::validate_new_password(new_password).map_err(anyhow::Error::msg)?;
     let guard = begin_key_mutation(archive_dir)?;
     let archive_dir = guard.target.live_site_dir();
     let mut config = load_config(&archive_dir)?;
@@ -1611,7 +1611,7 @@ pub fn key_rotate(
     keep_recovery: bool,
     progress: impl Fn(f32),
 ) -> Result<RotateResult> {
-    validate_password_input(new_password)?;
+    super::encrypt::validate_new_password(new_password).map_err(anyhow::Error::msg)?;
     let guard = begin_key_mutation(archive_dir)?;
     let archive_dir = guard.target.live_site_dir();
     let config = load_config(&archive_dir)?;
@@ -1934,7 +1934,7 @@ fn create_password_slot(
     export_id_b64: &str,
     slot_id: u8,
 ) -> Result<KeySlot> {
-    validate_password_input(password)?;
+    super::encrypt::validate_new_password(password).map_err(anyhow::Error::msg)?;
     let export_id = BASE64_STANDARD.decode(export_id_b64)?;
 
     // Generate salt
@@ -3089,6 +3089,22 @@ mod tests {
             1,
             "rejected passwords must leave the archive config unchanged"
         );
+    }
+
+    #[test]
+    fn oversized_new_password_leaves_live_archive_unchanged() -> Result<()> {
+        let (_temp_dir, archive_dir) = setup_test_archive();
+        let original = inspect_key_publication_tree(&archive_dir)?;
+        let invalid = format!("{}x", "🔑".repeat(16_384));
+        let current = "test-password";
+        let add = key_add_password(&archive_dir, current, &invalid).unwrap_err();
+        assert!(add.to_string().contains("65536"));
+        assert_eq!(original, inspect_key_publication_tree(&archive_dir)?);
+        let rotate = key_rotate(&archive_dir, current, &invalid, false, |_| {}).unwrap_err();
+        assert!(rotate.to_string().contains("65536"));
+        assert_eq!(original, inspect_key_publication_tree(&archive_dir)?);
+        unwrap_dek_with_password(&load_config(&archive_dir)?, current)?;
+        Ok(())
     }
 
     #[test]

@@ -60,7 +60,15 @@ The demos run cass itself. `wasm/` compiles cass's own source files, the search 
 | `redact(text)` | cass's redaction, with each span and the patterns that matched it |
 | `rank({mode, hits})` | the TUI ranking modes from `src/ui/ranking.rs` |
 
-`bun run wasm` builds the crate for `wasm32-wasip1`, runs `wasm-opt -Oz` and writes `wasm/pkg/engine.wasm`, which is committed. cass's files compile in place through `#[path]` modules, and where the bridge follows a rule from `src/search/query.rs`, the comment cites the line. frankensearch comes from commit `edccc678`, the first that builds for 32-bit targets (cass pins `bc28e5e2`, whose Quill asserts a 64-bit layout); `wasm/Cargo.toml` lists what differs. The build runs through `rch exec` with `RCH_ENABLED=false` because it reads `../../src`, which a worker would not have. Set `CASS_WASM_TARGET_DIR` to choose the target directory. `bun run build` copies the module to `out/assets/engine-<hash>.wasm`, and `wasm/engine.ts` loads it and types its calls.
+The worker fetches the fingerprinted module and sample corpus at startup. It runs queries and edits locally in memory. The redaction figure keeps the visitor's original text on the input side. Its output uses a fixed mask even while animating. Both the build and browser loaders check that the module masks a multiline YAML password and preserves the next public field before accepting input.
+
+The demo has a narrower scope than the CLI.
+
+- `parse` accepts files supplied to the in-memory home. The browser build omits SQLite stores, including the OpenCode connector. The Codex rollout reader needs a file-handle operation that WASI preview 1 lacks. The prepared sample corpus can include both agents.
+- The index lives in the worker and each `index` call replaces it. It has no durable archive, file watcher or background refresh. The redaction editor accepts 8,000 UTF-16 code units. Search returns at most 200 hits per request and 200 per leg. Automatic wildcard retry stops above 10,000 indexed documents. These limits do not establish a safe archive size for a particular device.
+- Semantic search uses 384-dimensional hash embeddings. The module contains no MiniLM weights or neural reranker. Browser Quill uses frankensearch `edccc678` because the CLI pin `bc28e5e2` assumes a 64-bit layout. Parser, snippet, vector and fusion differences are listed in `wasm/Cargo.toml`.
+
+Run `bun run wasm` in the website directory as a DSR build step. RCH sends the repository root to a Linux worker so the locked build can compile cass's `#[path]` modules. The worker needs clang with WebAssembly support and llvm-ar. If the pinned toolchain lacks the WASI target, the build verifies the pinned standard library archive and uses it in job scratch space. `CASS_WASM_TARGET_DIR` selects the remote target directory. The driver retrieves the module, runs `wasm-opt -Oz` when installed, and checks the imports and redaction behavior before writing `wasm/pkg/engine.wasm`. Commit that artifact with its inputs. The site build serves it at `out/assets/engine-<hash>.wasm`.
 
 `src/engine.test.ts` parses the sample home from `capture/sample-home.ts` with the module's connectors, indexes it, searches in every mode, and checks redaction, including against the redaction figure's TypeScript port.
 

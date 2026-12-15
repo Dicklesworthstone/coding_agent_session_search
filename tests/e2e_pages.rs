@@ -994,6 +994,100 @@ fn test_cli_pages_full_workflow_end_to_end() {
 }
 
 #[test]
+fn pages_config_scan_honors_selection_without_publishing() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let temp = TempDir::new()?;
+    let db = setup_test_db(temp.path(), 1);
+    inject_test_secret(&db);
+    let bundle = temp.path().join("bundle");
+    let config = temp.path().join("config.json");
+    let settings = serde_json::json!({
+        "filters": {"agents": ["codex", "claude_code"], "path_mode": "hash"},
+        "encryption": {"password": "env:CASS_TEST_UNAVAILABLE_PASSWORD"},
+        "deployment": {"target": "local", "output_dir": bundle},
+    });
+    fs::write(&config, settings.to_string())?;
+    let run = |args: &[&str]| {
+        std::process::Command::new(cass_bin_path())
+            .current_dir(temp.path())
+            .env("CASS_SKIP_UPDATE", "1")
+            .env_remove("CASS_TEST_UNAVAILABLE_PASSWORD")
+            .arg("--db")
+            .arg(&db)
+            .args(["pages", "--json", "--config"])
+            .arg(&config)
+            .args(args)
+            .output()
+    };
+    for (agent, expect_findings) in [("codex", false), ("claude_code", true)] {
+        let result = run(&["--scan-secrets", "--agents", agent])?;
+        assert!(result.status.success(), "{:?}", result.status);
+        let report: Value = serde_json::from_slice(&result.stdout)?;
+        let findings = report["findings"].as_array().context("missing findings")?;
+        assert_eq!(!findings.is_empty(), expect_findings);
+        assert!(!bundle.exists());
+    }
+    let denied = run(&["--scan-secrets", "--fail-on-secrets"])?;
+    assert_eq!(denied.status.code(), Some(9));
+    for args in [
+        ["--agents", "unconfigured"],
+        ["--path-mode", "relative"],
+        ["--verify", "missing"],
+        ["--export-only", "unwanted.db"],
+        ["--preview", "missing"],
+        ["--validate-config", "--scan-secrets"],
+    ] {
+        assert_eq!(run(&args)?.status.code(), Some(2), "{args:?}");
+    }
+    assert!(!bundle.exists());
+    assert!(!temp.path().join("unwanted.db").exists());
+
+    // With usable encryption credentials the old dispatcher built an empty
+    // site even for a scan. Only explicit export should publish that site.
+    write_pages_config(&config, &bundle);
+    let scan = run(&["--scan-secrets", "--agents", "codex"])?;
+    assert!(scan.status.success());
+    let report: Value = serde_json::from_slice(&scan.stdout)?;
+    assert_eq!(report["findings"], serde_json::json!([]));
+    assert!(!bundle.exists());
+    let export = run(&["--agents", "codex"])?;
+    assert!(export.status.success(), "{:?}", export.status);
+    let result: Value = serde_json::from_slice(&export.stdout)?;
+    assert_eq!(result["stats"]["conversations"], 0);
+    assert!(bundle.join("site/config.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn pages_invalid_selection_never_falls_through_to_export_or_wizard() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let output = temp.path().join("prior.db");
+    fs::write(&output, b"prior")?;
+    for args in [
+        &["--scan-secrets", "--since", "bad"][..],
+        &["--scan-secrets", "--until", "9223372036854775807"],
+        &["--export-only", "prior.db", "--scan-secrets"],
+        &["--export-only", "prior.db", "--agents", "codex,"],
+        &["--export-only", "prior.db", "--dry-run", "--since", "bad"],
+        &["--export-only", "prior.db", "--since", "2", "--until", "1"],
+        &["--dry-run"],
+        &["--agents", "codex"],
+    ] {
+        let result = std::process::Command::new(cass_bin_path())
+            .current_dir(temp.path())
+            .env("CASS_SKIP_UPDATE", "1")
+            .args(["--db", "absent.db", "pages", "--json"])
+            .args(args)
+            .output()?;
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(!temp.path().join("absent.db").exists());
+        assert_eq!(fs::read(&output)?, b"prior");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_config_export_fails_closed_on_exact_staged_secret_scan() {
     let temp_dir = TempDir::new().expect("temp dir");
     let data_dir = temp_dir.path().join("data");

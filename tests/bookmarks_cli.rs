@@ -263,6 +263,45 @@ fn remove_returns_zero_then_not_found_for_the_same_id() {
 }
 
 #[test]
+fn import_keeps_distinct_notes_and_skips_exact_replays() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let source = TempDir::new()?;
+    let dest = TempDir::new()?;
+    for note in ["first decision", "second decision"] {
+        add_ok(
+            source.path(),
+            &AddSpec {
+                source: "/s/shared.jsonl",
+                line: Some(1),
+                title: Some("Decision"),
+                note: Some(note),
+                tags: Some("design"),
+            },
+        );
+    }
+    let file = source.path().join("both.json");
+    let (code, exported) = run_json(export_cmd(source.path(), Some(file.clone()), true));
+    assert_eq!(code, BOOKMARKS_EXIT_OK);
+    assert_eq!(exported["count"], 2);
+    for (imported, skipped) in [(2, 0), (0, 2)] {
+        let (code, result) = run_json(import_cmd(dest.path(), file.clone(), true));
+        assert_eq!(code, BOOKMARKS_EXIT_OK);
+        assert_eq!(result["imported"], imported);
+        assert_eq!(result["skipped"], skipped);
+    }
+    let (_, listed) = run_json(list_cmd(dest.path(), None, None, true));
+    let mut notes: Vec<_> = bookmarks_of(&listed)
+        .iter()
+        .map(|item| item["note"].as_str())
+        .collect::<Option<Vec<_>>>()
+        .context("expected notes on both imported bookmarks")?;
+    notes.sort_unstable();
+    assert_eq!(notes, ["first decision", "second decision"]);
+    Ok(())
+}
+
+#[test]
 fn export_to_file_then_import_into_fresh_data_dir() {
     let dir_a = TempDir::new().expect("tempdir a");
     add_ok(

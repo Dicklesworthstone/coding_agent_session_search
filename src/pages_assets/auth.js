@@ -1863,7 +1863,9 @@ function clearStoredSession() {
       continue;
     }
     if (!storage) {
-      if (unclearedSessionKeys.get(mode).size > 0) cleared = false;
+      // A missing handle gives no evidence about keys from a previous visit.
+      // Keep that separate from known residue when admitting memory-only use.
+      cleared = false;
       continue;
     }
     // Revoke the unlock marker first. A failure on one key must not skip

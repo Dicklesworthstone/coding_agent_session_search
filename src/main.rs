@@ -152,6 +152,14 @@ fn is_robot_mode_args() -> bool {
     env_requests_robot_output()
 }
 
+fn handle_recovery_error(err: coding_agent_search::CliError) -> ! {
+    if !err.was_already_reported() && is_robot_mode_args() {
+        eprintln!("{}", err.recovery_json_envelope());
+        std::process::exit(err.code);
+    }
+    handle_fatal_error(err)
+}
+
 fn handle_fatal_error(err: coding_agent_search::CliError) -> ! {
     if err.was_already_reported() {
         std::process::exit(err.code);
@@ -316,7 +324,7 @@ fn main() -> anyhow::Result<()> {
         }
         return match result {
             Ok(()) => Ok(()),
-            Err(error) => handle_fatal_error(error),
+            Err(error) => handle_recovery_error(error),
         };
     }
     if raw_command_name(&raw_args) == Some("lexical-quarantine")
@@ -324,7 +332,7 @@ fn main() -> anyhow::Result<()> {
     {
         return match lexical_quarantine_cli::run(raw_args) {
             Ok(()) => Ok(()),
-            Err(error) => handle_fatal_error(error),
+            Err(error) => handle_recovery_error(error),
         };
     }
     if raw_command_name(&raw_args) == Some("archive") {

@@ -36,6 +36,40 @@ pub struct ExportFilter {
     pub path_mode: PathMode,
 }
 
+impl ExportFilter {
+    /// Resolve the selection before a scan, dry run or export. An invalid
+    /// bound must never disappear and turn a narrow request into a full one.
+    pub(crate) fn from_inputs(
+        agents: Option<Vec<String>>,
+        workspaces: Option<Vec<String>>,
+        since: Option<&str>,
+        until: Option<&str>,
+        path_mode: PathMode,
+    ) -> Result<Self> {
+        for (name, values) in [("agents", &agents), ("workspaces", &workspaces)] {
+            if let Some(values) = values
+                && (values.is_empty() || values.iter().any(|value| value.trim().is_empty()))
+            {
+                bail!("--{name} requires nonempty selectors");
+            }
+        }
+        let since = parse_export_time_arg("--since", since)?;
+        let until = parse_export_time_arg("--until", until)?;
+        if let (Some(start), Some(end)) = (since, until)
+            && start > end
+        {
+            bail!("Invalid time range: --since ({start}) is after --until ({end})");
+        }
+        Ok(Self {
+            agents,
+            workspaces: workspaces.map(|ws| ws.into_iter().map(PathBuf::from).collect()),
+            since,
+            until,
+            path_mode,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PathMode {
     Relative,
@@ -2942,6 +2976,13 @@ pub fn run_pages_export(
     dry_run: bool,
 ) -> Result<()> {
     if dry_run {
+        ExportFilter::from_inputs(
+            agents,
+            workspaces,
+            since.as_deref(),
+            until.as_deref(),
+            path_mode,
+        )?;
         println!("Dry run: would export to {:?}", output_path);
         return Ok(());
     }
@@ -2994,28 +3035,13 @@ where
 {
     let db_path = db_path.unwrap_or_else(crate::default_db_path);
 
-    let since_dt = parse_export_time_arg("--since", since.as_deref())?;
-    let until_dt = parse_export_time_arg("--until", until.as_deref())?;
-
-    if let (Some(since_dt), Some(until_dt)) = (since_dt, until_dt)
-        && since_dt > until_dt
-    {
-        bail!(
-            "Invalid time range: --since ({}) is after --until ({})",
-            since_dt.to_rfc3339(),
-            until_dt.to_rfc3339()
-        );
-    }
-
-    let workspaces_path = workspaces.map(|ws| ws.into_iter().map(PathBuf::from).collect());
-
-    let filter = ExportFilter {
+    let filter = ExportFilter::from_inputs(
         agents,
-        workspaces: workspaces_path,
-        since: since_dt,
-        until: until_dt,
+        workspaces,
+        since.as_deref(),
+        until.as_deref(),
         path_mode,
-    };
+    )?;
 
     let engine =
         ExportEngine::new(&db_path, &output_path, filter).with_share_profile(share_profile);

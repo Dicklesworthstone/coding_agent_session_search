@@ -675,6 +675,7 @@ impl PagesWizard {
             .with_prompt("Archive password (min 8 characters)")
             .with_confirmation("Confirm password", "Passwords don't match")
             .validate_with(|input: &String| -> Result<(), &str> {
+                super::encrypt::validate_new_password(input)?;
                 if input.chars().count() >= 8 {
                     Ok(())
                 } else {

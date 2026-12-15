@@ -310,14 +310,29 @@ impl BookmarkStore {
 
         let mut tx = self.conn.transaction()?;
 
-        for mut bookmark in bookmarks {
+        for bookmark in bookmarks {
             let line_number = line_number_to_db(bookmark.line_number)?;
 
-            // Check for duplicates
-            let check_params = params![bookmark.source_path.as_str(), line_number];
+            // IDs are local to each store. A location can carry several
+            // annotations, so only skip an exact replay of an exported row.
+            let check_params = params![
+                bookmark.source_path.as_str(),
+                line_number,
+                bookmark.title.as_str(),
+                bookmark.agent.as_str(),
+                bookmark.workspace.as_str(),
+                bookmark.note.as_str(),
+                bookmark.tags.as_str(),
+                bookmark.created_at,
+                bookmark.updated_at,
+                bookmark.snippet.as_str(),
+            ];
             let check_values = crate::franken_sync::compat::param_slice_to_values(check_params);
             let exists_row = tx.query_with_params(
-                "SELECT EXISTS(SELECT 1 FROM bookmarks WHERE source_path = ?1 AND line_number IS ?2)",
+                "SELECT EXISTS(SELECT 1 FROM bookmarks
+                 WHERE source_path = ?1 AND line_number IS ?2 AND title = ?3
+                   AND agent = ?4 AND workspace = ?5 AND note = ?6 AND tags = ?7
+                   AND created_at = ?8 AND updated_at = ?9 AND snippet = ?10)",
                 &check_values,
             )?;
             let exists: i64 = exists_row
@@ -335,7 +350,6 @@ impl BookmarkStore {
                 })?;
 
             if exists == 0 {
-                bookmark.id = 0; // Reset ID for new insert
                 tx.execute_compat(
                     "INSERT INTO bookmarks (title, source_path, line_number, agent, workspace, note, tags, created_at, updated_at, snippet)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",

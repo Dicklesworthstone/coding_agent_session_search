@@ -495,12 +495,8 @@ fn gh602_watch_identical_compression_reports_publication_and_refreshes_checkpoin
         assert_eq!(count_total_messages_exact(&storage)?, 4);
         assert!(storage.get_last_indexed_at()?.is_some_and(|at| at > 1234));
         assert!(
-            watch_lexical_replay_debt_for_root(
-                &storage,
-                ConnectorKind::Codex,
-                &fixture.root,
-            )?
-            .is_empty()
+            watch_lexical_replay_debt_for_root(&storage, ConnectorKind::Codex, &fixture.root)?
+                .is_empty()
         );
         // A successful targeted move consumes its private repair checkpoint.
         // A fallback archive rebuild would already have created a completed

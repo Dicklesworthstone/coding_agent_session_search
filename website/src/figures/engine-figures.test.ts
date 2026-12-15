@@ -57,6 +57,14 @@ describe("redaction figure", () => {
     expect(fresh.redact("nothing here").fingerprint_matches).toBe(true);
   });
 
+  test("the tally has a separate row for multiline YAML credentials", () => {
+    const input = "password: &credential |-\n  syntheticcobaltavocado\npublic: visible";
+    const r = fresh.redact(input);
+    expect(page).toContain('data-p="yaml_block_scalar"');
+    expect(tallyHtml(patternNames, r)).toContain('data-p="yaml_block_scalar" data-on><code>yaml_block_scalar</code><b>1</b>');
+    expect(r.text).toBe("password: &credential |-\n  [REDACTED]\npublic: visible");
+  });
+
   test("the samples come from several agents of the sample archive, plus the pasted .env", () => {
     expect(samples[0]!.text).toBe(sampleTranscript());
     const archive = samples.slice(1);
@@ -82,11 +90,11 @@ describe("redaction figure", () => {
         expect(span!.patterns.length).toBeGreaterThan(0);
         expect(r.text).not.toContain(secret);
       }
-      // The figure draws one marker per span, labeled with its patterns, and never the secret outside its collapse.
+      // The hidden animation layer and its attributes are also part of the output.
       const html = storedHtml(r);
       expect(html.split(`<span class="rx-r">${MARKER}</span>`).length - 1).toBe(r.spans.length);
-      const visible = html.replace(/<span class="rx-was" aria-hidden="true">[^<]*<\/span>/g, "");
-      for (const sp of r.spans) expect(visible).not.toContain(sp.text);
+      for (const secret of secrets) expect(html).not.toContain(secret);
+      for (const sp of r.spans) expect(html).not.toContain(sp.text);
     });
 
   test("the .env sample trips at least eight patterns", () => {

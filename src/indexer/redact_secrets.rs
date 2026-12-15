@@ -328,7 +328,7 @@ static YAML_BLOCK_SCALAR_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
         r"(?m)^ *(?:- +)*",
         r#"(?P<key>[A-Za-z_][A-Za-z0-9_.-]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*')"#,
-        r":[ \t]*(?:(?:!|&)[^ \t\r\n]+[ \t]+)*[|>]",
+        r":[ \t]*(?P<properties>(?:(?:!|&)[^ \t\r\n]+[ \t]+)*)[|>]",
         r"(?P<modifiers>(?:[1-9][+-]?|[+-][1-9]?)?)[ \t]*(?:#[^\r\n]*)?\r?$",
     ))
     .expect("YAML block scalar header regex")
@@ -338,6 +338,20 @@ static YAML_BLOCK_SCALAR_HEADER: Lazy<Regex> = Lazy::new(|| {
 /// the header and required indentation, and never consume the following
 /// sibling field. Scanners reuse these exact spans before slicing contexts.
 pub(crate) fn yaml_secret_spans(input: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    yaml_secret_blocks(input)
+        .map(|block| block.body)
+        .filter(|body| input[body.clone()].trim() != REDACTED)
+}
+
+struct YamlSecretBlock {
+    key_start: usize,
+    properties_end: usize,
+    body: std::ops::Range<usize>,
+}
+
+// Keep the header even for an already masked body. An assignment regex
+// can otherwise mistake a long YAML anchor or tag for the password itself.
+fn yaml_secret_blocks(input: &str) -> impl Iterator<Item = YamlSecretBlock> + '_ {
     let enabled = input.contains('\n') && input.contains(['|', '>']);
     let mut consumed_until = 0;
     YAML_BLOCK_SCALAR_HEADER
@@ -393,7 +407,11 @@ pub(crate) fn yaml_secret_spans(input: &str) -> impl Iterator<Item = std::ops::R
                 cursor += line.len();
             }
             consumed_until = cursor;
-            span.filter(|span| input[span.start..span.end].trim() != REDACTED)
+            Some(YamlSecretBlock {
+                key_start: key.start(),
+                properties_end: captures.name("properties")?.end(),
+                body: span?,
+            })
         })
 }
 
@@ -415,25 +433,12 @@ pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
     additional_patterns: impl IntoIterator<Item = &'r Regex>,
     mut replacement: impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
-    let mut streams: Vec<std::iter::Peekable<regex::Matches<'r, 'a>>> = additional_patterns
-        .into_iter()
-        .map(|pattern| pattern.find_iter(input).peekable())
-        .collect();
     let matches = SECRET_REGEX_SET.matches(input);
-    streams.extend(
-        matches
-            .iter()
-            .map(|idx| SECRET_PATTERNS[idx].regex.find_iter(input).peekable()),
-    );
-    apply_match_streams(input, streams, &mut replacement)
+    apply_match_streams(input, &matches, additional_patterns, &mut replacement)
 }
 
 fn apply_replacements<'a>(input: &'a str, matches: &regex::SetMatches) -> Cow<'a, str> {
-    let streams = matches
-        .iter()
-        .map(|idx| SECRET_PATTERNS[idx].regex.find_iter(input).peekable())
-        .collect();
-    apply_match_streams(input, streams, &mut |_| REDACTED)
+    apply_match_streams(input, matches, std::iter::empty(), &mut |_| REDACTED)
 }
 
 /// Replace strictly overlapping original matches with one marker. Keep only
@@ -441,11 +446,27 @@ fn apply_replacements<'a>(input: &'a str, matches: &regex::SetMatches) -> Cow<'a
 /// size; adjacent independent matches retain separate markers.
 fn apply_match_streams<'a, 'r>(
     input: &'a str,
-    mut streams: Vec<std::iter::Peekable<regex::Matches<'r, 'a>>>,
+    matches: &regex::SetMatches,
+    additional_patterns: impl IntoIterator<Item = &'r Regex>,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
-    let mut yaml = yaml_secret_spans(input).peekable();
-    if streams.iter_mut().all(|stream| stream.peek().is_none()) && yaml.peek().is_none() {
+    let mut streams: Vec<_> = additional_patterns
+        .into_iter()
+        .map(|pattern| (false, pattern.find_iter(input).peekable()))
+        .chain(matches.iter().map(|idx| {
+            let pattern = &SECRET_PATTERNS[idx];
+            (
+                pattern.pattern == GENERIC_SECRET_ASSIGNMENT_PATTERN,
+                pattern.regex.find_iter(input).peekable(),
+            )
+        }))
+        .collect();
+    let mut yaml = yaml_secret_blocks(input).peekable();
+    if streams
+        .iter_mut()
+        .all(|(_, stream)| stream.peek().is_none())
+        && yaml.peek().is_none()
+    {
         return Cow::Borrowed(input);
     }
     let mut output = String::with_capacity(input.len());
@@ -456,18 +477,32 @@ fn apply_match_streams<'a, 'r>(
         let next_regex = streams
             .iter_mut()
             .enumerate()
-            .filter_map(|(idx, stream)| {
+            .filter_map(|(idx, (_, stream))| {
                 stream.peek().map(|found| (idx, found.start(), found.end()))
             })
             .min_by_key(|&(_, start, end)| (start, end));
-        let (start, end) = if let Some(span) = yaml.peek()
-            && next_regex.is_none_or(|(_, start, end)| (span.start, span.end) < (start, end))
+        let (start, end) = if let Some(block) = yaml.peek()
+            && next_regex
+                .is_none_or(|(_, start, end)| (block.body.start, block.body.end) < (start, end))
         {
-            let (start, end) = (span.start, span.end);
+            let (start, end) = (block.body.start, block.body.end);
             let _ = yaml.next();
+            if input[start..end].trim() == REDACTED {
+                continue;
+            }
             (start, end)
         } else if let Some((idx, start, end)) = next_regex {
-            let _ = streams[idx].next();
+            let (generic_assignment, stream) = &mut streams[idx];
+            let _ = stream.next();
+            // Only the built-in assignment match beginning at this exact
+            // key can be syntax. Keep independent token and custom matches.
+            if *generic_assignment
+                && yaml
+                    .peek()
+                    .is_some_and(|block| block.key_start == start && end <= block.properties_end)
+            {
+                continue;
+            }
             (start, end)
         } else {
             break;
@@ -680,6 +715,24 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
 /// policy as metadata, without wrapping the input in a temporary JSON value.
 pub(crate) fn redact_content(input: &str) -> String {
     redact_content_with_text_redactor(input, &mut |text| redact_text(text).into_owned())
+}
+
+/// Older archives can predate the current rules. Recheck display text
+/// without changing the archived evidence or copying clean plain text.
+/// Call before truncation or highlighting can separate a label and value.
+pub(crate) fn protect_archived_text(text: &mut String) -> bool {
+    let protected = if text.contains(['{', '[', '"']) {
+        redact_content(text)
+    } else if let Cow::Owned(replacement) = redact_text(text) {
+        replacement
+    } else {
+        return false;
+    };
+    if protected == *text {
+        return false;
+    }
+    *text = protected;
+    true
 }
 
 /// Apply a caller's plain-text policy while retaining the shared structured
@@ -1225,25 +1278,30 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v6:<blake3-hex>` where the hash covers
+/// The fingerprint is `redact-v7:<blake3-hex>` where the hash covers
 /// every credential and YAML-header pattern source string concatenated with
 /// NUL separators and the replacement marker. The `v6` epoch also covers
 /// indentation-aware YAML block scalars, credential labels paired with a
 /// sibling value, and cookies stored as name/value records.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
-    static FINGERPRINT: Lazy<String> = Lazy::new(|| {
-        let mut hasher = blake3::Hasher::new();
-        for pattern in SECRET_PATTERNS.iter() {
-            hasher.update(pattern.pattern.as_bytes());
-            hasher.update(&[0]);
-        }
-        hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
-        hasher.update(&[0]);
-        hasher.update(REDACTED.as_bytes());
-        format!("redact-v6:{}", hasher.finalize().to_hex())
-    });
+    static FINGERPRINT: Lazy<String> =
+        Lazy::new(|| fingerprint_for_patterns(SECRET_PATTERNS.iter().map(|p| p.pattern)));
     FINGERPRINT.clone()
+}
+
+/// The website independently lists the regexes it can explain to a visitor.
+/// Hash that ordered list with the same structural rules as the native indexer.
+pub(crate) fn fingerprint_for_patterns<'a>(patterns: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for pattern in patterns {
+        hasher.update(pattern.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(REDACTED.as_bytes());
+    format!("redact-v7:{}", hasher.finalize().to_hex())
 }
 
 /// Content-addressed memoizing redactor for the ingestion hot path.
@@ -1612,6 +1670,26 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn yaml_block_scalar_properties_do_not_suppress_other_matches() {
+        let input = "password: &credential !!str >-\n  opaque-first\npublic: visible";
+        let masked = "password: &credential !!str >-\n  [REDACTED]\npublic: visible";
+        assert_eq!(redact_content(input), masked);
+        assert_eq!(redact_text(masked), masked);
+        let custom = Regex::new("&credential").expect("literal anchor");
+        assert_eq!(
+            redact_text_with_additional_patterns(input, [&custom], |_| REDACTED),
+            "password: [REDACTED] !!str >-\n  [REDACTED]\npublic: visible"
+        );
+        for ordinary in [
+            "password: &credential",
+            "password: &credential >-\npublic: visible",
+            "before password: &credential >-\n  unrelated",
+        ] {
+            assert!(!redact_text(ordinary).contains("&credential"));
         }
     }
 
@@ -3324,17 +3402,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v6:<hex>`) guards against an
+    /// fingerprint structure (`redact-v7:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v6:"),
+            fingerprint.starts_with("redact-v7:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v6:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v7:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -3506,7 +3584,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v6:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v7:"));
         }
     }
 

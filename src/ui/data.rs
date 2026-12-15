@@ -724,6 +724,59 @@ pub fn load_conversation_for_hit(
     storage: &FrankenStorage,
     hit: &SearchHit,
 ) -> Result<Option<ConversationView>> {
+    let Some(mut view) = resolve_conversation_for_hit(storage, hit)? else {
+        return Ok(None);
+    };
+    // The detail pane reads the entire conversation again, including older
+    // turns and the raw provider envelopes shown on the JSON tab. Protect
+    // only the owned view, after resolving identity against the archive.
+    use crate::indexer::redact_secrets::{protect_archived_text, redact_json};
+    if let Some(title) = &mut view.convo.title {
+        protect_archived_text(title);
+    }
+    view.convo.metadata_json = redact_json(&view.convo.metadata_json);
+    for message in &mut view.messages {
+        // A title derived from the body can consist of only a secret value.
+        // Keep independent titles and fragments that survived protection.
+        let title_fragment = view.convo.title.as_deref().map(|title| {
+            let title = title.trim();
+            title
+                .strip_suffix("...")
+                .unwrap_or(title)
+                .trim_end_matches('…')
+        });
+        let from_body =
+            title_fragment.is_some_and(|text| !text.is_empty() && message.content.contains(text));
+        let changed = protect_archived_text(&mut message.content);
+        if changed
+            && from_body
+            && title_fragment.is_some_and(|text| !message.content.contains(text))
+        {
+            view.convo.title = Some("[REDACTED]".into());
+        }
+        if let MessageRole::Other(role) = &mut message.role {
+            protect_archived_text(role);
+        }
+        if let Some(author) = &mut message.author {
+            protect_archived_text(author);
+        }
+        message.extra_json = redact_json(&message.extra_json);
+        for snippet in &mut message.snippets {
+            if changed {
+                // An excerpt can omit the key that identified the sensitive value.
+                snippet.snippet_text = None;
+            } else if let Some(text) = &mut snippet.snippet_text {
+                protect_archived_text(text);
+            }
+        }
+    }
+    Ok(Some(view))
+}
+
+fn resolve_conversation_for_hit(
+    storage: &FrankenStorage,
+    hit: &SearchHit,
+) -> Result<Option<ConversationView>> {
     let cache_scope = storage_cache_scope(storage);
     // Path-keyed caches cannot prove uniqueness for a legacy hit without a
     // conversation ID. Resolve those hits against all matching conversations.
@@ -1790,6 +1843,66 @@ mod tests {
             match_type: MatchType::Exact,
         };
         (root, storage, hit)
+    }
+
+    #[test]
+    fn old_archive_detail_protects_cached_and_uncached_turns() -> Result<()> {
+        let (_root, storage, mut hit) = gh493_sparse_view_fixture();
+        let body = "password: |-\n  oldopaquevalue\npublic: visible";
+        let extra = serde_json::json!({"password": "oldproviderfield", "note": "safe"}).to_string();
+        storage.raw().execute_compat(
+            "UPDATE messages SET content = ?1, extra_json = ?2, role = ?2 WHERE id = 1",
+            crate::franken_sync::params![body, extra.as_str()],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET title = ?1 WHERE id = 1",
+            crate::franken_sync::params![body],
+        )?;
+        let scope = storage_cache_scope(&storage).expect("file-backed archive");
+        for cached in [false, true] {
+            if cached {
+                let original = load_conversation_for_source(&storage, "local", &hit.source_path)?
+                    .expect("archive row");
+                assert_eq!(original.messages[0].content, body);
+            }
+            let view = load_conversation_for_hit(&storage, &hit)?.expect("detail");
+            assert_eq!(view.convo.id, hit.conversation_id);
+            assert!(conversation_view_matches_hit(&view, &hit));
+            let first = &view.messages[0];
+            assert_eq!(first.content, "password: |-\n  [REDACTED]\npublic: visible");
+            assert_eq!(view.convo.title.as_deref(), Some(first.content.as_str()));
+            assert_eq!(first.extra_json["password"], "[REDACTED]");
+            assert_eq!(first.extra_json["note"], "safe");
+            assert!(first.role.to_string().contains("[REDACTED]"));
+            assert!(!first.role.to_string().contains("oldproviderfield"));
+            assert_eq!(view.messages[1].idx, 16);
+            assert_eq!(view.messages[1].content, hit.content);
+        }
+        let cached = CONVERSATION_CACHE
+            .get_scoped(&scope, Some("local"), &hit.source_path)
+            .expect("original cache entry");
+        assert_eq!(cached.messages[0].content, body);
+        hit.line_number = Some(3);
+        assert!(load_conversation_for_hit(&storage, &hit)?.is_none());
+        assert_eq!(storage.fetch_messages(1)?[0].content, body);
+        Ok(())
+    }
+
+    #[test]
+    fn old_archive_detail_hides_title_excerpts_missing_the_secret_key() -> Result<()> {
+        let (_root, storage, hit) = gh493_sparse_view_fixture();
+        storage.raw().execute_compat(
+            "UPDATE messages SET content = ?1 WHERE id = 1",
+            crate::franken_sync::params![r#"{"password":"oldopaquevalue"}"#],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET title = ?1 WHERE id = 1",
+            crate::franken_sync::params!["oldopaque…"],
+        )?;
+        let view = load_conversation_for_hit(&storage, &hit)?.expect("detail");
+        assert_eq!(view.convo.title.as_deref(), Some("[REDACTED]"));
+        assert!(!view.messages[0].content.contains("oldopaque"));
+        Ok(())
     }
 
     #[test]

@@ -271,9 +271,16 @@ fn resolve_snapshot(
                     "user" => "user".to_string(),
                     "tool" => "tool".to_string(),
                     "system" => "system".to_string(),
-                    _ => role,
+                    _ => {
+                        let mut custom = role;
+                        crate::indexer::redact_secrets::protect_archived_text(&mut custom);
+                        custom
+                    }
                 };
-                let content = content.unwrap_or_default();
+                // Check the full original length above. Account for the
+                // displayed bytes separately as redaction can expand them.
+                let mut content = content.unwrap_or_default();
+                crate::indexer::redact_secrets::protect_archived_text(&mut content);
                 retained.admit(role.len().saturating_add(content.len())).map_err(resource_limit)?;
                 Ok(json!({
                     "line": anchor.number,

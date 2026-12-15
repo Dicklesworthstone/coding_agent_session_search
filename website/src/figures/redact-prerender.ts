@@ -123,7 +123,7 @@ export const redactBadge = () =>
     ["cass’s own source, compiled in", source("src/indexer/redact_secrets.rs")],
     [
       "Patterns",
-      `cass’s ${patternNames.length}, in its order. Every call recomputes cass’s fingerprint of the list: <code>${escape(live.about.redaction.fingerprint.slice(0, 20))}…</code>`,
+      `cass checks ${patternNames.length} regular expressions and uses indentation to find multiline YAML credentials. Policy fingerprint <code>${escape(live.about.redaction.fingerprint.slice(0, 20))}…</code>`,
     ],
     ["JSON", "Fields named like a secret lose their value whatever it holds, as cass’s indexer does it"],
   ]);
@@ -138,7 +138,7 @@ export function redactBody() {
 <div class="rx-edit"><div class="rx-back" aria-hidden="true" data-back>${inputHtml(f.sample.text, f.reply.spans)}</div><textarea aria-label="Session text to redact: edit it or paste your own" spellcheck="false" autocomplete="off" autocapitalize="off" maxlength="8000" data-input>${escape(f.sample.text)}</textarea></div></section>
 <section class="rx-pane rx-out" aria-labelledby="rx-out-h"><header class="rx-head"><p class="micro" id="rx-out-h"><span class="rx-step" aria-hidden="true">2</span>What cass stores</p><p class="rx-count" data-count>${countHtml(f.reply)}</p></header>
 <pre class="rx-pre" tabindex="0" aria-label="The text as cass stores it, each redaction labeled with the patterns that caught it" data-out>${f.html}</pre></section>
-<section class="rx-rail" aria-labelledby="rx-rail-h"><header class="rx-head"><p class="micro" id="rx-rail-h"><span class="rx-step" aria-hidden="true">3</span>cass’s ${patternNames.length} patterns</p></header><ol class="rx-tally" data-tally>${tallyHtml(patternNames, f.reply)}</ol></section>
+<section class="rx-rail" aria-labelledby="rx-rail-h"><header class="rx-head"><p class="micro" id="rx-rail-h"><span class="rx-step" aria-hidden="true">3</span>${patternNames.length} patterns + YAML</p></header><ol class="rx-tally" data-tally>${tallyHtml(patternNames, f.reply)}</ol></section>
 </div>
 <div class="rx-read"><p class="rx-fp"><code>redact_content</code><span>pattern fingerprint <code>${escape(live.about.redaction.fingerprint.slice(0, 18))}…</code> = cass’s</span></p><p class="rx-ms" data-ms><i aria-hidden="true"></i><span data-ms-text>Live on first edit</span></p></div>
 <p class="sr" role="status" data-status></p><noscript><p class="rx-nojs">This is cass’s real redaction of the first sample. Editing it needs JavaScript.</p></noscript></div>`;

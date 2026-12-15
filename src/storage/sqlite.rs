@@ -8298,6 +8298,7 @@ impl OrphanFkCleanupReport {
     }
 }
 
+#[derive(Debug)]
 pub struct InsertOutcome {
     pub conversation_id: i64,
     pub conversation_inserted: bool,
@@ -11205,7 +11206,12 @@ fn franken_recount_token_bucket(
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        fparams![key.day, key.agent.as_str(), key.source.as_str(), key.family.as_str()],
+        fparams![
+            key.day,
+            key.agent.as_str(),
+            key.source.as_str(),
+            key.family.as_str()
+        ],
         |row| {
             let mut values = columns
                 .iter()
@@ -21037,7 +21043,9 @@ impl FrankenStorage {
         // message in that same conversation.
         let mut revision_refreshes = RevisionBucketRefreshes::default();
         if !defer_analytics_updates {
-            revision_refreshes.conversations.extend(conv_ids_to_summarize);
+            revision_refreshes
+                .conversations
+                .extend(conv_ids_to_summarize);
         }
 
         // Canonical rows changed during planning so later packets saw their
@@ -23355,14 +23363,16 @@ fn franken_plan_source_prefix_overlap<'a>(
     } else if requires_prefix(provider) {
         // GH #602: whole-file decoding has different evidence from a live
         // JSONL prefix. Both must pass the exact same canonical comparisons.
-        codex_compression::admit(tx, conversation_id, conv, canonical_metadata)?.ok_or_else(|| {
-            CodexCanonicalRefusal::new(
-                provider,
-                conv,
-                conversation_id,
-                CodexCanonicalRefusalReason::PrefixRequired,
-            )
-        })?
+        codex_compression::admit(tx, conversation_id, conv, canonical_metadata)?.ok_or_else(
+            || {
+                CodexCanonicalRefusal::new(
+                    provider,
+                    conv,
+                    conversation_id,
+                    CodexCanonicalRefusalReason::PrefixRequired,
+                )
+            },
+        )?
     } else {
         return Ok(None);
     };
@@ -43202,8 +43212,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             let original = snapshot();
             let error = storage
                 .insert_conversations_batched_with_analytics(&[(agent, Some(new), &conv)], false)
-                .err()
-                .expect("damaged source rollup must reject relocation");
+                .expect_err("damaged source rollup must reject relocation");
             assert!(format!("{error:#}").contains("Cursor workspace analytics drift"));
             assert_eq!(
                 snapshot(),
@@ -55913,15 +55922,31 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         let saved = storage.fetch_messages(first.conversation_id).unwrap();
         assert_eq!(saved.len(), 5);
         assert_eq!(
-            saved[..4].iter().map(|message| message.id).collect::<Vec<_>>(),
+            saved[..4]
+                .iter()
+                .map(|message| message.id)
+                .collect::<Vec<_>>(),
             original_ids
         );
         assert_eq!(
-            saved.iter().map(|message| &message.content).collect::<Vec<_>>(),
-            conv.messages.iter().map(|message| &message.content).collect::<Vec<_>>()
+            saved
+                .iter()
+                .map(|message| &message.content)
+                .collect::<Vec<_>>(),
+            conv.messages
+                .iter()
+                .map(|message| &message.content)
+                .collect::<Vec<_>>()
         );
         let bucket = |agent: &str, source: &str, family: &str, calls, input, output| {
-            (agent.to_owned(), source.to_owned(), family.to_owned(), calls, input, output)
+            (
+                agent.to_owned(),
+                source.to_owned(),
+                family.to_owned(),
+                calls,
+                input,
+                output,
+            )
         };
         let expected = vec![
             bucket("all", "all", "all", 5, 1010, 101),
@@ -55980,47 +56005,79 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             let dir = TempDir::new().unwrap();
             let storage = FrankenStorage::open(&dir.path().join("opencode-chain.db")).unwrap();
             let agent = gh600_opencode_agent(&storage);
-            let first = gh600_opencode_conversation(vec![gh600_opencode_message(0, "gpt-4o", 1, 1)]);
+            let first =
+                gh600_opencode_conversation(vec![gh600_opencode_message(0, "gpt-4o", 1, 1)]);
             let initial = storage
                 .insert_conversation_tree_with_analytics(agent, None, &first, mode >= 2)
                 .unwrap();
             if mode == 1 {
-                for table in ["usage_hourly", "usage_daily", "usage_models_daily", "token_daily_stats"] {
-                    storage.raw().execute(&format!("DELETE FROM {table}")).unwrap();
+                for table in [
+                    "usage_hourly",
+                    "usage_daily",
+                    "usage_models_daily",
+                    "token_daily_stats",
+                ] {
+                    storage
+                        .raw()
+                        .execute(&format!("DELETE FROM {table}"))
+                        .unwrap();
                 }
             } else if mode == 3 {
                 storage.rebuild_analytics().unwrap();
             }
             let middle = gh600_opencode_conversation(vec![gh600_opencode_message(
-                0, "claude-sonnet-4-latest", 200, 20,
+                0,
+                "claude-sonnet-4-latest",
+                200,
+                20,
             )]);
             let last = gh600_opencode_conversation(vec![gh600_opencode_message(
-                0, "gemini-2.5-pro", 300, 30,
+                0,
+                "gemini-2.5-pro",
+                300,
+                30,
             )]);
             let mut invalid = last.clone();
             invalid.messages[0].role = MessageRole::User;
-            let canonical_before = serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap()).unwrap();
+            let canonical_before =
+                serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap())
+                    .unwrap();
             let analytics_before = gh423_analytics_snapshot(&storage);
             assert!(
-                storage.insert_conversations_batched_with_analytics(
-                    &[(agent, None, &middle), (agent, None, &invalid)], true,
-                ).is_err(),
+                storage
+                    .insert_conversations_batched_with_analytics(
+                        &[(agent, None, &middle), (agent, None, &invalid)],
+                        true,
+                    )
+                    .is_err(),
                 "a later invalid packet must roll back the earlier revision"
             );
             assert_eq!(gh423_analytics_snapshot(&storage), analytics_before);
             assert_eq!(
-                serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap()).unwrap(),
+                serde_json::to_value(storage.fetch_messages(initial.conversation_id).unwrap())
+                    .unwrap(),
                 canonical_before
             );
 
             take_revision_recounts();
-            let outcomes = storage.insert_conversations_batched_with_analytics(
-                &[(agent, None, &middle), (agent, None, &last), (agent, None, &last)], true,
-            ).unwrap();
+            let outcomes = storage
+                .insert_conversations_batched_with_analytics(
+                    &[
+                        (agent, None, &middle),
+                        (agent, None, &last),
+                        (agent, None, &last),
+                    ],
+                    true,
+                )
+                .unwrap();
             assert_eq!(outcomes[0].updated_indices, [0]);
             assert_eq!(outcomes[1].updated_indices, [0]);
             assert!(outcomes[2].updated_indices.is_empty());
-            assert!(outcomes.iter().all(|outcome| outcome.inserted_indices.is_empty()));
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|outcome| outcome.inserted_indices.is_empty())
+            );
             let mut expected_counts = std::collections::BTreeMap::new();
             if mode == 0 || mode == 3 {
                 expected_counts.insert("usage_hourly".to_owned(), 1);
@@ -56045,7 +56102,11 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 ).unwrap();
                 assert_eq!(
                     totals,
-                    if mode == 0 || mode == 3 { (1, 300, 30) } else { (0, 0, 0) },
+                    if mode == 0 || mode == 3 {
+                        (1, 300, 30)
+                    } else {
+                        (0, 0, 0)
+                    },
                     "{table}, mode={mode}"
                 );
             }
@@ -56056,18 +56117,34 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                     fparams![],
                     |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
                 ).unwrap();
-                assert_eq!(final_bucket, (1, 300, 30), "queued middle family admits the final family");
-                let intermediate: (i64, i64) = storage.raw().query_row_map(
-                    "SELECT SUM(api_call_count), SUM(total_input_tokens) FROM token_daily_stats
+                assert_eq!(
+                    final_bucket,
+                    (1, 300, 30),
+                    "queued middle family admits the final family"
+                );
+                let intermediate: (i64, i64) = storage
+                    .raw()
+                    .query_row_map(
+                        "SELECT SUM(api_call_count), SUM(total_input_tokens) FROM token_daily_stats
                      WHERE model_family IN ('gpt', 'claude')",
-                    fparams![], |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
-                ).unwrap();
+                        fparams![],
+                        |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                    )
+                    .unwrap();
                 assert_eq!(intermediate, (0, 0));
             } else {
-                let buckets: i64 = storage.raw().query_row_map(
-                    "SELECT COUNT(*) FROM token_daily_stats", fparams![], |row| row.get_typed(0),
-                ).unwrap();
-                assert_eq!(buckets, 0, "deferred token buckets stay absent, mode={mode}");
+                let buckets: i64 = storage
+                    .raw()
+                    .query_row_map(
+                        "SELECT COUNT(*) FROM token_daily_stats",
+                        fparams![],
+                        |row| row.get_typed(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    buckets, 0,
+                    "deferred token buckets stay absent, mode={mode}"
+                );
             }
             if mode <= 1 {
                 let summary: (i64, i64, i64) = storage.raw().query_row_map(
@@ -56079,9 +56156,14 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             }
             let settled = gh423_analytics_snapshot(&storage);
             take_revision_recounts();
-            let replay = storage.insert_conversation_tree_with_analytics(agent, None, &last, true).unwrap();
+            let replay = storage
+                .insert_conversation_tree_with_analytics(agent, None, &last, true)
+                .unwrap();
             assert!(replay.updated_indices.is_empty() && replay.inserted_indices.is_empty());
-            assert!(take_revision_recounts().is_empty(), "an unchanged replay does no recount work");
+            assert!(
+                take_revision_recounts().is_empty(),
+                "an unchanged replay does no recount work"
+            );
             assert_eq!(gh423_analytics_snapshot(&storage), settled);
         }
     }

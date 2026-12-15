@@ -11,6 +11,7 @@ import { join, relative, resolve } from "node:path";
 import { SAMPLE_AGENTS, SAMPLE_CODEX_SESSIONS, SAMPLE_SESSIONS, writeSampleHome } from "../capture/sample-home";
 import { loadEngine, type Engine, type IndexReport, type ParseReply } from "../wasm/engine";
 import { redact as portRedact, sampleTranscript } from "./figures/redact-logic";
+import { storedHtml } from "./figures/redact-view";
 
 const web = resolve(import.meta.dir, "..");
 const repo = resolve(web, "..");
@@ -67,6 +68,7 @@ describe("the module", () => {
     for (const file of about.cass_sources) expect(statSync(join(repo, file)).isFile()).toBe(true);
     expect(about.embedder).toEqual({ id: "fnv1a-384", dimension: 384 });
     expect(about.redaction.patterns).toBe(16);
+    expect(about.redaction.fingerprint).toMatch(/^redact-v7:[0-9a-f]{64}$/);
     expect(about.target).toBe("wasm32-wasip1");
   });
 
@@ -211,6 +213,51 @@ describe("redaction", () => {
   test("uses cass's pattern list, in cass's order", () => {
     expect(engine.redact("nothing secret here").fingerprint_matches).toBe(true);
     expect(engine.redact("nothing secret here").changed).toBe(false);
+  });
+
+  test("YAML spans preserve siblings, UTF-16 coordinates and overlapping evidence", () => {
+    const body = `${secrets.github}\r\n  opaquevalue`;
+    const input = `note: 🍐\r\npassword: |2-\r\n  ${body}\r\npublic: visible`;
+    const r = engine.redact(input);
+    expect(r.fingerprint).toBe(engine.about().redaction.fingerprint);
+    expect(r.text).toBe(input.replace(body, "[REDACTED]"));
+    expect(r.spans).toHaveLength(1);
+    const span = r.spans[0]!;
+    expect(input.slice(span.start, span.end)).toBe(body);
+    expect(r.plain_text.slice(...span.output)).toBe("[REDACTED]");
+    expect(span.patterns).toContain("yaml_block_scalar");
+    expect(span.patterns).toContain("github_token");
+    expect(engine.redact(r.text).changed).toBe(false);
+    const html = storedHtml(r);
+    expect(html).not.toContain(secrets.github);
+    expect(html).not.toContain("opaquevalue");
+    expect(html).toContain("public: visible");
+    expect(html).toBe(storedHtml(engine.redact(input.replace("opaquevalue", "another"))));
+  });
+
+  test("index and snippets exclude multiline credentials while sibling values stay searchable", async () => {
+    const isolated = await loadEngine(readFileSync(join(web, "wasm/pkg/engine.wasm")));
+    const plantedTerm = "syntheticcobaltavocado";
+    const visible = "neighborhoodpigeon";
+    const inputs = [
+      `password: |-\n  ${plantedTerm}\npublic: ${visible}`,
+      `secrets:\n  - "api_key": >-\n      ${plantedTerm}\n      continuationhere\n    title: ${visible}`,
+      `DB_PASSWORD=${plantedTerm}\npublic: ${visible}`,
+      `caption: |\n  ordinarytext\npublic: ${visible}`,
+    ];
+    const report = isolated.index(inputs.map((text, i) => ({
+      agent: "codex", source_path: `/synthetic/${i}`, messages: [{ role: "user", text }],
+    })));
+    expect(report.messages).toBe(4);
+    expect(report.redacted_fields).toBe(3);
+    const lookup = (q: string) => isolated.search({ q, mode: "lexical", limit: 8 }).hits;
+    expect(lookup(plantedTerm)).toHaveLength(0);
+    expect(lookup("continuationhere")).toHaveLength(0);
+    expect(lookup("ordinarytext")).toHaveLength(1);
+    const controls = lookup(visible);
+    expect(controls).toHaveLength(4);
+    expect(JSON.stringify(controls)).not.toContain(plantedTerm);
+    expect(JSON.stringify(controls)).not.toContain("continuationhere");
   });
 
   test("agrees with the redaction figure's TypeScript port on its sample transcript", () => {

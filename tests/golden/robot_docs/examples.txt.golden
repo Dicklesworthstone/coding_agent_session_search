@@ -1,9 +1,11 @@
 examples:
 
-# Quick project history (0.8.0 flags; check older-version help once)
+# Quick project history
   cass search "performance regression" --workspace /path/to/project --days 7 --mode lexical --no-maintenance --robot --robot-meta --fields source_path,line_number,agent,source_id,conversation_id --limit 5 --max-tokens 2000 --timeout 2000
   # Also set a caller-side deadline. Read budget.timed_out even after exit 0; maintenance-required is a blocker, not permission to rebuild.
-  cass view /path/to/session.jsonl -n 42 -C 3 --json --timeout 2000
+  # Take all four values from one hit. line_number is the indexed message ordinal.
+  cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json --timeout 2000
+  cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json
 
 # One-shot agent triage from zero context
   cass triage --json

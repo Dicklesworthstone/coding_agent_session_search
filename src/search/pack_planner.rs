@@ -14,7 +14,7 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::indexer::redact_secrets::redact_text;
+use crate::indexer::redact_secrets::{redact_content, redact_text};
 use crate::robot_budget_envelope::BudgetBlock;
 
 use super::query::{MatchType, SearchHit};
@@ -2182,16 +2182,36 @@ fn rendered_answer_pack_with_correlation(
     correlation: &crate::search::trust_correlation::CorrelationIndex,
 ) -> RenderedAnswerPack {
     let query_workspace = correlation.project_workspace();
+    let mut envelope_redactions = Vec::new();
+    let query_text = redact_pack_output_text(&request.query_text, &mut envelope_redactions);
+    let query_redacted = query_text != request.query_text;
     let evidence = plan
         .evidence
         .iter()
-        .map(|item| rendered_evidence(item, request, correlation, query_workspace.as_deref()))
+        .map(|item| {
+            let mut rendered =
+                rendered_evidence(item, request, correlation, query_workspace.as_deref());
+            // Tokenization can separate a credential from its label. The
+            // outline also uses these terms, so suppress them before either
+            // representation is built.
+            if query_redacted {
+                rendered.matched_terms.clear();
+            }
+            rendered
+        })
         .collect::<Vec<_>>();
-    let mut envelope_redactions = Vec::new();
-    let query_text = redact_pack_output_text(&request.query_text, &mut envelope_redactions);
-    let normalized_query =
-        redact_pack_output_text(&normalized_query(request), &mut envelope_redactions);
-    let pack_title = redact_pack_output_text(&pack_title(request), &mut envelope_redactions);
+    // Normalization can discard the field name or punctuation that identified
+    // a credential. Derive both labels from the protected original in that case.
+    let normalized_query = if query_redacted || request.normalized_query.trim().is_empty() {
+        query_text.trim().to_owned()
+    } else {
+        redact_pack_output_text(request.normalized_query.trim(), &mut envelope_redactions)
+    };
+    let pack_title = if normalized_query.is_empty() {
+        "answer pack".to_owned()
+    } else {
+        normalized_query.clone()
+    };
     let source_summary = rendered_source_summary(&evidence);
     let source_readiness = rendered_source_readiness(&evidence);
     let source_sync_gaps = rendered_source_sync_gaps(
@@ -2242,10 +2262,35 @@ fn rendered_answer_pack_with_correlation(
         .map(|state| redact_pack_output_text(state, &mut envelope_redactions));
     // `_meta.effective` echoes the raw query, its grouping, the database path
     // and the filters, so it is redacted like the rest of the envelope.
-    let effective = request
+    let mut effective = request
         .effective
         .as_ref()
         .map(|value| redact_pack_output_json(value, &mut envelope_redactions));
+    // The parser inserts operators between words. A redactor cannot
+    // reconstruct a JSON field or a multiline assignment from those words.
+    if query_redacted
+        && let Some(structure) = effective
+            .as_mut()
+            .and_then(|value| value.get_mut("query_structure"))
+        && !structure.is_null()
+    {
+        *structure = serde_json::Value::from(REDACTED_VALUE_MARKER);
+    }
+    let request_id = request
+        .request_id
+        .as_deref()
+        .map(|id| redact_pack_output_text(id, &mut envelope_redactions));
+    // A shell-quoted retry may split sensitive arguments. Never offer a
+    // command that would replay them or run with substituted scope.
+    let mut budget = request.budget.clone();
+    if let Some(probe) = &budget.recommended_next_probe
+        && (query_redacted
+            || effective != request.effective
+            || request_id != request.request_id
+            || redact_pack_output_text(probe, &mut envelope_redactions) != *probe)
+    {
+        budget.recommended_next_probe = None;
+    }
     let redaction_counts = redaction_counts(
         redacted_count,
         &evidence,
@@ -2265,7 +2310,7 @@ fn rendered_answer_pack_with_correlation(
             filters: BTreeMap::new(),
         },
         meta: RenderedMeta {
-            request_id: request.request_id.clone(),
+            request_id,
             generated_at_ms: request.generated_at_ms,
             elapsed_ms: request.elapsed_ms,
             partial: request.budget.timed_out || !request.budget.skipped_sections.is_empty(),
@@ -2273,7 +2318,7 @@ fn rendered_answer_pack_with_correlation(
             warnings: warnings.clone(),
             effective,
         },
-        budget: request.budget.clone(),
+        budget,
         limits: RenderedLimits {
             max_tokens: request.limits.max_tokens,
             estimated_tokens: plan.estimated_tokens,
@@ -2487,42 +2532,26 @@ fn trimmed_optional_string(value: Option<&str>) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-fn normalized_query(request: &PackRenderRequest) -> String {
-    if request.normalized_query.trim().is_empty() {
-        request.query_text.trim().to_string()
-    } else {
-        request.normalized_query.trim().to_string()
-    }
-}
-
-fn pack_title(request: &PackRenderRequest) -> String {
-    let normalized = normalized_query(request);
-    if normalized.is_empty() {
-        "answer pack".to_string()
-    } else {
-        normalized
-    }
-}
-
 fn redact_pack_output_text(input: &str, redactions: &mut Vec<RenderedRedaction>) -> String {
-    let mut output = input.to_string();
-
-    let encrypted_redacted = ENCRYPTED_PAYLOAD_RE.replace_all(&output, |_: &Captures<'_>| {
-        REDACTED_ENCRYPTED_PAYLOAD_MARKER
-    });
-    if let Cow::Owned(redacted) = encrypted_redacted {
+    let encrypted_redacted = ENCRYPTED_PAYLOAD_RE
+        .replace_all(input, |_: &Captures<'_>| REDACTED_ENCRYPTED_PAYLOAD_MARKER);
+    if matches!(encrypted_redacted, Cow::Owned(_)) {
         push_full_redaction(
             redactions,
             "encrypted_payload",
-            &output,
+            input,
             REDACTED_ENCRYPTED_PAYLOAD_MARKER,
         );
-        output = redacted;
     }
 
-    if let Cow::Owned(redacted) = redact_text(&output) {
-        push_full_redaction(redactions, "secret", &output, REDACTED_VALUE_MARKER);
-        output = redacted;
+    let mut output = redact_content(&encrypted_redacted);
+    if output != encrypted_redacted.as_ref() {
+        push_full_redaction(
+            redactions,
+            "secret",
+            &encrypted_redacted,
+            REDACTED_VALUE_MARKER,
+        );
     }
 
     let host_redacted =
@@ -5766,6 +5795,82 @@ mod tests {
                 "privacy_redactions_applied"
             ])
         );
+    }
+
+    #[test]
+    fn render_pack_protects_structured_queries_terms_and_retries_in_every_format() {
+        let mut item = candidate("entry", "local", "/s/archive.jsonl", 10.0);
+        item.excerpt = r#"{"pin":"orchidriver","title":"visiblecontext"}"#.into();
+        item.matched_terms = vec!["cobaltnewt".into()];
+        let plan = plan_answer_pack(request(vec![item])).unwrap();
+        assert_eq!(plan.evidence.len(), 1);
+        let mut req = render_request(PackRenderFormat::Json);
+        req.query_text = r#"{"pin":"cobaltnewt","note":"visiblequery"}"#.into();
+        req.normalized_query = "pin AND cobaltnewt AND note AND visiblequery".into();
+        req.request_id = Some("DB_PASSWORD=rivercrossing".into());
+        req.effective = Some(serde_json::json!({
+            "query": req.query_text,
+            "query_structure": crate::search::query::read_query(&req.query_text).structure,
+        }));
+        req.budget = timed_out_budget();
+        req.budget.recommended_next_probe = Some(format!("cass pack '{}' --json", req.query_text));
+
+        for format in [
+            PackRenderFormat::Json,
+            PackRenderFormat::CompactJson,
+            PackRenderFormat::Jsonl,
+            PackRenderFormat::Toon,
+            PackRenderFormat::Markdown,
+        ] {
+            req.format = format;
+            let rendered = render_answer_pack_without_trust_correlation(&plan, &req).unwrap();
+            for marker in ["orchidriver", "cobaltnewt", "rivercrossing"] {
+                assert!(!rendered.contains(marker), "{format:?} leaked {marker}");
+            }
+            assert!(rendered.contains("visiblecontext"), "{format:?}");
+            assert!(rendered.contains("visiblequery"), "{format:?}");
+        }
+        let value = render_answer_pack_value(&plan, &req).unwrap();
+        assert_eq!(value["privacy"]["redaction_applied"], true);
+        assert_eq!(value["_meta"]["effective"]["query"], value["query"]["text"]);
+        assert_eq!(value["query"]["normalized"], value["query"]["text"]);
+        assert_eq!(value["pack"]["title"], value["query"]["normalized"]);
+        assert_eq!(
+            value["_meta"]["effective"]["query_structure"],
+            REDACTED_VALUE_MARKER
+        );
+        assert!(value["budget"]["recommended_next_probe"].is_null());
+        assert_eq!(value["evidence"][0]["matched_terms"], serde_json::json!([]));
+        assert_eq!(
+            value["evidence"][0]["citation"]["excerpt_sha256"],
+            sha256_hex(value["evidence"][0]["excerpt"].as_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn render_pack_preserves_clean_retries_and_omits_private_scope() {
+        let plan = plan_answer_pack(request(Vec::new())).unwrap();
+        let mut req = render_request(PackRenderFormat::Json);
+        req.budget = timed_out_budget();
+        let clean = "cass pack 'pack handoff' --sessions-from /tmp/ids --json";
+        req.budget.recommended_next_probe = Some(clean.into());
+        let value = render_answer_pack_value(&plan, &req).unwrap();
+        assert_eq!(value["budget"]["recommended_next_probe"], clean);
+        assert_eq!(value["_meta"]["request_id"], "req-1");
+
+        req.budget.recommended_next_probe = Some(clean.replace("/tmp", "/home/alice"));
+        let value = render_answer_pack_value(&plan, &req).unwrap();
+        assert!(value["budget"]["recommended_next_probe"].is_null());
+        assert_eq!(value["privacy"]["redaction_counts"]["private_path"], 1);
+
+        req.effective = Some(serde_json::json!({
+            "filters": {"workspaces": [r#"{"pin":"marigold"}"#]}
+        }));
+        req.budget.recommended_next_probe =
+            Some(r#"cass pack handoff --workspace '{\"pin\":\"marigold\"}'"#.into());
+        let value = render_answer_pack_value(&plan, &req).unwrap();
+        assert!(value["budget"]["recommended_next_probe"].is_null());
+        assert!(!value.to_string().contains("marigold"));
     }
 
     #[test]

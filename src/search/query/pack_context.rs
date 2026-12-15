@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use super::{
     FieldMask, MatchType, RankedMessageHydrationCandidate, SearchClient, SearchFilters, SearchHit,
-    SearchReadTransaction, semantic_message_id_from_db,
+    SearchReadTransaction, project_hit_content, protect_hit_text, semantic_message_id_from_db,
 };
 use crate::franken_sync::compat::{ParamValue, RowExt};
 
@@ -30,7 +30,28 @@ struct ContextRow {
     content_bytes: i64,
 }
 
+pub(crate) struct PackSearchHits {
+    pub hits: Vec<SearchHit>,
+    pub context: Result<Vec<PackAnswerContext>>,
+}
+
 impl SearchClient {
+    /// Search with original bodies for exact verification only. A protected
+    /// display and a whitespace-normalized hash cannot prove byte identity.
+    /// Protect all ranked hits even if the optional context reader fails.
+    pub(crate) fn search_pack_hits<E>(
+        &self,
+        filters: &SearchFilters,
+        search: impl FnOnce(FieldMask) -> Result<Vec<SearchHit>, E>,
+    ) -> Result<PackSearchHits, E> {
+        let mut hits = search(FieldMask::VERIFY_PACK)?;
+        let context = self.pack_answer_context(&hits, filters);
+        for hit in &mut hits {
+            protect_hit_text(hit, FieldMask::FULL);
+        }
+        Ok(PackSearchHits { hits, context })
+    }
+
     /// Load a bounded following turn for each admitted user message.
     /// This supplies context, not additional text-search matches: callers
     /// must not attach lexical/semantic scores or search ranks to these rows.
@@ -40,7 +61,7 @@ impl SearchClient {
     /// pathname, or a reused message ordinal cannot attach another session's
     /// answer. Every result also passes the original search filters and carries
     /// the verified prompt identity, rather than assuming adjacent ordinals.
-    pub(crate) fn pack_answer_context(
+    pub(super) fn pack_answer_context(
         &self,
         anchors: &[SearchHit],
         filters: &SearchFilters,
@@ -198,8 +219,10 @@ impl SearchClient {
                         continue;
                     }
                     if let Some(role) = roles.remove(&message_id) {
+                        // These neighbors bypass search pagination. Apply the same
+                        // protection to their full bodies before pack selects excerpts.
                         context.push(PackAnswerContext {
-                            hit,
+                            hit: project_hit_content(hit, FieldMask::FULL),
                             role,
                             anchor_message_index,
                             anchor_content_hash: anchor.content_hash,

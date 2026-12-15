@@ -118,6 +118,12 @@ pub fn run(args: Vec<String>) -> CliResult<()> {
         Ok(cli) => cli,
         Err(error) => {
             let code = error.exit_code();
+            if code != 0 && crate::is_robot_mode_args() {
+                return Err(CliError::recovery_usage(
+                    error.kind(),
+                    "cass codex-layout-migrate",
+                ));
+            }
             error.print().map_err(output_failure)?;
             return if code == 0 {
                 Ok(())

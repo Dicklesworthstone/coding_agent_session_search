@@ -29,6 +29,16 @@ const ARCHIVED_BODY: &str = "archived-only conversation body line";
 /// Insert one conversation whose `source_path` is `source_path` (which the
 /// caller leaves absent on disk to simulate a stale/moved/vanished source).
 fn seed_archive_row(db_path: &Path, source_path: &str, source_id: &str, origin_host: Option<&str>) {
+    seed_archive_body(db_path, source_path, source_id, origin_host, ARCHIVED_BODY);
+}
+
+fn seed_archive_body(
+    db_path: &Path,
+    source_path: &str,
+    source_id: &str,
+    origin_host: Option<&str>,
+    body: &str,
+) {
     let storage = SqliteStorage::open(db_path).expect("open archive db");
     let agent_id = storage
         .ensure_agent(&Agent {
@@ -56,7 +66,7 @@ fn seed_archive_row(db_path: &Path, source_path: &str, source_id: &str, origin_h
             role: MessageRole::User,
             author: Some("me".to_string()),
             created_at: Some(1_733_000_000_000),
-            content: ARCHIVED_BODY.to_string(),
+            content: body.to_string(),
             extra_json: serde_json::json!({}),
             snippets: Vec::new(),
         }],
@@ -113,6 +123,64 @@ fn assert_archive_only(label: &str, json: &Value) {
         content.contains(ARCHIVED_BODY),
         "{label}: archived content should be returned from the DB row: {json}"
     );
+}
+
+#[test]
+fn old_archive_protects_first_view_and_expand_without_rewriting_history() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+
+    let temp = TempDir::new()?;
+    let db = temp.path().join("agent_search.db");
+    let path = temp.path().join("vanished.jsonl");
+    let stale = path.to_str().context("non-Unicode fixture path")?;
+    let body = "opening\npassword: |-\n  opaque-first\n  opaque-second\npublic: visible";
+    seed_archive_body(&db, stale, "local", None, body);
+    let role = r#"{"password":"opaque-role","label":"external"}"#;
+    SqliteStorage::open(&db)?.raw().execute_compat(
+        "UPDATE messages SET role = ?1 WHERE conversation_id = 1",
+        coding_agent_search::franken_sync::params![role],
+    )?;
+    for action in ["view", "expand"] {
+        let result = Command::new(cass_bin())
+            .env("CASS_SKIP_UPDATE", "1")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                action,
+                stale,
+                "--source",
+                "local",
+                "--message-index",
+                "1",
+                "--json",
+            ])
+            .output()?;
+        assert!(result.status.success(), "{action}: {:?}", result.status);
+        let value: Value = serde_json::from_slice(&result.stdout)?;
+        let lines = value.get("lines").unwrap_or(&value);
+        let first = lines.get(0).context("missing archived turn")?;
+        assert_eq!(first["message_index"], 1);
+        let shown_role = first["role"].as_str().context("custom role")?;
+        assert!(shown_role.contains("[REDACTED]") && shown_role.contains("external"));
+        let shown = first["content"]
+            .as_str()
+            .context("expected a text message")?;
+        assert!(shown.contains("[REDACTED]"));
+        assert!(shown.contains("public: visible"));
+        assert!(!std::str::from_utf8(&result.stdout)?.contains("opaque-"));
+    }
+    let (browse, result) = run_view_json(&db, stale, "local");
+    assert!(result.status.success());
+    assert!(browse.to_string().contains("public: visible"));
+    assert!(!browse.to_string().contains("opaque-"));
+    assert!(!path.exists());
+    let storage = SqliteStorage::open(&db)?;
+    let rows = storage.fetch_messages(1)?;
+    assert_eq!(rows.first().context("missing original")?.content, body);
+    assert_eq!(rows[0].role, MessageRole::Other(role.to_owned()));
+    Ok(())
 }
 
 #[test]

@@ -1340,6 +1340,86 @@ sync_schedule = "manual"
 }
 
 #[test]
+fn privacy_preview_only_reads_policy_even_with_an_unusable_archive() -> anyhow::Result<()> {
+    let tracker = tracker_for("privacy_preview_only_reads_policy");
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let config = root.path().join("config");
+    let data = root.path().join("data");
+    fs::create_dir_all(&data)?;
+    util::seed_codex_session(
+        &home.join(".codex"),
+        "rollout-policy.jsonl",
+        "privateprovidermarker",
+        false,
+    );
+    let db = data.join("agent_search.db");
+    fs::write(&db, b"invalidprivatemarker")?;
+    for enabled in [true, false] {
+        let mut command = isolated_agent_exclusion_command(&tracker, &home, &config, &data);
+        if !enabled {
+            command.env("CASS_RAW_MIRROR", "off");
+        }
+        let output = command
+            .env(
+                "CASS_EXCLUDE_PATHS",
+                "/private/unsafeone, /private/unsafetwo",
+            )
+            .env("CASS_EXCLUDE_WORKSPACES", "/private/unsafeproject/*")
+            .args(["swarm", "privacy-preview", "--json"])
+            .output()?;
+        assert!(output.status.success());
+        let v: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(v["raw_mirror"]["enabled"], enabled);
+        let source = if enabled {
+            "default"
+        } else {
+            "CASS_RAW_MIRROR"
+        };
+        assert_eq!(v["raw_mirror"]["policy_source"], source);
+        assert_eq!(v["summary"]["coverage"], "policy-only");
+        assert!(v["summary"]["secret_sample_count"].is_null());
+        assert_eq!(v["exclusions"]["CASS_EXCLUDE_PATHS"], 2);
+        assert_eq!(v["exclusions"]["CASS_EXCLUDE_WORKSPACES"], 1);
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains("/private/unsafe"));
+            assert!(!text.contains("privateprovidermarker"));
+            assert!(!text.contains("invalidprivatemarker"));
+        }
+        assert_eq!(fs::read(&db)?, b"invalidprivatemarker");
+        assert!(!config.join("cass/sources.toml").exists());
+    }
+    tracker.complete();
+    Ok(())
+}
+
+#[test]
+fn sources_agents_exclude_help_warns_about_purging_and_documents_retention() -> anyhow::Result<()> {
+    let tracker = tracker_for("sources_agents_exclude_help_warns_about_purging");
+    let output = tracker
+        .cass_assert_command()
+        .args(["sources", "agents", "exclude", "--help"])
+        .output()?;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout)?;
+    let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let recipe = "cass sources agents exclude openclaw --keep-indexed-data";
+    assert!(normalized.contains("purge its archived history"));
+    assert!(normalized.contains(recipe));
+    assert!(normalized.contains("restart any watcher"));
+    let readme = include_str!("../README.md");
+    let examples: Vec<_> = readme
+        .lines()
+        .map(|line| line.trim_start_matches("# "))
+        .filter(|line| line.starts_with("cass sources agents exclude openclaw"))
+        .collect();
+    assert_eq!(examples, vec![recipe, recipe]);
+    tracker.complete();
+    Ok(())
+}
+
+#[test]
 fn sources_agents_exclude_and_list_json() -> Result<(), Box<dyn std::error::Error>> {
     let tracker = tracker_for("sources_agents_exclude_and_list_json");
 

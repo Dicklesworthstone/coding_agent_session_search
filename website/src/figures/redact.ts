@@ -4,7 +4,7 @@
  *
  * The page arrives with the engine's answer for the first sample already drawn (figures/redact-prerender.ts).
  * When the engine starts it answers the same text the same way, so the markup is left as it is and only the
- * timing appears. Each new redaction plays once: the secret, then its collapse into the marker cass stores.
+ * timing appears. Each new redaction plays once as a fixed mask collapses into the marker cass stores.
  */
 import type { RedactReply } from "../../wasm/engine";
 import { call, start, warmOn, warmWhenIdle, watch } from "../client/runtime";

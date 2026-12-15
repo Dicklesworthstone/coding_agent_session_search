@@ -4,16 +4,14 @@
 //! capsules before an operator proceeds. It reports provider roots (redacted),
 //! file counts, size ranges, source classes, secret-looking samples **after
 //! redaction**, exclusion rules, raw-mirror policy, export/capsule privacy
-//! tier, and the exact opt-in flags required for more sensitive modes.
+//! tier, and optional archive review commands. Only fixtures supply observations.
 //!
 //! Hard guarantees enforced by this module:
 //! * It never mutates files, the database, or the network.
-//! * It never emits a raw secret value or raw absolute path: every sample is
-//!   passed through both the ingestion secret redactor and the strict swarm
-//!   evidence redactor before it leaves this module.
-//! * Higher-risk reads (live secret scanning, export decryption, support/repro
-//!   capsule capture, source-mirror capture) are reported as opt-in only and
-//!   are never performed by the preview itself.
+//! * It withholds the contents of all secret samples, including unknown
+//!   formats, and applies the swarm evidence redactor to fixture labels.
+//! * The preview never scans providers, decrypts exports or captures sources.
+//!   A separate indexing process may capture eligible sources by default.
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -23,35 +21,30 @@ pub const SCHEMA_VERSION: &str = "cass.swarm.privacy_exposure.v1";
 
 /// Catalog of sensitive modes that require explicit operator opt-in.
 ///
-/// Tuple shape: `(mode, opt_in_flag, severity, reason)`.
-const OPT_IN_MODES: &[(&str, &str, &str, &str)] = &[
+/// Fixture intentions are descriptive. Only advertise commands the CLI accepts.
+const OPT_IN_MODES: &[(&str, &str, &str)] = &[
     (
-        "live-secret-scan",
-        "--scan-secrets",
+        "archive-secret-scan",
         "review",
-        "Scanning live files for secret-like strings reads raw file contents.",
+        "Review archived messages for secret-like strings. This reads the archive only.",
     ),
     (
         "decrypt-export",
-        "--allow-decrypt-export",
         "high",
         "Decrypting ChatGPT exports exposes plaintext conversation content.",
     ),
     (
         "support-capsule",
-        "--allow-support-capsule",
         "review",
         "Support capsules bundle redacted diagnostics intended for sharing.",
     ),
     (
         "repro-capsule",
-        "--allow-repro-capsule",
         "review",
         "Repro capsules embed redacted session excerpts for failure reproduction.",
     ),
     (
         "source-mirror-capture",
-        "--allow-source-mirror",
         "high",
         "Source-mirror capture stores raw copies of source files on disk.",
     ),
@@ -76,7 +69,6 @@ struct ProviderExposure {
 #[derive(Debug, Clone)]
 struct RedactedSample {
     kind: &'static str,
-    redacted: String,
     original_len: u64,
 }
 
@@ -102,7 +94,23 @@ struct ExposureFacts {
 /// action would require before turning it on.
 #[must_use]
 pub fn render_privacy_exposure_live() -> Value {
-    render_payload("live", "live", live_facts())
+    let mut facts = live_facts();
+    facts.raw_mirror_enabled = Some(crate::raw_mirror::capture_enabled());
+    render_payload("live", "live", facts)
+}
+
+// Report configured terms only. Resolving paths could touch provider files.
+fn configured_terms(key: &str) -> Option<usize> {
+    match dotenvy::var(key) {
+        Ok(value) => Some(
+            value
+                .split([',', '\n'])
+                .filter(|entry| !entry.trim().is_empty())
+                .count(),
+        ),
+        Err(dotenvy::Error::EnvVar(std::env::VarError::NotPresent)) => Some(0),
+        Err(_) => None,
+    }
 }
 
 /// Render the preview from a checked-in swarm fixture source value.
@@ -111,14 +119,9 @@ pub fn render_privacy_exposure_fixture(fixture_id: &str, source: Option<&Value>)
     render_payload(fixture_id, "fixture", fixture_facts(source))
 }
 
-/// Redact a single secret-looking sample. Belt-and-suspenders: applies the
-/// ingestion secret redactor (PEM keys, AWS/GitHub/OpenAI/Anthropic tokens,
-/// JWTs, Slack/Stripe keys, DB URLs) and then the strict swarm evidence
-/// redactor (absolute paths, emails, hostnames, env secret assignments). The
-/// raw value is never returned.
+/// Inspect fixture labels and paths before including them in the preview.
 fn redact_sample(raw: &str) -> String {
-    let stage1 = crate::indexer::redact_secrets::redact_text(raw).into_owned();
-    crate::pages::redact::redact_swarm_text(&stage1)
+    crate::pages::redact::redact_swarm_text(raw)
 }
 
 fn classify_sample(raw: &str) -> &'static str {
@@ -145,6 +148,15 @@ fn classify_sample(raw: &str) -> &'static str {
 }
 
 fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> Value {
+    let live = source_kind == "live";
+    let mirror_source = if !live {
+        "fixture"
+    } else if dotenvy::var("CASS_RAW_MIRROR").is_ok() {
+        "CASS_RAW_MIRROR"
+    } else {
+        "default"
+    };
+    let observed = source_kind == "fixture" && facts.fixture_problem.is_none();
     let provider_payloads = facts
         .providers
         .iter()
@@ -152,7 +164,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
         .collect::<Vec<_>>();
     let risk_categories = risk_categories(&facts);
     let required_opt_ins = required_opt_ins(&facts);
-    let summary = summarize(&facts, &risk_categories, &required_opt_ins);
+    let summary = summarize(&facts, &risk_categories, &required_opt_ins, observed);
     let status = summary
         .get("status")
         .and_then(Value::as_str)
@@ -164,28 +176,33 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
         "_meta": {
             "generated_at": Utc::now().to_rfc3339(),
             "source": source_kind,
-            "fixture_id": fixture_id,
+            "fixture_id": redact_sample(fixture_id),
             "contract": "read-only privacy exposure preview"
         },
         "summary": summary,
         "providers": provider_payloads,
         "exclusions": {
-            "excluded_agents": facts.excluded_agents,
-            "policy": "excluded agents are never read, indexed, exported, or captured"
+            "agent_policy": if observed { "fixture" } else { "not-read" },
+            "CASS_EXCLUDE_PATHS": live.then(|| configured_terms("CASS_EXCLUDE_PATHS")),
+            "CASS_EXCLUDE_WORKSPACES": live.then(|| configured_terms("CASS_EXCLUDE_WORKSPACES")),
+            "excluded_agents": observed.then_some(&facts.excluded_agents),
+            "policy": "Future exclusions can leave archived conversations and earlier raw captures intact."
         },
         "raw_mirror": {
+            "default_enabled": true,
+            "policy_source": mirror_source,
             "enabled": facts.raw_mirror_enabled,
             "manifest_count": facts.raw_mirror_manifest_count,
             "stored_bytes": facts.raw_mirror_storage_bytes,
-            "policy": "raw-mirror stores verbatim source copies; treat as sensitive at rest"
+            "policy": "Eligible sources can be copied verbatim during indexing. Turning capture off leaves existing copies intact."
         },
         "exports": {
             "html_export_privacy_tier": facts.html_export_tier,
-            "chatgpt_encrypted_present": facts.encrypted_export_present,
+            "chatgpt_encrypted_present": observed.then_some(facts.encrypted_export_present),
             "support_capsule_requested": facts.support_capsule_requested,
             "repro_capsule_requested": facts.repro_capsule_requested,
             "source_mirror_capture_requested": facts.source_mirror_requested,
-            "policy": "export and capsule outputs are redaction-first; decryption and raw capture require opt-in"
+            "policy": "Review archived content before sharing. This preview does not inspect exports."
         },
         "risk_categories": risk_categories,
         "required_opt_ins": required_opt_ins,
@@ -194,7 +211,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
             "note": if facts.live_enumeration {
                 "live provider enumeration performed without scanning file contents"
             } else {
-                "live preview is policy-only by default; pass --fixture <file> for a populated preview or opt in to a scan"
+                "No providers were inspected. Fixture counts describe only the supplied fixture."
             }
         },
         "mutation_contract": {
@@ -217,6 +234,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
         },
         "guided_workflow": {
             "surface": "cass swarm privacy-preview --json",
+            "list_exclusions_argv": ["cass", "sources", "agents", "list", "--json"],
             "bead_id": "coding_agent_session_search-guided-ops-repro-trust-5u82n.5",
             "apply_mode_available": false,
             "next_step": summary.get("recommended_action").cloned().unwrap_or_else(|| json!("review-exposure"))
@@ -241,7 +259,9 @@ fn render_provider(provider: &ProviderExposure) -> Value {
         "secret_sample_count": provider.secret_sample_count,
         "redacted_samples": provider.redacted_samples.iter().map(|sample| json!({
             "kind": sample.kind,
-            "redacted": sample.redacted,
+            // Preserve the guided-ops email marker without echoing any
+            // surrounding text that a pattern-based replacement might miss.
+            "redacted": if sample.kind == "email" { "[EMAIL_REDACTED]" } else { "[REDACTED]" },
             "original_len": sample.original_len
         })).collect::<Vec<_>>(),
         "flags": provider_flags(provider)
@@ -275,7 +295,7 @@ fn risk_categories(facts: &ExposureFacts) -> Vec<Value> {
         .providers
         .iter()
         .map(|provider| provider.secret_sample_count)
-        .sum();
+        .fold(0, u64::saturating_add);
     if secret_total > 0 {
         categories.push(json!({
             "category": "secrets-detected",
@@ -290,7 +310,7 @@ fn risk_categories(facts: &ExposureFacts) -> Vec<Value> {
         .providers
         .iter()
         .map(|provider| provider.unreadable_count)
-        .sum();
+        .fold(0, u64::saturating_add);
     if unreadable_total > 0 {
         categories.push(json!({
             "category": "unreadable-paths",
@@ -305,7 +325,7 @@ fn risk_categories(facts: &ExposureFacts) -> Vec<Value> {
         .providers
         .iter()
         .map(|provider| provider.symlink_count)
-        .sum();
+        .fold(0, u64::saturating_add);
     if symlink_total > 0 {
         categories.push(json!({
             "category": "symlinks-present",
@@ -331,16 +351,16 @@ fn risk_categories(facts: &ExposureFacts) -> Vec<Value> {
             "category": "source-mirror-capture-requested",
             "severity": "opt-in",
             "count": 1,
-            "mitigation": "raw-capture-requires-opt-in",
+            "mitigation": "review-raw-capture-policy",
             "blocking": false
         }));
     }
 
     if facts.raw_mirror_enabled == Some(true) {
         categories.push(json!({
-            "category": "raw-mirror-at-rest",
+            "category": "raw-mirror-enabled",
             "severity": "info",
-            "count": facts.raw_mirror_manifest_count.unwrap_or(0),
+            "count": facts.raw_mirror_manifest_count,
             "mitigation": "stored-locally-treat-as-sensitive",
             "blocking": false
         }));
@@ -362,20 +382,22 @@ fn risk_categories(facts: &ExposureFacts) -> Vec<Value> {
 fn required_opt_ins(facts: &ExposureFacts) -> Vec<Value> {
     OPT_IN_MODES
         .iter()
-        .map(|(mode, flag, severity, reason)| {
-            let requested = match *mode {
-                "decrypt-export" => facts.encrypted_export_present,
-                "support-capsule" => facts.support_capsule_requested,
-                "repro-capsule" => facts.repro_capsule_requested,
-                "source-mirror-capture" => facts.source_mirror_requested,
-                "live-secret-scan" => false,
-                _ => false,
+        .map(|(mode, severity, reason)| {
+            let (requested, argv) = match *mode {
+                "archive-secret-scan" => {
+                    (false, Some(["cass", "pages", "--scan-secrets", "--json"]))
+                }
+                "decrypt-export" => (facts.encrypted_export_present, None),
+                "support-capsule" => (facts.support_capsule_requested, None),
+                "repro-capsule" => (facts.repro_capsule_requested, None),
+                "source-mirror-capture" => (facts.source_mirror_requested, None),
+                _ => (false, None),
             };
             json!({
                 "mode": mode,
-                "flag": flag,
+                "argv": argv,
                 "severity": severity,
-                "default_state": "off",
+                "default_state": if *mode == "source-mirror-capture" { "on-for-eligible-sources" } else { "off" },
                 "currently_requested": requested,
                 "reason": reason
             })
@@ -387,6 +409,7 @@ fn summarize(
     facts: &ExposureFacts,
     risk_categories: &[Value],
     required_opt_ins: &[Value],
+    observed: bool,
 ) -> Value {
     let provider_count = facts.providers.len();
     let enabled_count = facts
@@ -398,7 +421,7 @@ fn summarize(
         .providers
         .iter()
         .map(|provider| provider.secret_sample_count)
-        .sum();
+        .fold(0, u64::saturating_add);
     let high_risk_count = risk_categories
         .iter()
         .filter(|category| category.get("severity").and_then(Value::as_str) == Some("high"))
@@ -412,14 +435,33 @@ fn summarize(
         .filter(|opt_in| opt_in.get("currently_requested").and_then(Value::as_bool) == Some(true))
         .count();
 
-    let readiness = if opt_in_pending > 0 {
+    let missing_counts = facts.providers.iter().any(|p| p.file_count.is_none());
+    let denied = facts.providers.iter().any(|p| p.unreadable_count > 0);
+    let has_files = facts
+        .providers
+        .iter()
+        .any(|p| p.file_count.unwrap_or(0) > 0);
+    let coverage = if !observed {
+        "policy-only"
+    } else if denied && !has_files {
+        "denied"
+    } else if denied || missing_counts {
+        "limited"
+    } else if has_files || secret_total > 0 {
+        "observed"
+    } else {
+        "observed-empty"
+    };
+    let readiness = if !observed {
+        "unknown"
+    } else if opt_in_pending > 0 {
         "opt-in-required"
-    } else if high_risk_count > 0 || review_count > 0 {
+    } else if high_risk_count > 0 || review_count > 0 || missing_counts {
         "review-required"
     } else {
         "ready"
     };
-    let status = if facts.fixture_problem.is_some() {
+    let status = if !observed || missing_counts || coverage == "denied" {
         "partial"
     } else if high_risk_count > 0 || review_count > 0 || opt_in_pending > 0 {
         "warning"
@@ -430,7 +472,7 @@ fn summarize(
         "confirm-required-opt-ins"
     } else if secret_total > 0 {
         "review-redacted-secret-samples"
-    } else if review_count > 0 {
+    } else if review_count > 0 || missing_counts {
         "review-flagged-providers"
     } else if provider_count == 0 {
         "supply-fixture-or-enable-scan"
@@ -441,10 +483,11 @@ fn summarize(
     json!({
         "status": status,
         "readiness": readiness,
-        "provider_count": provider_count,
-        "enabled_provider_count": enabled_count,
-        "excluded_agent_count": facts.excluded_agents.len(),
-        "secret_sample_count": secret_total,
+        "coverage": coverage,
+        "provider_count": observed.then_some(provider_count),
+        "enabled_provider_count": observed.then_some(enabled_count),
+        "excluded_agent_count": observed.then_some(facts.excluded_agents.len()),
+        "secret_sample_count": observed.then_some(secret_total),
         "high_risk_count": high_risk_count,
         "review_count": review_count,
         "opt_in_pending_count": opt_in_pending,
@@ -498,7 +541,8 @@ fn fixture_facts(source: Option<&Value>) -> ExposureFacts {
         .unwrap_or_default();
 
     ExposureFacts {
-        fixture_problem: None,
+        fixture_problem: (!source.get("providers").is_some_and(Value::is_array))
+            .then(|| "missing provider observations".into()),
         live_enumeration: false,
         providers,
         excluded_agents,
@@ -508,8 +552,8 @@ fn fixture_facts(source: Option<&Value>) -> ExposureFacts {
         encrypted_export_present: value_bool(source, &["exports", "chatgpt_encrypted_present"])
             .unwrap_or(false),
         html_export_tier: value_str(source, &["exports", "html_export_tier"])
-            .unwrap_or("redacted")
-            .to_string(),
+            .map(redact_sample)
+            .unwrap_or_else(|| "redacted".into()),
         support_capsule_requested: value_bool(source, &["support_capsule", "requested"])
             .unwrap_or(false),
         repro_capsule_requested: value_bool(source, &["repro_capsule", "requested"])
@@ -537,13 +581,13 @@ fn parse_provider(value: &Value) -> ProviderExposure {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
         .unwrap_or_default();
-    let secret_sample_count =
-        value_u64(value, &["secret_sample_count"]).unwrap_or(raw_samples.len() as u64);
+    let secret_sample_count = value_u64(value, &["secret_sample_count"])
+        .unwrap_or_default()
+        .max(raw_samples.len() as u64);
     let redacted_samples = raw_samples
         .iter()
         .map(|raw| RedactedSample {
             kind: classify_sample(raw),
-            redacted: redact_sample(raw),
             original_len: raw.chars().count() as u64,
         })
         .collect::<Vec<_>>();
@@ -552,13 +596,13 @@ fn parse_provider(value: &Value) -> ProviderExposure {
         name: value
             .get("name")
             .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string(),
+            .map(redact_sample)
+            .unwrap_or_else(|| "unknown".into()),
         source_class: value
             .get("source_class")
             .and_then(Value::as_str)
-            .unwrap_or("unspecified")
-            .to_string(),
+            .map(redact_sample)
+            .unwrap_or_else(|| "unspecified".into()),
         enabled: value
             .get("enabled")
             .and_then(Value::as_bool)
@@ -693,9 +737,40 @@ mod tests {
         // Every redacted sample must differ from a raw secret marker.
         for sample in samples {
             let redacted = sample["redacted"].as_str().unwrap();
+            if sample["kind"] == "email" {
+                assert_eq!(redacted, "[EMAIL_REDACTED]");
+            }
             assert!(!redacted.contains("sk-ant-"));
             assert!(!redacted.contains("alice@example.com"));
         }
+    }
+
+    #[test]
+    fn fixture_withholds_opaque_values_and_never_undercounts_supplied_samples() {
+        let path = "/home/alice/hiddenlabel";
+        let mut source = json!({
+            "providers": [{
+                "name": path, "source_class": path, "file_count": 1,
+                "secret_sample_count": 0, "secret_samples": ["opaqueplum"]
+            }],
+            "exports": {"html_export_tier": path}
+        });
+        let output = render_privacy_exposure_fixture(path, Some(&source));
+        let rendered = output.to_string();
+        assert!(!rendered.contains("opaqueplum"));
+        assert!(!rendered.contains(path));
+        let sample = &output["providers"][0]["redacted_samples"][0];
+        assert_eq!(sample["redacted"], "[REDACTED]");
+        assert_eq!(sample["original_len"], 10);
+        assert_eq!(output["summary"]["secret_sample_count"], 1);
+        assert_eq!(output["summary"]["readiness"], "review-required");
+
+        source["providers"][0]["secret_sample_count"] = json!(u64::MAX);
+        source["providers"].as_array_mut().unwrap().push(json!({
+            "file_count": 1, "secret_sample_count": 1
+        }));
+        let output = render_privacy_exposure_fixture("overflow", Some(&source));
+        assert_eq!(output["summary"]["secret_sample_count"], u64::MAX);
     }
 
     #[test]
@@ -707,8 +782,52 @@ mod tests {
     }
 
     #[test]
-    fn live_preview_is_policy_only_and_read_only() {
+    fn coverage_distinguishes_empty_denied_limited_and_observed_providers() {
+        for (providers, coverage) in [
+            (json!([]), "observed-empty"),
+            (json!([{"file_count":0,"unreadable_count":1}]), "denied"),
+            (json!([{"file_count":1,"unreadable_count":1}]), "limited"),
+            (json!([{}]), "limited"),
+            (json!([{"file_count":1}]), "observed"),
+        ] {
+            let source = json!({"providers": providers});
+            let output = render_privacy_exposure_fixture("coverage", Some(&source));
+            assert_eq!(output["summary"]["coverage"], coverage);
+            if matches!(coverage, "limited" | "denied") {
+                assert_ne!(output["summary"]["readiness"], "ready");
+            }
+        }
+        let unknown = render_privacy_exposure_fixture("missing", Some(&json!({})));
+        assert!(unknown["summary"]["provider_count"].is_null());
+    }
+
+    #[test]
+    fn live_preview_is_policy_only_and_read_only() -> anyhow::Result<()> {
+        use clap::Parser;
+
         let output = render_privacy_exposure_live();
+        assert_eq!(output["status"], "partial");
+        assert_eq!(output["summary"]["readiness"], "unknown");
+        assert_eq!(output["summary"]["coverage"], "policy-only");
+        for field in [
+            "provider_count",
+            "secret_sample_count",
+            "excluded_agent_count",
+        ] {
+            assert!(output["summary"][field].is_null());
+        }
+        assert_eq!(
+            output["raw_mirror"]["enabled"],
+            crate::raw_mirror::capture_enabled()
+        );
+        assert!(output["raw_mirror"]["manifest_count"].is_null());
+        let scan = &output["required_opt_ins"][0]["argv"];
+        let list = &output["guided_workflow"]["list_exclusions_argv"];
+        assert_eq!(scan, &json!(["cass", "pages", "--scan-secrets", "--json"]));
+        for argv in [scan, list] {
+            let args: Vec<String> = serde_json::from_value(argv.clone())?;
+            crate::Cli::try_parse_from(args)?;
+        }
         assert_eq!(output["live_enumeration"]["performed"], json!(false));
         assert_eq!(
             output["mutation_contract"]["reads_file_contents"],
@@ -723,5 +842,6 @@ mod tests {
             output["required_opt_ins"].as_array().unwrap().len(),
             OPT_IN_MODES.len()
         );
+        Ok(())
     }
 }

@@ -216,6 +216,18 @@ function bind(instance: WebAssembly.Instance, wasi: WASI): Engine {
     return reply;
   };
 
+  // A cached module can still implement this ABI while indexing multiline credentials.
+  // Check a synthetic value and its public sibling before sending any user input.
+  const probe: RedactReply = call("cs_redact", { text: "password: &credential |-\n  sample\npublic: visible" });
+  if (
+    !probe.fingerprint_matches ||
+    !/^redact-v7:[0-9a-f]{64}$/.test(probe.fingerprint) ||
+    probe.text !== "password: &credential |-\n  [REDACTED]\npublic: visible" ||
+    !probe.spans[0]?.patterns.includes("yaml_block_scalar")
+  ) {
+    throw new Error("Outdated cass redaction engine. Refresh the page to load the current module.");
+  }
+
   return {
     about: () => call("cs_about", {}),
     index: (conversations, options) => call("cs_index", { conversations, ...options }),

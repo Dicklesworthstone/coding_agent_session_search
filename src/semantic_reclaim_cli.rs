@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Command, CommandFactory, FromArgMatches, Parser, error::ErrorKind};
+use coding_agent_search::CliError;
 use coding_agent_search::indexer::semantic::{
     BackfillArtifactReclaimPlan, BackfillArtifactReclaimReport, apply_backfill_artifact_plan,
     plan_backfill_artifacts,
@@ -174,12 +175,20 @@ fn run(args: &Args) -> Result<Outcome> {
     }
 }
 
-fn report_error(json: bool, kind: &str, message: &str) {
+fn report_error(json: bool, kind: &'static str, message: &str) {
     if json {
-        eprintln!(
-            "{}",
-            serde_json::json!({"error": {"kind": kind, "message": message}})
-        );
+        let error = CliError {
+            code: 1,
+            kind,
+            message: message.to_owned(),
+            hint: Some(if kind == "output_failed" {
+                "Inspect the archive before retrying. The operation already finished.".into()
+            } else {
+                "Check the explicit --data-dir and run a fresh preview before applying.".into()
+            }),
+            retryable: false,
+        };
+        eprintln!("{}", error.recovery_json_envelope());
     } else {
         eprintln!("{message}");
     }
@@ -284,7 +293,16 @@ fn run_cli(raw: Vec<OsString>, invocation: Invocation) -> u8 {
             return if error.print().is_ok() { 0 } else { 1 };
         }
         Err(error) => {
-            report_error(json, "usage", &error.to_string());
+            if json {
+                let command = match invocation {
+                    Invocation::Cass => "cass semantic-reclaim",
+                    Invocation::Standalone => "cass-semantic-reclaim",
+                };
+                let usage = CliError::recovery_usage(error.kind(), command);
+                eprintln!("{}", usage.json_envelope());
+            } else {
+                eprintln!("{error}");
+            }
             return 2;
         }
     };

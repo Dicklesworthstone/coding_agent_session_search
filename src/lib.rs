@@ -1621,8 +1621,8 @@ pub enum Commands {
         until: Option<String>,
 
         /// Path mode: relative (default), basename, full, hash
-        #[arg(long, value_enum, default_value_t = crate::pages::export::PathMode::Relative)]
-        path_mode: crate::pages::export::PathMode,
+        #[arg(long, value_enum)]
+        path_mode: Option<crate::pages::export::PathMode>,
 
         /// Share profile applied to every exported text: public (home paths,
         /// usernames, project names, hostnames, emails and other personal
@@ -2246,7 +2246,7 @@ pub enum SwarmCommand {
         #[arg(long)]
         action: Option<String>,
     },
-    /// Preview privacy exposure before indexing, exporting, or support capture.
+    /// Show current capture policy without inspecting providers. Use a fixture for observations.
     PrivacyPreview {
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
@@ -2952,7 +2952,10 @@ pub enum AgentsAction {
         #[arg(long, visible_alias = "robot")]
         json: bool,
     },
-    /// Exclude an agent/connector from future indexing runs
+    /// Exclude a connector and purge its archived history unless --keep-indexed-data is set
+    #[command(
+        after_long_help = "To stop future indexing and retain history, run `cass sources agents exclude openclaw --keep-indexed-data` and restart any watcher. This covers all named agents on the connector. Re-enabling it cannot recover a purged session if the original is gone."
+    )]
     Exclude {
         /// Connector slug to exclude, including all named agents (e.g. openclaw)
         agent: String,
@@ -3469,6 +3472,34 @@ impl std::fmt::Display for CliError {
 impl std::error::Error for CliError {}
 
 impl CliError {
+    /// Offline commands parse before ordinary startup. Never echo an invalid
+    /// option, path or approval token into a machine-readable diagnostic.
+    pub fn recovery_usage(kind: clap::error::ErrorKind, command: &str) -> Self {
+        use clap::error::ErrorKind;
+        let reason = match kind {
+            ErrorKind::MissingRequiredArgument => "Missing required recovery arguments",
+            ErrorKind::UnknownArgument => "Unknown recovery option",
+            ErrorKind::ArgumentConflict => "Conflicting recovery options",
+            _ => "Invalid recovery arguments",
+        };
+        Self::usage(
+            reason,
+            Some(format!("Check arguments with {command} --help")),
+        )
+    }
+
+    /// Preserve the operational result, including any durable changes after a
+    /// failed report write. Scrub the diagnostic text and its remedy together.
+    pub fn recovery_json_envelope(&self) -> serde_json::Value {
+        use crate::pages::redact::redact_swarm_text;
+        Self {
+            message: redact_swarm_text(&self.message),
+            hint: self.hint.as_deref().map(redact_swarm_text),
+            ..self.clone()
+        }
+        .json_envelope()
+    }
+
     /// Stable robot error shape shared by ordinary and delegated commands.
     pub fn json_envelope(&self) -> serde_json::Value {
         serde_json::json!({
@@ -8620,8 +8651,57 @@ async fn execute_cli(
                     example_config,
                     json,
                 } => {
-                    // `cass pages key …` operates on an exported bundle and
-                    // never touches the export/wizard flags (WS-G.4).
+                    // Resolve intent before loading a config (including stdin)
+                    // or dispatching a key mutation, preview or export.
+                    let actions = [
+                        subcommand.is_some(),
+                        example_config,
+                        validate_config,
+                        preview.is_some(),
+                        verify.is_some(),
+                        scan_secrets,
+                        export_only.is_some(),
+                    ];
+                    let explicit_action = actions.iter().any(|&enabled| enabled);
+                    if actions.iter().filter(|&&enabled| enabled).count() > 1
+                        || (config.is_some()
+                            && explicit_action
+                            && !validate_config
+                            && !scan_secrets)
+                    {
+                        return Err(CliError::usage(
+                            "Choose one Pages action. A config can be used for export, --scan-secrets or --validate-config.",
+                            None,
+                        ));
+                    }
+                    let scoped = agents.is_some()
+                        || workspaces.is_some()
+                        || since.is_some()
+                        || until.is_some()
+                        || path_mode.is_some();
+                    if (dry_run || scoped)
+                        && config.is_none()
+                        && export_only.is_none()
+                        && !scan_secrets
+                    {
+                        return Err(CliError::usage(
+                            "Pages filters and --dry-run require --config, --scan-secrets or --export-only",
+                            Some(
+                                "For an interactive export, select the scope in the wizard.".into(),
+                            ),
+                        ));
+                    }
+                    if !explicit_action
+                        && config.is_none()
+                        && (fail_on_secrets
+                            || !secrets_allow.is_empty()
+                            || !secrets_deny.is_empty())
+                    {
+                        return Err(CliError::usage(
+                            "The Pages wizard does not accept secret scan overrides",
+                            Some("Use --config, --scan-secrets or --export-only.".into()),
+                        ));
+                    }
                     if let Some(PagesSubcommand::Key(args)) = subcommand {
                         return crate::pages::key_cli::run_pages_key_command(&args);
                     }
@@ -8633,11 +8713,10 @@ async fn execute_cli(
                         return Ok(());
                     }
 
-                    // Handle --config based export
-                    if let Some(ref config_path) = config {
-                        let mut pages_config = crate::pages::config_input::PagesConfig::load(
-                            config_path,
-                        )
+                    let mut pages_config = config
+                        .as_deref()
+                        .map(crate::pages::config_input::PagesConfig::load)
+                        .transpose()
                         .map_err(|e| CliError {
                             code: 2,
                             kind: CliErrorKind::Pages.kind_str(),
@@ -8646,8 +8725,53 @@ async fn execute_cli(
                                 "Check config file syntax with --example-config".to_string(),
                             ),
                             retryable: false,
-                        })?;
+                        })?
+                        .unwrap_or_default();
+                    pages_config
+                        .narrow_filters(agents, workspaces, since, until, path_mode)
+                        .map_err(|e| CliError::usage(e.to_string(), None))?;
 
+                    // A scan reads only the selection. In particular, never resolve
+                    // deployment credentials or enter the bundle writer for a scan.
+                    if scan_secrets {
+                        let filter = pages_config
+                            .export_filter()
+                            .map_err(|e| CliError::usage(e.to_string(), None))?;
+                        let filters = crate::pages::secret_scan::SecretScanFilters {
+                            agents: filter.agents,
+                            workspaces: filter.workspaces,
+                            since_ts: filter.since.map(|ts| ts.timestamp_millis()),
+                            until_ts: filter.until.map(|ts| ts.timestamp_millis()),
+                        };
+                        let scan_config = crate::pages::secret_scan::SecretScanConfig::from_inputs(
+                            &secrets_allow,
+                            &secrets_deny,
+                        )
+                        .map_err(|e| {
+                            CliError::usage(format!("Secret scan config error: {e}"), None)
+                        })?;
+                        return crate::pages::secret_scan::run_secret_scan_cli(
+                            cli.db.clone().unwrap_or_else(default_db_path),
+                            &filters,
+                            &scan_config,
+                            structured_format.is_some(),
+                            fail_on_secrets,
+                        )
+                        .map_err(|e| CliError {
+                            code: 9,
+                            kind: CliErrorKind::Pages.kind_str(),
+                            message: format!("Secret scan failed: {e}"),
+                            hint: None,
+                            retryable: false,
+                        });
+                    }
+                    if config.is_some() {
+                        if no_encryption && !pages_config.encryption.no_encryption {
+                            return Err(CliError::usage(
+                                "--no-encryption conflicts with the encrypted Pages config",
+                                None,
+                            ));
+                        }
                         if let Some(target) = target {
                             pages_config.deployment.target = target.as_config_value().to_string();
                         }
@@ -8701,7 +8825,7 @@ async fn execute_cli(
                         })?;
 
                         // Validate configuration
-                        let validation = pages_config.validate();
+                        let (validation, selection) = pages_config.validate_with_filter();
 
                         if validate_config {
                             // Just validate and output result
@@ -8721,7 +8845,7 @@ async fn execute_cli(
                             return Ok(());
                         }
 
-                        if !validation.valid {
+                        let Some(filter) = selection else {
                             if let Some(fmt) = structured_format {
                                 output_structured_value(
                                     serde_json::to_value(&validation).unwrap_or_default(),
@@ -8740,7 +8864,7 @@ async fn execute_cli(
                                 hint: Some("Fix errors listed above".to_string()),
                                 retryable: false,
                             });
-                        }
+                        };
 
                         // Print warnings
                         if !validation.warnings.is_empty()
@@ -8759,21 +8883,21 @@ async fn execute_cli(
 
                         // Convert config to WizardState and run export
                         let wizard_state =
-                            pages_config.to_wizard_state(db_path.clone()).map_err(|e| {
-                                CliError {
+                            pages_config
+                                .to_wizard_state(db_path)
+                                .map_err(|e| CliError {
                                     code: 9,
                                     kind: CliErrorKind::Pages.kind_str(),
                                     message: format!("Failed to create wizard state: {e}"),
                                     hint: None,
                                     retryable: false,
-                                }
-                            })?;
+                                })?;
 
                         // Run the export using the config
                         run_config_based_export(
                             &pages_config,
                             &wizard_state,
-                            &db_path,
+                            filter,
                             dry_run,
                             structured_format,
                             verbose,
@@ -8889,51 +9013,10 @@ async fn execute_cli(
                                 retryable: false,
                             });
                         }
-                    } else if scan_secrets {
-                        let db_path = cli.db.clone().unwrap_or_else(default_db_path);
-
-                        let workspaces_path = workspaces
-                            .clone()
-                            .map(|ws| ws.into_iter().map(PathBuf::from).collect());
-
-                        let filters = crate::pages::secret_scan::SecretScanFilters {
-                            agents: agents.clone(),
-                            workspaces: workspaces_path,
-                            since_ts: since
-                                .as_deref()
-                                .and_then(crate::ui::time_parser::parse_time_input),
-                            until_ts: until
-                                .as_deref()
-                                .and_then(crate::ui::time_parser::parse_time_input),
-                        };
-
-                        let config = crate::pages::secret_scan::SecretScanConfig::from_inputs(
-                            &secrets_allow,
-                            &secrets_deny,
-                        )
-                        .map_err(|e| CliError {
-                            code: 9,
-                            kind: CliErrorKind::Pages.kind_str(),
-                            message: format!("Secret scan config error: {e}"),
-                            hint: None,
-                            retryable: false,
-                        })?;
-
-                        crate::pages::secret_scan::run_secret_scan_cli(
-                            &db_path,
-                            &filters,
-                            &config,
-                            structured_format.is_some(),
-                            fail_on_secrets,
-                        )
-                        .map_err(|e| CliError {
-                            code: 9,
-                            kind: CliErrorKind::Pages.kind_str(),
-                            message: format!("Secret scan failed: {e}"),
-                            hint: None,
-                            retryable: false,
-                        })?;
                     } else if let Some(output_path) = export_only {
+                        let filter = pages_config
+                            .export_filter()
+                            .map_err(|e| CliError::usage(e.to_string(), None))?;
                         if dry_run {
                             if let Some(fmt) = structured_format {
                                 output_structured_value(
@@ -9044,20 +9127,17 @@ async fn execute_cli(
                             retryable: false,
                         })?;
                         let structured_export = structured_format.is_some() || robot_mode_here;
-                        let (stats, (staged_secret_scan, approval_state)) =
-                            crate::pages::export::export_pages_database_verified(
-                                cli.db.clone(),
-                                output_path.clone(),
-                                agents.clone(),
-                                workspaces.clone(),
-                                since.clone(),
-                                until.clone(),
-                                path_mode,
-                                // --export-only writes a plaintext database.
-                                share_profile.unwrap_or(
+                        let db_path = cli.db.clone().unwrap_or_else(default_db_path);
+                        // --export-only writes a plaintext database.
+                        let engine =
+                            crate::pages::export::ExportEngine::new(&db_path, &output_path, filter)
+                                .with_share_profile(share_profile.unwrap_or(
                                     crate::pages::profiles::ShareProfile::default_for(false),
-                                ),
+                                ));
+                        let (stats, (staged_secret_scan, approval_state)) = engine
+                            .execute_verified(
                                 |_current, _total| {},
+                                None,
                                 |staged_db_path| {
                                     let scan = crate::pages::secret_scan::scan_staged_export_database(
                                         staged_db_path,
@@ -13256,6 +13336,11 @@ fn run_swarm_privacy_preview(
             .and_then(serde_json::Value::as_str)
         {
             println!("Readiness: {readiness}");
+        }
+        if payload.pointer("/_meta/source") == Some(&serde_json::json!("live")) {
+            println!(
+                "No providers inspected. Review archived messages with cass pages --scan-secrets --json"
+            );
         }
     }
 
@@ -30074,10 +30159,12 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
         RobotTopic::Examples => vec![
             "examples:".to_string(),
             String::new(),
-            "# Quick project history (0.8.0 flags; check older-version help once)".to_string(),
+            "# Quick project history".to_string(),
             "  cass search \"performance regression\" --workspace /path/to/project --days 7 --mode lexical --no-maintenance --robot --robot-meta --fields source_path,line_number,agent,source_id,conversation_id --limit 5 --max-tokens 2000 --timeout 2000".to_string(),
             "  # Also set a caller-side deadline. Read budget.timed_out even after exit 0; maintenance-required is a blocker, not permission to rebuild.".to_string(),
-            "  cass view /path/to/session.jsonl -n 42 -C 3 --json --timeout 2000".to_string(),
+            "  # Take all four values from one hit. line_number is the indexed message ordinal.".to_string(),
+            "  cass view \"$SOURCE_PATH\" --source \"$SOURCE_ID\" --conversation-id \"$CONVERSATION_ID\" --message-index \"$LINE_NUMBER\" -C 3 --json --timeout 2000".to_string(),
+            "  cass expand \"$SOURCE_PATH\" --source \"$SOURCE_ID\" --conversation-id \"$CONVERSATION_ID\" --message-index \"$LINE_NUMBER\" -C 3 --json".to_string(),
             String::new(),
             "# One-shot agent triage from zero context".to_string(),
             "  cass triage --json".to_string(),
@@ -37074,7 +37161,7 @@ fn run_cli_pack(
         PackReadinessSnapshot, PackRenderFormat, PackRenderRequest, PackSemanticReadiness,
         budget_fallback_answer_pack, pack_candidate_fetch_limit, plan_answer_pack,
     };
-    use crate::search::query::{FieldMask, SearchFilters, SearchMode, SemanticTierMode};
+    use crate::search::query::{SearchFilters, SearchMode, SemanticTierMode};
     use crate::sources::provenance::SourceFilter;
 
     let start_time = Instant::now();
@@ -37418,8 +37505,8 @@ fn run_cli_pack(
     };
     let search_sparse_threshold = sparse_threshold_for_visible_limit(3, candidate_limit, false);
     let mut answer_context = Vec::new();
-    let result = if session_scope_empty {
-        empty_search_result()
+    let hits = if session_scope_empty {
+        Vec::new()
     } else if bounded_pack && (hard_deadline_reached || pack_budget.is_exhausted()) {
         if !structured_pack || strict_semantic {
             return Err(search_timeout_error(
@@ -37431,45 +37518,46 @@ fn run_cli_pack(
         if !skipped_sections.iter().any(|section| section == "search") {
             skipped_sections.push("search".to_string());
         }
-        empty_search_result()
+        Vec::new()
     } else {
         let client = client.expect("completed pack setup provides a search client");
         let query = query.to_string();
         let worker_mode = mode_meta.clone();
         let search_task = move || {
             maybe_test_pack_delay();
-            let (result, completed_mode) = execute_search_operation(
-                std::sync::Arc::clone(&client),
-                query,
-                filters.clone(),
-                candidate_limit,
-                0,
-                search_sparse_threshold,
-                FieldMask::FULL,
-                false,
-                SemanticTierMode::Single,
-                worker_mode,
-            )?;
             // A quoted question can match even when its actual reply does not.
-            // Read bounded canonical neighbors under the same search deadline;
-            // the planner admits them only as a qualifying decision reply.
-            let (context, context_unavailable) =
-                match client.pack_answer_context(&result.hits, &filters) {
-                    Ok(context) => (context, false),
-                    Err(error) => {
-                        if let Some(privacy) = privacy_search_cli_error(&error) {
-                            return Err(privacy);
-                        }
-                        // Lexical stored content can remain usable when the
-                        // optional canonical context reader is unavailable.
-                        tracing::warn!(
-                            error = %error,
-                            "answer-pack context unavailable; retaining ranked search evidence"
-                        );
-                        (Vec::new(), true)
+            // Verify bounded neighbors before projecting either set of hits.
+            let mut completed_mode = worker_mode;
+            let result = client.search_pack_hits(&filters, |mask| {
+                let (result, mode) = execute_search_operation(
+                    std::sync::Arc::clone(&client),
+                    query,
+                    filters.clone(),
+                    candidate_limit,
+                    0,
+                    search_sparse_threshold,
+                    mask,
+                    false,
+                    SemanticTierMode::Single,
+                    completed_mode.clone(),
+                )?;
+                completed_mode = mode;
+                Ok::<_, CliError>(result.hits)
+            })?;
+            let (context, context_unavailable) = match result.context {
+                Ok(context) => (context, false),
+                Err(error) => {
+                    if let Some(privacy) = privacy_search_cli_error(&error) {
+                        return Err(privacy);
                     }
-                };
-            Ok((result, completed_mode, context, context_unavailable))
+                    tracing::warn!(
+                        error = %error,
+                        "answer-pack context unavailable; retaining ranked search evidence"
+                    );
+                    (Vec::new(), true)
+                }
+            };
+            Ok((result.hits, completed_mode, context, context_unavailable))
         };
         let completed = if bounded_pack {
             run_read_only_search_worker(pack_budget.remaining_ms(), search_task)?
@@ -37496,15 +37584,14 @@ fn run_cli_pack(
             }
             hard_deadline_reached = true;
             skipped_sections.push("search".to_string());
-            empty_search_result()
+            Vec::new()
         }
     };
 
     let query_term_count = pack_query_term_count(query);
     let query_phrase_count = pack_query_phrase_count(query);
     let source_explicitly_requested = source.is_some() || sessions_from.is_some();
-    let mut candidates = result
-        .hits
+    let mut candidates = hits
         .iter()
         .enumerate()
         .map(|(index, hit)| {
@@ -103648,13 +103735,12 @@ struct ConfigExportSecretInputs<'a> {
 fn run_config_based_export(
     config: &crate::pages::config_input::PagesConfig,
     wizard_state: &crate::pages::wizard::WizardState,
-    db_path: &std::path::Path,
+    filter: crate::pages::export::ExportFilter,
     dry_run: bool,
     output_format: Option<RobotFormat>,
     verbose: bool,
     secret_inputs: ConfigExportSecretInputs<'_>,
 ) -> anyhow::Result<()> {
-    use chrono::DateTime;
     use rand::Rng;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -103680,32 +103766,15 @@ fn run_config_based_export(
         return Ok(());
     }
 
+    let db_path = &wizard_state.db_path;
     // Output directory is the bundle root (contains site/ and private/)
     let output_dir = &wizard_state.output_dir;
-    std::fs::create_dir_all(output_dir)?;
 
     // Create temp directory for intermediate export and encryption output
     let temp_dir = tempfile::tempdir()?;
     let export_db_path = temp_dir.path().join("export.db");
     let encrypted_dir = temp_dir.path().join("encrypted");
     std::fs::create_dir_all(&encrypted_dir)?;
-
-    // Parse time filters to DateTime<Utc>
-    let since_dt = config.since_ts().and_then(DateTime::from_timestamp_millis);
-    let until_dt = config.until_ts().and_then(DateTime::from_timestamp_millis);
-
-    // Build export filter
-    let filter = crate::pages::export::ExportFilter {
-        agents: if wizard_state.agents.is_empty() {
-            None
-        } else {
-            Some(wizard_state.agents.clone())
-        },
-        workspaces: wizard_state.workspaces.clone(),
-        since: since_dt,
-        until: until_dt,
-        path_mode: config.path_mode(),
-    };
 
     // Run export and scan the exact committed staging database before it can
     // be encrypted, bundled, or deployed. Non-interactive config exports are
@@ -111696,9 +111765,13 @@ fn try_load_indexed_conversation_from_db_with_source(
 fn serialize_indexed_view_lines(
     view: &crate::ui::data::ConversationView,
 ) -> CliResult<Vec<String>> {
-    conversation_view_to_raw_messages(view)
-        .into_iter()
-        .map(|msg| {
+    // Protect ordinary archive browsing independently of the explicit
+    // raw export option. Direct physical file reads have their own contract.
+    view.messages
+        .iter()
+        .map(|message| {
+            let msg =
+                crate::indexer::redact_secrets::redact_json(&archived_export_message(message));
             serde_json::to_string(&msg).map_err(|e| CliError {
                 code: 9,
                 kind: CliErrorKind::SerializeMessage.kind_str(),

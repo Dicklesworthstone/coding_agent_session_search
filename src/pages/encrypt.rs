@@ -34,6 +34,23 @@ pub const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Maximum chunk size (32 MiB)
 pub const MAX_CHUNK_SIZE: usize = 32 * 1024 * 1024;
+
+/// Match crypto_worker.js::unlockSecret when writing a slot. Existing
+/// native slots must still be unlockable so their owners can rotate them.
+pub(super) fn validate_new_password(password: &str) -> Result<(), &'static str> {
+    if password.len() > 64 * 1024 {
+        return Err("Password exceeds the browser limit of 65536 UTF-8 bytes");
+    }
+    // JavaScript trim also treats a byte order mark as whitespace. Keep
+    // every byte of a nonblank password for key derivation.
+    if password
+        .chars()
+        .all(|c| c.is_whitespace() || c == '\u{feff}')
+    {
+        return Err("Password cannot be empty or whitespace-only");
+    }
+    Ok(())
+}
 /// Minimum recovery-material length accepted by the raw encryption API.
 ///
 /// Length alone cannot prove entropy; callers should normally use
@@ -529,13 +546,7 @@ impl EncryptionEngine {
 
     /// Add a password-based key slot using Argon2id
     pub fn add_password_slot(&mut self, password: &str) -> Result<u8> {
-        // Validate password
-        if password.is_empty() {
-            anyhow::bail!("Password cannot be empty");
-        }
-        if password.trim().is_empty() {
-            anyhow::bail!("Password cannot be whitespace-only");
-        }
+        validate_new_password(password).map_err(anyhow::Error::msg)?;
 
         let slot_id = key_slot_id_for_len(self.key_slots.len())?;
 
@@ -1948,6 +1959,25 @@ mod tests {
             .unwrap();
 
         (temp_dir, output_dir, config)
+    }
+
+    #[test]
+    fn new_slot_preserves_boundary_password_bytes_and_rejects_overflow() -> Result<()> {
+        let password = format!("  {}  ", "🔑".repeat(16_383));
+        assert_eq!(password.len(), 65_536);
+        let mut engine = EncryptionEngine::new(1024)?;
+        for invalid in [format!("{password}x"), " \u{feff}".to_owned()] {
+            assert!(engine.add_password_slot(&invalid).is_err());
+            assert!(engine.key_slots.is_empty());
+        }
+        engine.add_password_slot(&password)?;
+        let dir = TempDir::new()?;
+        let input = dir.path().join("input");
+        std::fs::write(&input, b"protected")?;
+        let config = engine.encrypt_file(&input, &dir.path().join("output"), |_, _| {})?;
+        assert!(DecryptionEngine::unlock_with_password(config.clone(), password.trim()).is_err());
+        DecryptionEngine::unlock_with_password(config, &password)?;
+        Ok(())
     }
 
     /// argon2 0.6 removed `SaltString`. A password slot's salt keeps the

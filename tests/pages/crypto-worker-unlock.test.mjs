@@ -230,7 +230,11 @@ test('password slot fallback retains the original bytes and fixed Argon2 paramet
 
 test('unlock credential byte limits refuse oversized inputs before native work', async () => {
   const archive = await fixture(), f = harness();
-  for (const [id, password] of [['ascii', 'x'.repeat(65537)], ['unicode', '🔑'.repeat(16385)]]) {
+  const boundary = '  ' + '🔑'.repeat(16383) + '  ';
+  assert.equal(Buffer.byteLength(boundary), 65536);
+  for (const [id, password] of [
+    ['ascii', 'x'.repeat(65537)], ['unicode', '🔑'.repeat(16385)], ['one-over', boundary + 'x'],
+  ]) {
     await settled(f.password(id, archive, password)); failed(f, id, /limit|64 KiB/);
   }
   await settled(f.dispatch('UNLOCK_RECOVERY', 'recovery-limit', archive,
@@ -239,6 +243,9 @@ test('unlock credential byte limits refuse oversized inputs before native work',
   assert.equal(f.hashes.length, 0); assert.equal(f.calls.length, 0);
   await settled(f.password('boundary', archive, '🔑'.repeat(16384)));
   success(f, 'boundary', archive);
+  await settled(f.password('spaces', archive, boundary));
+  success(f, 'spaces', archive);
+  assert.equal(f.hashes.at(-1).text, boundary);
 });
 
 test('wrong password and malformed KDF output remain retryable without leaked keys', async () => {

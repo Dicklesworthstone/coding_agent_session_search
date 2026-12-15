@@ -2185,6 +2185,14 @@ impl FieldMask {
     const SNIPPET: u8 = 1 << 1;
     const TITLE: u8 = 1 << 2;
     const CACHE: u8 = 1 << 3;
+    const PACK_ANCHORS: u8 = 1 << 4;
+
+    // Only for the pack worker. Keep originals until canonical verification
+    // and never read from or populate the shared search result cache.
+    const VERIFY_PACK: Self = Self {
+        flags: Self::CONTENT | Self::SNIPPET | Self::TITLE | Self::PACK_ANCHORS,
+        preview_content_chars: None,
+    };
 
     pub const FULL: Self = Self {
         flags: Self::CONTENT | Self::SNIPPET | Self::TITLE | Self::CACHE,
@@ -2418,7 +2426,7 @@ fn default_source_id() -> String {
 }
 
 fn effective_field_mask(field_mask: FieldMask) -> FieldMask {
-    if *LAZY_FIELDS_ENABLED {
+    if field_mask.flags & FieldMask::PACK_ANCHORS != 0 || *LAZY_FIELDS_ENABLED {
         field_mask
     } else {
         FieldMask::FULL
@@ -4594,7 +4602,32 @@ fn hit_is_noise(hit: &SearchHit, query: &str) -> bool {
     is_search_noise_text(&hit.content, query) || is_tool_invocation_noise(&hit.content)
 }
 
+fn protect_hit_text(hit: &mut SearchHit, field_mask: FieldMask) {
+    use crate::indexer::redact_secrets::protect_archived_text;
+
+    // An old index may hold a highlighted excerpt containing only the
+    // value of a credential. Rebuild that excerpt from the protected body
+    // before field selection drops the only evidence of the surrounding key.
+    let body_changed =
+        (field_mask.needs_content() || field_mask.wants_snippet() || field_mask.wants_title())
+            && protect_archived_text(&mut hit.content);
+    if body_changed {
+        if !hit.snippet.is_empty() {
+            hit.snippet = snippet_from_content(&hit.content);
+        }
+        if !hit.title.is_empty() {
+            hit.title = "[REDACTED]".into();
+        }
+    } else {
+        protect_archived_text(&mut hit.title);
+        protect_archived_text(&mut hit.snippet);
+    }
+}
+
 fn project_hit_content(mut hit: SearchHit, field_mask: FieldMask) -> SearchHit {
+    if field_mask.flags & FieldMask::PACK_ANCHORS == 0 {
+        protect_hit_text(&mut hit, field_mask);
+    }
     if !field_mask.needs_content() {
         hit.content.clear();
     } else if let Some(max_chars) = field_mask.preview_content_limit()
@@ -5133,11 +5166,15 @@ impl SearchClient {
             target_hits.saturating_mul(3)
         };
 
+        // Search syntax normalization is not a privacy boundary. It can
+        // separate credentials from their labels before diagnostics run.
+        let query_bytes = query.len();
+
         // Quill is the primary high-performance engine.
         if let Some((reader, fields)) = self.reader.get() {
             tracing::info!(
                 backend = "quill",
-                query = sanitized,
+                query_bytes,
                 limit = initial_fetch_limit,
                 offset = 0,
                 "search_start"
@@ -5181,7 +5218,7 @@ impl SearchClient {
 
                 if needs_retry {
                     tracing::debug!(
-                        query = sanitized,
+                        query_bytes,
                         target_hits,
                         deduped_len,
                         initial_fetch_limit,
@@ -5217,7 +5254,7 @@ impl SearchClient {
                 }
 
                 tracing::trace!(
-                    query = sanitized,
+                    query_bytes,
                     target_hits,
                     deduped_len,
                     returned = paged_hits.len(),
@@ -5231,14 +5268,14 @@ impl SearchClient {
                 return Ok(paged_hits);
             }
             tracing::debug!(
-                query = sanitized,
+                query_bytes,
                 "quill returned zero hits; skipping sqlite fallback because quill is authoritative when available"
             );
             return Ok(Vec::new());
         } else if let Some(readers) = self.federated_readers() {
             tracing::info!(
                 backend = "quill-federated",
-                query = sanitized,
+                query_bytes,
                 limit = initial_fetch_limit,
                 offset = 0,
                 shards = readers.len(),
@@ -5280,7 +5317,7 @@ impl SearchClient {
 
                 if needs_retry {
                     tracing::debug!(
-                        query = sanitized,
+                        query_bytes,
                         target_hits,
                         deduped_len,
                         initial_fetch_limit,
@@ -5315,7 +5352,7 @@ impl SearchClient {
                 }
 
                 tracing::trace!(
-                    query = sanitized,
+                    query_bytes,
                     target_hits,
                     deduped_len,
                     returned = paged_hits.len(),
@@ -5329,7 +5366,7 @@ impl SearchClient {
                 return Ok(paged_hits);
             }
             tracing::debug!(
-                query = sanitized,
+                query_bytes,
                 shards = readers.len(),
                 "federated quill returned zero hits; skipping sqlite fallback because quill is authoritative when available"
             );
@@ -5355,7 +5392,7 @@ impl SearchClient {
             tracing::info!(
                 // This lane may use FTS5 or a source-table scan.
                 backend = "frankensqlite",
-                query = sanitized,
+                query_bytes,
                 limit = fallback_fetch_limit,
                 offset = 0,
                 "search_start"
@@ -5385,7 +5422,7 @@ impl SearchClient {
             return Ok(paged_hits);
         }
 
-        tracing::info!(backend = "none", query = query, "search_start");
+        tracing::info!(backend = "none", query_bytes, "search_start");
         Ok(Vec::new())
     }
 
@@ -7706,7 +7743,7 @@ impl SearchClient {
                     coverage.candidate_window_limited = needs_more;
                 }
                 tracing::trace!(
-                    query = canonical,
+                    query_bytes = canonical.len(),
                     target_hits,
                     available_hits,
                     returned = paged_hits.len(),
@@ -8194,8 +8231,8 @@ impl SearchClient {
             .join(" ");
 
         tracing::info!(
-            original_query = query,
-            wildcard_query = wildcard_query,
+            query_bytes = query.len(),
+            wildcard_query_bytes = wildcard_query.len(),
             original_count = hits.len(),
             "wildcard_fallback"
         );
@@ -8211,8 +8248,8 @@ impl SearchClient {
                 // Other failures still fail the search.
                 Err(error) if crate::search::quill_bridge::is_query_fuel_exhausted(&error) => {
                     tracing::warn!(
-                        original_query = query,
-                        wildcard_query,
+                        query_bytes = query.len(),
+                        wildcard_query_bytes = wildcard_query.len(),
                         original_count = hits.len(),
                         error = %format_args!("{error:#}"),
                         "wildcard_fallback ran out of query fuel; returning the original results"
@@ -9993,7 +10030,7 @@ impl SearchClient {
             Some(q) if !q.trim().is_empty() => q,
             _ => {
                 tracing::debug!(
-                    query = raw_query,
+                    query_bytes = raw_query.len(),
                     "query is not faithfully representable in FTS5; using source-table scan fallback"
                 );
                 return self.search_sqlite_message_scan(conn, scan_request);
@@ -10484,21 +10521,16 @@ impl SearchClient {
             } else {
                 String::new()
             };
-            let content = if field_mask.needs_content() {
-                raw_content.clone()
-            } else {
-                String::new()
-            };
             let content_hash = stable_hit_hash(
                 &raw_content,
                 &candidate.source_path,
                 line_number,
                 created_at,
             );
-            hits.push(SearchHit {
+            let hit = SearchHit {
                 title: candidate.title,
                 snippet,
-                content,
+                content: raw_content,
                 content_hash,
                 conversation_id: Some(candidate.conversation_id),
                 score: 0.0,
@@ -10512,7 +10544,8 @@ impl SearchClient {
                 source_id: candidate.source_id,
                 origin_kind: candidate.origin_kind,
                 origin_host: candidate.origin_host,
-            });
+            };
+            hits.push(project_hit_content(hit, field_mask));
         }
         snapshot.rollback()?;
         Ok(hits)
@@ -10813,7 +10846,7 @@ fn maybe_spawn_warm_worker(
                     {
                         tracing::debug!(
                             error = %err,
-                            query = %job.query,
+                            query_bytes = job.query.len(),
                             "warm search failed; cache prefill skipped for this job"
                         );
                     }
@@ -11721,6 +11754,88 @@ mod tests {
     }
 
     #[test]
+    fn pack_answer_context_protects_unranked_legacy_bodies() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        connection.execute_batch(
+            r#"UPDATE messages SET content = '{"password":"oldvalue","public":"visible"}'
+               WHERE id = 12;
+               UPDATE messages SET content = 'password: |-
+  oldscalar
+public: sibling' WHERE id = 13;"#,
+        )?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let question = pack_context_anchor(&client, 11)?;
+        let context = client.pack_answer_context(&[question], &SearchFilters::default())?;
+        let [answer, tool, last] = context.as_slice() else {
+            anyhow::bail!("expected the three messages before the next question");
+        };
+        for (row, public, original) in [
+            (answer, "visible", "oldvalue"),
+            (tool, "sibling", "oldscalar"),
+        ] {
+            for text in [&row.hit.content, &row.hit.snippet] {
+                assert!(text.contains(public));
+                assert!(text.contains("[REDACTED]"));
+                assert!(!text.contains(original));
+            }
+        }
+        let original = pack_context_anchor(&client, 12)?;
+        assert!(original.content.contains("oldvalue"));
+        assert_eq!(answer.hit.content_hash, original.content_hash);
+        assert_eq!(answer.hit.line_number, original.line_number);
+        assert_eq!(last.hit.content, pack_context_anchor(&client, 14)?.content);
+        Ok(())
+    }
+
+    #[test]
+    fn pack_answer_context_matches_protected_prompts_but_refuses_changed_secrets() -> Result<()> {
+        let connection = pack_context_fixture_connection()?;
+        connection.execute_batch(
+            r#"UPDATE messages SET content = '{"pin":"firstvalue","question":"CSV?"}'
+               WHERE id = 11;"#,
+        )?;
+        let client = cass_layer_b_test_client(Some(connection.into_connection()));
+        let original = pack_context_anchor(&client, 11)?;
+        let search = |hit| {
+            client.search_pack_hits(&SearchFilters::default(), |mask| {
+                let mask = effective_field_mask(mask);
+                assert!(!mask.allows_cache());
+                Ok::<_, anyhow::Error>(vec![project_hit_content(hit, mask)])
+            })
+        };
+        let mut matched = search(original.clone())?;
+        assert_eq!(matched.context?.len(), 3);
+        let prompt = matched.hits.pop().context("protected prompt")?;
+        assert!(prompt.content.contains("[REDACTED]"));
+        assert!(!prompt.snippet.contains("firstvalue"));
+        {
+            let guard = client.sqlite_guard()?;
+            guard.as_ref().context("fixture archive")?.execute_sync(
+                r#"UPDATE messages SET content = '{"pin":"first  value","question":"CSV?"}'
+                   WHERE id = 11"#,
+            )?;
+        }
+        let current = pack_context_anchor(&client, 11)?;
+        let mut stale = current.clone();
+        stale.content = stale.content.replace("first  value", "first value");
+        assert_ne!(stale.content, current.content);
+        assert_eq!(
+            stable_content_hash(&stale.content),
+            stable_content_hash(&current.content)
+        );
+        let mut retitled = current.clone();
+        retitled.title.push_str(" changed");
+        for hit in [original, stale, retitled] {
+            let rejected = search(hit)?;
+            assert!(rejected.context?.is_empty());
+            assert_eq!(rejected.hits[0].content, prompt.content);
+            assert_eq!(rejected.hits[0].title, prompt.title);
+        }
+        assert_eq!(search(current)?.context?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
     fn pack_answer_context_rejects_stale_or_incomplete_anchor_identity() -> Result<()> {
         let connection = pack_context_fixture_connection()?;
         let client = cass_layer_b_test_client(Some(connection.into_connection()));
@@ -12450,6 +12565,33 @@ mod tests {
             source_id: "local".into(),
             origin_kind: "local".into(),
             origin_host: None,
+        }
+    }
+
+    #[test]
+    fn old_archive_projection_protects_the_body_before_cutting_the_excerpt() {
+        let mut old = projected_minimal_fields_search_hit("opaque-value", "/archive");
+        old.content = "opening\npassword: |-\n  opaque-value\npublic: visible".into();
+        let title_only =
+            project_hit_content(old.clone(), FieldMask::new(false, false, true, false));
+        assert_eq!(title_only.title, "[REDACTED]");
+        assert!(title_only.content.is_empty());
+        assert!(title_only.snippet.is_empty());
+        old.snippet = "**opaque**-value".into();
+        for mask in [
+            FieldMask::FULL,
+            FieldMask::new(false, true, true, true),
+            FieldMask::FULL.with_preview_content_limit(Some(28)),
+        ] {
+            let hit = project_hit_content(old.clone(), mask);
+            assert!(!hit.content.contains("opaque"));
+            assert!(!hit.title.contains("opaque"));
+            assert!(!hit.snippet.contains("opaque"));
+            assert!(hit.snippet.contains("public: visible"));
+            assert!(hit.snippet.contains("[REDACTED]"));
+            assert_eq!(hit.content.is_empty(), !mask.needs_content());
+            assert_eq!(hit.conversation_id, old.conversation_id);
+            assert_eq!(hit.line_number, old.line_number);
         }
     }
 

@@ -148,6 +148,12 @@ pub fn run(args: Vec<String>) -> CliResult<()> {
         Ok(cli) => cli,
         Err(error) => {
             let code = error.exit_code();
+            if code != 0 && crate::is_robot_mode_args() {
+                return Err(CliError::recovery_usage(
+                    error.kind(),
+                    "cass lexical-quarantine",
+                ));
+            }
             error.print().map_err(failure)?;
             return if code == 0 {
                 Ok(())

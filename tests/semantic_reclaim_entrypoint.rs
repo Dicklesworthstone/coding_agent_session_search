@@ -1,7 +1,7 @@
 //! Non-mutating checks for the recovery entrypoint embedded in the CASS binary.
 //! Apply/crash behavior remains covered by the existing companion/library suites.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use coding_agent_search::search::semantic_manifest::{ArtifactRecord, SemanticManifest, TierKind};
 use frankensearch::index::{Quantization, VectorIndex};
 use serde_json::Value;
@@ -135,6 +135,51 @@ fn prefix_options_do_not_select_the_environment_default_archive() -> Result<()> 
     assert_eq!(plan["plan"]["reclaimable_bytes"], 11);
     assert_eq!(files(&data)?, before);
     assert!(!unselected.exists());
+    Ok(())
+}
+
+#[test]
+fn offline_robot_errors_share_one_envelope_without_opening_defaults() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let absent = root.path().join("unselected");
+    for command in [
+        &["semantic-reclaim"][..],
+        &[],
+        &["codex-layout-migrate"],
+        &["lexical-quarantine"],
+        &["doctor", "quarantine"],
+    ] {
+        for flag in ["--json", "--robot"] {
+            for extra in [&[][..], &["--unrecognized-private-marker"]] {
+                let mut process = if command.is_empty() {
+                    Command::new(env!("CARGO_BIN_EXE_cass-semantic-reclaim"))
+                } else {
+                    Command::new(env!("CARGO_BIN_EXE_cass"))
+                };
+                let output = process
+                    .current_dir(root.path())
+                    .env("HOME", root.path())
+                    .env("CASS_DATA_DIR", &absent)
+                    .args(command)
+                    .arg(flag)
+                    .args(extra)
+                    .output()?;
+                assert_eq!(output.status.code(), Some(2));
+                assert!(output.stdout.is_empty());
+                let payload: Value = serde_json::from_slice(&output.stderr)?;
+                let error = &payload["error"];
+                assert_eq!(error["code"], 2);
+                assert_eq!(error["kind"], "usage");
+                assert_eq!(error["retryable"], false);
+                let message = error["message"].as_str().context("missing error message")?;
+                let hint = error["hint"].as_str().context("missing error hint")?;
+                assert!(!message.is_empty());
+                assert!(hint.contains("--help"));
+                assert!(!std::str::from_utf8(&output.stderr)?.contains("private-marker"));
+                assert!(!absent.exists());
+            }
+        }
+    }
     Ok(())
 }
 
