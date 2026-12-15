@@ -8691,14 +8691,15 @@ async fn execute_cli(
                             ),
                         ));
                     }
-                    if !explicit_action
-                        && config.is_none()
+                    if config.is_none()
+                        && !scan_secrets
+                        && export_only.is_none()
                         && (fail_on_secrets
                             || !secrets_allow.is_empty()
                             || !secrets_deny.is_empty())
                     {
                         return Err(CliError::usage(
-                            "The Pages wizard does not accept secret scan overrides",
+                            "This Pages action does not accept secret scan overrides",
                             Some("Use --config, --scan-secrets or --export-only.".into()),
                         ));
                     }
@@ -8713,6 +8714,19 @@ async fn execute_cli(
                         return Ok(());
                     }
 
+                    // Validate the effective policy before a dry run can succeed,
+                    // before reading credentials and before creating staging files.
+                    // Unrelated commands (verify, preview, wizard) must not depend
+                    // on the scan environment.
+                    let scan_policy = || {
+                        crate::pages::secret_scan::SecretScanConfig::from_inputs(
+                            &secrets_allow,
+                            &secrets_deny,
+                        )
+                        .map_err(|e| {
+                            CliError::usage(format!("Secret scan config error: {e}"), None)
+                        })
+                    };
                     let mut pages_config = config
                         .as_deref()
                         .map(crate::pages::config_input::PagesConfig::load)
@@ -8743,13 +8757,7 @@ async fn execute_cli(
                             since_ts: filter.since.map(|ts| ts.timestamp_millis()),
                             until_ts: filter.until.map(|ts| ts.timestamp_millis()),
                         };
-                        let scan_config = crate::pages::secret_scan::SecretScanConfig::from_inputs(
-                            &secrets_allow,
-                            &secrets_deny,
-                        )
-                        .map_err(|e| {
-                            CliError::usage(format!("Secret scan config error: {e}"), None)
-                        })?;
+                        let scan_config = scan_policy()?;
                         return crate::pages::secret_scan::run_secret_scan_cli(
                             cli.db.clone().unwrap_or_else(default_db_path),
                             &filters,
@@ -8766,6 +8774,7 @@ async fn execute_cli(
                         });
                     }
                     if config.is_some() {
+                        let scan_config = scan_policy()?;
                         if no_encryption && !pages_config.encryption.no_encryption {
                             return Err(CliError::usage(
                                 "--no-encryption conflicts with the encrypted Pages config",
@@ -8901,10 +8910,7 @@ async fn execute_cli(
                             dry_run,
                             structured_format,
                             verbose,
-                            ConfigExportSecretInputs {
-                                allow: &secrets_allow,
-                                deny: &secrets_deny,
-                            },
+                            &scan_config,
                         )
                         .map_err(|e| CliError {
                             code: 9,
@@ -9014,6 +9020,7 @@ async fn execute_cli(
                             });
                         }
                     } else if let Some(output_path) = export_only {
+                        let scan_config = scan_policy()?;
                         let filter = pages_config
                             .export_filter()
                             .map_err(|e| CliError::usage(e.to_string(), None))?;
@@ -9115,17 +9122,6 @@ async fn execute_cli(
                             }
                         }
 
-                        let scan_config = crate::pages::secret_scan::SecretScanConfig::from_inputs(
-                            &secrets_allow,
-                            &secrets_deny,
-                        )
-                        .map_err(|e| CliError {
-                            code: 9,
-                            kind: CliErrorKind::Pages.kind_str(),
-                            message: format!("Secret scan config error: {e}"),
-                            hint: None,
-                            retryable: false,
-                        })?;
                         let structured_export = structured_format.is_some() || robot_mode_here;
                         let db_path = cli.db.clone().unwrap_or_else(default_db_path);
                         // --export-only writes a plaintext database.
@@ -103727,11 +103723,6 @@ fn staged_secret_scan_json(
 }
 
 /// Run export based on JSON config file.
-struct ConfigExportSecretInputs<'a> {
-    allow: &'a [String],
-    deny: &'a [String],
-}
-
 fn run_config_based_export(
     config: &crate::pages::config_input::PagesConfig,
     wizard_state: &crate::pages::wizard::WizardState,
@@ -103739,7 +103730,7 @@ fn run_config_based_export(
     dry_run: bool,
     output_format: Option<RobotFormat>,
     verbose: bool,
-    secret_inputs: ConfigExportSecretInputs<'_>,
+    secret_scan_config: &crate::pages::secret_scan::SecretScanConfig,
 ) -> anyhow::Result<()> {
     use rand::Rng;
     use std::sync::Arc;
@@ -103784,17 +103775,13 @@ fn run_config_based_export(
         .with_share_profile(wizard_state.effective_share_profile());
 
     let running = Arc::new(AtomicBool::new(true));
-    let secret_scan_config = crate::pages::secret_scan::SecretScanConfig::from_inputs(
-        secret_inputs.allow,
-        secret_inputs.deny,
-    )?;
     let (stats, staged_secret_scan) = export_engine.execute_verified(
         |_current, _total| {},
         Some(running),
         |staged_db_path| {
             let scan = crate::pages::secret_scan::scan_staged_export_database(
                 staged_db_path,
-                &secret_scan_config,
+                secret_scan_config,
             )?;
             if scan.report.summary.total > 0 {
                 anyhow::bail!(

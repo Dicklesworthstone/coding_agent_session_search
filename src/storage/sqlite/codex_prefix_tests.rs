@@ -28,7 +28,16 @@ impl Fixture {
         timestamps: bool,
         provider: crate::connectors::codex::StablePrefixProvider,
     ) -> Result<Self> {
-        use crate::connectors::codex::StablePrefixProvider;
+        Self::with_first_message(count, repeated, timestamps, provider, None)
+    }
+
+    fn with_first_message(
+        count: usize,
+        repeated: bool,
+        timestamps: bool,
+        provider: StablePrefixProvider,
+        first: Option<&str>,
+    ) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let source = directory.path().join(match provider {
             StablePrefixProvider::Codex => "rollout-legacy-admission.jsonl",
@@ -51,7 +60,9 @@ impl Fixture {
             bytes.push('\n');
         }
         for idx in 0..count {
-            let content = if repeated {
+            let content = if let Some(text) = first.filter(|_| idx == 0) {
+                text.to_owned()
+            } else if repeated {
                 "repeat the same legitimate record".to_owned()
             } else {
                 format!("canonical prefix message {idx}")
@@ -70,6 +81,13 @@ impl Fixture {
                     "message": {"role": "user", "content": content}
                 }),
             };
+            if first.is_some() && provider == StablePrefixProvider::ClaudeCode {
+                record["sessionId"] = serde_json::json!("legacy-redaction");
+                if idx == 1 {
+                    record["type"] = serde_json::json!("assistant");
+                    record["message"]["role"] = serde_json::json!("assistant");
+                }
+            }
             if timestamps {
                 let second = if repeated { 0 } else { idx };
                 record["timestamp"] = serde_json::json!(format!("2026-11-23T12:00:{second:02}Z"));
@@ -126,6 +144,26 @@ impl Fixture {
         conversation
     }
 
+    fn claude_legacy(raw: &str) -> Result<(Self, Conversation)> {
+        let fixture =
+            Self::with_first_message(2, false, true, StablePrefixProvider::ClaudeCode, Some(raw))?;
+        let receipt = source_prefix_receipt(&fixture.conversation)?.context("Claude receipt")?;
+        let mut legacy = fixture.legacy(2);
+        legacy.metadata_json["cass"] = serde_json::json!({
+            "raw_mirror": {
+                "schema_version": 1,
+                "source_size_bytes": receipt.committed_bytes,
+                "source_content_blake3": receipt.blake3,
+            }
+        });
+        legacy.messages[0].content = raw.to_owned();
+        legacy.messages[0].extra_json = serde_json::json!({
+            "message": {"role": "user", "content": raw},
+            "archive_note": "keep this annotation"
+        });
+        Ok((fixture, legacy))
+    }
+
     fn seed(&self, conversation: &Conversation) -> Result<i64> {
         let outcome = self.storage.insert_conversation_tree_with_analytics(
             self.agent,
@@ -176,6 +214,160 @@ impl Fixture {
             self.storage.fetch_messages(conversation_id)?,
         )?)
     }
+}
+
+const CLAUDE_ASSIGNMENT: &str = "ordinary control\nDB_PASSWORD=first-opaque-value\npublic: visible";
+
+#[test]
+fn claude_prefix_redaction_preserves_ids_metadata_and_repeat_admission() -> Result<()> {
+    for (raw, batched) in [
+        (CLAUDE_ASSIGNMENT, false),
+        (
+            "ordinary control\nDB_PASSWORD: |-\n  first-opaque-value\n  second-opaque-value\npublic: visible",
+            true,
+        ),
+    ] {
+        let (fixture, mut legacy) = Fixture::claude_legacy(raw)?;
+        legacy.title = Some(raw.to_owned());
+        let id = fixture.seed(&legacy)?;
+        let incoming = &fixture.conversation;
+        let before = fixture.storage.fetch_messages(id)?;
+        let source = fs::read(&incoming.source_path)?;
+        assert!(incoming.messages[0].content.contains("[REDACTED]"));
+        assert!(incoming.messages[0].content.contains("public: visible"));
+        assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+        assert_eq!(fixture.storage.fetch_messages(id)?[0].content, raw);
+        let outcome = fixture.ingest(incoming, batched)?;
+        assert_eq!(outcome.conversation_id, id);
+        assert!(!outcome.conversation_inserted);
+        assert!(outcome.inserted_indices.is_empty());
+        assert_eq!(outcome.updated_indices, [0]);
+        let after = fixture.storage.fetch_messages(id)?;
+        assert_eq!(after.len(), 2);
+        for (old, new) in before.iter().zip(&after) {
+            assert!(old.id.is_some());
+            assert_eq!(old.id, new.id);
+            assert_eq!(old.idx, new.idx);
+            assert_eq!(old.created_at, new.created_at);
+        }
+        assert_eq!(after[0].content, incoming.messages[0].content);
+        assert_eq!(after[1].content, before[1].content);
+        assert_eq!(after[0].extra_json["archive_note"], "keep this annotation");
+        assert!(!after[0].extra_json.to_string().contains("opaque-value"));
+        let title: String = fixture.storage.raw().query_row_map(
+            "SELECT title FROM conversations WHERE id = ?1",
+            fparams![id],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(title, after[0].content);
+        assert_eq!(
+            fixture.storage.source_ingest_ledger_entries()?.len(),
+            usize::from(batched)
+        );
+        let rows = fixture.rows(id)?;
+        assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+        let repeat = fixture.ingest(incoming, batched)?;
+        assert!(repeat.updated_indices.is_empty() && repeat.inserted_indices.is_empty());
+        assert_eq!(fixture.rows(id)?, rows);
+        assert_eq!(fs::read(&incoming.source_path)?, source);
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_requires_complete_source_and_exact_original_projection() -> Result<()> {
+    for case in [
+        "missing",
+        "digest",
+        "same mask",
+        "sibling",
+        "author",
+        "timestamp",
+        "slice",
+        "append",
+    ] {
+        let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+        let mut incoming = fixture.conversation.clone();
+        match case {
+            "missing" => legacy.metadata_json = serde_json::json!({}),
+            "digest" => {
+                legacy.metadata_json["cass"]["raw_mirror"]["source_content_blake3"] =
+                    serde_json::json!("0".repeat(64));
+            }
+            "same mask" => {
+                legacy.messages[0].content = CLAUDE_ASSIGNMENT.replace("first", "other");
+                assert_eq!(
+                    crate::indexer::redact_secrets::redact_content(&legacy.messages[0].content),
+                    incoming.messages[0].content
+                );
+            }
+            "sibling" => legacy.messages[1].content.push_str(" actual edit"),
+            "author" => legacy.messages[1].author = Some("another writer".to_string()),
+            "timestamp" => legacy.messages[0].created_at = Some(0),
+            "slice" => incoming.messages.truncate(1),
+            "append" => {
+                use std::io::Write;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&incoming.source_path)?
+                    .write_all(b"{}\n")?;
+            }
+            _ => unreachable!(),
+        }
+        let id = fixture.seed(&legacy)?;
+        let rows = fixture.rows(id)?;
+        let metadata = fixture.metadata_columns(id)?;
+        assert!(
+            !fixture.storage.claude_redaction_repair_needed(&incoming)?,
+            "{case}"
+        );
+        let error = fixture
+            .ingest(&incoming, true)
+            .err()
+            .context("unproven repair")?;
+        assert!(
+            error.downcast_ref::<CodexCanonicalRefusal>().is_some(),
+            "{case}: {error:#}"
+        );
+        assert_eq!(fixture.rows(id)?, rows);
+        assert_eq!(fixture.metadata_columns(id)?, metadata);
+        assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_rolls_back_with_later_conflict() -> Result<()> {
+    let (fixture, legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+    let id = fixture.seed(&legacy)?;
+    let rows = fixture.rows(id)?;
+    let metadata = fixture.metadata_columns(id)?;
+    let mut conflict = fixture.conversation.clone();
+    conflict.messages[1]
+        .content
+        .push_str(" changed after admission");
+    let error = fixture
+        .storage
+        .insert_conversations_batched_with_completion(
+            &[
+                (fixture.agent, None, &fixture.conversation),
+                (fixture.agent, None, &conflict),
+            ],
+            false,
+            Some(&fixture.completion()),
+        )
+        .err()
+        .context("late conflict accepted")?;
+    assert!(error.to_string().contains("canonical message idx 1"));
+    assert_eq!(fixture.rows(id)?, rows);
+    assert_eq!(fixture.metadata_columns(id)?, metadata);
+    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+    assert!(
+        fixture
+            .storage
+            .claude_redaction_repair_needed(&fixture.conversation)?
+    );
+    Ok(())
 }
 
 #[test]

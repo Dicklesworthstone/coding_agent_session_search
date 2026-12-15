@@ -10541,8 +10541,8 @@ fn franken_apply_message_revision_projections(
         usage.tool_call_count = codebuff_tool_count(&message.extra_json);
         usage.has_tool_calls = usage.tool_call_count > 0;
     }
-    if revision.agent_slug == "opencode" {
-        return franken_apply_opencode_revision_analytics(
+    if matches!(revision.agent_slug.as_str(), "opencode" | "claude_code") {
+        return franken_apply_attributed_revision_analytics(
             tx,
             revision,
             old,
@@ -10727,10 +10727,10 @@ fn franken_apply_message_revision_projections(
     Ok(())
 }
 
-/// OpenCode snapshots can replace an estimated pending turn with completed
-/// provider usage, including a newly known model. Revise each independently
-/// materialized analytics track inside the canonical message transaction.
-fn franken_apply_opencode_revision_analytics(
+/// OpenCode snapshots and Claude redactions can involve provider-reported
+/// tokens and model attribution. Revise each independently materialized
+/// analytics track inside the canonical message transaction.
+fn franken_apply_attributed_revision_analytics(
     tx: &FrankenTransaction<'_>,
     revision: &NativeMessageRevision,
     old_metrics: Option<MessageMetricsEntry>,
@@ -10801,7 +10801,7 @@ fn franken_apply_opencode_revision_analytics(
                 new.api_data_source.as_str()
             ],
         )?;
-        franken_refresh_opencode_usage_buckets(tx, &old, &new, refreshes)?;
+        franken_refresh_revision_usage_buckets(tx, &old, &new, refreshes)?;
     }
 
     // Track B has its own materialization boundary. Track A metrics cannot
@@ -10850,7 +10850,7 @@ fn franken_apply_opencode_revision_analytics(
                 estimated_cost
             ],
         )?;
-        franken_refresh_opencode_token_buckets(
+        franken_refresh_revision_token_buckets(
             tx,
             day,
             &revision.agent_slug,
@@ -10897,7 +10897,7 @@ fn franken_apply_opencode_revision_analytics(
 /// Subtracting the old contribution could underflow and abort canonical ingest,
 /// or silently charge the difference to another message. Re-aggregation stays
 /// within the indexed hour/day and never synthesizes a missing analytics track.
-fn franken_refresh_opencode_usage_buckets(
+fn franken_refresh_revision_usage_buckets(
     tx: &FrankenTransaction<'_>,
     old: &MessageMetricsEntry,
     new: &MessageMetricsEntry,
@@ -11029,7 +11029,7 @@ fn franken_refresh_usage_bucket(
     franken_write_analytics_bucket(tx, table, keys, totals)
 }
 
-fn franken_refresh_opencode_token_buckets(
+fn franken_refresh_revision_token_buckets(
     tx: &FrankenTransaction<'_>,
     day: i64,
     agent: &str,
@@ -23335,7 +23335,10 @@ fn claude_redaction_candidate(conv: &Conversation) -> bool {
     conv.agent_slug == "claude_code"
         && source_prefix_packet(conv)
         && conv.external_id.as_deref().is_some_and(|id| !id.is_empty())
-        && conv.messages.iter().any(|m| m.content.contains("[REDACTED]"))
+        && conv
+            .messages
+            .iter()
+            .any(|m| m.content.contains("[REDACTED]"))
         && crate::indexer::redact_secrets::redaction_enabled()
 }
 
@@ -23349,7 +23352,8 @@ impl FrankenStorage {
         let conv = normalized_conversation_for_storage(conv);
         let mut tx = self.conn.transaction()?;
         let plan = claude_redaction_plan(&tx, &conv);
-        tx.rollback().context("roll back Claude redaction preflight")?;
+        tx.rollback()
+            .context("roll back Claude redaction preflight")?;
         Ok(plan?.is_some())
     }
 }
@@ -23392,7 +23396,13 @@ fn claude_redaction_plan(
                 conv.external_id.as_deref(),
                 path_to_string(&conv.source_path)
             ],
-            |row| Ok((row.get_typed::<i64>(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            |row| {
+                Ok((
+                    row.get_typed::<i64>(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -23421,22 +23431,32 @@ fn claude_redaction_plan(
         return Ok(None);
     }
     let metadata = franken_source_integrity_metadata(tx, id)?;
-    let mirror = &metadata["cass"]["raw_mirror"];
-    if mirror["schema_version"].as_u64() != Some(1)
-        || mirror["source_size_bytes"].as_u64() != Some(receipt.committed_bytes)
-        || mirror["source_content_blake3"].as_str() != Some(receipt.blake3.as_str())
-    {
+    // Older archives may only have a mirror. A later archive with mirroring
+    // disabled can have just a parser receipt. Every available proof must agree.
+    let previous = crate::connectors::codex::metadata_receipt(&metadata)?;
+    if let Some(mirror) = metadata["cass"].get("raw_mirror") {
+        if mirror["schema_version"].as_u64() != Some(1)
+            || mirror["source_size_bytes"].as_u64() != Some(receipt.committed_bytes)
+            || mirror["source_content_blake3"].as_str() != Some(receipt.blake3.as_str())
+        {
+            return Ok(None);
+        }
+    } else if previous.is_none() {
         return Ok(None);
     }
-    if let Some(old) = crate::connectors::codex::metadata_receipt(&metadata)?
-        && (old.partial
+    if let Some(old) = previous {
+        old.validate_shape()?;
+        if old.partial
+            || old.admitted_bytes != old.committed_bytes
             || old.provider != receipt.provider
             || old.source_path != receipt.source_path
             || old.committed_bytes != receipt.committed_bytes
             || old.blake3 != receipt.blake3
-            || old.messages_blake3 != receipt.messages_blake3)
-    {
-        return Ok(None);
+            || old.message_count != receipt.message_count
+            || old.messages_blake3 != receipt.messages_blake3
+        {
+            return Ok(None);
+        }
     }
     let mut digest = ProjectionDigest::default();
     let mut changed = Vec::new();
@@ -23492,6 +23512,32 @@ fn claude_redaction_plan(
     }))
 }
 
+/// Extras are not part of the parser digest. Preserve archived annotations and
+/// usage, applying the current policy directly to the stored payload. Never
+/// replace an undecodable or oversized payload with a lossy fallback.
+fn claude_redacted_extra(
+    tx: &FrankenTransaction<'_>,
+    message_id: i64,
+) -> Result<serde_json::Value> {
+    let (json, bin): (Option<String>, Option<Vec<u8>>) = tx
+        .query_row_map(
+            "SELECT extra_json, extra_bin FROM messages WHERE id = ?1
+           AND COALESCE(length(CAST(extra_json AS BLOB)), 0)
+             + COALESCE(length(CAST(extra_bin AS BLOB)), 0) <= ?2",
+            fparams![message_id, LEXICAL_MAX_MESSAGE_CONTENT_BYTES_DEFAULT as i64],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )
+        .context("read bounded Claude message metadata for redaction")?;
+    let extra = if let Some(bytes) = bin.filter(|bytes| !bytes.is_empty()) {
+        rmp_serde::from_slice(&bytes).context("invalid Claude message MessagePack")?
+    } else if let Some(text) = json {
+        serde_json::from_str(&text).context("invalid Claude message JSON")?
+    } else {
+        serde_json::Value::Null
+    };
+    Ok(crate::indexer::redact_secrets::redact_json(&extra))
+}
+
 /// Preserve message IDs, coordinate identity and the source mirror. The normal
 /// prefix planner still validates the complete packet after these revisions.
 /// Any refusal rolls back the bodies, projections and source completion.
@@ -23506,9 +23552,37 @@ fn franken_repair_claude_redaction(
     };
     anyhow::ensure!(plan.agent_id == agent_id, "Claude agent identity changed");
     let id = plan.conversation_id;
+    let title: Option<String> = tx.query_row_map(
+        "SELECT title FROM conversations WHERE id = ?1
+           AND COALESCE(length(CAST(title AS BLOB)), 0) <= ?2",
+        fparams![id, MAX_SOURCE_PREFIX_METADATA_BYTES as i64],
+        |row| row.get_typed(0),
+    )?;
+    if let Some(title) = title {
+        let protected = crate::indexer::redact_secrets::redact_content(&title);
+        if title != protected {
+            tx.execute_compat(
+                "UPDATE conversations SET title = ?1 WHERE id = ?2",
+                fparams![protected.as_str(), id],
+            )?;
+            // The title is duplicated on FTS rows for unchanged siblings.
+            tx.execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                fparams![
+                    FTS_FRANKEN_REBUILD_META_KEY,
+                    FTS_FRANKEN_CONTENT_REVISION_PENDING.to_string()
+                ],
+            )?;
+            tx.execute_compat(
+                "DELETE FROM meta WHERE key = ?1",
+                fparams![FTS_FRANKEN_REBUILD_FINGERPRINT_META_KEY],
+            )?;
+        }
+    }
     for (position, message_id, previous_content_chars) in plan.changed {
-        let message = &conv.messages[position];
-        let (json, bin) = franken_message_insert_payload(message)?;
+        let mut message = conv.messages[position].clone();
+        message.extra_json = claude_redacted_extra(tx, message_id)?;
+        let (json, bin) = franken_message_insert_payload(&message)?;
         let updated = tx.execute_compat(
             "UPDATE messages SET content = ?1, extra_json = ?2, extra_bin = ?3
              WHERE conversation_id = ?4 AND idx = ?5 AND id = ?6",
@@ -23534,8 +23608,8 @@ fn franken_repair_claude_redaction(
             started_at: plan.started_at,
             source_id: conv.source_id.clone(),
             previous_content_chars,
-            fts: FtsEntry::from_message(message_id, message, conv),
-            message: message.clone(),
+            fts: FtsEntry::from_message(message_id, &message, conv),
+            message,
         });
     }
     record_semantic_conversation_changes(tx, &[id], true)?;

@@ -44634,7 +44634,10 @@ pub mod persist {
         let chunk_size = begin_concurrent_chunk_size().min(convs.len().max(1));
 
         // Preflight and every retry must see the same redacted projection.
-        anyhow::ensure!(internal_convs.len() == convs.len(), "incomplete mapped batch");
+        anyhow::ensure!(
+            internal_convs.len() == convs.len(),
+            "incomplete mapped batch"
+        );
 
         let indexed_chunks: Vec<Result<ChunkPersistResult>> = convs
             .par_chunks(chunk_size)

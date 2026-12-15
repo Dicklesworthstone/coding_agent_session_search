@@ -756,10 +756,7 @@ impl ProjectionDigest {
         created_at: Option<i64>,
         content: &str,
     ) -> Result<()> {
-        serde_json::to_writer(
-            &mut self.0,
-            &(idx, role, author, created_at, content),
-        )?;
+        serde_json::to_writer(&mut self.0, &(idx, role, author, created_at, content))?;
         self.0.update(&[0]);
         Ok(())
     }

@@ -2155,7 +2155,8 @@ fn shannon_entropy(token: &str) -> f64 {
 
 fn is_allowlisted(matched: &str, config: &SecretScanConfig) -> bool {
     for allow in &config.allowlist {
-        if allow.is_match(matched) {
+        // A zero-width match does not identify a reviewed false positive.
+        if allow.find(matched).is_some_and(|span| !span.is_empty()) {
             return true;
         }
     }
@@ -2267,8 +2268,16 @@ fn parse_env_regex_list(var: &str) -> Result<Vec<String>> {
 
 fn compile_regexes(patterns: &[String], label: &str) -> Result<Vec<Regex>> {
     let mut compiled = Vec::new();
-    for pat in patterns {
-        let regex = Regex::new(pat).with_context(|| format!("Invalid {} regex: {}", label, pat))?;
+    for (index, pat) in patterns.iter().enumerate() {
+        let position = index + 1;
+        anyhow::ensure!(
+            !pat.trim().is_empty(),
+            "Empty {label} regex at position {position}"
+        );
+        // Regex errors include the pattern, which can be a literal credential.
+        // Discard the parser error even for callers that print the full chain.
+        let regex = Regex::new(pat)
+            .map_err(|_| anyhow::anyhow!("Invalid {label} regex at position {position}"))?;
         compiled.push(regex);
     }
     Ok(compiled)
@@ -2561,6 +2570,27 @@ mod tests {
     fn config_from_inputs_with_invalid_regex_returns_error() {
         let result = SecretScanConfig::from_inputs_with_env(&["[invalid".to_string()], &[], false);
         assert!(result.is_err(), "invalid regex should return error");
+    }
+
+    #[test]
+    fn config_from_inputs_rejects_empty_entries_and_keeps_pattern_text_private() {
+        for value in ["", "  ", "private-literal["] {
+            let inputs = ["reviewed".to_owned(), value.to_owned()];
+            for (allow, deny) in [(&inputs[..], &[][..]), (&[][..], &inputs[..])] {
+                let error = SecretScanConfig::from_inputs_with_env(allow, deny, false)
+                    .expect_err("unsafe scan policy accepted");
+                let detail = format!("{error:#}");
+                assert!(detail.contains("position 2"));
+                assert!(!detail.contains("private-literal"));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_width_allow_match_does_not_suppress_an_unrelated_finding() -> Result<()> {
+        let config = SecretScanConfig::from_inputs_with_env(&["^".to_owned()], &[], false)?;
+        assert!(!is_allowlisted("unreviewed", &config));
+        Ok(())
     }
 
     #[test]

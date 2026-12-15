@@ -1088,6 +1088,51 @@ fn pages_invalid_selection_never_falls_through_to_export_or_wizard() -> anyhow::
 }
 
 #[test]
+fn pages_invalid_scan_policy_is_private_and_precedes_validation_or_export() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let output = temp.path().join("prior.db");
+    let bundle = temp.path().join("bundle");
+    fs::write(&output, b"prior")?;
+    write_pages_config(&temp.path().join("config.json"), &bundle);
+    for args in [
+        &["--config", "config.json", "--validate-config"][..],
+        &["--config", "config.json", "--dry-run"],
+        &["--config", "config.json"],
+        &["--config", "config.json", "--scan-secrets"],
+        &["--export-only", "prior.db", "--dry-run"],
+        &["--export-only", "prior.db"],
+        &["--scan-secrets"],
+    ] {
+        for policy in [
+            ["--secrets-allow", "reviewed,"],
+            ["--secrets-deny", "private-literal["],
+        ] {
+            let result = std::process::Command::new(cass_bin_path())
+                .current_dir(temp.path())
+                .env("CASS_SKIP_UPDATE", "1")
+                .env("CASS_SECRETS_ALLOWLIST", "")
+                .env("CASS_SECRETS_DENYLIST", "")
+                .args(["--db", "absent.db", "pages", "--json"])
+                .args(args)
+                .args(policy)
+                .output()?;
+            assert_eq!(result.status.code(), Some(2), "{args:?}");
+            let diagnostic = format!(
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(diagnostic.contains("Secret scan config error"), "{args:?}");
+            assert!(!diagnostic.contains("private-literal"));
+            assert!(!temp.path().join("absent.db").exists());
+            assert!(!bundle.exists());
+            assert_eq!(fs::read(&output)?, b"prior");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_config_export_fails_closed_on_exact_staged_secret_scan() {
     let temp_dir = TempDir::new().expect("temp dir");
     let data_dir = temp_dir.path().join("data");
