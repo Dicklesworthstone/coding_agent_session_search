@@ -44615,6 +44615,7 @@ pub mod persist {
         db_path: &Path,
         mut t_index: Option<&mut TantivyIndex>,
         convs: &[NormalizedConversation],
+        internal_convs: &[Conversation],
         lexical_strategy: LexicalPopulationStrategy,
         defer_checkpoints: bool,
         capture_semantic_delta: bool,
@@ -44632,14 +44633,8 @@ pub mod persist {
         let max_retries = begin_concurrent_retry_limit();
         let chunk_size = begin_concurrent_chunk_size().min(convs.len().max(1));
 
-        // Pre-compute internal conversations for the whole batch before we
-        // enter the per-chunk writer loops. map_to_internal is pure, CPU-heavy
-        // (string clones + optional secret redaction), and independent across
-        // conversations. Running it up front on the rayon pool pulls the
-        // allocator work out of every writer's retry window — so conflict
-        // retries re-run only SQLite I/O, not the allocation cost. See the
-        // matching hoist in the serial persist_conversations_batched path.
-        let internal_convs: Vec<Conversation> = map_batch_to_internal(convs, heartbeat);
+        // Preflight and every retry must see the same redacted projection.
+        anyhow::ensure!(internal_convs.len() == convs.len(), "incomplete mapped batch");
 
         let indexed_chunks: Vec<Result<ChunkPersistResult>> = convs
             .par_chunks(chunk_size)
@@ -45207,8 +45202,12 @@ pub mod persist {
         }
         tracing::info!(agent = %conv.agent_slug, messages = conv.messages.len(), "persist_conversation");
         prepare_cursor_workspace_repair(storage, None, std::slice::from_ref(conv))?;
-        prepare_native_canonical_repair(storage, Some(t_index.path()), std::slice::from_ref(conv))?;
         let internal_conv = map_to_internal(conv);
+        prepare_native_canonical_repair(
+            storage,
+            Some(t_index.path()),
+            std::slice::from_ref(&internal_conv),
+        )?;
         let InsertOutcome {
             conversation_id,
             conversation_inserted: _conversation_inserted,
@@ -45270,8 +45269,12 @@ pub mod persist {
         let total_started = Instant::now();
         let db_started = Instant::now();
         prepare_cursor_workspace_repair(storage, None, std::slice::from_ref(conv))?;
-        prepare_native_canonical_repair(storage, Some(t_index.path()), std::slice::from_ref(conv))?;
         let internal_conv = map_to_internal(conv);
+        prepare_native_canonical_repair(
+            storage,
+            Some(t_index.path()),
+            std::slice::from_ref(&internal_conv),
+        )?;
         let InsertOutcome {
             conversation_id,
             conversation_inserted: _conversation_inserted,
@@ -45456,35 +45459,30 @@ pub mod persist {
     fn prepare_native_canonical_repair(
         storage: &FrankenStorage,
         index_path: Option<&Path>,
-        convs: &[NormalizedConversation],
+        convs: &[Conversation],
     ) -> Result<()> {
-        for conv in convs.iter().filter(|conv| {
-            matches!(
-                conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode" | "aider" | "codex"
-            )
-        }) {
-            let (source_id, _) = extract_provenance(&conv.metadata);
-            let internal = map_to_internal(conv);
+        for conv in convs {
             let revision_needed = match conv.agent_slug.as_str() {
-                "codebuff" => storage.codebuff_message_revisions_needed(&internal)?,
+                "claude_code" => storage.claude_redaction_repair_needed(conv)?,
+                "codebuff" => storage.codebuff_message_revisions_needed(conv)?,
                 // Re-segmentation replaces message rows (k05sp); their
                 // documents must not outlive them in the lexical index.
-                "aider" => storage.aider_resegmentation_needed(&internal)?,
+                "aider" => storage.aider_resegmentation_needed(conv)?,
                 "codex" => {
-                    storage.codex_sqlite_recovery_promotion_needed(&internal)?
-                        || storage.snapshot_message_revisions_needed(&internal)?
+                    storage.codex_sqlite_recovery_promotion_needed(conv)?
+                        || storage.snapshot_message_revisions_needed(conv)?
                 }
-                _ => storage.snapshot_message_revisions_needed(&internal)?,
+                "chatgpt" | "opencode" => storage.snapshot_message_revisions_needed(conv)?,
+                _ => continue,
             };
             if !revision_needed
                 && !storage.provider_workspace_repair_needed(
                     &conv.agent_slug,
-                    &source_id,
+                    &conv.source_id,
                     conv.external_id.as_deref(),
                     &conv.source_path,
                     conv.workspace.as_deref(),
-                    &conv.metadata,
+                    &conv.metadata_json,
                 )?
             {
                 continue;
@@ -46090,10 +46088,13 @@ pub mod persist {
         // transaction can change workspace associations. A crash or failed
         // publication is then recovered by the existing full canonical rebuild.
         prepare_cursor_workspace_repair(storage, raw_mirror_data_dir, convs)?;
+        // Map once on the rayon pool, outside the writer lock. Preflight,
+        // serial writes and concurrent retries all use these exact bytes.
+        let internal_convs = map_batch_to_internal(convs, heartbeat);
         if convs.iter().any(|conv| {
             matches!(
                 conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode" | "codex"
+                "codebuff" | "chatgpt" | "opencode" | "codex" | "aider" | "claude_code"
             )
         }) {
             let canonical_index_path = raw_mirror_data_dir
@@ -46104,7 +46105,7 @@ pub mod persist {
                 canonical_index_path
                     .as_deref()
                     .or_else(|| t_index.as_deref().map(TantivyIndex::path)),
-                convs,
+                &internal_convs,
             )?;
         }
         if lexical_population_strategy_requires_inline_tantivy(lexical_strategy)
@@ -46136,6 +46137,7 @@ pub mod persist {
                 &db_path,
                 t_index,
                 convs,
+                &internal_convs,
                 lexical_strategy,
                 defer_checkpoints,
                 capture_semantic_delta,
@@ -46150,15 +46152,6 @@ pub mod persist {
                 "duplicate conversation keys detected; falling back to serial batched indexing path"
             );
         }
-
-        // Hoist map_to_internal out of the writer transaction. It is a pure,
-        // allocator-heavy transformation (string clones, optional secret
-        // redaction, message + snippet remap) that does not depend on any
-        // writer-assigned id, so there is no reason to hold the SQLite writer
-        // lock while we burn CPU on it. Running it in parallel via rayon
-        // shortens the serial writer-hold window and exploits headroom on
-        // many-core hosts. This is the hot path for ingest batches.
-        let internal_convs: Vec<Conversation> = map_batch_to_internal(convs, heartbeat);
 
         let compression_checkpoint = if compressed {
             let path = raw_mirror_data_dir
@@ -48717,6 +48710,7 @@ pub mod persist {
                 &db_path,
                 Some(&mut t_index),
                 &convs,
+                &map_batch_to_internal(&convs, PersistHeartbeat::NONE),
                 LexicalPopulationStrategy::InlineRebuildFromScan,
                 false,
                 false,
@@ -48822,6 +48816,7 @@ pub mod persist {
                 &db_path,
                 Some(&mut t_index),
                 &convs,
+                &map_batch_to_internal(&convs, PersistHeartbeat::NONE),
                 LexicalPopulationStrategy::InlineRebuildFromScan,
                 false,
                 false,
@@ -48974,6 +48969,7 @@ pub mod persist {
                 &db_path,
                 Some(&mut t_index),
                 &convs,
+                &map_batch_to_internal(&convs, PersistHeartbeat::NONE),
                 LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
                 false,
                 false,
