@@ -200,6 +200,118 @@ fn index_creates_db_and_index() {
     assert!(index_path.exists(), "index dir created");
 }
 
+#[cfg(unix)]
+#[test]
+fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use frankensqlite::compat::RowExt;
+    use serde_json::{Value, json};
+
+    let root = TempDir::new()?;
+    let home = root.path();
+    let data = home.join("data");
+    let project = home.join(".claude/projects/-work-cass");
+    fs::create_dir_all(&project)?;
+    fs::create_dir_all(&data)?;
+    let path = project.join("claude123.jsonl");
+    let literal = "IbisSyntheticControl781346";
+    let prompt = format!("privacycontrol\nDB_PASSWORD={literal}\nsibling: ordinary");
+    let mut input = String::new();
+    for (second, (role, content)) in [("user", prompt.as_str()), ("assistant", "Normal response")]
+        .into_iter()
+        .enumerate()
+    {
+        let record = json!({
+            "type": role,
+            "sessionId": "claude123",
+            "timestamp": format!("2026-10-30T12:00:0{second}Z"),
+            "cwd": "/work/cass",
+            "message": {"role": role, "content": content},
+        });
+        input.push_str(&record.to_string());
+        input.push('\n');
+    }
+    fs::write(&path, &input)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+    let command = |policy: &str| {
+        let mut cmd = Command::new(util::cass_bin());
+        cmd.env_clear()
+            .current_dir(home)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("share"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_SKIP_UPDATE", "1")
+            .env("CASS_INDEX_REDACTION", policy)
+            .env("RUST_MIN_STACK", "134217728");
+        cmd
+    };
+    let mut original = None;
+    for (policy, full) in [
+        ("off", true),
+        ("full", false),
+        ("full", false),
+        ("full", true),
+    ] {
+        let mut index = command(policy);
+        index.args(["index", "--json"]);
+        if full {
+            index.arg("--full");
+        }
+        let result = index.output()?;
+        assert!(
+            result.status.success(),
+            "{policy} full={full}: {}",
+            result.status
+        );
+        let report: Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(report["indexing_stats"]["scan_had_errors"], false);
+        let storage = SqliteStorage::open(&data.join("agent_search.db"))?;
+        let id: i64 = storage.raw().query_row_map(
+            "SELECT id FROM conversations WHERE source_path = ?1",
+            coding_agent_search::franken_sync::params![path.to_str().context("source path")?],
+            |row| row.get_typed(0),
+        )?;
+        let rows = storage.fetch_messages(id)?;
+        assert_eq!(rows.len(), 2);
+        let identity = (id, rows[0].id, rows[1].id);
+        assert_eq!(*original.get_or_insert(identity), identity);
+        assert_eq!(rows[1].content, "Normal response");
+        assert!(rows[0].content.contains("sibling: ordinary"));
+        assert_eq!(rows[0].content.contains(literal), policy == "off");
+        assert_eq!(rows[0].content.contains("[REDACTED]"), policy == "full");
+        assert_eq!(fs::read_to_string(&path)?, input);
+    }
+    let search = command("full")
+        .args([
+            "search",
+            "privacycontrol",
+            "--mode",
+            "lexical",
+            "--no-maintenance",
+            "--json",
+        ])
+        .output()?;
+    assert!(search.status.success());
+    let results: Value = serde_json::from_slice(&search.stdout)?;
+    let hits = results["hits"].as_array().context("lexical results")?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0]["conversation_id"],
+        original.context("original ID")?.0
+    );
+    assert!(!String::from_utf8_lossy(&search.stdout).contains(literal));
+    assert!(!String::from_utf8_lossy(&search.stderr).contains(literal));
+    Ok(())
+}
+
 #[test]
 fn cdzcl_index_idempotency_rejects_invalid_cached_payloads() {
     use coding_agent_search::franken_sync::compat::ConnectionExt;

@@ -441,6 +441,24 @@ impl WorkspaceExclusions {
 
 const WORKSPACE_EXCLUSION_SCAN_PREFIX: &str = "workspace_exclusions:connector:";
 
+// A Claude source indexed with redaction disabled must be revisited when
+// protection is restored, even if its mtime and complete byte digest match.
+// Keep the default contract unchanged. No other connector may infer permission
+// to revise a historical projection from this policy change.
+fn claude_plaintext_ingest(connector: &str) -> bool {
+    matches!(connector, "claude" | "claude_code") && !redact_secrets::redaction_enabled()
+}
+
+fn connector_scan_policy(policy: &WorkspaceExclusions, connector: &str) -> String {
+    if claude_plaintext_ingest(connector) {
+        // The exclusion signature is a list of nonempty lines. A leading
+        // newline cannot collide with an actual workspace selector.
+        format!("\nclaude-plaintext-v1\n{}", policy.signature)
+    } else {
+        policy.signature.clone()
+    }
+}
+
 fn workspace_exclusion_scan_policies(storage: &FrankenStorage) -> Result<HashMap<String, String>> {
     Ok(storage
         .raw()
@@ -459,7 +477,7 @@ fn record_connector_scan_watermark(
     connector_name: &str,
     scan_start_ts: i64,
 ) -> Result<()> {
-    let policy = WorkspaceExclusions::from_env()?;
+    let policy = connector_scan_policy(&WorkspaceExclusions::from_env()?, connector_name);
     storage.set_connector_last_scan_ts(connector_name, scan_start_ts)?;
     // Write the policy after the watermark. If this write fails, a subsequent
     // run conservatively scans again; it cannot bless a partial policy change.
@@ -471,7 +489,7 @@ fn record_connector_scan_watermark(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         &[
             ParamValue::from(key.as_str()),
-            ParamValue::from(policy.signature.as_str()),
+            ParamValue::from(policy.as_str()),
         ],
     )?;
     Ok(())
@@ -15660,8 +15678,11 @@ fn source_file_observation(path: &Path) -> Option<serde_json::Value> {
 /// profile must replace the latest parse. Unencodable context disables both
 /// receipt reuse and publication while leaving source parsing available.
 fn source_ledger_producer_contract(connector_name: &str) -> Result<(String, bool)> {
-    let producer_contract =
+    let mut producer_contract =
         WorkspaceExclusions::from_env()?.bind_contract(env!("CASS_SOURCE_INGEST_CONTRACT"));
+    if claude_plaintext_ingest(connector_name) {
+        producer_contract.push_str(":claude-plaintext-v1");
+    }
     Ok(if matches!(connector_name, "pi_agent" | "omp") {
         match crate::connectors::omp::PiFamilyOwnership::live().scan_reuse_context() {
             Some(context) => (format!("{producer_contract}:pi-family:{context}"), true),
@@ -18921,7 +18942,8 @@ fn connector_local_scan_since_ts_map<F>(
                 .get(&workspace_policy_key)
                 .map(String::as_str)
                 .unwrap_or_default();
-            let local_since_ts = if saved_workspace_policy != workspace_policy.signature {
+            let scan_policy = connector_scan_policy(&workspace_policy, name);
+            let local_since_ts = if saved_workspace_policy != scan_policy {
                 // A removed or changed exclusion can admit sessions older than
                 // the previous successful scan. Revisit once, then save the new
                 // policy alongside this connector's ordinary advancing watermark.
@@ -40149,6 +40171,7 @@ fn remote_mirror_scan_contract(policy: &WorkspaceExclusions) -> Option<String> {
         dotenvy::var("CASS_EXCLUDE_PATHS").ok(),
         excluded_paths,
         skip_subagents_active(),
+        redact_secrets::redaction_enabled(),
         crate::raw_mirror::capture_enabled(),
         crate::connectors::omp::PiFamilyOwnership::live().scan_reuse_context()?,
     ))
