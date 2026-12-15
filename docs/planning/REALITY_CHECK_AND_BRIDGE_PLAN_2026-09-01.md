@@ -10,11 +10,15 @@ upgrade exposed an older assignment even when full indexing and health
 both returned success. Changing a Codex rollout to zstd caused repeatable
 indexing failures. Main contains YAML and compression fixes, but the
 recovery tests fail to compile and legacy privacy remains unproven.
+On the release, a request to scan for secrets with a Pages configuration
+**built a local website**. Keep scan and export separate. Use a local
+destination and review the filters inside the configuration. Passing a
+narrower agent list on the command line did not constrain that export.
 
 The safest immediate changes to user practice are small.
 
 1. For future-only exclusion, use `cass sources agents exclude openclaw
-   --keep-indexed-data`. The quickstart omits the flag. The default also
+   --keep-indexed-data`. The audited quickstart omitted the flag. The default also
    removes archived conversations for the connector, including named agents.
    Re-including the connector does not recreate a missing source.
 2. For a search hit use its `source_path`, `source_id`, `conversation_id` and
@@ -29,13 +33,31 @@ The safest immediate changes to user practice are small.
 
 This updates the November assessment below. The full governing files were
 read first (suite instructions, 1,392 project instruction lines and 4,338
-README lines). The survey included 93 planning, specification and related
-documents. Historical documents were inventoried and examined selectively,
-with the current README, contracts, release record and runtime taking
-precedence. In particular, the early design's six providers, automatic model
+README lines). The expanded review at `2b023c0f` includes all of
+`docs/planning/`, the full preceding bridge, root release checklist and
+agent guide, the design, architecture and specification documents, reference
+material, coverage and proof policies and the repeated doctor fixture
+contract. Three read-only reviews covered 24 interface and Pages, 37 search
+and performance and 28 archive and operations documents. The core review
+covered the original design, testing and research plans, engineering guide,
+reasoning report and cross-cutting policies. These are overlapping sources,
+not independent confirmations. Locations below refer to the audited text
+before recipe edits. The earlier review sampled historical material.
+
+The current README, contracts, release record and runtime take precedence
+over historical proposals. The early design's six providers, automatic model
 acquisition and superseded installer plans are historical context. Current
 targets include opt-in models, the 35-provider registry, the answer-pack
 conformance matrix, swarm operations, logical archives and the Pages viewer.
+Cross-provider merging, config hot reload, the installer rewrite, the swarm
+recommendation journal and experimental fast-open shortcuts need explicit
+scope decisions before adoption. The generic Rust guide's runtime, mocks
+and automation examples do not override this project's policies. The old
+dual-driver and NFC recommendations also predate the current production
+dependency graph and `src/search/query.rs:868`. The current typed storage
+retry list excludes corruption by itself. Recheck message-based retries
+on real errors. Historical issue closures and checkmarks in RELEASE_TODO
+do not transfer across releases.
 
 | What was measured | Identity and limits |
 |---|---|
@@ -219,10 +241,10 @@ The last column gives the next decisive experiment or change and its owner.
 | 5 | Survive everyday upgrades | Partial. Reproduced #602. #593 reports 7,437 of 21,555 deferred after upgrade. #603 reports unchanged APFS data lost verification. | Account for every source and every publication disposition, then repeat with a quiet writer and a real append. .93–.96, `gh600-upgrade-index-stalls` |
 | 6 | Keep indexing work proportional | Unproven at scale. Source reuse, checkpoints and Quill publication exist. Reports #556–558 describe sparse IDs and repeated reads. | Count opened files, hashes, bytes, peak RSS and work to first result under varying CPU counts, interruption and a no-op. .46, .72, .86, `gh558-lexical-admissions` |
 | 7 | Keep watch and scheduled scans fresh | Partial. The schedule preview worked. Debounce, idle descriptors and active tails are different conditions. | Track append to searchable stable prefix and incomplete tail to completion. Measure stalled mounts, daemon overlap, restart and missed events. `watch-stable-prefix-ingest-v6ysi`, `quiet-writer-freshness-12p1f` |
-| 8 | Mirror only approved data | Partial. `src/raw_mirror*` captures chunks. Capacity exhaustion and visibility remain separate from compression. | Fill a bounded mirror and verify truthful coverage, resumption and exclusions. Round-trip old and compressed chunks before changing the format. `raw-mirror-paused-truth-i4cmb`, `mirror-chunk-compression-29ux5` |
+| 8 | Mirror only approved data | Partial. V2 compression and decoding already exist in `src/raw_mirror/codec.rs`. A capacity pause can leave searchable history without raw recovery. | Fill a bounded mirror, reconcile coverage and exclusions across processes and restore old, compressed and mixed chunks byte for byte. `raw-mirror-paused-truth-i4cmb`, `mirror-chunk-compression-29ux5`, `7egtu`, `cdwu2` |
 | 9 | Exclude or forget without losing unrelated history | Partial. Literal preview succeeded. Future-only and named-agent advice fail their contracts. Reports include very high memory on forget. | Fix the examples first. Exercise shared stores, missing originals, scoped tombstones, retained readers, restart and bounded rebuilds. .89, `fx9fd`, `gh565-forget-memory`, `fenc7` |
 | 10 | Diagnose and undo safely | Partial. Doctor check succeeded. Journal durability and damaged-archive recovery remain unqualified. | Fault-inject at intent, mutation, journal and restart. Compare recoverable outcomes on a disposable copy with independent integrity evidence. .107, `scohn`, .2–.6 |
-| 11 | Move a logical archive | Working for one 58-record v3 export, verification and new-destination restore. See `src/logical_archive`. | Extend the identity check to high watermarks, cross-version ordering, unknown versions and malformed input refusal. .34, .85 |
+| 11 | Move a logical archive | Working for one 58-record v3 export, verification and new-destination restore. Separate reports cover primary-key collation and disagreement on WAL backup integrity. | Preserve refusal until both engines agree. Exercise high watermarks, cross-version ordering, unknown versions and malformed input. .34, .85, `p94yt`, `svhcf` |
 | 12 | Find words, phrases and filters | Working on the sampled grammar. Fresh Cyrillic passed. Prior ASCII postings and accented queries need distinct checks. | Compare rebuilt and clean v9 postings and snippets with exact expected IDs. .97, `accented-lexical-proof-82z2k` |
 | 13 | Recover lexical assets atomically | Partial. `src/indexer` and `src/search/quill_bridge.rs` own replay and publication. | Test missing and damaged segments, interrupted publication, long-lived readers and a genuine stale witness. .46, .96, `h3jnv` |
 | 14 | Explain hybrid degradation | Working for absent assets. No implicit model acquisition observed. | Exercise corrupt, mismatched, offline and explicitly installed assets with requested and realized modes across CLI, service and TUI. .11, `ds7uy.4` |
@@ -241,8 +263,201 @@ The last column gives the next decisive experiment or change and its owner.
 | 27 | Sync multiple machines safely | Unproven in this run. `src/sources` and transports implement additive ingestion. | Test two hosts with colliding paths, scoped identity, interrupted transfer, fallback transport, no-op, deletions and exclusions. .24, `av59c` |
 | 28 | Control network use and startup | Partial. README line 216 promises no calls home. Lines 3870 onward and `src/ui/app.rs:5773` describe a release check. | Explain the request and `CASS_SKIP_UPDATE`, prove disabled and offline paths, separate explicit model and remote operations. No evidence here of session uploads. .26, .69 |
 | 29 | Consume standalone transcripts | Partial. `862e9d39`, `bab61342` and `b7a3a8f4` add caller-owned decoding, a bounded consumer and structured Codex parts. | Prove principal isolation and bounded replay in a separate consumer with no ambient discovery or network. Audit resolved runtime features per target. `fos-ucr-32-1my`, .104–.105 |
-| 30 | Meet responsiveness and concurrency goals | Unproven. Tiny elapsed times do not settle archive-scale latency or writer scaling. | On 10k+ conversations test term and prefix under 100 ms, suffix and Boolean under 500 ms, nested under 2 s per `docs/PERFORMANCE.md`. Measure TUI and whole-job latency independently. .11, .22, .29 |
+| 30 | Meet responsiveness and concurrency goals | Partial. All 877 queries matched on a restored 10k profile. Four concurrent term or prefix requests breached the target. Writer scaling and cold ingest remain unproven. | On representative 10k+ archives test term and prefix under 100 ms, suffix and Boolean under 500 ms, nested under 2 s per `docs/PERFORMANCE.md`. Measure TUI and whole-job latency independently. .11, .22, .29, .151 |
 | 31 | Install and update a qualified build | Partial. Public release exists. Candidate has red gates. | Reproduce the exact package per platform, verify installed digest and offline selftest, upgrade a copy and retain every stage receipt. .25, `5v57k`, `release-regressions-32lfj` |
+| 32 | Keep the website demo consistent with its build claims | Partial. `website/wasm/Cargo.toml:46`, lock and packaged binary carry FAD `7a73a3ae` and the package contains `redact-v5`. Native uses `42dc7bd0` and v6. No browser exposure was demonstrated. | Align the promised file-only subset, make justified engine differences visible, build and replay the distributed bytes with benign and sensitive controls. .135, .144 |
+| 33 | Run only the requested Pages action and scope | Wrong approach. `src/lib.rs:8592–8793,103694,103812` lets config select export and optional deployment before scan. CLI scopes disappear. | Resolve a single action and validated scope before I/O. Reject conflicts, misspelled fields and unrepresentable bounds. Compare requested, staged and decrypted identities. .129, .140 |
+| 34 | Create passwords the browser can use | Unproven end to end. The worker rejects passwords above 64 KiB UTF-8. No matching guard found in native slot creation. | Apply identical byte limits before creating or rotating slots. Prove old native recovery remains possible. .139, .140 |
+| 35 | Retain distinct bookmarks on shared paths | Partial. CLI exported two, fresh import restored one. `src/bookmarks.rs:279–320` and `src/ui/app.rs:24669` lack complete canonical identity. | Preserve source, conversation, coordinate type and annotations. Repeat import without introducing duplicates. .130, .141 |
+| 36 | Understand actual collection before sharing | Stub for live enumeration. `src/privacy_exposure.rs:415–457` reports ready despite unknown mirror and no observations. `src/raw_mirror.rs:51` defaults on. | Distinguish policy from observed state. Verify settings without reading content and offer only valid actions. .131, .123 |
+| 37 | Identify which tools were used | Wrong approach. Help promises per-tool counts. `src/analytics/query.rs:3855` and the TUI aggregate by provider. | Normalize observed tool names without arguments, retain the agent view, preserve unknowns and reconcile with raw events. .132, .142 |
+| 38 | Control search resource use | Partial. `src/search/runtime_optimizations.rs:113–194` feeds health. No matching application to the selected native search was found. | Verify actual execution and disclose unsupported options. Resolve CASS versus engine setting precedence. .133, .143 |
+| 39 | Reproduce the advertised ranking comparison | Wrong approach. `scripts/bakeoff/cass_validation_e2e.sh:145–151,298–318,394–424` can reduce a query to one word, drop reranking and retain eligibility with warnings. | Run full questions on the requested model and mode. Exclude degraded, skipped and incomplete runs and preserve failed examples. .134, .143 |
+| 40 | Retrieve from backup alone | Working on the release sample below. `src/logical_archive/mod.rs:70–136` dispatches four distinct operations. | Test sparse, corrupt, private and oversized windows independently of restore. .146 |
+| 41 | Read a long transcript from an existing DB alone | Unproven here. `src/search_service/transcript.rs::read_page` uses bounded pages. Same-length edits can escape detection across pages. | Compare JSON and MCP reconstruction with canonical bytes, refuse incompatible continuations, expose the snapshot limit. .147 |
+| 42 | Receive consistent errors before main dispatch | Partial. Three commands broke the five-field JSON convention. | Share the error projection without opening a default archive. Preserve the distinction between a failed action and lost output. .136, .150 |
+| 43 | Enforce the published test coverage policy | Unproven. Policy §3 targets 90% in Q4, §4 dates 80% for October, 85% for January and 90% for April. Reports display a percentage. | Reconcile target and blocking floor, measure the same population on DSR and test below, equal and missing reports. .137, .145 |
+| 44 | Run and verify the advertised resilience suite | Partial. `docs/PROOF_RECIPE.md` §4 names an absent runner binary. The scenario integration target exists. | Bind each scenario to executed tests and a fresh complete log. Reject stale or empty runs. .138, .145 |
+| 45 | Prove real recovery by failure mode | Stub in one fixture suite. All 27 `tests/doctor_fixtures/fm-*/README.md` have the same stub contract after substituting the ID. | Replace simulated restoration with real detect, approved repair, recheck and undo where supported. Explicitly test refusal for diagnosis-only cases. .148 |
+| 46 | Rehearse upgrades across a fleet | Unproven. `src/lib.rs:131336` and `tests/e2e_fleet_upgrade_rehearsal_gate.rs` include local rehearsal. | Demonstrate version skew, timeouts, and no pre-approval installs on named hosts. `cass-fleet-resilience-20260608-uojcg.6` |
+| 47 | Discover bounded incidents | Partial. `src/incident_discovery.rs` has real evidence ranking. The live replay selection is separate. | Seed ranked and irrelevant incidents. Check source kind, cap, partial stop and scrubbed evidence pointers with `tests/e2e_robot_smoke_gate.rs`. `cass-fleet-resilience-20260608-uojcg.10`, .110 |
+
+### Which promises did the original work cover?
+
+This is a counterfactual against the **2,534 records before December's
+additions**. Yes means completion to the stated acceptance bar would
+address the named scope. Partial identifies the extra work. No means
+`NO_BEAD` for this specific behavior among unfinished items, even if a
+larger epic mentions the feature. A closed record can supply history but
+cannot own a new failure. The sizes estimate work across the affected
+surfaces. S is local, M crosses modules, L crosses processes or formats
+and XL needs a migration, real fleet or multi-platform exercise. R is
+the audited README. Test names are targets unless a run is cited.
+
+| # | Promise source | Priority / size | Prior coverage | Decisive implementation or test boundary |
+|---|---|---|---|---|
+| 1 | R467–569, connector interface | P1 L | Partial | Join FAD inventory, adapter, quarantine, watch and docs by slug. `tests/agent_detection_completeness.rs` plus `spec_connector_enumeration_completeness` need one known and one excluded identity per provider. A count alone misses swaps. |
+| 2 | R2386–2468, Codex stable-prefix plans | P1 XL | Partial | Pair OpenCode child prompts, OMP forks, SQLite-only fallback and compressed Codex with a deliberately conflicting revision. Preserve usage, origins and tool results. .92, .95, .98 |
+| 3 | Requests #569–572, #575, #591 | P3 L | No | Scope decision per request. A declined provider leaves the advertised registry unchanged. Use .126 independently. |
+| 4 | R3013–3137, canonical storage and version history | P1 XL | Yes | .2–.6 cover damage and admission. Verify `_schema_migrations`, row ordering and rollback with an independent reader. Old meta-v8 instructions cannot establish compatibility. |
+| 5 | R1791–1890, logical archive migration | P0 XL | Partial | Separate changed privacy policy, format, path identity and APFS freshness with identical content. Compare committed and published frontiers. .93–.97, .128 |
+| 6 | R2763, GH496 and historic benchmarks | P1 XL | Yes | `src/indexer/mod.rs:3324,3424` and `tests/cli_index.rs` GH440 cover DB-only restart. Separate parse cost, no-op, single append and interrupted publication. .46, .72, .86 |
+| 7 | R3138–3280, GH538, stable-prefix follow-up | P1 L | Yes | `tests/watch_e2e.rs` and `cli_schedule` need real writer, launchd and missed-root controls. A connector-only pass cannot prove watch latency. |
+| 8 | Raw mirror plan and #542, #562 | P1 L | Yes | `tests/e2e_codex_exclusion_capture.rs` with mixed codecs, pause, lock contention and unapproved workspace material. Verify every recovered chunk and its provenance. |
+| 9 | R77–80, 947–977 and GH565 | P0 L | Partial | Test retention separately from consented deletion. `tests/cli_forget.rs` must invalidate retained readers. .89, .120 |
+| 10 | Doctor v2 checklist and recovery runbook | P1 XL | Partial | `src/lib.rs:61172,61331,61512`, `tests/cli_doctor.rs`, `doctor_e2e_runner`. Rehearse on a candidate, inject journal loss between two targets and refuse modified WAL. .107, .125, .148 |
+| 11 | LOGICAL_ARCHIVE §§ restoration, allocation | P1 L | Yes | .34, `p94yt`, `svhcf`. Exercise collation and materialized WAL tests in `src/logical_archive/{export,import}.rs`. Compare post-restore sequence allocation and strict refusal states. |
+| 12 | R1993–2162 and GH548 | P1 M | Partial | `tests/search_frankensearch_integration.rs` builds a fresh generation even in the accented reopen case. Use real old postings too. Check overflow, exact-first fallback and NFC/NFD. .97 |
+| 13 | R1815, 3025, GH496 | P1 XL | Yes | `src/indexer/lexical_resume.rs`, `tests/atomic_swap_publish_crash_window.rs` and `lexical_admission_contract`. Keep strict restored-mtime checks. Test open Windows readers and post-build health. `lndgg`, `main-health-unverified-dnluu` |
+| 14 | R236–403 and semantic readiness | P1 L | Yes | `src/search/asset_state.rs`, `tests/search_service_once_semantic.rs`. Explicit requests must not silently downgrade. Instrument attempted network and writes. `ds7uy.4` |
+| 15 | R269–365, 3566, bake-off report | P2 L | Partial | Hold model fixed across title ablation. Verify native execution and realized mode on relevance data. .87, .134 |
+| 16 | GH458 rollover, HNSW and semantic plans | P1 XL | Yes | `src/search/query.rs:5618,6307`, `tests/semantic_reader_ann.rs`. Prove a production reader sees the second tier. A test-only HNSW append cannot certify persistence. |
+| 17 | R319, external embedding contracts | P1 XL | Partial | `tests/external_backfill_runtime.rs` and `cli_search_service_external` with frozen corpus, changed body and authorization revocation. .99–.102, .122 |
+| 18 | SEARCH_SERVICE, one-shot, resident IPC | P1 L | Partial | `src/search_service.rs` is separate from Linux `src/bin/cass-query.rs`. Check `tests/search_service.rs` blocked response pipes plus distinct one-shot and IPC lifecycles. .147, .151 |
+| 19 | R1070–1321,1395–1475,1628–1936, TOON brief | P1 L | Partial | `tests/search_metamorphic.rs`, `spec_search_format_contracts` and `spec_toon_format_contract`. Test repeated cursors, true lower bounds, field projections, budgets, pipes and discovery against actual argv. .136, .150 |
+| 20 | R46,1476, answer-pack contract and matrix | P1 L | Partial | `tests/gh493_message_coordinates.rs` and `gh493_windowed_followup` for sparse shared paths and deleted sources. Bind each conformance clause to positive and refusal assertions. .20, .90, .103 |
+| 21 | R1322–1394, swarm operations contract | P2 L | Partial | `src/swarm_status.rs:22` reads live inputs. Preserve `safe_to_claim=false` on unknown authority. Test missing and supported flags against the CLI. .108–.111 |
+| 22 | PROOF_RECIPE §§9–11 and doctor checklist | P1 L | Partial | Match immutable preview to observed result, including durable action IDs. Test stale approval, busy leases and incomplete quarantine inventory in `tests/cli_doctor_quarantine.rs`. .107, .131 |
+| 23 | R414,2163–2355,2529–2762 and ftui rubric | P2 L | Partial | `tests/e2e_tui_smoke_flows.rs` with keyboard, mouse, themes, saved views, macro and reset. Contrast assertion at `src/ui/style_system.rs:2575` is 3.5, below design target 4.5. .141, .149 |
+| 24 | R1551, both analytics plans | P2 XL | Partial | `tests/cli_dispatch_coverage.rs` tests Track A repair. Test pricing dates, incomplete ledger, concurrent changes, true tool dimensions and bounded filtered memory separately. .106, .132 |
+| 25 | R432,1514,3717 and security contracts | P0 XL | Partial | `tests/html_export_e2e.rs` covers messages-only projection. Include generic, HTML, service, pack and old rows in first-read tests. .88, .119, .128 |
+| 26 | R3525, Pages plan, accessibility and security | P0 XL | Partial | `tests/e2e_pages.rs`, `tests/pages_export.rs`, `tests/pages_key_cli.rs`. Separate authorization, browser behavior and secret handling. .129, .139, .140 |
+| 27 | R570–1053 and sync strategy | P1 XL | Yes | `src/sources/sync.rs:1335`, `tests/e2e_remote_mirror_subtrees.rs`, `scripts/e2e/live_fleet_search.py`. Require actual transfer and zero-transfer retry after failed index. .24, `av59c` |
+| 28 | R216,3868–3934 | P1 M | Partial | `src/ui/app.rs:5773`. Capture outbound attempts on cold launch, stale cache, disabled update, offline and explicit acquisition. .150 |
+| 29 | Transcript contract, #604, #605 | P2 L | Partial | Build a separate caller with empty and conflicting homes, malformed boundaries and independent tenant manifests. .104, .105, .124 |
+| 30 | R229, PERFORMANCE, LIMITS, original design | P1 XL | Partial | Run real hits and misses at target volume. Strengthen `tests/load_archive_size.rs` and `load_concurrent.rs` beyond ignored tests, 5 s smoke and empty success. .151 |
+| 31 | R3854–3934, installer spec, release checklist | P0 XL | Partial | `install.sh:544–565,641–651`, `install.ps1:345–381` check version. Separately test wrong architecture, checksum, offline selftest, interrupted update and manual reinstall. .118, .127 |
+| 32 | website README and packaged engine | P1 L | No | `website/src/engine.test.ts:57,211` against the shipped package. .135, .144 |
+| 33 | Pages help and R3525 | P0 M | No | Check actions before allowed deployment routes. Validate final DB and both search projections. .129, .140 |
+| 34 | Pages worker and key contract | P1 M | No | Cross native producer and worker boundaries on add and rotate. .139, .140 |
+| 35 | R2671–2722, message addressing | P1 L | No | Two annotations, same raw line, distinct canonical scope. Compare both after two imports. .130, .141 |
+| 36 | Swarm privacy and raw mirror contracts | P1 M | No | Prove unknown, inactive, denied and observed-empty differ without reading raw content. .131, .123 |
+| 37 | Analytics Codex §§3.2,5.2,10 | P2 L | No | Count repeated and absent names independently and compare all rollups. .132, .142 |
+| 38 | PERFORMANCE:285, LIMITS:170 | P2 M | No | Compare health to worker and kernel observations in the selected dependency. .133, .143 |
+| 39 | R3566 and reference bake-off | P2 M | No | Freeze full questions and adjudicated relevant IDs before admitting runs. .134, .143 |
+| 40 | LOGICAL_ARCHIVE §§ search, view, recovery | P1 M | No | Qualify backup-only paging and extraction separately from import. .146 |
+| 41 | SEARCH_SERVICE_ONE_SHOT § canonical pages | P1 M | No | Admit a DB without index or sources, require exact bounded continuation. .147 |
+| 42 | R1426 and error code contract | P1 S | No | Compare five fields and streams against ordinary dispatch for each early route. .136, .150 |
+| 43 | COVERAGE_POLICY §§3–4 | P1 M | No | Calendar, scope, denominator and enforcement fixtures. .137, .145 |
+| 44 | PROOF_RECIPE §§4–6 | P1 M | Partial | Existing fleet proof epic lacks a working command in the published recipe. .138, .145 |
+| 45 | Doctor fixture README | P1 L | No | Drive the real CLI per supported failure mode and verify bytes outside the application. .148 |
+| 46 | R remote rehearsal and fleet contract | P2 L | Yes | Pair up-to-date local control with stale and unreachable real hosts before sync. Fleet .6 |
+| 47 | R1592–1627 | P2 M | Yes | `analytics_incidents_redacts_provenance_and_reports_bounded_partial_results` plus planted ranking oracle. Fleet .10 |
+
+### Follow-up release controls
+
+**Scan and export.** Two-provider input gave 16 staged findings when
+`--agents codex` was on the CLI, also 16 for a nonexistent agent, and seven
+when Codex was selected inside the configuration. These are scanner
+findings, including high-entropy synthetic paths. They do not count real
+credentials. On a second archive with only two Claude turns, plain
+`pages --scan-secrets --agents codex --json` returned zero findings.
+Adding an unfiltered local config created an export directory and the
+staging check refused seven findings, exit 9. A control with Codex selected
+in the config exported zero conversations successfully. Finally, with
+Codex selected in both places, the **scan** returned 0 and wrote one
+encrypted site with zero conversations and zero messages. Deployment was
+null. This establishes the action error and inconsistent scope. No
+external transfer, nonempty publication or decryption is inferred.
+
+**Lossy round trip.** Add two bookmarks with different titles and notes
+at one path, line 1. Export both, import into an empty home, then repeat.
+The first import returned success with one imported and one skipped.
+Only the second annotation remained after either import. The earlier
+single-bookmark success establishes the simple case only.
+
+**Robot and privacy controls.** On the released CLI, missing required
+arguments with `--json` gave exit 2 and plain help from
+`codex-layout-migrate` and `lexical-quarantine`, and only kind and message
+from `semantic-reclaim`. A bad search date returned all five fields with
+exit 2, a missing logical archive all five with exit 14. The home stayed
+empty. Compare `src/codex_layout_cli.rs:117`,
+`src/lexical_quarantine_cli.rs:147` and `src/semantic_reclaim_cli.rs:177`.
+Privacy preview returned `performed=false`, provider count zero,
+unknown mirror, readiness ready, and suggested a scan. The suggested
+`--scan-secrets` returned exit 2 with a view hint. A plain trailing
+`--json` is also unsupported by generic export. The accepted generic
+export writer still needs its own output check.
+
+**Recovery without a DB.** A private v3 copy with the original 58 records
+returned canonical message IDs 2 and 4 on successive one-hit pages for
+`quorum`. Viewing ID 2 at context zero and extracting its 40 UTF-8 bytes
+agreed with the reference text. The conversation extract reported five
+messages. Omitting private acknowledgement returned 2. A different query
+with the cursor and a wrong digest for extraction both returned 9. No
+wrong-digest destination or data directory appeared and the input hash
+was unchanged. The receipts reported no provider opens. An independent
+system-call trace would be needed to validate that last assertion.
+
+**Code and test reality.** DSR's artifact hygiene check passed. Across
+667 Rust files under `src`, keyword inspection and a separate AST search
+found zero `todo!` and zero `unimplemented!` calls. The positive control
+matched 343 `panic!` calls including test code. This gives no count of
+production defects. Live behavior and data flow exposed gaps a macro scan
+misses. For example, the foundation test at
+`tests/doctor_fixtures_round_trip.rs:67` writes the original bytes back
+itself. The separate `tests/doctor_e2e_runner.rs` contains genuine fault
+and rollback scenarios. Credit each only for the operations it executes.
+
+### How much of the latency promise held?
+
+**Fast queries on one recovered profile, expensive and inconclusive
+initial population.** Two attempts to index 10,000 separate single-turn
+Claude files stopped on the host memory guard. The second was interrupted
+after about 319 s. These are incomplete runs on a pressured host. Neither
+establishes an application OOM or an ingest rate for normal hardware.
+
+A separate experiment used a synthetic v3 logical backup with 40,027
+records and content digest
+`e00b04b5e567a92f0922cbb5567277102c128207d672fed297e88ec0aa0293f2`.
+It contained 10,000 conversations and 10,000 messages. IDs 1–10,000 each
+had one user message. Exactly the ten IDs congruent to 369 modulo 1,000
+contained `riverslate kestrelbranch`. Other messages contained
+`robinpaper sparrowgarden`. All used distinct synthetic source paths.
+
+* Verification and import without rebuilding succeeded. Independent SQLite
+  returned `quick_check=ok` and both counts. All 77 read-only queries
+  returned 5, `maintenance-required`, consistent with the receipt saying
+  derived assets were omitted. Exclude those attempts from search timing.
+* A separate restore with `--rebuild-index` crossed the host guard.
+  A new copy on a recovered host crossed the runner's 360 s deadline.
+  The last inspected state before interruption showed 2,048 committed
+  conversations and 7,759 processed in the pending block. Retrying
+  `archive import` with `--if-identical --rebuild-index --include-private`
+  on the latter destination returned in 6.63 s with destination unchanged,
+  10,000 indexed documents, no provider scan and no semantic build.
+  The retry completed a previously attempted job. Neither the amount
+  of reused work nor the cause of the long first attempt is established.
+* After independent integrity and count checks, run one published CLI
+  process per query with `--mode lexical --no-maintenance --robot
+  --robot-meta --limit 20`, two Rayon threads and refresh disabled.
+  Shuffle seven classes with seeds 477–487. All 77 searches returned
+  the expected path set and count with no timeout. In a second run,
+  eight concurrent clients issued 100 requests each with seeds 612–619.
+  **800/800** matched expected source, path, conversation, index and exact
+  body, including misses. The database file digest stayed unchanged.
+
+All values below are wall milliseconds, including process startup.
+Sequential samples per class are small, so the table gives their maximum.
+Concurrent p95 uses nearest rank. Repeated clients share a warm OS cache.
+
+| Query | Sequential median / max | Concurrent n | Concurrent p95 / max |
+|---|---:|---:|---:|
+| `riverslate` | 18.18 / 22.73 | 112 | 80.68 / 128.28 |
+| `riversl*` | 17.82 / 19.68 | 112 | 85.06 / 101.00 |
+| `*verslate` | 17.66 / 18.74 | 113 | 85.11 / 105.69 |
+| `*versla*` | 18.23 / 19.74 | 114 | 91.04 / 151.65 |
+| `riverslate AND kestrelbranch` | 17.47 / 21.13 | 115 | 95.28 / 119.71 |
+| `(riverslate OR absentmarkxyz) AND (kestrelbranch OR uncommonxyz*)` | 17.12 / 17.86 | 118 | 94.16 / 106.94 |
+| `missingprobezzz` | 15.64 / 17.76 | 116 | 76.56 / 80.29 |
+
+Two term and two prefix requests reached or exceeded 100 ms. Those
+four misses matter even though p95 was below 100 ms. The largest reported
+engine search time was 2 ms sequential and 43 ms concurrent. No incumbent,
+in-process 32-thread test, concurrent writer, large body, realistic
+distribution, title signal, native model or cold-cache qualification was
+part of this measurement. The query and index results answer different
+questions.
 
 ### Gate status and reproducible evidence
 
@@ -298,6 +513,21 @@ retention. A red harness can still contain useful individual observations.
 | Neutral upgrade and same-path rollback, matching exact turn rather than hit count | 0 | `935d9699da32993184f9f1cd434928ab195f94cd40372786ddfc1662d74e8421` |
 | Pages worker tests | 0 | `03b44fdce1bae075d20d2829ef7bb0625c5f3238a0d4a03bc2de311d2eff7836` |
 | Candidate DSR/RCH diagnostic stream | 1 | `243be35039793cfe6c607d8123704af897884ca9600446c7db2c655539380a8a` |
+| Backup reads, privacy preview and mixed Pages controls | 1 | `2721ef91e15de2e910c874511bf136a28c971bbf49321f3b0f793bbe98be3b15` |
+| Single-provider Pages scope and privacy hint | 1 | `7c7d296040b4bc742d18f2b0df9074291a0014c52f23fe4a3dc7a64904f4a729` |
+| Scan produced an empty encrypted site | 1 | `0acaf2980b9cd8d26fa361a0fe40591c8f1b627a302c63c286ba1d57163008be` |
+| Bookmark annotation round trip | 1 | `0716b35dd90f9598e54ac9b566703f1520f7482b6578aa0b00cd7b3640bfbaf1` |
+| Early robot error comparison | 1 | `34a8267ee3dd1a475b65da88ae570bc83499bf928bb71542dd6b5c7fccbcc37d` |
+| Artifact hygiene | 0 | `e82ff66d86a6c979387ec4e58ed6dcaf9b1076365d4471ad7cb6b94f392d94f2` |
+| AST check with positive control | 0 | `0220a7ba69023aa5daa5bcfbaa991613f9b611edf9bbea857603c4293d10869e` |
+| Separate provider files, memory stop 1 | 1 | `1b8f36de2b3527bcdac956f39776b8345eaca8820a2fb281c552260d67b378e0` |
+| Separate provider files, memory stop 2 | 1 | `4711a79cc8e8923881c1b6dd4ab627e2b2ed1c98832ef599fb8e657bdeea06f5` |
+| DB-only import without index, search refused | 1 | `390387030b70d61ca3437c704d417fd68af1384413ae3b8e2e6593e3668abc45` |
+| Restore and index, memory stop | 1 | `031b61e6af2833c8f9dbe3a2f16b3ec82e5080d4b070cf8d9278fc8fe44b0eda` |
+| Restore and index, 360 s stop | 1 | `745fb9190a4dffce1af507aabeac7b7d9849b15f6663c7fe4524e1395d92ea88` |
+| Unchanged destination retry and 77 sequential queries | 0 | `72130580f7d75cb6ea075bea45f312dc57831b5cba8e8b36ed84d1495c6c59ba` |
+| 800 concurrent-client queries | 0 | `2991a6ed2907fa8d085909e0e2d0e25f5cb465778fd9ba26c8584ac11af61f6d` |
+| Actual locator examples in four updated guides | 0 | `f9cff100fe5ea765f7e3f24b37f2633728215e010bd8e3c8efe5251f1c7caf60` |
 
 ### Would completing the existing tracker deliver the vision?
 
@@ -324,11 +554,145 @@ checks its consumer. For #577 an older comment and the successful release
 test argue for regression coverage before changes to ranking. For #602 and
 #586 the question is behavior across versions. No GitHub issue was closed.
 
+### Cross-feature acceptance on the same build
+
+Carry an independent fixture manifest through every transition. Give
+each planted turn a synthetic ID, source, provider, stable external ID,
+revision, role, body digest, time, access decision and expected visibility.
+Allow distinct origins with identical body and path. Keep source-line
+coordinates, stored message indices, application row IDs and the digest of
+the backup separate. Match logical IDs across restores even if physical
+row IDs change where allowed. Fail on missing, extra **or duplicate**
+identities. All tests use isolated private profiles and consented fixtures.
+
+1. Start on v0.11.0, shipped v0.12.0 and the exact candidate. Hold an
+   ordinary reader, a service and an open terminal across an append,
+   a genuine earlier edit, a move to compressed storage, a policy change
+   and a lost original. Change one factor per control, then combine them.
+   Preserve original bytes and a quiescent rollback copy. Inspect first
+   read **before** any index, update or automatic repair. Distinguish
+   refusal from success and repair success from recovered evidence.
+2. Test completion of an initially torn tail, an idle open descriptor
+   and an active writer separately. Compare watcher observations to
+   durable canonical commits, lexical generation and searches. Require
+   complete stable additions within the watch task's 10 s bound under its
+   stated conditions. Measure debounce and maximum batching delay apart
+   from the active-writer policy. Cross launchd shell and Interactive
+   contexts. A generated service file cannot prove resident behavior.
+3. Interrupt after observation, transaction, checkpoint, generation switch
+   and acknowledgement. Restart without changing input. Require no
+   checkpoint beyond durable rows and no completed source receipt before
+   publication. Keep old readers valid only while authorized. Revocation
+   must fence pending renders and external requests, caches and subsequent
+   queries. Treat previously exported private copies as separately owned.
+   Quarantine cleanup must preserve newest and busy evidence, reject a
+   changed fingerprint and cross an actual isolated mount boundary safely.
+4. Reopen evidence from all five pack projections. The conformance matrix
+   groups 185 MUST clauses in 88 rows, 68 planned, 19 partial and one
+   planner-only, with no full row credited in that snapshot. Some code
+   has advanced, including `pack-budget-too-small`. Test positive cases
+   beyond the two error goldens. Bind source verification only for formats
+   actually supported by `src/search/pack_planner/source_citations.rs`.
+   When paths are masked, resolve with authorized context or refuse.
+   Do not expose raw paths to satisfy a citation test. Check per-source
+   sync/index dates, coverage, omissions, evidence order and final rendered
+   size after redaction. Keep the contract's 105% cap where applicable.
+5. Compare CLI, stdio, MCP, one-shot and Linux IPC on the same records,
+   respecting each surface's advertised subset. A DB-only transcript
+   client must work with no derived index. Require consent for the
+   bounded lexical fallback and apply its 64 MiB DB-plus-WAL guard.
+   Test late quality results, reader rollover, failed sockets, blocked
+   pipes, cancellation and changed partial messages. Record missing model,
+   candidate generation, selected generation and fallback explicitly.
+6. For Pages compare the authorized selection before staging, in the
+   staged database and after actual browser unlock. Search both indexes
+   for expected and excluded controls. Exercise private key rotation,
+   old-key refusal, tamper, offline reload and accessibility on both
+   sides of unlock. A visible app shell or the separate single-file HTML
+   accessibility suite cannot settle the viewer contract. No public
+   upload is needed. Use two named test hosts for SSH scope and retries.
+7. Review the same preserved fixture after a failed journal append and
+   restart. Identify actions individually even when approval is shared.
+   Require an honest irreversible outcome where undo is impossible.
+   Refuse replay into an existing, changed destination. Compare stock
+   integrity, engine integrity, sequences, tombstones and post-restore
+   searchable IDs. Disagreement blocks promotion.
+
+Use the existing scenario runner, `scripts/gate.sh` and
+`scripts/browser_e2e_lane.sh` on DSR, remote RCH admission for Cargo and
+the current 128 MiB Rust test stack. Preserve strict UBS, original goldens,
+all required platforms and every mandatory selector. Attach source,
+platform, executable, helper, model, corpus and configuration digests to
+the scenario that used them. Store redacted events and a completion
+manifest with expected, executed, failed, skipped and timed-out counts.
+Keep plaintext fixtures out of reports. A missing count, stale run,
+changed binary, duplicate ID or empty selection invalidates that claim.
+
+The final integration check .153 joins the core recovery, privacy,
+recipe, upgrade and Pages receipts. It supplements .25. A newly tracked
+proposal, optional provider or elective benchmark has no blocking edge
+to that check. The separate terminal, browser, model, release, proof and
+host tasks still govern claims about their respective platforms.
+
+### Experiments that can disprove a performance claim
+
+* Control for the problem the user actually has. Run one provider per
+  file, many sessions in one store, an imported DB with no provider,
+  unchanged repeat and one new turn separately. Include sparse IDs, long
+  Unicode and tool-heavy outliers. For each stage count source opens and
+  bytes hashed, projected, committed and published, job CPU, RSS, WAL
+  growth, first safe result and shutdown. Vary unchanged history at fixed
+  delta and plot extra bytes per added turn. A slope proportional to old
+  bytes points to repeated admission, scanning or rebuild. Isolate stages
+  before changing the engine. A long elapsed job with little CPU warrants
+  wait and memory-admission traces before optimizing parsing.
+* The historic 51,185-conversation, 4,703,804-message, zero-tool-row
+  51.528 s r126 run used a different engine and harness. The present
+  DB-only case needs a published generation and complete hit equality.
+  Measure 8 readers × 100 queries, the 32-thread case, one writer with
+  readers, and controlled multi-writer cases only after integrity holds.
+  Track canceled, refused and timed-out attempts over **all** requests.
+  Record p50, p95 and worst among successful queries separately, keeping
+  timed-out observations as deadline misses. Never rank fast failures as
+  low latency. Record API, process, terminal paint and IPC times separately.
+* Predetermine the corpus, seeds, query classes and timing windows. Pair
+  the live incumbent and candidate in the same invocation, alternating
+  order by shuffled block. First measure A/A variability. For a cost,
+  report the geometric mean of paired candidate/incumbent ratios with a
+  95% interval resampling whole independent corpus/run blocks. Claim an
+  improvement only beyond measured noise with the upper bound below one
+  and the required correctness, memory and tail gates intact. Keep losses
+  visible. Do not count repeated queries on one warm index as independent
+  archives. A standalone measurement is diagnostic only.
+* For ranking, lock relevance judgments before tuning. Compare exact
+  top-k to ANN on the same authorized candidate set with deterministic
+  ties. Report recall by provider and query class, NDCG@10, first useful
+  citation and explicit misses. Apply the full-question ≥0.25 NDCG@10
+  and ≤500 ms p95 bake-off gates to eligible runs. Report paired
+  differences by question with resampling by originating conversation.
+  No quality credit for a missing model, silently changed mode or absent
+  positives. For independent zero-failure trials the one-sided 95% upper
+  failure bound is `1 - 0.05^(1/n)`. Four successes still allow about
+  53%. The four related #577 examples are even less independent.
+* Keep each budget independent. Beyond the query targets in row 30,
+  measure 100-item listing under 50 ms, up to 500 messages under 20 ms,
+  cold database open under 100 ms, 10–20-message insert under 10 ms and
+  1k-conversation FTS rebuild under 1 s. Time 1 MiB AES-GCM in each
+  direction under 50 ms, the specified Argon2id profile under 5 s and
+  10 MB export pipeline under 2 s. Preserve the guide's component cases
+  and units when collecting receipts. Measure pack stages at 64, 512
+  and 2,048 candidates and budgets of 4k, 12k and 48k. Compare final
+  output to allowance, including metadata and redaction expansion.
+* Use exact identity and byte checks for privacy, authorization, loss and
+  rollback. Statistical confidence in typical behavior cannot waive a
+  single reproduced violation.
+
 ### Execution order and handoff
 
 | Order and size | Work that can start | Evidence required to advance |
 |---|---|---|
-| P0, small | .89 correct exclusion advice, .118 restore test compilation. In parallel fix .90 locators and .91 formatting. | Execute the real examples in isolated homes (.120). Demand a complete, positive test receipt on the repaired digest (.127). |
+| P0, small | .89 and .90 finish help and example tests, .118 restore test compilation. In parallel fix .91 formatting. | Execute the real examples in isolated homes (.120). Demand a complete, positive test receipt on the repaired digest (.127). |
+| P0, export scope | .129 separate intent from export configuration before any write. Pair with .139 slot validation. | .140 proves authorized scope through the actual browser. .153 joins this with recovery and first reads. |
 | P0, large | .88 protect first reads and .128 reconcile changed protection without authorizing genuine edits. Coordinate with .84 and #547. | .119 must show no exposed control secret on current or legacy paths, with and without source, through interrupted repair, revocation and restart. Preserve benign siblings and historical evidence. |
 | P1, large | .92–.97 preserve upgrade identities and lexical publication. .107 make maintenance outcomes durable. | .121 compares a frozen manifest to canonical and indexed identities. .125 includes the independent doctor crash and analytics recovery drill. |
 | P1, large | .99–.102 isolate frozen replay, memory, setup and span counts. Keep a separate fresh control. | .122 exercises interrupted and live mutation cases with retained readers. Require measured resource bounds, safe degradation and no disclosure to readers or embedders after revocation. |
@@ -336,28 +700,55 @@ test argue for regression coverage before changes to ranking. For #602 and
 | P3, per-provider decision | .112–.117 are independent proposals. | .126 defines reusable provider proof. A proposal never blocks the current release merely by existing. |
 | Release decision, large | .11, .22–.25, `release-regressions-32lfj`, `release-infra-dsr-capacity-ytp3b` and `5v57k` retain their responsibilities. | Re-run the unchanged gates against one exact digest. Require terminal counts and platform receipts. Publish failures, timeouts and skips separately. Hold the candidate until required evidence exists. |
 
-Two revisions strengthened the plan. The first replaced feature presence
-with outcomes for an actual person reopening, sharing or recovering a turn.
-The second paired fresh and upgraded archives with controlled changes in
-source availability, version and authority. Five reviews checked issue
-coverage, proof quality, dependencies, negative controls and final graph
-consistency. They added the redaction-transition reproduction and kept
-unrelated proposals off the release path.
+### Review, tracker validation and first changes
 
-The authoritative JSONL now contains **41 new open tasks** (.88–.128,
-label `reality-check-20261215`), including nine cross-feature test tasks,
-24 blocking edges and 42 related links. All 2,534 prior records are
-byte-identical in the same order. The existing local database reported a
-recovery error, so a private import, `br` edits and `br sync --flush-only`
-produced the new records. Only the two additive hunks were published. The
-original database was left in place. `br --no-db ready --label
-reality-check-20261215 --json` returned 33 ready tasks. `br --no-db dep
-cycles --include-closed --json` found zero cycles. Final `bv` JSONL triage
-reported 121 open, 107 in progress, 40 blocked and 194 actionable across
-268 unfinished items. Its plan identified 89 tracks. Its insights skipped
-cycle enumeration above 2,000 nodes, so the explicit `br` result matters.
-No existing status, quality gate, production implementation or release
-changed in this assessment.
+The first 41 records covered the initial audit and 26 missing issue links.
+The expanded review added .129–.139 before three in-place revisions.
+Those revisions compared each goal to existing obligations, connected
+failures across clients and upgrades, and specified quantitative tests.
+Regeneration added .140–.153. The project already uses Beads, so the
+skill's alternative short-list route for projects without a tracker does
+not apply.
+
+Five passes across the resulting work added explicit code and test
+locations, corrected dependencies including privacy preview in the live
+journey, required positive and negative controls with complete redacted
+logs, corrected unsupported command syntax and separated earlier receipts
+from candidate proof. The fifth pass found no further missing companion,
+reference or dependency. Validation ran again after recording documentation
+results. This is convergence of the reviewed task list, not product proof.
+
+The label `reality-check-20261215` now selects **66 open records**
+(.88–.153). There are 43 change or decision records and 23 test or
+integration records (.119–.127 and .140–.153), 40 blocking edges and 105
+related links. Each change has a test companion. All 2,534 prior records
+are byte-identical in the same order. The existing local database reported
+a recovery error. A private import, `br` edits and `br sync --flush-only`
+produced the records. Only reviewed changes to this label were applied.
+The original database and unrelated normalization differences were left alone.
+
+* `br --no-db ready --label reality-check-20261215 --json` returned 50
+  tasks, including .88, .89, .118, .128 and .129 at P0. The first code
+  priorities are .118 and .91 to restore test feedback, .88 and .128 for
+  old data and .129 for Pages. These can start independently.
+* `bv --robot-triage` on the JSONL loaded 2,600 records without read
+  errors. It reported 146 open, 107 in progress, 40 blocked and 211
+  actionable across 293 unfinished items. It ranked .22 and .24 highly.
+  The confirmed privacy and export cases take precedence here.
+  `--robot-plan` identified 89 tracks. `--robot-insights` skipped cycle
+  enumeration above 2,000 nodes. `br --no-db dep cycles --include-closed
+  --json` found zero cycles. The all-item forecast's average confidence
+  was 0.426. Its aggregate work estimate and calendar dates provide no
+  dependable release date.
+* After selecting ready work, the README and three shorter guides received
+  corrections. DSR replayed 13 actual view and expand examples on the
+  released binary. Each targeted the same archived Codex answer. A
+  wrong-source control exited 2 and the DB hash stayed unchanged. Both
+  future-only examples include the retention flag. The CLI retention
+  path has source-level coverage in `tests/e2e_sources.rs:1343,1709`,
+  with candidate execution pending. The documentation also warns about
+  export scope, credential exposure and bookmark collisions. The associated
+  tasks remain open. No production code, gate or release was changed.
 
 ---
 

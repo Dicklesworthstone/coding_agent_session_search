@@ -15,13 +15,18 @@ Updated: 2026-09-24
 - Default search: hybrid-preferred. Lexical is required; semantic refinement joins when ready.
 - Paginate: use `_meta.next_cursor` → `cass search "query" --robot --cursor <value>`
 - Budget tokens: `--max-tokens 200 --robot-meta`
-- Minimal fields: `--fields minimal` (path,line,agent)
+- `--fields minimal` returns `source_path`, `line_number`, `agent`, `source_id` and `conversation_id`.
 - Freshness and fallback hints: `--robot-meta` (adds search mode, semantic refinement, lexical fallback reason, index freshness, the effective interpretation of the request, and warnings)
 - Timeouts: an expired search or pack exits 0 with `hits: []` and `budget.timed_out: true`; always read `budget` before treating an empty result as "no matches"
 - Busy index: exit 7 (`err.kind="index-busy"`) is retryable; cass rebuilds missing or unusable indexes in a detached background process, never inside your search
-- View source: `cass view <path> -n <line> --json`
+- Reopen a hit with the four values from that result in the same archive. Pass `line_number` unchanged to `--message-index`. Reserve `-n` for a physical file line.
 - Health: `cass health --json` or `cass state --json`
 - Incident mining: `cass analytics incidents --limit 10 --json`
+
+```bash
+cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" --json
+cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json
+```
 
 ## Core commands for agents
 | Need | Command |
@@ -34,7 +39,7 @@ Updated: 2026-09-24
 | Aggregations | `cass search "error" --robot --aggregate agent,workspace` |
 | Bounded recurrent CASS incidents | `cass analytics incidents --limit 10 --json` |
 | Pagination | pass `_meta.next_cursor` back via `--cursor` |
-| Limit output fields | `--fields minimal` or comma list (`source_path,line_number,agent,title`) |
+| Limit output fields | `--fields minimal` or a custom list such as `source_path,source_id,conversation_id,line_number,agent,title` |
 | Truncate content | `--max-content-length 400` or budgeted `--max-tokens 200` |
 | Metadata | `--robot-meta` (elapsed_ms, search mode and fallback, cache stats, index freshness, cursor, effective interpretation, warnings) |
 | Health snapshot | `cass state --json` (alias `status`) |
@@ -182,13 +187,13 @@ import { execFileSync } from "node:child_process";
 
 const out = execFileSync("cass", ["search", "timeout", "--robot", "--fields", "minimal"], { encoding: "utf8" });
 const result = JSON.parse(out);
-console.log(result.hits.map(h => `${h.source_path}:${h.line_number || 0}`).join("\n"));
+for (const hit of result.hits) console.log(JSON.stringify(hit));
 ```
 
 ### Bash
 ```bash
 cass search "panic" --robot --fields minimal --robot-meta \
-  | jq -r '.hits[] | "\(.source_path):\(.line_number // 0) \(.title // "")"'
+  | jq -c '.hits[]'
 ```
 
 ## Troubleshooting

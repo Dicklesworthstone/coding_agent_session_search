@@ -5,8 +5,8 @@
 ⚠️ NEVER run bare `cass` in an agent context — it launches the TUI. Always use `--robot` or `--json`.
 
 ```bash
-# Health + index
-cass health --json || cass index --full
+# Inspect readiness. A failed health check can have several causes.
+cass health --json
 
 # Search with an exact follow-up anchor (use the same archive for every command)
 cass --db "$ARCHIVE_DB" search "auth error" --robot --limit 5 --fields source_path,source_id,conversation_id,line_number
@@ -25,8 +25,8 @@ cass robot-docs schemas
 
 Search's `line_number` is `messages.idx + 1`. Pass it unchanged to
 `--message-index`; `-n` / `--line` inspect physical file lines and are not
-search-hit selectors. Minimal field presets may omit disambiguating identity
-fields. See [message addressing](message-addressing.md) for raw-file
+search-hit selectors. Minimal and summary presets retain both identity fields.
+Include them explicitly in custom field lists. See [message addressing](message-addressing.md) for raw-file
 compatibility, missing-target errors, and the meaning of `is_target`.
 
 **Key flags**

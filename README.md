@@ -48,7 +48,7 @@ The Homebrew tap installs prebuilt release tarballs (not bottles) for Linux and 
 ⚠️ **Never run bare `cass` in an agent context** — it launches the interactive TUI. Always use `--robot` or `--json`.
 
 ```bash
-# 1) Check the installed interface once per version (recipe verified on 0.10.0).
+# 1) Check the installed interface once per version.
 cass --version
 cass search --help
 
@@ -66,23 +66,33 @@ cass search "performance regression" --workspace /path/to/project --days 7 \
 cass sessions --current --json
 cass sessions --workspace "$(pwd)" --json --limit 5
 
-# 4) View + expand a hit (use source_path/line_number from search output)
-cass view /path/to/session.jsonl -n 42 -C 3 --json --timeout 2000
+# 4) Copy these four values from ONE hit and use the same archive.
+cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json --timeout 2000
+cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json
 
 # 5) Discover the full machine API
 cass capabilities --json
 cass robot-docs guide
 cass robot-docs schemas
 
-# 6) Exclude a noisy agent harness from future indexing
+# 6) Inspect exclusions. To stop future indexing while keeping existing history,
+# use the optional command below and restart any running watcher.
 cass sources agents list --json
-cass sources agents exclude openclaw
-cass sources agents include openclaw
+# cass sources agents exclude openclaw --keep-indexed-data
 ```
 
-The retrieval flags above are available in 0.8.0 and later. On older builds, check help;
-if `--no-maintenance` is absent, report the mismatch instead of dropping the
-read-only constraint. `--timeout` is in milliseconds, while `--max-tokens` limits
+**Omitting `--keep-indexed-data` also removes archived history for the whole
+connector.** See [agent exclusions](#excluding-noisy-agent-harnesses) before
+changing a saved preference.
+
+For step 4, take `source_path`, `source_id`, `conversation_id` and `line_number`
+from the same result. Pass the one-based `line_number` unchanged to
+`--message-index`. A physical file can contain metadata, skipped records
+or multiple conversations. Use `-n` only for a known physical line.
+If the installed version lacks these selectors or `--no-maintenance`,
+report the mismatch and stop. See [message addressing](docs/reference/message-addressing.md).
+
+`--timeout` is in milliseconds, while `--max-tokens` limits
 approximate output size. Also set a caller-side deadline (for example, GNU
 `timeout 10s`); an externally interrupted command may leave incomplete JSON.
 Inspect `budget.timed_out` even after exit 0: timed-out empty hits are not proof
@@ -90,8 +100,8 @@ that no history exists. A `maintenance-required` response ends the retrieval
 attempt; indexing or repair is a separate mutating task. Use triage/health/status
 for readiness diagnosis, not as repeated prerequisites to a short summary.
 Broaden scope deliberately, expand useful hits, and preserve source/line citations.
-`view -C` bounds context lines, not bytes; check excerpt size before including
-a long JSONL record in an agent prompt.
+With `--message-index`, `-C` limits neighboring messages. Check excerpt size
+before including a long message in an agent prompt.
 
 **Output conventions**
 - stdout = data only
@@ -213,7 +223,7 @@ AI coding agents are transforming how we write software. Claude Code, Codex, Cur
 1. **Normalizes** disparate formats into a common schema
 2. **Indexes** everything with a purpose-built full-text search engine
 3. **Surfaces** relevant past conversations in milliseconds
-4. **Respects** your privacy—everything stays local, nothing phones home
+4. **Searches locally** by default. The TUI checks GitHub for releases unless you set `CASS_SKIP_UPDATE=1`. Remote sync and external embeddings require configuration.
 
 ### Who Benefits
 
@@ -440,6 +450,11 @@ Export conversations as styled, portable HTML files with optional encryption:
 - **Print-Friendly**: Optimized print styles with page breaks and footers
 - **Searchable**: Built-in search functionality within the exported document
 - **Credential redaction**: HTML and generic conversation exports redact recognized credentials by default, including raw source files and archives indexed with redaction disabled. `--include-secrets` explicitly preserves source credentials and marks the output as sensitive. Encryption uses the same sharing policy.
+
+**Review the actual content before sharing.** On v0.12.0, HTML exports
+can retain multiline YAML secrets even when the receipt reports successful
+redaction. Search and view can also expose credentials in older archives
+after a successful full index. Treat these outputs as sensitive.
 
 **TUI Usage**: Press `Ctrl+E` in the detail view to open the export modal, or `Ctrl+Shift+E` to export Markdown immediately with defaults. On the detail pane's Export tab, `e`/`h` open the HTML export modal and `m` runs the Markdown export.
 
@@ -952,11 +967,11 @@ If one harness is generating mostly junk or looped output, you can disable it pe
 # Inspect current include/exclude state
 cass sources agents list --json
 
-# Stop indexing this harness in future runs
-cass sources agents exclude openclaw
+# Stop future indexing and retain the conversations already archived
+cass sources agents exclude openclaw --keep-indexed-data
 
-# Re-enable it later
-cass sources agents include openclaw
+# To re-enable it later, run this separately
+# cass sources agents include openclaw
 ```
 
 `cass` stores this preference in `sources.toml` (`~/.config/cass/sources.toml` on Linux, `~/Library/Application Support/cass/sources.toml` on macOS). New scans, syncs, and watcher processes read the saved exclusion.
@@ -965,15 +980,15 @@ By default, `cass sources agents exclude <agent>` also removes already archived 
 
 A purging exclusion requires exclusive access to the selected archive and search data. If an indexer, watcher, or maintenance operation already holds that access, the command exits with code 7 and leaves configuration and archive data unchanged. Stop the active process, then retry the exclusion. Once admitted, the command retains exclusive access through deletion and publication of the rebuilt lexical index.
 
-Exclusions apply to a whole connector. Excluding `openclaw` also removes archived conversations for named agents such as `openclaw/alice` and `openclaw/bob`. Qualified names such as `openclaw/alice` are rejected by `exclude`; they are never silently widened to the whole connector. Use `cass forget --agent openclaw/alice` to preview removing only that named agent's archived conversations, then add `--apply` to confirm the deletion.
+The scope is the entire connector, including named agents such as
+`openclaw/alice` and `openclaw/bob`. Re-enabling the connector allows future
+imports. It cannot recover a purged conversation whose source is gone.
+`exclude` rejects qualified names. On v0.12.0, `forget --agent` alone
+cannot preview a named-agent deletion. If you need to preserve other
+agents in a shared store, leave the connector and its archive intact.
 
-If you want to block future indexing but keep the data already archived:
-
-```bash
-cass sources agents exclude openclaw --keep-indexed-data
-```
-
-This option saves only the configuration change and can run while indexing is active. Restart any running watcher for the new exclusion to take effect; its current selection of connectors remains active until it exits.
+`--keep-indexed-data` saves only the configuration change and can run while
+indexing is active. Restart any running watcher for the change to take effect.
 
 #### Sync Engine Internals
 
@@ -1501,9 +1516,9 @@ cass export-html session.jsonl --open --json                # Open in browser, J
 # Common agent flow: find current session, then export it
 cass export-html "$(cass sessions --current --json | jq -r '.sessions[0].path')" --json
 
-# Expand context around a specific line (from search result)
-cass expand /path/to/session.jsonl -n 42 -C 5 --json
-# → Shows 5 messages before and after line 42
+# Expand a search hit using the four values from that result
+cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 5 --json
+# Shows up to five stored messages on each side of the hit
 
 # Activity timeline: when were agents active?
 cass timeline --today --json --group-by hour
@@ -1957,11 +1972,9 @@ cass introspect --json
  # Tight handoff budget with freshness and privacy metadata
  cass pack "authentication error root cause" --robot --max-tokens 4000 --max-evidence 8 --fields summary
 
- # View a specific result (from search output)
- cass view /path/to/session.jsonl -n 42 --json
-
- # Expand context around a line
- cass expand /path/to/session.jsonl -n 42 -C 3 --json
+ # Copy all four values from one hit. Use its one-based line_number unchanged.
+ cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" --json
+ cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json
 
  # Learn the full API
  cass capabilities --json # Static agent self-description
@@ -2502,8 +2515,8 @@ cass timeline --today --json | jq '.groups[].conversations'
 # Find all debugging sessions for a specific file
 cass search "debug src/auth/login.rs" --agent claude
 
-# Expand context around a specific line in a session
-cass expand /path/to/session.jsonl -n 150 -C 10
+# Expand the matching message using the same archive and hit
+cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 10 --json
 ```
 
 ### 5. Agent-to-Agent Handoff
@@ -2512,8 +2525,8 @@ cass expand /path/to/session.jsonl -n 150 -C 10
 # Current agent searches what previous agents learned
 cass search "database migration strategy" --robot --fields minimal
 
-# Get full context for a relevant session
-cass view /path/to/session.jsonl -n 42 --json
+# Use the path, source ID, conversation ID and line_number from a single hit
+cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" --json
 ```
 
 ### 6. Building Training Data
@@ -2673,7 +2686,7 @@ There is no double-line tier. `Ctrl+B` toggles between rounded and square Unicod
 Bookmarks are a CLI feature: `cass bookmarks add|list|remove|search|export|import --json` manages user-authored annotations on search results (a source path, optional line number, note, and tags). In the TUI, `Alt+E` bookmarks the selected hit into the same store.
 
 ```bash
-# Bookmark a search hit (source_path + line_number from search output)
+# Save a path and line reference
 cass bookmarks add /path/to/session.jsonl -n 42 --title "JWT refresh fix" \
   --note "Good explanation of the refresh flow" --tags "auth,jwt" --json
 
@@ -2682,10 +2695,16 @@ cass bookmarks list --tag auth --json
 cass bookmarks search "refresh" --json
 cass bookmarks remove 1 --json          # exit 13 (`bookmark-not-found`) if the id is unknown
 
-# Back up and restore
+# Export annotations. Run the import separately in the intended profile.
 cass bookmarks export -o bookmarks.json --json
-cass bookmarks import bookmarks.json --json
+# cass bookmarks import bookmarks.json --json
 ```
+
+**Keep the original bookmark export.** On v0.12.0, import can skip an
+annotation when another bookmark has the same path and line, even if the
+title and note differ. Check the imported and skipped counts and compare
+the notes. For a shared store, also retain the source and conversation IDs
+from the search hit so you can reopen the correct message.
 
 ### Features
 
@@ -2812,7 +2831,7 @@ for native formats, resource limits, tail policies and consumer checks.
 `cass` uses frankensqlite as the durable source of truth and frankensearch as a derived speed layer, powered by a suite of integrated "franken" libraries.
 
 ### The Pipeline
-1. **Discovery**: [franken_agent_detection](https://github.com/Dicklesworthstone/franken_agent_detection) auto-discovers sessions from 34 coding-agent connectors (Claude Code, Codex, Cursor, Gemini, Aider, Amp, Cline, OpenCode, ChatGPT, Pi Agent, Pi Durable, Prime Agent, Oh My Pi, Copilot, Copilot CLI, OpenClaw, Clawdbot, Vibe, Crush, Goose, Hermes, Kimi, Muse Code, Qwen, Factory, OpenHands, Antigravity, Grok Build, Grok Bot, Codebuff/Freebuff, Devin CLI, Shelley, Kiro CLI, Continue); `cass capabilities --json` lists them as `connectors`.
+1. **Discovery** uses [franken_agent_detection](https://github.com/Dicklesworthstone/franken_agent_detection) to discover sessions across [35 registered connectors](#-universal-connectors), including ZCode. Run `cass capabilities --json` and inspect `connectors` for the installed inventory.
 2. **Storage (frankensqlite)**: The **Source of Truth**. Data is persisted to a normalized SQLite schema (`messages`, `conversations`, `agents`) via [frankensqlite](https://github.com/Dicklesworthstone/frankensqlite) — a pure-Rust SQLite reimplementation. cass turns on the engine's concurrent mode (`PRAGMA fsqlite.concurrent_mode = ON`), so a plain `BEGIN` runs as `BEGIN CONCURRENT`. Indexing still has one writer at a time, because `index-run.lock` admits a single indexer. `BEGIN IMMEDIATE` appears only in the daemon job queue and in logical-archive import/migrate. An experimental opt-in parallel persist path (`CASS_INDEXER_BEGIN_CONCURRENT=1`, off by default) exists but is not the default.
 3. **Search Index (frankensearch)**: The **Speed Layer**. New messages are incrementally pushed to a unified search index via [frankensearch](https://github.com/Dicklesworthstone/frankensearch) which provides BM25 lexical search, semantic embeddings, RRF fusion, and cross-encoder reranking in a single library.
  * **Fields**: `title`, `content`, `agent`, `workspace`, `created_at`.
@@ -3098,7 +3117,7 @@ This means corrupted lexical data is a repairable derivative-state problem. Oper
 
 ### Database Schema Migrations
 
-The SQLite database uses 23 versioned schema migrations, tracked in the `_schema_migrations` table (`CURRENT_SCHEMA_VERSION = 23` and `MIGRATION_NAMES` in `src/storage/sqlite.rs`):
+The current SQLite schema is version 24. The `_schema_migrations` table records applied steps. See `CURRENT_SCHEMA_VERSION` and `POST_TAIL_CACHE_MIGRATION_STEPS` in `src/storage/sqlite.rs`.
 
 | Version | Migration | Version | Migration |
 |---------|-----------|---------|-----------|
@@ -3113,7 +3132,8 @@ The SQLite database uses 23 versioned schema migrations, tracked in the `_schema
 | 9 | `embedding_jobs` | 20 | `conversation_external_tail_lookup` |
 | 10 | `token_analytics` | 21 | `conversation_context_index` |
 | 11 | `message_metrics` | 22 | `forgotten_sources` |
-| — | — | 23 | `forgotten_conversations` (current; durable shared-store session tombstones) |
+| — | — | 23 | `forgotten_conversations` (durable shared-store session tombstones) |
+| — | — | 24 | `semantic_coverage` (current) |
 
 **Migration Process**:
 1. On startup, `cass` checks `_schema_migrations` in the database (older databases that still record `schema_version` in the `meta` table are transitioned automatically)
@@ -3510,7 +3530,7 @@ session files or starting maintenance.
 | `swarm dependency-drift --json` | Read-only sibling dependency sentinel for Cargo.toml pins, optional local checkout HEAD/dirty state, strict validation commands, and release-risk recommendations |
 | `sessions [--workspace DIR] [--current]` | Discover recent session files for follow-up actions |
 | `context <path>` | Find related sessions by workspace, day, or agent |
-| `view <path> -n N` | View source file at specific line (follow-up on search) |
+| `view <path> -n N` | View a physical file line. For a search hit use `--source ID --conversation-id CID --message-index N` with its stored `line_number`. |
 | `export <path>` | Export conversation to markdown/JSON |
 | `export-html <path>` | Export as self-contained HTML with optional encryption |
 | `expand <path> -n N` | Show messages around a specific line number |
@@ -3522,7 +3542,9 @@ Other subcommands (all present in the `Commands` enum in `src/lib.rs`):
 
 | Command | Purpose |
 |---------|---------|
-| `pages` | Export an encrypted, searchable static-site archive with GitHub Pages / Cloudflare Pages deploy; runs the interactive wizard by default, with `--export-only DIR`, `--verify BUNDLE`, `--preview BUNDLE`, and `--scan-secrets` as non-wizard modes. `--share-profile public\|team\|personal` (config: `bundle.share_profile`; wizard: step 4) redacts every exported text, including titles, paths, metadata values, message bodies, their search indexes and snippets. `public` covers home paths, usernames, project names, hostnames, emails, phone numbers, IP addresses, social-security and card numbers, and internal URLs; `team` covers home paths, emails, social-security and card numbers; `personal` rewrites nothing. No profile rewrites a credential (API keys, private keys, connection strings): the staged secret scan rejects an export that contains one, so it fails closed instead of publishing a rewritten secret. The default is `public` for a plaintext export and `team` when encrypted. The bundle's `export_meta` records the profile and per-kind redaction counts, never the values. For a plaintext bundle, `--verify` (which every export also runs before it reports success) reads the declared profile and rescans every exported text surface, including both search indexes, with that profile's rules. It fails if any value the profile removes remains, reporting counts per surface. The home-path and username rules use the verifying account's home directory. An encrypted bundle keeps its profile inside the payload, which `--verify` does not open. |
+| `pages` | The wizard or `--config FILE` builds a searchable static website with optional GitHub Pages or Cloudflare Pages deployment. **On v0.12.0, run `--scan-secrets`, `--verify BUNDLE` and `--preview BUNDLE` separately, without `--config`.** A config can start an export even during a scan. Set and review all filters and the deployment target inside the config. CLI filters can be ignored. Start with a local destination. `--export-only FILE` writes a **plaintext SQLite database**. |
+| `pages --share-profile public\|team\|personal` | Set `bundle.share_profile` in the config or choose the profile in wizard step 4. Rules apply to titles, paths, metadata values, messages, search indexes and snippets. `public` covers home paths, usernames, project names, hostnames, email addresses, phone numbers, IP addresses, social-security and card numbers, and internal URLs. `team` covers home paths, email addresses, social-security and card numbers. `personal` rewrites nothing. The default is `public` for plaintext and `team` for encrypted exports. |
+| `pages --verify BUNDLE` | Plaintext verification checks the declared profile against each exported text surface, including both indexes, using the verifying account's home directory for home and username rules. Failures report counts. The encrypted profile stays inside the payload, which verification does not open. `export_meta` records profile and counts without values. Profiles do not rewrite credentials. Staged scanning can reject detected secrets, but a clean report cannot guarantee that every secret was detected. Review the content before sharing. |
 | `pages key list\|add-password\|add-recovery\|revoke\|rotate --archive BUNDLE` | Manage the key slots of an exported encrypted bundle (LUKS-style: several independently wrapped copies of one data key). Passwords come from an interactive prompt or `--password-stdin` (current password on line 1, new password on line 2), never from argv; `--json` for automation; recovery secrets are printed once and never stored. See `docs/RECOVERY.md` |
 | `upgrade` | Check for a newer release and optionally run the same checksum-verified installer the TUI uses (`--check`, `--yes`, `--force`) |
 | `man` | Generate the man page to stdout |

@@ -5,7 +5,7 @@ description: "Coding Agent Session Search - unified CLI/TUI to index and search 
 
 # CASS - Coding Agent Session Search
 
-Unified, high-performance CLI/TUI to index and search your local coding agent history. Aggregates sessions from **23 agents**, including Codex, Claude Code, Gemini CLI, Cline, OpenCode, Amp, Cursor, ChatGPT, Aider, Pi-Agent, Factory (Droid), OpenHands, Antigravity, and Grok Build.
+Index and search local history through the CLI or TUI. Run `cass capabilities --json` and inspect `connectors` for the installed provider list.
 
 ## CRITICAL: Robot Mode Required for AI Agents
 
@@ -28,10 +28,9 @@ cass search "query" --json  # alias
 
 ### Bounded History Retrieval
 
-For a quick project-history question, start with one scoped query. The flag set
-below is verified on cass 0.8.0; check `cass --version` and `cass search --help`
-once per installed version. If `--no-maintenance` is unsupported, stop and report
-the version mismatch; silently removing it permits maintenance.
+For a quick project-history question, start with one scoped query. Check
+the installed interface once per version. If `--no-maintenance` or the
+archive selectors below are missing, stop and report the version mismatch.
 
 ```bash
 # Specific terms, one workspace, recent history, small cited result set
@@ -39,8 +38,8 @@ cass search "performance regression" --workspace /path/to/project --days 7 \
   --mode lexical --no-maintenance --robot --robot-meta --fields minimal \
   --limit 5 --max-tokens 2000 --timeout 2000
 
-# Expand only a useful hit, using its exact source_path and line_number
-cass view /path/to/session.jsonl -n 42 -C 3 --json --timeout 2000
+# Copy all four fields from one useful hit in the same archive
+cass view "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 3 --json --timeout 2000
 ```
 
 `--timeout` is in milliseconds; `--max-tokens` is an approximate output budget,
@@ -50,8 +49,11 @@ incomplete attempt; its interrupted stdout may not be valid JSON. In JSON search
 output, inspect `budget.timed_out` even after exit 0: empty timed-out hits do not
 prove that no history exists.
 
-`view -C 3` limits surrounding lines, not bytes or tokens; a single JSONL record
-can be large. Check its output size before adding excerpts to a prompt.
+Pass the hit's one-based `line_number` unchanged to `--message-index`.
+Use `-n` only for physical file lines. A metadata row can shift the
+answer to a different file line. With an archive selector, `-C 3`
+limits neighboring messages. Check size and sensitive content before
+adding excerpts to a prompt.
 
 Hybrid remains the product default. Explicit lexical mode keeps this workflow
 out of semantic inference; `--no-maintenance` prevents index repair, catch-up,
@@ -81,7 +83,7 @@ cass search "authentication error" --robot --limit 5
 # Search with metadata (elapsed_ms, cache stats, freshness)
 cass search "error" --robot --robot-meta
 
-# Minimal payload (path, line, agent only)
+# Minimal payload includes source and conversation identity
 cass search "bug" --robot --fields minimal
 
 # View source at specific line
@@ -182,7 +184,7 @@ cass search "*tion" --robot          # suffix: authentication, exception
 cass search "*config*" --robot       # substring: misconfigured
 
 # Token budget management (critical for LLMs!)
-cass search "error" --robot --fields minimal              # path, line, agent only
+cass search "error" --robot --fields minimal              # five fields for follow-up
 cass search "error" --robot --fields summary              # adds title, score
 cass search "error" --robot --max-content-length 500      # truncate fields
 cass search "error" --robot --max-tokens 2000             # soft budget (~4 chars/token)
@@ -222,9 +224,8 @@ cass export /path/to/session.jsonl --format markdown -o conversation.md
 cass export /path/to/session.jsonl --format html -o conversation.html
 cass export /path/to/session.jsonl --format json --include-tools
 
-# Expand context around a line (from search result)
-cass expand /path/to/session.jsonl -n 42 -C 5 --json
-# Shows 5 messages before and after line 42
+# Expand a search hit using the same archive and all four locator values
+cass expand "$SOURCE_PATH" --source "$SOURCE_ID" --conversation-id "$CONVERSATION_ID" --message-index "$LINE_NUMBER" -C 5 --json
 
 # View source at line
 cass view /path/to/session.jsonl -n 42 --json
@@ -412,7 +413,7 @@ LLMs have context limits. Control output size:
 
 | Flag | Effect |
 |------|--------|
-| `--fields minimal` | Only `source_path`, `line_number`, `agent` |
+| `--fields minimal` | `source_path`, `line_number`, `agent`, `source_id`, `conversation_id` |
 | `--fields summary` | Adds `title`, `score` |
 | `--fields score,title,snippet` | Custom field selection |
 | `--max-content-length 500` | Truncate long fields (UTF-8 safe) |
@@ -608,7 +609,7 @@ Final_Score = BM25_Score × Match_Quality + α × Recency_Factor
 
 ---
 
-## Supported Agents (23 Connectors)
+## Selected connectors
 
 | Agent | Location | Format |
 |-------|----------|--------|
@@ -794,20 +795,12 @@ Storage: `~/.local/share/coding-agent-search/bookmarks.db` (SQLite)
 
 ## Optional Semantic Search
 
-Local-only semantic search using MiniLM (no cloud):
-
-**Required files** (place in data directory):
-- `model.onnx`
-- `tokenizer.json`
-- `config.json`
-- `special_tokens_map.json`
-- `tokenizer_config.json`
-
-Vector index stored as `vector_index/index-minilm-384.cvvi`.
-
-CASS does NOT auto-download models; you must manually install them.
-
-**Hash Embedder Fallback:** When MiniLM not installed, CASS uses a hash-based embedder for approximate semantic similarity.
+Check `cass models status --json` and `cass models verify --json` before
+assuming that MiniLM is ready. Inspect verification results even after
+exit 0. Model acquisition requires explicit consent. With no eligible
+semantic assets, hybrid search can return lexical results. Inspect
+`--robot-meta` for the realized mode and fallback reason. The hash tier
+is an explicit choice. External embedding services require configuration.
 
 ---
 
