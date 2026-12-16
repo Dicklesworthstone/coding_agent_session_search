@@ -15,6 +15,8 @@
 
 use chrono::Utc;
 use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 /// Schema identifier for the privacy exposure preview payload.
 pub const SCHEMA_VERSION: &str = "cass.swarm.privacy_exposure.v1";
@@ -78,6 +80,8 @@ struct ExposureFacts {
     live_enumeration: bool,
     providers: Vec<ProviderExposure>,
     excluded_agents: Vec<String>,
+    configured_exclude_paths: Option<usize>,
+    configured_exclude_workspaces: Option<usize>,
     raw_mirror_enabled: Option<bool>,
     raw_mirror_manifest_count: Option<u64>,
     raw_mirror_storage_bytes: Option<u64>,
@@ -86,6 +90,46 @@ struct ExposureFacts {
     support_capsule_requested: bool,
     repro_capsule_requested: bool,
     source_mirror_requested: bool,
+}
+
+/// One scoped provider root for opt-in metadata-only live exposure inventory.
+#[derive(Debug, Clone)]
+pub struct PrivacyProfileRoot {
+    pub name: String,
+    pub source_class: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+}
+
+/// Explicit opt-in scope for metadata-only exposure inventory.
+///
+/// The collector uses only directory metadata (`symlink_metadata` / `read_dir`)
+/// and never opens or reads raw session or transcript content.
+#[derive(Debug, Clone)]
+pub struct PrivacyInventoryScope {
+    pub profile_roots: Vec<PrivacyProfileRoot>,
+    pub raw_mirror_dir: Option<PathBuf>,
+    pub raw_mirror_enabled: Option<bool>,
+    pub excluded_agents: Vec<String>,
+    pub exclude_paths_count: Option<usize>,
+    pub exclude_workspaces_count: Option<usize>,
+    pub max_files_per_root: usize,
+    pub max_depth: usize,
+}
+
+impl Default for PrivacyInventoryScope {
+    fn default() -> Self {
+        Self {
+            profile_roots: Vec::new(),
+            raw_mirror_dir: None,
+            raw_mirror_enabled: None,
+            excluded_agents: Vec::new(),
+            exclude_paths_count: None,
+            exclude_workspaces_count: None,
+            max_files_per_root: 10_000,
+            max_depth: 8,
+        }
+    }
 }
 
 /// Render the live preview. Conservative and fast by default: it does not scan
@@ -97,6 +141,179 @@ pub fn render_privacy_exposure_live() -> Value {
     let mut facts = live_facts();
     facts.raw_mirror_enabled = Some(crate::raw_mirror::capture_enabled());
     render_payload("live", "live", facts)
+}
+
+/// Render a live preview with opt-in, strictly metadata-only inventory over an
+/// explicit isolated profile/root set. Never reads raw transcript contents and
+/// redacts all paths and identifiers before returning.
+#[must_use]
+pub fn render_privacy_exposure_live_with_inventory(scope: &PrivacyInventoryScope) -> Value {
+    let max_files = scope.max_files_per_root.max(1);
+    let max_depth = scope.max_depth.max(1);
+    let excluded_set: std::collections::BTreeSet<String> = scope
+        .excluded_agents
+        .iter()
+        .map(|agent| agent.to_ascii_lowercase())
+        .collect();
+
+    let mut providers = Vec::with_capacity(scope.profile_roots.len());
+    for root in &scope.profile_roots {
+        let is_excluded = excluded_set.contains(&root.name.to_ascii_lowercase());
+        let enabled = root.enabled && !is_excluded;
+        let walk = if enabled {
+            walk_metadata_only(&root.path, max_depth, max_files)
+        } else {
+            MetadataWalkStats::default()
+        };
+        providers.push(ProviderExposure {
+            name: redact_sample(&root.name),
+            source_class: redact_sample(&root.source_class),
+            enabled,
+            roots_redacted: vec![redact_sample(&root.path.display().to_string())],
+            file_count: walk.file_count,
+            total_bytes: walk.total_bytes,
+            min_file_bytes: walk.min_file_bytes,
+            max_file_bytes: walk.max_file_bytes,
+            symlink_count: walk.symlink_count,
+            unreadable_count: walk.unreadable_count,
+            secret_sample_count: 0,
+            redacted_samples: Vec::new(),
+        });
+    }
+
+    let (mirror_manifests, mirror_bytes) =
+        scope.raw_mirror_dir.as_deref().map_or((None, None), |dir| {
+            let stats = walk_metadata_only(dir, max_depth, max_files);
+            (stats.file_count, stats.total_bytes)
+        });
+
+    let mut facts = live_facts();
+    facts.live_enumeration = true;
+    facts.providers = providers;
+    facts.excluded_agents = scope
+        .excluded_agents
+        .iter()
+        .map(|agent| redact_sample(agent))
+        .collect();
+    facts.configured_exclude_paths = scope.exclude_paths_count.or(facts.configured_exclude_paths);
+    facts.configured_exclude_workspaces = scope
+        .exclude_workspaces_count
+        .or(facts.configured_exclude_workspaces);
+    facts.raw_mirror_enabled = Some(
+        scope
+            .raw_mirror_enabled
+            .unwrap_or_else(crate::raw_mirror::capture_enabled),
+    );
+    facts.raw_mirror_manifest_count = mirror_manifests;
+    facts.raw_mirror_storage_bytes = mirror_bytes;
+    render_payload("live-inventory", "live", facts)
+}
+
+#[derive(Debug, Default)]
+struct MetadataWalkStats {
+    file_count: Option<u64>,
+    total_bytes: Option<u64>,
+    min_file_bytes: Option<u64>,
+    max_file_bytes: Option<u64>,
+    symlink_count: u64,
+    unreadable_count: u64,
+}
+
+fn walk_metadata_only(root: &Path, max_depth: usize, max_files: usize) -> MetadataWalkStats {
+    let mut stats = MetadataWalkStats::default();
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            stats.file_count = Some(0);
+            stats.total_bytes = Some(0);
+            return stats;
+        }
+        Err(_) => {
+            stats.unreadable_count = 1;
+            return stats;
+        }
+    };
+    if root_meta.file_type().is_symlink() {
+        stats.symlink_count = 1;
+        stats.file_count = Some(0);
+        stats.total_bytes = Some(0);
+        return stats;
+    }
+    if root_meta.is_file() {
+        let len = root_meta.len();
+        stats.file_count = Some(1);
+        stats.total_bytes = Some(len);
+        stats.min_file_bytes = Some(len);
+        stats.max_file_bytes = Some(len);
+        return stats;
+    }
+    if !root_meta.is_dir() {
+        stats.unreadable_count = 1;
+        return stats;
+    }
+
+    let mut files_seen: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut min_bytes: Option<u64> = None;
+    let mut max_bytes: Option<u64> = None;
+    let mut truncated = false;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => {
+                stats.unreadable_count = stats.unreadable_count.saturating_add(1);
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    stats.unreadable_count = stats.unreadable_count.saturating_add(1);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(_) => {
+                    stats.unreadable_count = stats.unreadable_count.saturating_add(1);
+                    continue;
+                }
+            };
+            if meta.file_type().is_symlink() {
+                stats.symlink_count = stats.symlink_count.saturating_add(1);
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < max_depth {
+                    stack.push((path, depth + 1));
+                } else {
+                    truncated = true;
+                }
+            } else if meta.is_file() {
+                if files_seen >= max_files as u64 {
+                    truncated = true;
+                    break;
+                }
+                let len = meta.len();
+                files_seen = files_seen.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(len);
+                min_bytes = Some(min_bytes.map_or(len, |current| current.min(len)));
+                max_bytes = Some(max_bytes.map_or(len, |current| current.max(len)));
+            }
+        }
+    }
+
+    if !truncated {
+        stats.file_count = Some(files_seen);
+        stats.total_bytes = Some(total_bytes);
+    }
+    stats.min_file_bytes = min_bytes;
+    stats.max_file_bytes = max_bytes;
+    stats
 }
 
 // Report configured terms only. Resolving paths could touch provider files.
@@ -156,7 +373,8 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
     } else {
         "default"
     };
-    let observed = source_kind == "fixture" && facts.fixture_problem.is_none();
+    let observed =
+        (source_kind == "fixture" && facts.fixture_problem.is_none()) || facts.live_enumeration;
     let provider_payloads = facts
         .providers
         .iter()
@@ -169,6 +387,17 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("partial");
+    let exclude_paths_value = facts.configured_exclude_paths.map(Some).unwrap_or_else(|| {
+        live.then(|| configured_terms("CASS_EXCLUDE_PATHS"))
+            .flatten()
+    });
+    let exclude_workspaces_value = facts
+        .configured_exclude_workspaces
+        .map(Some)
+        .unwrap_or_else(|| {
+            live.then(|| configured_terms("CASS_EXCLUDE_WORKSPACES"))
+                .flatten()
+        });
 
     json!({
         "schema_version": SCHEMA_VERSION,
@@ -182,9 +411,15 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: ExposureFacts) -> 
         "summary": summary,
         "providers": provider_payloads,
         "exclusions": {
-            "agent_policy": if observed { "fixture" } else { "not-read" },
-            "CASS_EXCLUDE_PATHS": live.then(|| configured_terms("CASS_EXCLUDE_PATHS")),
-            "CASS_EXCLUDE_WORKSPACES": live.then(|| configured_terms("CASS_EXCLUDE_WORKSPACES")),
+            "agent_policy": if facts.live_enumeration {
+                "metadata-only"
+            } else if observed {
+                "fixture"
+            } else {
+                "not-read"
+            },
+            "CASS_EXCLUDE_PATHS": live.then_some(exclude_paths_value),
+            "CASS_EXCLUDE_WORKSPACES": live.then_some(exclude_workspaces_value),
             "excluded_agents": observed.then_some(&facts.excluded_agents),
             "policy": "Future exclusions can leave archived conversations and earlier raw captures intact."
         },
@@ -435,7 +670,10 @@ fn summarize(
         .filter(|opt_in| opt_in.get("currently_requested").and_then(Value::as_bool) == Some(true))
         .count();
 
-    let missing_counts = facts.providers.iter().any(|p| p.file_count.is_none());
+    let missing_counts = facts
+        .providers
+        .iter()
+        .any(|p| p.enabled && p.file_count.is_none());
     let denied = facts.providers.iter().any(|p| p.unreadable_count > 0);
     let has_files = facts
         .providers
@@ -501,6 +739,8 @@ fn live_facts() -> ExposureFacts {
         live_enumeration: false,
         providers: Vec::new(),
         excluded_agents: Vec::new(),
+        configured_exclude_paths: None,
+        configured_exclude_workspaces: None,
         raw_mirror_enabled: None,
         raw_mirror_manifest_count: None,
         raw_mirror_storage_bytes: None,
@@ -546,6 +786,8 @@ fn fixture_facts(source: Option<&Value>) -> ExposureFacts {
         live_enumeration: false,
         providers,
         excluded_agents,
+        configured_exclude_paths: None,
+        configured_exclude_workspaces: None,
         raw_mirror_enabled: value_bool(source, &["raw_mirror", "enabled"]),
         raw_mirror_manifest_count: value_u64(source, &["raw_mirror", "manifest_count"]),
         raw_mirror_storage_bytes: value_u64(source, &["raw_mirror", "total_storage_bytes"]),
@@ -842,6 +1084,85 @@ mod tests {
             output["required_opt_ins"].as_array().unwrap().len(),
             OPT_IN_MODES.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn opt_in_metadata_inventory_is_redacted_passive_by_default_and_never_reads_content()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let claude_dir = dir.path().join("users/alice/.claude/projects");
+        let excluded_dir = dir.path().join("users/alice/.aider");
+        let mirror_dir = dir.path().join("users/alice/raw-mirror");
+        fs::create_dir_all(&claude_dir)?;
+        fs::create_dir_all(&excluded_dir)?;
+        fs::create_dir_all(&mirror_dir)?;
+
+        let secret_content =
+            ["sk-ant-", "api03-", "SECRET_TRANSCRIPT_PAYLOAD_DO_NOT_READ"].concat();
+        let transcript_path = claude_dir.join("session-1.jsonl");
+        fs::write(
+            &transcript_path,
+            format!("{secret_content}\nalice@example.com\n"),
+        )?;
+        fs::write(excluded_dir.join("ignored.jsonl"), "TOKEN=supersecret")?;
+        fs::write(mirror_dir.join("manifest-01.json"), b"{\"entries\":1}")?;
+
+        // Default passive preview remains untouched and policy-only.
+        let passive = render_privacy_exposure_live();
+        assert_eq!(passive["summary"]["coverage"], "policy-only");
+        assert_eq!(passive["live_enumeration"]["performed"], false);
+        assert!(passive["summary"]["provider_count"].is_null());
+
+        // Opt-in metadata-only inventory inspects only filesystem metadata.
+        let scope = PrivacyInventoryScope {
+            profile_roots: vec![
+                PrivacyProfileRoot {
+                    name: "claude-code".to_string(),
+                    source_class: "local-agent-history".to_string(),
+                    path: claude_dir.clone(),
+                    enabled: true,
+                },
+                PrivacyProfileRoot {
+                    name: "aider".to_string(),
+                    source_class: "local-agent-history".to_string(),
+                    path: excluded_dir.clone(),
+                    enabled: true,
+                },
+            ],
+            raw_mirror_dir: Some(mirror_dir),
+            raw_mirror_enabled: Some(true),
+            excluded_agents: vec!["aider".to_string()],
+            exclude_paths_count: Some(2),
+            exclude_workspaces_count: Some(1),
+            ..PrivacyInventoryScope::default()
+        };
+        let inventory = render_privacy_exposure_live_with_inventory(&scope);
+        assert_eq!(inventory["live_enumeration"]["performed"], true);
+        assert_eq!(inventory["mutation_contract"]["reads_file_contents"], false);
+        assert_eq!(inventory["privacy"]["contains_session_content"], false);
+        assert_eq!(inventory["privacy"]["contains_raw_paths"], false);
+        assert_eq!(inventory["summary"]["coverage"], "observed");
+        assert_eq!(inventory["summary"]["provider_count"], 2);
+        assert_eq!(inventory["summary"]["enabled_provider_count"], 1);
+        assert_eq!(inventory["summary"]["excluded_agent_count"], 1);
+        assert_eq!(inventory["exclusions"]["agent_policy"], "metadata-only");
+        assert_eq!(inventory["exclusions"]["CASS_EXCLUDE_PATHS"], 2);
+        assert_eq!(inventory["exclusions"]["CASS_EXCLUDE_WORKSPACES"], 1);
+        assert_eq!(inventory["raw_mirror"]["enabled"], true);
+        assert_eq!(inventory["raw_mirror"]["manifest_count"], 1);
+        assert_eq!(inventory["raw_mirror"]["stored_bytes"], 13);
+
+        let serialized = serde_json::to_string(&inventory)?;
+        assert!(
+            !serialized.contains("SECRET_TRANSCRIPT_PAYLOAD_DO_NOT_READ"),
+            "metadata-only inventory must never read or emit file contents"
+        );
+        assert!(
+            !serialized.contains(&claude_dir.display().to_string()),
+            "raw filesystem path must be redacted"
+        );
+        assert_no_raw_leaks(&inventory);
         Ok(())
     }
 }

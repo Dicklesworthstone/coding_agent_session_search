@@ -9,6 +9,56 @@
 
 use crate::pages::redact::redact_swarm_text;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Explicit per-section provenance state for read-only dashboard sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DashboardSectionState {
+    StaticPolicy,
+    Unrequested,
+    Unavailable { reason: String },
+    ObservedEmpty,
+    Observed,
+}
+
+impl DashboardSectionState {
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StaticPolicy => "static-policy",
+            Self::Unrequested => "unrequested",
+            Self::Unavailable { .. } => "unavailable",
+            Self::ObservedEmpty => "observed-empty",
+            Self::Observed => "observed",
+        }
+    }
+
+    #[must_use]
+    pub fn is_available(&self) -> bool {
+        matches!(
+            self,
+            Self::StaticPolicy | Self::ObservedEmpty | Self::Observed
+        )
+    }
+
+    #[must_use]
+    pub fn is_observed(&self) -> bool {
+        matches!(self, Self::ObservedEmpty | Self::Observed)
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Unavailable { reason } => json!({
+                "state": self.as_str(),
+                "reason": safe_text(reason),
+            }),
+            _ => json!({
+                "state": self.as_str(),
+            }),
+        }
+    }
+}
 
 /// Stable schema identifier for the normalized dashboard model.
 pub const SCHEMA_VERSION: &str = "cass.swarm.operations_dashboard.v1";
@@ -35,19 +85,111 @@ pub fn render_operations_dashboard_fixture(fixture_id: &str, source: Option<&Val
     render_dashboard(fixture_id, "fixture", source)
 }
 
-/// Render the empty live shell. Live provider collection stays in command
-/// dispatch so this pure module cannot accidentally acquire a mutation path.
+/// Render the live read-only projection from explicitly collected per-source
+/// observations and section states. This function performs no I/O and injects
+/// no placeholder empty arrays for unrequested or unavailable sections.
 #[must_use]
-pub fn render_operations_dashboard_live() -> Value {
-    let source = json!({
-        "guide": crate::guide_planner::render_guide_catalog("live", "live"),
-        "workflow_macros": crate::workflow_macros::render_workflow_macros_live(),
-        "resource_plan": crate::resource_plan::render_resource_plan_live(None),
-        "privacy_exposure": crate::privacy_exposure::render_privacy_exposure_live(),
-        "repro_capsules": [],
-        "search_results": {"results": []}
+pub(super) fn render_operations_dashboard_from_observations(
+    fixture_id: &str,
+    source_kind: &str,
+    source: &Value,
+    section_states: &BTreeMap<&'static str, DashboardSectionState>,
+) -> Value {
+    let mut dashboard = render_dashboard(fixture_id, source_kind, Some(source));
+    let available_count = section_states
+        .values()
+        .filter(|state| state.is_available())
+        .count();
+    let observed_count = section_states
+        .values()
+        .filter(|state| state.is_observed())
+        .count();
+    let unavailable_sections: Vec<&str> = section_states
+        .iter()
+        .filter_map(|(name, state)| {
+            matches!(state, DashboardSectionState::Unavailable { .. }).then_some(*name)
+        })
+        .collect();
+    let unrequested_sections: Vec<&str> = section_states
+        .iter()
+        .filter_map(|(name, state)| {
+            matches!(state, DashboardSectionState::Unrequested).then_some(*name)
+        })
+        .collect();
+    let observations_complete = !section_states.is_empty()
+        && unavailable_sections.is_empty()
+        && unrequested_sections.is_empty()
+        && section_states
+            .values()
+            .all(DashboardSectionState::is_observed);
+    let states_json: serde_json::Map<String, Value> = section_states
+        .iter()
+        .map(|(name, state)| ((*name).to_string(), state.to_json()))
+        .collect();
+
+    dashboard["_meta"]["section_states"] = Value::Object(states_json);
+    dashboard["_meta"]["unavailable_sections"] = json!(unavailable_sections);
+    dashboard["_meta"]["unrequested_sections"] = json!(unrequested_sections);
+    dashboard["summary"]["available_section_count"] = json!(available_count);
+    dashboard["summary"]["observed_section_count"] = json!(observed_count);
+    dashboard["summary"]["unavailable_section_count"] = json!(unavailable_sections.len());
+    dashboard["summary"]["unrequested_section_count"] = json!(unrequested_sections.len());
+    dashboard["summary"]["observations_complete"] = json!(observations_complete);
+
+    if let (Some(privacy_source), Some(card_obj)) = (
+        source.get("privacy_exposure"),
+        dashboard
+            .pointer_mut("/cards/privacy")
+            .and_then(Value::as_object_mut),
+    ) {
+        if let Some(coverage) = privacy_source
+            .pointer("/summary/coverage")
+            .and_then(Value::as_str)
+        {
+            card_obj.insert("coverage".to_string(), json!(safe_state(coverage)));
+        }
+        if let Some(performed) = privacy_source
+            .pointer("/live_enumeration/performed")
+            .and_then(Value::as_bool)
+        {
+            let mode = privacy_source
+                .pointer("/live_enumeration/mode")
+                .and_then(Value::as_str)
+                .map(safe_state);
+            card_obj.insert(
+                "live_enumeration".to_string(),
+                json!({
+                    "performed": performed,
+                    "mode": mode,
+                }),
+            );
+        }
+        if let Some(raw_mirror) = privacy_source.get("raw_mirror") {
+            card_obj.insert(
+                "raw_mirror".to_string(),
+                json!({
+                    "present": raw_mirror.get("present").and_then(Value::as_bool).unwrap_or(false),
+                    "file_count": raw_mirror.get("file_count").and_then(Value::as_u64),
+                    "manifest_count": raw_mirror.get("manifest_count").and_then(Value::as_u64),
+                    "byte_size": raw_mirror.get("byte_size").and_then(Value::as_u64),
+                }),
+            );
+        }
+    }
+
+    let has_warnings = dashboard["status"] == "warning";
+    let is_empty = available_count == 0;
+    dashboard["summary"]["empty"] = json!(is_empty);
+    dashboard["status"] = json!(if is_empty {
+        "empty"
+    } else if has_warnings {
+        "warning"
+    } else if !observations_complete {
+        "partial"
+    } else {
+        "ok"
     });
-    render_dashboard("live", "live", Some(&source))
+    dashboard
 }
 
 fn render_dashboard(fixture_id: &str, source_kind: &str, source: Option<&Value>) -> Value {

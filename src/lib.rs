@@ -2246,11 +2246,23 @@ pub enum SwarmCommand {
         #[arg(long)]
         action: Option<String>,
     },
-    /// Show current capture policy without inspecting providers. Use a fixture for observations.
+    /// Show current capture policy without inspecting providers. Use a fixture or explicit opt-in inventory flags for observations.
     PrivacyPreview {
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
+
+        /// Opt-in metadata-only exposure inventory root (`NAME=PATH` or `PATH`); never reads file contents.
+        #[arg(long = "inventory-root", value_name = "SPEC")]
+        inventory_roots: Vec<String>,
+
+        /// Opt-in metadata-only raw-mirror directory for exposure inventory.
+        #[arg(long = "mirror-dir", value_hint = ValueHint::DirPath)]
+        mirror_dir: Option<PathBuf>,
+
+        /// Excluded agent name(s) for opt-in metadata-only exposure inventory.
+        #[arg(long = "exclude-agent", value_name = "AGENT")]
+        exclude_agents: Vec<String>,
 
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
@@ -2366,6 +2378,26 @@ pub enum SwarmCommand {
         /// Output a self-contained offline HTML report to stdout.
         #[arg(long, conflicts_with = "json")]
         html: bool,
+
+        /// Optional scoped read-only search summary JSON file (`results` / `hits` / `trust_assessments`).
+        #[arg(long = "search-results", value_hint = ValueHint::FilePath)]
+        search_results: Option<PathBuf>,
+
+        /// Optional scoped read-only repro-capsule JSON file or directory.
+        #[arg(long = "capsules-path", visible_alias = "capsules-dir", value_hint = ValueHint::AnyPath)]
+        capsules_path: Option<PathBuf>,
+
+        /// Opt-in metadata-only privacy exposure inventory root (`NAME=PATH` or `PATH`); never reads file contents.
+        #[arg(long = "privacy-inventory-root", value_name = "SPEC")]
+        privacy_inventory_roots: Vec<String>,
+
+        /// Opt-in metadata-only raw-mirror directory for privacy exposure inventory.
+        #[arg(long = "privacy-mirror-dir", value_hint = ValueHint::DirPath)]
+        privacy_mirror_dir: Option<PathBuf>,
+
+        /// Excluded agent name(s) for opt-in privacy exposure inventory.
+        #[arg(long = "privacy-exclude-agent", value_name = "AGENT")]
+        privacy_exclude_agents: Vec<String>,
 
         /// Read child robot payloads from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
@@ -12724,16 +12756,27 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::PrivacyPreview {
             json,
+            inventory_roots,
+            mirror_dir,
+            exclude_agents,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_privacy_preview(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let inventory_scope = build_privacy_inventory_scope(
+                &inventory_roots,
+                mirror_dir.as_deref(),
+                &exclude_agents,
+            );
+            run_swarm_privacy_preview(
+                cli,
+                json,
+                inventory_scope.as_ref(),
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
         SwarmCommand::ContextPack {
             json,
             scope,
@@ -12799,17 +12842,32 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         SwarmCommand::Dashboard {
             json,
             html,
+            search_results,
+            capsules_path,
+            privacy_inventory_roots,
+            privacy_mirror_dir,
+            privacy_exclude_agents,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_dashboard(
-            cli,
-            json,
-            html,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let live_options = build_dashboard_live_options(
+                search_results.as_deref(),
+                capsules_path.as_deref(),
+                &privacy_inventory_roots,
+                privacy_mirror_dir.as_deref(),
+                &privacy_exclude_agents,
+            );
+            run_swarm_dashboard(
+                cli,
+                json,
+                html,
+                &live_options,
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
     }
 }
 
@@ -13292,9 +13350,80 @@ fn run_swarm_resource_plan(
     Ok(())
 }
 
+fn build_privacy_inventory_scope(
+    inventory_roots: &[String],
+    mirror_dir: Option<&Path>,
+    exclude_agents: &[String],
+) -> Option<crate::privacy_exposure::PrivacyInventoryScope> {
+    if inventory_roots.is_empty() && mirror_dir.is_none() && exclude_agents.is_empty() {
+        return None;
+    }
+    let profile_roots = inventory_roots
+        .iter()
+        .enumerate()
+        .map(|(idx, spec)| {
+            let (name, raw_path) = match spec.split_once('=') {
+                Some((left, right)) if !left.trim().is_empty() && !right.trim().is_empty() => {
+                    (left.trim().to_string(), right.trim())
+                }
+                _ => (format!("provider-{}", idx + 1), spec.trim()),
+            };
+            crate::privacy_exposure::PrivacyProfileRoot {
+                name,
+                source_class: "local-profile".to_string(),
+                path: PathBuf::from(raw_path),
+                enabled: true,
+            }
+        })
+        .collect();
+    Some(crate::privacy_exposure::PrivacyInventoryScope {
+        profile_roots,
+        raw_mirror_dir: mirror_dir.map(Path::to_path_buf),
+        raw_mirror_enabled: None,
+        excluded_agents: exclude_agents.to_vec(),
+        ..crate::privacy_exposure::PrivacyInventoryScope::default()
+    })
+}
+
+fn build_dashboard_live_options(
+    search_results: Option<&Path>,
+    capsules_path: Option<&Path>,
+    privacy_inventory_roots: &[String],
+    privacy_mirror_dir: Option<&Path>,
+    privacy_exclude_agents: &[String],
+) -> crate::operations_dashboard::OperationsDashboardLiveOptions {
+    let search_input = match search_results {
+        Some(path) => crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf()),
+        None => crate::operations_dashboard::ScopedSourceInput::Unrequested,
+    };
+    let capsules_input = match capsules_path {
+        Some(path) => match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                crate::operations_dashboard::ScopedSourceInput::FromDirectory(path.to_path_buf())
+            }
+            Ok(_) => crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf()),
+            Err(_) => {
+                crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf())
+            }
+        },
+        None => crate::operations_dashboard::ScopedSourceInput::Unrequested,
+    };
+    crate::operations_dashboard::OperationsDashboardLiveOptions {
+        repository_root: None,
+        search_results: search_input,
+        repro_capsules: capsules_input,
+        privacy_inventory: build_privacy_inventory_scope(
+            privacy_inventory_roots,
+            privacy_mirror_dir,
+            privacy_exclude_agents,
+        ),
+    }
+}
+
 fn run_swarm_privacy_preview(
     cli: &Cli,
     json: bool,
+    inventory_scope: Option<&crate::privacy_exposure::PrivacyInventoryScope>,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13322,6 +13451,8 @@ fn run_swarm_privacy_preview(
             .input()
             .source_value(crate::swarm_status::SwarmProviderName::PrivacyExposure);
         crate::privacy_exposure::render_privacy_exposure_fixture(set.input().fixture_id(), source)
+    } else if let Some(scope) = inventory_scope {
+        crate::privacy_exposure::render_privacy_exposure_live_with_inventory(scope)
     } else {
         crate::privacy_exposure::render_privacy_exposure_live()
     };
@@ -13663,6 +13794,7 @@ fn run_swarm_dashboard(
     cli: &Cli,
     json: bool,
     html: bool,
+    live_options: &crate::operations_dashboard::OperationsDashboardLiveOptions,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13707,7 +13839,7 @@ fn run_swarm_dashboard(
             source,
         )
     } else {
-        crate::operations_dashboard::render_operations_dashboard_live()
+        crate::operations_dashboard::render_operations_dashboard_live_with_options(live_options)
     };
 
     if html {

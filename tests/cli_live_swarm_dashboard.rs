@@ -273,3 +273,174 @@ fn malformed_snapshot_never_authorizes_starting_a_valid_prefix_task() -> TestRes
     assert!(beads["locally_unblocked_count"].is_null());
     Ok(())
 }
+
+#[test]
+fn live_dashboard_accepts_scoped_search_capsules_and_opt_in_privacy_inventory_without_raw_leaks()
+-> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.write_beads(&fixture_body())?;
+
+    // 1. Default live call remains passive (policy-only privacy, unrequested search & capsules).
+    let passive = fixture.json()?;
+    assert_eq!(passive["summary"]["available_section_count"], 5);
+    assert_eq!(passive["cards"]["privacy"]["coverage"], "policy-only");
+    assert_eq!(
+        passive["cards"]["privacy"]["live_enumeration"]["performed"],
+        false
+    );
+    assert_eq!(
+        passive["_meta"]["section_states"]["search_results"]["state"],
+        "unrequested"
+    );
+    assert_eq!(
+        passive["_meta"]["section_states"]["repro_capsules"]["state"],
+        "unrequested"
+    );
+
+    // 2. Scoped disposable archive with a trust warning, one redacted capsule, and an isolated
+    //    opt-in privacy profile + mirror + exclusion.
+    let search_path = fixture.data.join("search-summary.json");
+    fs::write(
+        &search_path,
+        serde_json::to_vec_pretty(&json!({
+            "results": [{
+                "trust": {
+                    "trust_tier": "stale",
+                    "confidence": "medium",
+                    "stale_reason": "index_older_than_source",
+                    "recommended_followup": "refresh /Users/alice/private-repo index",
+                    "provenance_refs": ["commit:deadbeef1234"]
+                }
+            }]
+        }))?,
+    )?;
+
+    let capsules_dir = fixture.data.join("capsules");
+    fs::create_dir_all(&capsules_dir)?;
+    fs::write(
+        capsules_dir.join("capsule-01.json"),
+        serde_json::to_vec_pretty(&json!({
+            "status": "ok",
+            "manifest": {
+                "capsule_id": "capsule-blake3:9999aaaa",
+                "incident_kind": "stale-search"
+            },
+            "rerun": {
+                "targets_live_data": false,
+                "command_template": "cass swarm repro-capsule --json --fixture capsule-01.json"
+            }
+        }))?,
+    )?;
+
+    let claude_root = fixture.data.join("isolated-profile/claude");
+    let codex_root = fixture.data.join("isolated-profile/codex");
+    let mirror_dir = fixture.data.join("isolated-profile/raw-mirror");
+    fs::create_dir_all(&claude_root)?;
+    fs::create_dir_all(&codex_root)?;
+    fs::create_dir_all(&mirror_dir)?;
+    fs::write(
+        claude_root.join("session.jsonl"),
+        "RAW-TRANSCRIPT-SECRET-SHOULD-NEVER-BE-READ sk-proj-topsecret1234567890",
+    )?;
+    fs::write(
+        codex_root.join("excluded.jsonl"),
+        "EXCLUDED-AGENT-SECRET-SHOULD-NEVER-BE-READ",
+    )?;
+    fs::write(mirror_dir.join("manifest.json"), "{\"mirror\":true}")?;
+
+    let claude_spec = format!("claude={}", claude_root.display());
+    let codex_spec = format!("codex={}", codex_root.display());
+    let search_arg = search_path.to_string_lossy().into_owned();
+    let capsules_arg = capsules_dir.to_string_lossy().into_owned();
+    let mirror_arg = mirror_dir.to_string_lossy().into_owned();
+    let scoped_args = [
+        "--search-results",
+        search_arg.as_str(),
+        "--capsules-dir",
+        capsules_arg.as_str(),
+        "--privacy-inventory-root",
+        claude_spec.as_str(),
+        "--privacy-inventory-root",
+        codex_spec.as_str(),
+        "--privacy-mirror-dir",
+        mirror_arg.as_str(),
+        "--privacy-exclude-agent",
+        "codex",
+    ];
+
+    let mut json_args = vec!["--json"];
+    json_args.extend_from_slice(&scoped_args);
+    let scoped_json: Value = serde_json::from_slice(&fixture.run(&json_args)?.stdout)?;
+
+    let mut html_args = vec!["--html"];
+    html_args.extend_from_slice(&scoped_args);
+    let scoped_html = String::from_utf8(fixture.run(&html_args)?.stdout)?;
+
+    assert_eq!(scoped_json["summary"]["available_section_count"], 7);
+    assert_eq!(scoped_json["summary"]["trust_warning_count"], 1);
+    assert_eq!(scoped_json["summary"]["repro_capsule_count"], 1);
+    assert_eq!(
+        scoped_json["_meta"]["section_states"]["search_results"]["state"],
+        "observed"
+    );
+    assert_eq!(
+        scoped_json["_meta"]["section_states"]["repro_capsules"]["state"],
+        "observed"
+    );
+    assert_eq!(
+        scoped_json["_meta"]["section_states"]["privacy_exposure"]["state"],
+        "observed"
+    );
+    assert_eq!(scoped_json["cards"]["privacy"]["coverage"], "observed");
+    assert_eq!(
+        scoped_json["cards"]["privacy"]["live_enumeration"]["performed"],
+        true
+    );
+    assert_eq!(
+        scoped_json["cards"]["privacy"]["raw_mirror"]["manifest_count"],
+        1
+    );
+    assert!(scoped_html.contains("capsule-blake3:9999aaaa"));
+    assert!(scoped_html.contains("stale"));
+    assert!(!scoped_html.contains("Uncollected sources"));
+    for raw_secret in [
+        "RAW-TRANSCRIPT-SECRET-SHOULD-NEVER-BE-READ",
+        "EXCLUDED-AGENT-SECRET-SHOULD-NEVER-BE-READ",
+        "sk-proj-topsecret1234567890",
+        "/Users/alice/private-repo",
+        claude_root.to_string_lossy().as_ref(),
+    ] {
+        assert!(!scoped_json.to_string().contains(raw_secret));
+        assert!(!scoped_html.contains(raw_secret));
+    }
+
+    // 3. Unavailable/missing files and observed-empty sources recompute totals without fixed subtraction.
+    let empty_search = fixture.data.join("empty-search.json");
+    fs::write(&empty_search, "{\"results\":[]}")?;
+    let missing_capsules = fixture.data.join("does-not-exist-capsules");
+    let empty_search_arg = empty_search.to_string_lossy().into_owned();
+    let missing_capsules_arg = missing_capsules.to_string_lossy().into_owned();
+    let mixed_json: Value = serde_json::from_slice(
+        &fixture
+            .run(&[
+                "--json",
+                "--search-results",
+                empty_search_arg.as_str(),
+                "--capsules-dir",
+                missing_capsules_arg.as_str(),
+            ])?
+            .stdout,
+    )?;
+    assert_eq!(
+        mixed_json["_meta"]["section_states"]["search_results"]["state"],
+        "observed-empty"
+    );
+    assert_eq!(
+        mixed_json["_meta"]["section_states"]["repro_capsules"]["state"],
+        "unavailable"
+    );
+    assert_eq!(mixed_json["summary"]["available_section_count"], 6);
+    assert_eq!(mixed_json["summary"]["trust_warning_count"], 0);
+    assert_eq!(mixed_json["summary"]["repro_capsule_count"], 0);
+    Ok(())
+}
