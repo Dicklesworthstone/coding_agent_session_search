@@ -214,9 +214,10 @@ impl UdsDaemonClient {
         connection: &DaemonConnectionIdentityV1,
     ) -> Result<(), DaemonError> {
         connection.validate()?;
-        if !connection.embedding_identity.storage.format.starts_with("in-memory-")
+        let storage = &connection.embedding_identity.storage;
+        if !storage.format.starts_with("in-memory-")
             || connection.endpoint_fingerprint
-            != daemon_socket_endpoint_fingerprint(&self.config.socket_path)
+                != daemon_socket_endpoint_fingerprint(&self.config.socket_path)
             || connection.protocol_revision != DAEMON_ATTESTATION_PROTOCOL_REVISION
             || self
                 .attestation
@@ -256,18 +257,18 @@ impl UdsDaemonClient {
         &self,
         data_dir: &Path,
     ) -> Result<(DaemonConnectionIdentityV1, PinnedDaemonVerifierV1), DaemonError> {
-        let identity = match self.send_request(Request::ConnectionIdentity)? {
+        let identity = match self.send_request_with_timeout(
+            Request::ConnectionIdentity,
+            self.config.request_timeout,
+            Some(data_dir),
+        )? {
             Response::ConnectionIdentity(identity) => identity,
             other => return Err(unexpected_response(other)),
         };
-        let authority = load_daemon_attestation_key(data_dir)
-            .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
-        if authority.key_id() != identity.key_id.as_str() {
-            return Err(DaemonError::UnverifiableRemoteSpace);
-        }
         let (pinned, authority) = self
             .attestation
-            .get_or_init(|| (identity.clone(), authority));
+            .get()
+            .ok_or(DaemonError::UnverifiableRemoteSpace)?;
         if pinned != &identity {
             return Err(DaemonError::UnverifiableRemoteSpace);
         }
@@ -275,6 +276,27 @@ impl UdsDaemonClient {
             .pinned_verifier()
             .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
         Ok((identity, verifier))
+    }
+
+    // Called with the connection lock held, after the daemon has had a
+    // chance to create its private key during auto-start.
+    fn pin_authority(
+        &self,
+        identity: &DaemonConnectionIdentityV1,
+        data_dir: &Path,
+    ) -> Result<(), DaemonError> {
+        let authority = load_daemon_attestation_key(data_dir)
+            .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
+        if authority.key_id() != identity.key_id.as_str() {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
+        let (pinned, _) = self
+            .attestation
+            .get_or_init(|| (identity.clone(), authority));
+        if pinned != identity {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
+        Ok(())
     }
 
     /// Check the actual method and input order before sending any text. A
@@ -383,7 +405,7 @@ impl DaemonClient for UdsDaemonClient {
         // The transport invalidates a failed exchange while it owns the
         // stream. A waiting probe's timeout or a peer's retryable overload
         // must not poison another caller's still-valid shared connection.
-        match self.send_request_with_timeout(Request::Health, AVAILABILITY_PROBE_TIMEOUT) {
+        match self.send_request_with_timeout(Request::Health, AVAILABILITY_PROBE_TIMEOUT, None) {
             Ok(Response::Health(status)) if status.ready => {
                 *failed_probe = None;
                 true
@@ -1023,7 +1045,9 @@ mod tests {
         // neural inference or retrieval quality.
         // Cover both a replacement at reconnect and drift after a valid
         // reconnect handshake, as well as recovery of the original producer.
-        for (changed_at_handshake, change_generation) in [(false, false), (true, true), (false, true)] {
+        for (changed_at_handshake, change_generation) in
+            [(false, false), (true, true), (false, true)]
+        {
             let data_dir = tempfile::tempdir()?;
             let socket_path = data_dir.path().join("recovery.sock");
             let listener = UnixListener::bind(&socket_path)?;
@@ -1112,7 +1136,9 @@ mod tests {
                                         &actual,
                                     )?;
                                     let mut proof = DaemonEmbeddingAttestationV1::unsigned(
-                                        challenge, actual, &[],
+                                        challenge,
+                                        actual,
+                                        &[],
                                     )?;
                                     proof.sign_hmac_sha256(authority.secret())?;
                                     Response::Attestation(proof)

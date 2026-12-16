@@ -5,6 +5,7 @@
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -14,7 +15,9 @@ use fs2::FileExt;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::transport::{self, Deadline, MAX_FRAME_BYTES};
-use super::{DaemonStream, UdsDaemonClient, connection_not_established, remove_stale_daemon_socket};
+use super::{
+    DaemonStream, UdsDaemonClient, connection_not_established, remove_stale_daemon_socket,
+};
 use crate::daemon::daemon_spawn_guard_lock_path;
 use crate::daemon::protocol::{
     ErrorCode, FramedMessage, PROTOCOL_VERSION, Request, Response, decode_message,
@@ -202,7 +205,7 @@ impl UdsDaemonClient {
     }
 
     pub(super) fn send_request(&self, request: Request) -> Result<Response, DaemonError> {
-        self.send_request_with_timeout(request, self.config.request_timeout)
+        self.send_request_with_timeout(request, self.config.request_timeout, None)
     }
 
     fn fresh_handshake(&self, request_id: &str) -> Result<FramedMessage<Request>, DaemonError> {
@@ -233,11 +236,11 @@ impl UdsDaemonClient {
         &self,
         request: Request,
         timeout: Duration,
+        pin_from: Option<&Path>,
     ) -> Result<Response, DaemonError> {
         let deadline = Deadline::new(timeout.min(self.config.request_timeout));
-        if matches!(request, Request::Embed { .. } | Request::Rerank { .. })
-            && self.attestation.get().is_some()
-        {
+        let unsigned = matches!(request, Request::Embed { .. } | Request::Rerank { .. });
+        if unsigned && self.attestation.get().is_some() {
             return Err(DaemonError::UnverifiableRemoteSpace);
         }
         let request_id = format!(
@@ -301,6 +304,11 @@ impl UdsDaemonClient {
             Ok(response.payload)
         };
         let mut guard = self.connection_until(&deadline)?;
+        // The identity exchange may have installed a pin while this caller
+        // waited. Reject before writing, leaving the proven socket intact.
+        if unsigned && self.attestation.get().is_some() {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
         let result = (|| -> Result<Response, DaemonError> {
             let stream = guard.as_mut().ok_or_else(connection_not_established)?;
             // The reranker does not perform the verified embedder's initial
@@ -325,6 +333,11 @@ impl UdsDaemonClient {
                 stream.authenticated = true;
             }
             let response = exchange(&mut stream.socket, &message, &encoded)?;
+            if let Response::ConnectionIdentity(identity) = &response {
+                let data_dir = pin_from.ok_or(DaemonError::UnverifiableRemoteSpace)?;
+                self.pin_authority(identity, data_dir)?;
+                check(&deadline)?;
+            }
             if matches!(response, Response::Attestation(_)) {
                 stream.authenticated = true;
             }
@@ -490,7 +503,6 @@ fn validate_inference_response(
     }
     // Raw responses can only serve explicitly transient, unbound clients.
     // A matching name and width cannot prove the selected index identity.
-    // Recheck the pin here in case it was installed during this exchange.
     if matches!(response, Response::Embed(_) | Response::Rerank(_))
         && (client.config.expected_embedder_id.is_some()
             || client.config.data_dir.is_some()

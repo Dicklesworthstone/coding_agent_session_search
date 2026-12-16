@@ -506,9 +506,27 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
             .clone(),
         model_category: ModelCategory::HashEmbedder,
     };
-    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+    client.validate_attested_identity(&connection)?;
+    let mut persisted = connection.clone();
+    persisted.embedding_identity.storage.format = "fsvi-v2".into();
+    persisted.embedding_identity.storage.endianness = "little-endian".into();
+    persisted.validate()?;
+    anyhow::ensure!(matches!(
+        client.validate_attested_identity(&persisted),
+        Err(DaemonError::UnverifiableRemoteSpace)
+    ));
+    // Hold the identity response until the unsigned caller has passed its
+    // initial admission check. The very next frame must still be the proof.
+    let identity = std::thread::scope(|scope| -> anyhow::Result<_> {
+        let pin = scope.spawn(|| client.attestation_channel(data.path()));
         let hello = receive(&mut peer)?;
         anyhow::ensure!(matches!(hello.payload, Request::ConnectionIdentity));
+        let queued = scope.spawn(|| client.embed("unsigned while waiting", "queued"));
+        let start = Instant::now();
+        while client.request_counter.load(Ordering::Relaxed) < 2 {
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
         reply(
             &mut peer,
             FramedMessage::new(
@@ -516,13 +534,40 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
                 Response::ConnectionIdentity(connection.clone()),
             ),
         )?;
+        let (identity, _) = pin.join().map_err(|_| anyhow::anyhow!("pin panicked"))??;
+        anyhow::ensure!(matches!(
+            queued
+                .join()
+                .map_err(|_| anyhow::anyhow!("waiter panicked"))?,
+            Err(DaemonError::UnverifiableRemoteSpace)
+        ));
+        Ok(identity)
+    })?;
+    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+        // The reranker can be the first caller on an unproven connection.
+        // No query or document may arrive before this challenge.
+        let handshake = receive(&mut peer)?;
+        let Request::HandshakeAttested { challenge } = handshake.payload else {
+            anyhow::bail!("expected a proof request before inference");
+        };
+        anyhow::ensure!(challenge.operation == DaemonOperationV1::Handshake);
+        let mut proof = frankensearch::DaemonEmbeddingAttestationV1::unsigned(
+            challenge,
+            connection.clone(),
+            &[],
+        )?;
+        proof.sign_hmac_sha256(authority.secret())?;
+        reply(
+            &mut peer,
+            FramedMessage::new(handshake.request_id, Response::Attestation(proof)),
+        )?;
         // Refused requests must not have reached the peer or poisoned the
         // stream. Only the correctly paired calls below can arrive here.
         for step in 0..4 {
             let request = receive(&mut peer)?;
             let (challenge, rows) = match (step, request.payload) {
                 (
-                    0 | 3,
+                    2 | 3,
                     Request::EmbedAttested {
                         texts, challenge, ..
                     },
@@ -540,7 +585,7 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
                     (challenge, vec![vec![0.25; 3], vec![0.5; 3]])
                 }
                 (
-                    2,
+                    0,
                     Request::RerankAttested {
                         query,
                         documents,
@@ -572,7 +617,6 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
         anyhow::ensure!(peer.read(&mut [0])? == 0);
         Ok(())
     });
-    let (identity, _) = client.attestation_channel(data.path())?;
     let issue = |nonce: &str, op, inputs: &[&str]| {
         DaemonChallengeV1::for_inputs(nonce.repeat(32), op, inputs, &identity)
     };
@@ -606,8 +650,10 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
         assert!(matches!(refused, Err(DaemonError::UnverifiableRemoteSpace)));
     }
     assert_eq!(
-        client.embed_attested("first", &one)?.vectors,
-        [vec![0.5, 0.25, 0.75]]
+        client
+            .rerank_attested("query", &["first", "second"], &rank)?
+            .vectors,
+        [vec![0.0, 0.0]]
     );
     assert_eq!(
         client
@@ -616,10 +662,8 @@ fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyh
         [vec![0.25; 3], vec![0.5; 3]]
     );
     assert_eq!(
-        client
-            .rerank_attested("query", &["first", "second"], &rank)?
-            .vectors,
-        [vec![0.0, 0.0]]
+        client.embed_attested("first", &one)?.vectors,
+        [vec![0.5, 0.25, 0.75]]
     );
     let last = issue("35", DaemonOperationV1::Embed, &["first"])?;
     assert!(matches!(
