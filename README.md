@@ -43,6 +43,10 @@ The Homebrew tap installs prebuilt release tarballs (not bottles) for Linux and 
 
 ---
 
+**Upgrading an existing archive?** Keep the previous binary and follow the
+[database upgrade checklist](#database-schema-migrations) before starting a
+watcher or running the first index with the new binary.
+
 ## 🤖 Agent Quickstart (Robot Mode)
 
 ⚠️ **Never run bare `cass` in an agent context** — it launches the interactive TUI. Always use `--robot` or `--json`.
@@ -3037,7 +3041,7 @@ Data integrity is paramount. `cass` treats the SQLite database (`src/storage/sql
   - Conversation rows are updated as they grow: end time, last message index, token summaries, title and metadata.
   - Deduplication, `forget` and purge delete rows.
 - **Deduplication**: messages are keyed by `UNIQUE(conversation_id, idx)`. New conversations are written with batched plain `INSERT`s, with the unique index as the backstop. Appends to a known conversation use `INSERT OR IGNORE`, so an agent re-writing a file cannot store a message twice. BLAKE3 content hashes are used only in memory, as merge fingerprints.
-- **Versioning**: a `_schema_migrations` table and a strict migration path keep upgrades safe and atomic; see *Database Schema Migrations*. Production creates a fresh database with one combined `full_schema_v13` step and then applies v14–v23, so a new database records versions 13–23. The v1–v12 SQL is compiled only into tests.
+- **Versioning**. Production creates a fresh database with one combined `full_schema_v13` step and then applies v14–v24. A new database records versions 13–24 in `_schema_migrations`. Each step commits separately. The v1–v12 SQL is compiled only into tests.
 
 ---
 
@@ -3135,11 +3139,47 @@ The current SQLite schema is version 24. The `_schema_migrations` table records 
 | — | — | 23 | `forgotten_conversations` (durable shared-store session tombstones) |
 | — | — | 24 | `semantic_coverage` (current) |
 
-**Migration Process**:
-1. On startup, `cass` checks `_schema_migrations` in the database (older databases that still record `schema_version` in the `meta` table are transitioned automatically)
-2. If version < current, migrations run automatically
-3. Migrations are incremental and non-destructive
-4. User data (bookmarks, TUI state, sources.toml) is always preserved
+#### Upgrading from v0.11.0 to v0.12.0
+
+The database moves from schema 23 to 24 on a supported writer open. The
+Unicode lexical index has its own version. Search with `--no-maintenance`
+can exit 5 with `error.kind=maintenance-required` because the old lexical
+index needs rebuilding, even when the database is readable. Ordinary search
+can repair derived assets while leaving the database at 23.
+
+1. Keep the original executable. Stop watchers, background indexing and other
+   writers. Run the following read-only check with the new binary. Set
+   `CASS_DATA_DIR` to the archive you intend to inspect. For an external
+   database, also put `--db "/path/to/archive.db"` before the subcommand.
+
+   ```sh
+   cass status --json --data-dir "$CASS_DATA_DIR" | jq '{schema: .database.schema, index: .index.status, reason: .index.reason}'
+   ```
+
+   This checkout reports `meta_version`, `migration_version` (the latest
+   committed step), `supported_version`, `status` and `next_action`. A null
+   or absent schema means no verdict, including on older releases.
+   `upgrade_pending` identifies an older version. For `markers_disagree`,
+   repeat with writers stopped and inspect a private copy before resuming.
+   For `newer_than_supported`, use the matching writer. An attempted index
+   can return exit 5 with `archive-schema-too-new`. Avoid editing either marker.
+2. Take a consistent offline snapshot of the entire data directory and any
+   external database family. Include WAL, SHM, engine sidecars, lexical
+   generations and checkpoints. Keep a frozen copy separate from the rehearsal.
+   Allow space for the snapshot, a working copy, WAL growth, temporary files
+   and a replacement index alongside the existing generation. Check each
+   volume. Measure peak usage and elapsed time on your own archive.
+3. Rehearse with an isolated home and source configuration. Point both the data
+   directory and any external database at the **working copy**. Run one
+   `cass index --json`, then recheck status and known searches with
+   `--mode lexical --no-maintenance`. Use `cass index --full --json` if the
+   derived index still needs a full rebuild. A moved checkpoint may also need
+   refreshing. Verify expected session and message identities across a restart
+   before scheduling the same steps on the live archive.
+4. If interrupted, keep the stopped archive intact for diagnosis. To roll back,
+   restore the complete frozen snapshot as a unit at its original paths and
+   verify it with the old binary before restarting writers. Never mix an old
+   database with newer sidecars. A rescan cannot recover missing source files.
 
 **Safe Files** (never deleted during rebuild):
 - `bookmarks.db` - Your saved bookmarks

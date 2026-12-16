@@ -199,8 +199,8 @@ storage initializer supplies executable schema. The storage version and every
 table, column and primary-key descriptor must match exactly; a matching version
 number alone is not sufficient. Unknown, additional or omitted tables fail
 explicitly. SQL from input is never executed. The only cross-schema paths are the
-reviewed storage-schema v20, v21 and v22 -> v23 bridges, and only with
-`--allow-compatible-schema` (see [Reviewed restoration into v23](#reviewed-restoration-into-v23)).
+reviewed storage-schema v20, v21, v22 and v23 conversions to v24, and only with
+`--allow-compatible-schema` (see [Reviewed restoration into v24](#reviewed-restoration-into-v24)).
 
 Rows are individually bound as typed SQL parameters using one prepared INSERT
 per table. No exported path is used as a write destination and no URL or provider
@@ -441,12 +441,11 @@ After publication, a lost success receipt does not justify replacing the
 destination: retry with `--if-identical` to validate its complete contents and
 report `unchanged`. A different or incomplete destination remains a conflict.
 
-## Reviewed restoration into v23
+## Reviewed restoration into v24
 
-An archive exported by a build whose storage schema is v20, v21 or v22 (v0.9.0
-is v21) fails an exact import into a v23 build. `--allow-compatible-schema`
-admits those three reviewed bridges and nothing else. Any other version pair
-is refused. What the bridges allow:
+An archive exported by a build whose storage schema is v20, v21, v22 or v23
+fails an exact import into a v24 build. `--allow-compatible-schema` admits
+those four reviewed conversions. The importer refuses other cross-version pairs.
 
 - v21 added only an index.
 - v22 added only the `forgotten_sources` table (the `cass forget` tombstones).
@@ -455,6 +454,9 @@ is refused. What the bridges allow:
 - v23 adds `forgotten_conversations`, which keeps individually forgotten
   sessions out of shared stores. Archives older than v23 receive this table
   empty, as an in-place upgrade would.
+- v24 adds `semantic_conversation_changes`. The new table starts empty.
+  The destination owns its semantic coverage state. Rebuild semantic assets
+  separately before relying on them.
 - Every other canonical table, column and primary-key descriptor must match
   the current ones. An archive that differs, or that carries a table introduced
   after its declared source version, is refused.
@@ -470,7 +472,8 @@ cass archive import history-v21.jsonl --archive-id workstation-history \
 The current binary's initializer remains the only schema authority. Archived
 `_schema_migrations` rows and `meta.schema_version` are verified as input but
 not replayed. The receipt adds `schema_migration` with `mode`
-(`"reviewed_v20_to_v23"`, `"reviewed_v21_to_v23"` or `"reviewed_v22_to_v23"`), the from/to storage schema versions,
+(`"reviewed_v20_to_v24"`, `"reviewed_v21_to_v24"`, `"reviewed_v22_to_v24"`
+or `"reviewed_v23_to_v24"`), the from/to storage schema versions,
 `schema_authority: "current_binary_initializer"` and `source_rows_verified`.
 The flag combines with `--if-identical` (a retry reports `unchanged` without
 modifying the database image) and with `--rebuild-index`, whose failure message
@@ -646,7 +649,7 @@ is an integrity checksum, **not** a signature or proof of source authenticity.
 Current restoration supports a new database with the exact current canonical
 schema, plus opt-in read-only comparison for an identical existing destination.
 Explicit indexed restoration additionally rebuilds canonical lexical search, and
-`--allow-compatible-schema` admits the reviewed v20, v21 and v22 -> v23 bridges. Merge, any
+`--allow-compatible-schema` admits the reviewed v20 through v23 conversions to v24. Merge, any
 other cross-schema migration and semantic reconstruction remain outside these
 slices; default restoration remains offline. These slices do not close bead
 `.34`. The ordinary library command parser, root help, completion generation

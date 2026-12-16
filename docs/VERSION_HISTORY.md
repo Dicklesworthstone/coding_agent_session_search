@@ -6,20 +6,22 @@ This document tracks schema versions and breaking changes for cass archives and 
 
 ### Database Schema
 
-The internal database uses a versioned schema stored in the `meta` table. The schema version is checked on open and automatically migrated when possible.
+The current storage schema is **24**. Each step commits a row to
+`_schema_migrations`. The writer then updates `meta.schema_version`.
+Read both markers when diagnosing an interrupted upgrade.
 
-| Version | Date | Changes |
-|---------|------|---------|
-| 8 | Current | Added source provenance tracking, multi-source support |
-| 7 | 2024-Q4 | Added snippet support, code FTS indexing |
-| 6 | 2024-Q4 | Added workspace display names |
-| 5 | 2024-Q3 | Initial stable schema |
+| Storage version | Change |
+|-----------------|--------|
+| 24 | Semantic coverage and per-conversation invalidation tracking |
+| 23 | Forgotten conversation tombstones |
+| 22 | Forgotten source tombstones |
+| 21 | Conversation context index |
+| 20 | Conversation external tail lookup |
+| 13 | Combined base schema for fresh databases |
 
-#### Migration Support
-
-- **Forward compatible**: Databases from schema v5+ can be opened by current code
-- **Automatic migration**: v5-v7 databases are automatically upgraded
-- **Rebuild required**: v0-v4 databases require full reindex
+See the [full migration table and offline upgrade instructions](../README.md#database-schema-migrations).
+The in-place compatibility check starts at v13. For earlier versions,
+preserve the original archive and use a compatible writer to inspect it.
 
 ### Encryption Config Schema
 
@@ -34,7 +36,9 @@ Encrypted archives use a versioned config.json format.
 
 | cass Version | DB Schema | Encryption Format | Notes |
 |--------------|-----------|-------------------|-------|
-| 0.1.x | 5-8 | 1-2 | Current stable |
+| 0.12.0 | 24 | — | Unicode lexical index may require a separate rebuild |
+| 0.11.0 | 23 | — | Keep this binary for a v23 snapshot restore |
+| 0.1.x | 5-8 | 1-2 | Historical |
 | 0.0.x | 1-4 | - | Pre-encryption, requires rebuild |
 
 ## Breaking Changes
@@ -55,14 +59,10 @@ Encrypted archives use a versioned config.json format.
 
 ### Database Upgrades
 
-Database upgrades happen automatically when opening with `SqliteStorage::open_with_migration()`:
-
-```rust
-use coding_agent_search::storage::sqlite::SqliteStorage;
-
-let storage = SqliteStorage::open_with_migration(&db_path)?;
-// Database is now at current schema version
-```
+Ordinary writable storage opens apply pending migrations. Rehearse on a
+separate complete copy before indexing the live archive. A logical export
+uses the [reviewed v20–v23 import paths](LOGICAL_ARCHIVE.md#reviewed-restoration-into-v24)
+only with explicit `--allow-compatible-schema`.
 
 ### Archive Decryption
 
@@ -77,28 +77,20 @@ let data = decrypt_archive(&archive_path, password)?;
 
 ## Data Preservation
 
-When migration fails:
-1. A backup is created at `{db_path}.backup.{timestamp}`
-2. Original file is preserved
-3. Full reindex is required
+Make an offline snapshot before upgrading. Automatic backups depend on the
+operation. Preserve the main file and all sidecars together. Earlier steps
+may have committed even when the command returns an error.
 
 ## Testing Version Compatibility
 
-```bash
-# Run upgrade tests
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-version-target cargo test --test upgrade
-
-# Test specific version migration
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-version-target cargo test test_schema_version_5_to_current
-```
+The DSR gate can select the `gh596_` library and `cli_index` cases for
+version markers, interrupted migration and refusal. The
+`unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive` integration
+test covers the independent lexical schema change.
 
 ## Future Versions
 
 Planned changes for future versions:
-
-### v9 (Planned)
-- Semantic search embeddings table
-- Vector index metadata
 
 ### Encryption v3 (Planned)
 - Additional KDF algorithms
@@ -110,15 +102,15 @@ Planned changes for future versions:
 Yes, all encryption v1+ archives are forward compatible.
 
 ### What if migration fails?
-The original database is backed up. You can restore it or reindex from source files.
+Stop writers, preserve the failed copy and inspect the version markers. For
+rollback, restore the entire pre-upgrade snapshot with its matching binary.
 
 ### How do I check my database version?
 
 ```bash
-cass health  # Shows schema version
-# or
-sqlite3 ~/.local/share/cass/cass.db "SELECT * FROM meta WHERE key='schema_version'"
+cass status --json | jq '.database.schema'
 ```
 
 ### Can I downgrade?
-Not recommended. Newer features may store data incompatible with old versions. Always backup before upgrading.
+Use the old executable on its matching pre-upgrade snapshot. Opening a
+newer archive with an older writer risks losing changes.
