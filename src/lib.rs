@@ -2321,6 +2321,38 @@ pub enum SwarmCommand {
         #[arg(long, visible_alias = "robot")]
         json: bool,
 
+        /// Opt-in read-only JSON/JSONL event log file or directory for bounded capture.
+        #[arg(
+            long = "events-path",
+            value_hint = ValueHint::AnyPath,
+            conflicts_with_all = ["fixture", "fixture_dir"]
+        )]
+        events_path: Option<PathBuf>,
+
+        /// Opt-in read-only JSON incident file or directory for bounded capture.
+        #[arg(
+            long = "incident-path",
+            value_hint = ValueHint::AnyPath,
+            conflicts_with_all = ["fixture", "fixture_dir"]
+        )]
+        incident_path: Option<PathBuf>,
+
+        /// Explicitly select a single incident ID within --events-path or --incident-path.
+        #[arg(long = "incident-id", value_name = "ID")]
+        incident_id: Option<String>,
+
+        /// Inclusive lower bound (epoch ms) for bounded event-range capture.
+        #[arg(long = "from-ts-ms", allow_hyphen_values = true)]
+        from_ts_ms: Option<i64>,
+
+        /// Inclusive upper bound (epoch ms) for bounded event-range capture.
+        #[arg(long = "to-ts-ms", allow_hyphen_values = true)]
+        to_ts_ms: Option<i64>,
+
+        /// Maximum events retained during opt-in bounded capture.
+        #[arg(long = "max-events", default_value_t = crate::swarm_replay_fixture::DEFAULT_CAPTURE_MAX_EVENTS)]
+        max_events: usize,
+
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
         fixture: Option<PathBuf>,
@@ -2356,6 +2388,42 @@ pub enum SwarmCommand {
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
+
+        /// Opt-in read-only JSON incident file or directory for bounded capture.
+        #[arg(
+            long = "incident-path",
+            value_hint = ValueHint::AnyPath,
+            conflicts_with_all = ["fixture", "fixture_dir"]
+        )]
+        incident_path: Option<PathBuf>,
+
+        /// Opt-in read-only JSON/JSONL event log file or directory for bounded capture.
+        #[arg(
+            long = "events-path",
+            value_hint = ValueHint::AnyPath,
+            conflicts_with_all = ["fixture", "fixture_dir"]
+        )]
+        events_path: Option<PathBuf>,
+
+        /// Explicitly select a single incident ID within --incident-path or --events-path.
+        #[arg(long = "incident-id", value_name = "ID")]
+        incident_id: Option<String>,
+
+        /// Inclusive lower bound (epoch ms) for bounded event-range capture.
+        #[arg(long = "from-ts-ms", allow_hyphen_values = true)]
+        from_ts_ms: Option<i64>,
+
+        /// Inclusive upper bound (epoch ms) for bounded event-range capture.
+        #[arg(long = "to-ts-ms", allow_hyphen_values = true)]
+        to_ts_ms: Option<i64>,
+
+        /// Maximum events retained during opt-in bounded capture.
+        #[arg(long = "max-events", default_value_t = crate::swarm_replay_fixture::DEFAULT_CAPTURE_MAX_EVENTS)]
+        max_events: usize,
+
+        /// Privacy tier for opt-in capture (`redacted` default; never captures ambient env or private session text by default).
+        #[arg(long = "privacy-tier", default_value = "redacted")]
+        privacy_tier: String,
 
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
@@ -12805,16 +12873,33 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::ReplayFixture {
             json,
+            events_path,
+            incident_path,
+            incident_id,
+            from_ts_ms,
+            to_ts_ms,
+            max_events,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_replay_fixture(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let capture = crate::swarm_replay_fixture::ReplayCaptureRequest {
+                events_path,
+                incident_path,
+                incident_id,
+                from_ts_ms,
+                to_ts_ms,
+                max_events,
+            };
+            run_swarm_replay_fixture(
+                cli,
+                json,
+                &capture,
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
         SwarmCommand::Macros {
             json,
             fixture,
@@ -12829,16 +12914,35 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::ReproCapsule {
             json,
+            incident_path,
+            events_path,
+            incident_id,
+            from_ts_ms,
+            to_ts_ms,
+            max_events,
+            privacy_tier,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_repro_capsule(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let capture = crate::repro_capsule::CapsuleCaptureRequest {
+                incident_path,
+                events_path,
+                incident_id,
+                from_ts_ms,
+                to_ts_ms,
+                max_events,
+                privacy_tier,
+            };
+            run_swarm_repro_capsule(
+                cli,
+                json,
+                &capture,
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
         SwarmCommand::Dashboard {
             json,
             html,
@@ -13622,6 +13726,7 @@ fn run_swarm_workflow_analytics(
 fn run_swarm_replay_fixture(
     cli: &Cli,
     json: bool,
+    capture: &crate::swarm_replay_fixture::ReplayCaptureRequest,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13649,6 +13754,32 @@ fn run_swarm_replay_fixture(
             .input()
             .source_value(crate::swarm_status::SwarmProviderName::ReplayFixture);
         crate::swarm_replay_fixture::render_replay_fixture_fixture(set.input().fixture_id(), source)
+    } else if capture.has_source() {
+        crate::swarm_replay_fixture::capture_replay_fixture(capture).map_err(|msg| CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: msg,
+            hint: Some(
+                "Supply a readable JSON/JSONL incident or event source via --events-path or --incident-path."
+                    .to_string(),
+            ),
+            retryable: false,
+        })?
+    } else if capture.incident_id.is_some()
+        || capture.from_ts_ms.is_some()
+        || capture.to_ts_ms.is_some()
+    {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "event range or incident selection requires --events-path or --incident-path"
+                .to_string(),
+            hint: Some(
+                "Opt in explicitly with --events-path <path> or --incident-path <path>; live ambient data is never captured by default."
+                    .to_string(),
+            ),
+            retryable: false,
+        });
     } else {
         crate::swarm_replay_fixture::render_replay_fixture_live()
     };
@@ -13736,6 +13867,7 @@ fn run_swarm_macros(
 fn run_swarm_repro_capsule(
     cli: &Cli,
     json: bool,
+    capture: &crate::repro_capsule::CapsuleCaptureRequest,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13763,6 +13895,32 @@ fn run_swarm_repro_capsule(
             .input()
             .source_value(crate::swarm_status::SwarmProviderName::ReproCapsule);
         crate::repro_capsule::render_repro_capsule_fixture(set.input().fixture_id(), source)
+    } else if capture.has_source() {
+        crate::repro_capsule::capture_repro_capsule(capture).map_err(|msg| CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: msg,
+            hint: Some(
+                "Supply a readable JSON/JSONL incident or event source via --incident-path or --events-path."
+                    .to_string(),
+            ),
+            retryable: false,
+        })?
+    } else if capture.incident_id.is_some()
+        || capture.from_ts_ms.is_some()
+        || capture.to_ts_ms.is_some()
+    {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "event range or incident selection requires --incident-path or --events-path"
+                .to_string(),
+            hint: Some(
+                "Opt in explicitly with --incident-path <path> or --events-path <path>; live ambient data is never captured by default."
+                    .to_string(),
+            ),
+            retryable: false,
+        });
     } else {
         crate::repro_capsule::render_repro_capsule_live()
     };

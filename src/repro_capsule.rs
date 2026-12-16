@@ -13,8 +13,14 @@
 //! Deterministic: the capsule id is a blake3 over a canonical key-sorted
 //! encoding of the scrubbed capsule body (stable across machines).
 
+use std::path::PathBuf;
+
 use chrono::Utc;
 use serde_json::{Map, Value, json};
+
+use crate::swarm_replay_fixture::{
+    CaptureMetadata, CaptureOutcome, ReplayCaptureRequest, load_captured_incident, sanitize_token,
+};
 
 /// Schema identifier for the repro capsule payload.
 pub const SCHEMA_VERSION: &str = "cass.swarm.repro_capsule.v2";
@@ -32,6 +38,25 @@ const INCIDENT_KINDS: &[&str] = &[
     "ci-failure",
 ];
 
+/// Opt-in read-only capture request for `cass swarm repro-capsule`.
+#[derive(Debug, Clone)]
+pub struct CapsuleCaptureRequest {
+    pub incident_path: Option<PathBuf>,
+    pub events_path: Option<PathBuf>,
+    pub incident_id: Option<String>,
+    pub from_ts_ms: Option<i64>,
+    pub to_ts_ms: Option<i64>,
+    pub max_events: usize,
+    pub privacy_tier: String,
+}
+
+impl CapsuleCaptureRequest {
+    #[must_use]
+    pub fn has_source(&self) -> bool {
+        self.incident_path.is_some() || self.events_path.is_some()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CapsuleFacts {
     fixture_problem: Option<String>,
@@ -46,6 +71,7 @@ struct CapsuleFacts {
     actual: String,
     private_session_text: Option<String>,
     privacy_tier: String,
+    capture: Option<CaptureMetadata>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +92,93 @@ pub fn render_repro_capsule_live() -> Value {
 #[must_use]
 pub fn render_repro_capsule_fixture(fixture_id: &str, source: Option<&Value>) -> Value {
     render_payload(fixture_id, "fixture", fixture_facts(source))
+}
+
+/// Capture a bounded, read-only, scrubbed reproduction capsule from an
+/// explicitly selected incident or event range (never ambient env or live
+/// archive, and never private session text by default).
+pub fn capture_repro_capsule(request: &CapsuleCaptureRequest) -> Result<Value, String> {
+    if !request.has_source() {
+        return Err("opt-in capture requires --incident-path or --events-path".to_string());
+    }
+    let replay_req = ReplayCaptureRequest {
+        events_path: request.events_path.clone(),
+        incident_path: request.incident_path.clone(),
+        incident_id: request.incident_id.clone(),
+        from_ts_ms: request.from_ts_ms,
+        to_ts_ms: request.to_ts_ms,
+        max_events: request.max_events,
+    };
+    let captured = load_captured_incident(&replay_req)?;
+
+    // Synthesize a strictly structured, scrubbed timeline transcript from the
+    // typed causal sequence (never raw private event details).
+    let transcript = if captured.causal_sequence.is_empty() {
+        String::new()
+    } else {
+        captured
+            .causal_sequence
+            .iter()
+            .map(|entry| {
+                let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                let kind = entry
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unspecified");
+                let outcome = entry
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or("recorded");
+                let eid = entry
+                    .get("event_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none");
+                format!("seq={seq} event_id={eid} kind={kind} outcome={outcome}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let health_excerpt = json!({
+        "capture_outcome": captured.capture.outcome.as_str(),
+        "event_count": captured.events.len(),
+        "duplicate_events_dropped": captured.capture.duplicate_events_dropped,
+        "missing_predecessors": captured.capture.missing_predecessors,
+        "omissions": captured.capture.omissions,
+        "causal_sequence": captured.causal_sequence,
+        "mismatch": captured.capture.mismatch.as_ref().map(|m| json!({
+            "kind": m.kind,
+            "expected": m.expected,
+            "actual": m.actual,
+        })),
+    });
+
+    // Private session text is never captured during opt-in incident capture
+    // unless explicitly requested; even then raw session text is never read
+    // from live archives or ambient environment.
+    let privacy_tier = if request.privacy_tier.eq_ignore_ascii_case("full") {
+        "full".to_string()
+    } else {
+        "redacted".to_string()
+    };
+
+    let fixture_id = sanitize_token(&captured.replay_id, "capsule");
+    let facts = CapsuleFacts {
+        fixture_problem: None,
+        incident_kind: captured.incident_kind,
+        cass_version: captured.cass_version,
+        command: captured.command,
+        transcript,
+        env: captured.env,
+        health_excerpt,
+        evidence_refs: captured.evidence_refs,
+        expected: captured.expected,
+        actual: captured.actual,
+        private_session_text: None,
+        privacy_tier,
+        capture: Some(captured.capture),
+    };
+    Ok(render_payload(&fixture_id, "captured", facts))
 }
 
 fn redact(text: &str, tally: &mut RedactionTally) -> String {
@@ -135,6 +248,9 @@ fn json_redaction_count(value: &Value) -> usize {
 
 fn render_payload(fixture_id: &str, source_kind: &str, facts: CapsuleFacts) -> Value {
     let mut tally = RedactionTally::default();
+    if let Some(capture) = &facts.capture {
+        tally.private_text_dropped |= capture.private_text_dropped;
+    }
     let share_safe_fixture_id = redact(fixture_id, &mut tally);
 
     let opted_into_full = facts.privacy_tier.eq_ignore_ascii_case("full");
@@ -178,7 +294,8 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: CapsuleFacts) -> V
     let capsule_id = canonical_hash(&body);
     let rerun = rerun_script(&capsule_id);
     let replay_value = |key: &str| body.get(key).cloned().unwrap_or(Value::Null);
-    let replay_source = json!({
+    let capture_json = facts.capture.as_ref().map(CaptureMetadata::to_json);
+    let mut replay_source = json!({
         "incident_kind": replay_value("incident_kind"),
         "cass_version": cass_version,
         "command": replay_value("command"),
@@ -191,6 +308,9 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: CapsuleFacts) -> V
         "private_session_text": replay_value("session_text"),
         "privacy_tier": privacy_tier
     });
+    if let (Some(obj), Some(meta)) = (replay_source.as_object_mut(), capture_json.as_ref()) {
+        obj.insert("capture_metadata".to_string(), meta.clone());
+    }
 
     let summary = summarize(&facts, &tally);
     let status = summary
@@ -198,7 +318,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: CapsuleFacts) -> V
         .and_then(Value::as_str)
         .unwrap_or("partial");
 
-    json!({
+    let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "_meta": {
@@ -249,7 +369,13 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: CapsuleFacts) -> V
             "apply_mode_available": false,
             "next_step": summary.get("recommended_action").cloned().unwrap_or_else(|| json!("review-capsule"))
         }
-    })
+    });
+
+    if let (Some(obj), Some(meta)) = (payload.as_object_mut(), capture_json) {
+        obj.insert("capture".to_string(), meta);
+    }
+
+    payload
 }
 
 /// The one-command rerun template uses the real read-only CLI surface while
@@ -268,6 +394,31 @@ fn rerun_script(capsule_id: &str) -> Value {
 
 fn summarize(facts: &CapsuleFacts, tally: &RedactionTally) -> Value {
     let known_kind = INCIDENT_KINDS.contains(&facts.incident_kind.as_str());
+    if let Some(capture) = &facts.capture {
+        let (status, recommended_action) = match capture.outcome {
+            CaptureOutcome::Empty => ("empty", "empty-capture-window"),
+            CaptureOutcome::Incomplete => ("partial", "inspect-incomplete-capture"),
+            CaptureOutcome::Complete => {
+                if !known_kind {
+                    ("warning", "classify-incident-kind")
+                } else {
+                    ("ok", "review-capsule")
+                }
+            }
+        };
+        return json!({
+            "status": status,
+            "capture_outcome": capture.outcome.as_str(),
+            "incident_kind_known": known_kind,
+            "duplicate_events_dropped": capture.duplicate_events_dropped,
+            "missing_predecessor_count": capture.missing_predecessors.len(),
+            "omission_count": capture.omissions.len(),
+            "fields_scrubbed": tally.fields_scrubbed,
+            "private_session_text_dropped": tally.private_text_dropped,
+            "evidence_ref_count": facts.evidence_refs.len(),
+            "recommended_action": recommended_action
+        });
+    }
     let status = if facts.fixture_problem.is_some() {
         "partial"
     } else if !known_kind {
@@ -357,6 +508,7 @@ fn live_facts() -> CapsuleFacts {
         actual: String::new(),
         private_session_text: None,
         privacy_tier: "redacted".to_string(),
+        capture: None,
     }
 }
 
@@ -375,6 +527,10 @@ fn fixture_facts(source: Option<&Value>) -> CapsuleFacts {
             .unwrap_or(default)
             .to_string()
     };
+
+    let capture = source
+        .get("capture_metadata")
+        .and_then(CaptureMetadata::from_json);
 
     CapsuleFacts {
         fixture_problem: None,
@@ -408,6 +564,7 @@ fn fixture_facts(source: Option<&Value>) -> CapsuleFacts {
             .and_then(Value::as_str)
             .map(str::to_string),
         privacy_tier: string_field("privacy_tier", "redacted"),
+        capture,
     }
 }
 
