@@ -1161,3 +1161,77 @@ history.close()
     assert_eq!(bundle(&home)?, before);
     Ok(())
 }
+
+/// The recovery opens FrankenSQLite on the connector's scan thread. This repo's
+/// cargo config gives everything cargo launches a 128 MiB RUST_MIN_STACK, which
+/// hid the bug: without it, a debug `cass index --full` with the opt-in
+/// overflowed that thread's default stack and aborted (exit 134) in both scan
+/// modes, leaving the recovered thread unsearchable.
+#[test]
+fn codex_sqlite_recovery_indexes_through_the_cli_without_a_raised_stack() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.seed(A, "cedarhistory")?;
+    let root = fixture.root.path();
+    for streaming in ["1", "0"] {
+        let data = root.join(format!("archive-streaming-{streaming}"));
+        let run = |args: &[&str]| -> Result<std::process::Output> {
+            let mut command = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+            // No inherited RUST_MIN_STACK: the shipped binary never has one.
+            command.env_clear();
+            for key in ["PATH", "SystemRoot", "WINDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+            command
+                .current_dir(root)
+                .env("HOME", root)
+                .env("USERPROFILE", root)
+                .env("XDG_CONFIG_HOME", root.join(".config"))
+                .env("XDG_DATA_HOME", root.join(".local/share"))
+                .env("XDG_CACHE_HOME", root.join(".cache"))
+                .env("APPDATA", root.join("AppData/Roaming"))
+                .env("LOCALAPPDATA", root.join("AppData/Local"))
+                .env("CODEX_HOME", &fixture.home)
+                .env("CASS_CODEX_SQLITE_RECOVERY", "1")
+                .env("CASS_STREAMING_INDEX", streaming)
+                .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+                .env("CASS_AUTO_REFRESH", "0")
+                .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+                .env("NO_COLOR", "1")
+                .args(args)
+                .arg("--data-dir")
+                .arg(&data)
+                .timeout(std::time::Duration::from_secs(240));
+            Ok(command.output()?)
+        };
+        let index = run(&["index", "--full", "--json"])?;
+        anyhow::ensure!(
+            index.status.success(),
+            "streaming={streaming}: index {:?}\nstderr:\n{}",
+            index.status,
+            String::from_utf8_lossy(&index.stderr),
+        );
+        let search = run(&[
+            "search",
+            "cedarhistory",
+            "--mode",
+            "lexical",
+            "--json",
+            "--no-daemon",
+        ])?;
+        anyhow::ensure!(
+            search.status.success(),
+            "streaming={streaming}: search {:?}\nstderr:\n{}",
+            search.status,
+            String::from_utf8_lossy(&search.stderr),
+        );
+        let result: Value = serde_json::from_slice(&search.stdout)?;
+        let hits = result["hits"].as_array().context("search hits")?;
+        anyhow::ensure!(
+            !hits.is_empty(),
+            "streaming={streaming}: the recovered thread is not searchable"
+        );
+    }
+    Ok(())
+}

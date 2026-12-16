@@ -16563,6 +16563,32 @@ struct StreamingProducerConfig {
     active_source_filter: Arc<ActiveSessionSourceFilter>,
 }
 
+/// Connector scans can run FrankenSQLite themselves: the opt-in Codex SQLite
+/// recovery (GH #612) opens and queries the Codex stores on the scan thread.
+/// Its debug-mode futures overflowed the 2 MiB default thread stack and
+/// aborted the whole index. Give scan threads the same explicit bound as the
+/// index worker, so a scan never depends on RUST_MIN_STACK or on release-mode
+/// frame shrinking.
+const CONNECTOR_SCAN_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+
+fn spawn_connector_scan_thread<F>(scan: F) -> JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    thread::Builder::new()
+        .stack_size(CONNECTOR_SCAN_STACK_SIZE_BYTES)
+        .spawn(scan)
+        .expect("failed to spawn connector scan thread")
+}
+
+/// Batch mode scans connectors in parallel; give that pool the same stacks.
+fn connector_scan_pool() -> Result<ThreadPool> {
+    ThreadPoolBuilder::new()
+        .stack_size(CONNECTOR_SCAN_STACK_SIZE_BYTES)
+        .build()
+        .context("building the connector scan pool")
+}
+
 /// Spawn a producer thread that scans a connector and sends batches through the channel.
 ///
 /// Each connector runs in its own thread, scanning the built-in local roots plus
@@ -16578,7 +16604,7 @@ fn spawn_connector_producer<F>(
 where
     F: Fn() -> Box<dyn Connector + Send> + Send + 'static,
 {
-    thread::spawn(move || {
+    spawn_connector_scan_thread(move || {
         let _raw_mirror_io = observe_index_raw_mirror_io(config.progress.as_ref());
         let scan_start = std::time::Instant::now();
         let conn = factory();
@@ -18402,7 +18428,7 @@ where
 
     // Keep scan completion state with each connector so watermarks are only
     // advanced for connectors whose full scan scope completed successfully.
-    let pending_batches: Vec<PendingBatchScan> =
+    let pending_batches: Vec<PendingBatchScan> = connector_scan_pool()?.install(|| {
         connector_factories
             .into_par_iter()
             .filter_map(|(name, factory)| {
@@ -18718,7 +18744,8 @@ where
                     scan_error,
                 })
             })
-            .collect();
+            .collect()
+    });
 
     // A non-streaming connector may not expose cancellation while parsing.
     // Honor a signal before any of its collected conversations are persisted.
