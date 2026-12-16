@@ -69,8 +69,10 @@ struct AnalyticsFacts {
     fixture_problem: Option<String>,
     now_ms: Option<i64>,
     window_days: u64,
+    include_undated: bool,
     filters: Filters,
     records: Vec<Record>,
+    observation_meta: Option<Value>,
 }
 
 /// Outcome tallies for a record set.
@@ -124,6 +126,44 @@ pub fn render_workflow_analytics_live() -> Value {
     render_payload("live", "live", live_facts())
 }
 
+/// Render live workflow analytics fed by a shared bounded read-only
+/// [`crate::swarm_live_observe::SwarmLiveObservation`].
+#[must_use]
+pub fn render_workflow_analytics_observed(
+    obs: &crate::swarm_live_observe::SwarmLiveObservation,
+) -> Value {
+    let records = obs
+        .workflow_records
+        .iter()
+        .map(|rec| Record {
+            ts_ms: rec.ts_ms,
+            agent: rec.agent.clone(),
+            source: rec.source.clone(),
+            workspace: rec.workspace.clone(),
+            skill: rec.skill.clone(),
+            command: rec.command.clone(),
+            proof_gate: rec.proof_gate.clone(),
+            file_area: rec.file_area.clone(),
+            outcome: rec.outcome.clone(),
+            duration_ms: rec.duration_ms,
+        })
+        .collect();
+    let facts = AnalyticsFacts {
+        fixture_problem: None,
+        now_ms: Some(obs.now_ms),
+        window_days: obs.window_days,
+        include_undated: obs.include_undated,
+        filters: Filters {
+            agent: obs.agent_filter.clone(),
+            source: obs.source_filter.clone(),
+            workspace: obs.workspace_filter.clone(),
+        },
+        records,
+        observation_meta: Some(obs.observation_metadata_json()),
+    };
+    render_payload("live", "live", facts)
+}
+
 /// Render the payload from a checked-in swarm fixture source value.
 #[must_use]
 pub fn render_workflow_analytics_fixture(fixture_id: &str, source: Option<&Value>) -> Value {
@@ -136,14 +176,32 @@ fn redact(text: &str) -> String {
 
 fn render_payload(fixture_id: &str, source_kind: &str, facts: AnalyticsFacts) -> Value {
     let window_ms = (facts.window_days.max(1) as i64).saturating_mul(MS_PER_DAY);
-    // In-window filter + attribute filters. Records without a timestamp are kept
-    // (treated as undated) so missing-metadata fixtures still aggregate.
+    let undated_total = facts
+        .records
+        .iter()
+        .filter(|record| record.ts_ms.is_none())
+        .count();
+    let dated_out_of_window = facts
+        .records
+        .iter()
+        .filter(|record| {
+            record.ts_ms.is_some()
+                && !in_window(record, facts.now_ms, window_ms, facts.include_undated)
+        })
+        .count();
+    // In-window filter + attribute filters. Undated records follow the explicit
+    // `include_undated` rule (included by default so missing-metadata records
+    // still aggregate unless excluded).
     let in_scope: Vec<&Record> = facts
         .records
         .iter()
-        .filter(|record| in_window(record, facts.now_ms, window_ms))
+        .filter(|record| in_window(record, facts.now_ms, window_ms, facts.include_undated))
         .filter(|record| matches_filters(record, &facts.filters))
         .collect();
+    let undated_in_scope = in_scope
+        .iter()
+        .filter(|record| record.ts_ms.is_none())
+        .count();
 
     let mut overall = OutcomeCounts::default();
     let mut covered = 0usize;
@@ -159,13 +217,21 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: AnalyticsFacts) ->
         .map(|dimension| render_dimension(dimension, &in_scope, &facts, window_ms))
         .collect::<Vec<_>>();
 
-    let summary = summarize(&facts, &in_scope, &overall, covered);
+    let summary = summarize(
+        &facts,
+        &in_scope,
+        &overall,
+        covered,
+        undated_total,
+        undated_in_scope,
+        dated_out_of_window,
+    );
     let status = summary
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("partial");
 
-    json!({
+    let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "_meta": {
@@ -177,10 +243,11 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: AnalyticsFacts) ->
         "window": {
             "window_days": facts.window_days,
             "now_ms": facts.now_ms,
+            "undated_record_rule": if facts.include_undated { "included" } else { "excluded" },
             "filters": {
-                "agent": facts.filters.agent,
-                "source": facts.filters.source,
-                "workspace": facts.filters.workspace
+                "agent": facts.filters.agent.as_deref().map(redact),
+                "source": facts.filters.source.as_deref().map(redact),
+                "workspace": facts.filters.workspace.as_deref().map(redact)
             }
         },
         "summary": summary,
@@ -204,7 +271,11 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: AnalyticsFacts) ->
             "apply_mode_available": false,
             "next_step": summary.get("recommended_action").cloned().unwrap_or_else(|| json!("review-outcome-rates"))
         }
-    })
+    });
+    if let (Some(obj), Some(obs_meta)) = (payload.as_object_mut(), facts.observation_meta) {
+        obj.insert("observations".to_string(), obs_meta);
+    }
+    payload
 }
 
 fn render_dimension(
@@ -303,22 +374,35 @@ fn summarize(
     in_scope: &[&Record],
     overall: &OutcomeCounts,
     covered: usize,
+    undated_total: usize,
+    undated_in_scope: usize,
+    dated_out_of_window: usize,
 ) -> Value {
     let n = in_scope.len();
     let total_records = facts.records.len();
     let evidence_coverage_per_mille = per_mille(covered, n);
     let low_sample = n < CONFIDENCE_MEDIUM_N;
-    let stale_present = facts.now_ms.is_some()
-        && in_scope.iter().all(|record| {
-            record.ts_ms.is_some_and(|ts| {
-                facts.now_ms.is_some_and(|now| {
-                    now.saturating_sub(ts) > (facts.window_days.max(1) as i64) * MS_PER_DAY / 2
+    let source_state = facts
+        .observation_meta
+        .as_ref()
+        .and_then(|meta| meta.get("workflow_records_state"))
+        .and_then(Value::as_str);
+    let source_degraded = matches!(
+        source_state,
+        Some("denied" | "stale" | "timed_out" | "unavailable")
+    );
+    let stale_present = source_state == Some("stale")
+        || (facts.now_ms.is_some()
+            && in_scope.iter().all(|record| {
+                record.ts_ms.is_some_and(|ts| {
+                    facts.now_ms.is_some_and(|now| {
+                        now.saturating_sub(ts) > (facts.window_days.max(1) as i64) * MS_PER_DAY / 2
+                    })
                 })
             })
-        })
-        && n > 0;
+            && n > 0);
 
-    let status = if facts.fixture_problem.is_some() {
+    let status = if facts.fixture_problem.is_some() || source_degraded {
         "partial"
     } else if n == 0 || low_sample || stale_present {
         "warning"
@@ -327,6 +411,8 @@ fn summarize(
     };
     let recommended_action = if facts.fixture_problem.is_some() {
         "supply-analytics-fixture"
+    } else if source_degraded {
+        "inspect-unavailable-sources"
     } else if n == 0 {
         "no-records-in-window"
     } else if low_sample {
@@ -341,6 +427,9 @@ fn summarize(
         "status": status,
         "total_records": total_records,
         "records_in_scope": n,
+        "undated_records_total": undated_total,
+        "undated_records_in_scope": undated_in_scope,
+        "dated_records_out_of_window": dated_out_of_window,
         "evidence_coverage_per_mille": evidence_coverage_per_mille,
         "low_sample_size": low_sample,
         "stale_data_present": stale_present,
@@ -350,14 +439,15 @@ fn summarize(
     })
 }
 
-fn in_window(record: &Record, now_ms: Option<i64>, window_ms: i64) -> bool {
+fn in_window(record: &Record, now_ms: Option<i64>, window_ms: i64, include_undated: bool) -> bool {
     match (record.ts_ms, now_ms) {
         (Some(ts), Some(now)) => {
             let age = now.saturating_sub(ts);
             (0..=window_ms).contains(&age) || age < 0
         }
-        // Undated records or an undated "now" are kept (can't window-filter).
-        _ => true,
+        (None, _) => include_undated,
+        // Undated "now" cannot window-filter dated records.
+        (Some(_), None) => true,
     }
 }
 
@@ -450,12 +540,14 @@ fn live_facts() -> AnalyticsFacts {
         fixture_problem: None,
         now_ms: None,
         window_days: DEFAULT_WINDOW_DAYS,
+        include_undated: true,
         filters: Filters {
             agent: None,
             source: None,
             workspace: None,
         },
         records: Vec::new(),
+        observation_meta: None,
     }
 }
 
@@ -480,12 +572,17 @@ fn fixture_facts(source: Option<&Value>) -> AnalyticsFacts {
             .get("window_days")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_WINDOW_DAYS),
+        include_undated: source
+            .get("include_undated")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         filters: Filters {
             agent: filter_field(source, "agent"),
             source: filter_field(source, "source"),
             workspace: filter_field(source, "workspace"),
         },
         records,
+        observation_meta: None,
     }
 }
 

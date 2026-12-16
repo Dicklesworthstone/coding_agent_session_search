@@ -75,6 +75,7 @@ pub mod source_onboarding;
 pub mod sources;
 pub mod storage;
 pub mod subsystem_coverage_matrix;
+pub mod swarm_live_observe;
 pub mod swarm_replay_fixture;
 pub mod swarm_status;
 mod timeline_json;
@@ -2230,6 +2231,30 @@ pub enum SwarmCommand {
         #[arg(long, visible_alias = "robot")]
         json: bool,
 
+        /// Isolated read-only CASS data directory to observe.
+        #[arg(long = "data-dir", value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        data_dir: Option<PathBuf>,
+
+        /// Selected workspace directory for read-only observation.
+        #[arg(long, value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        workspace: Option<PathBuf>,
+
+        /// Override evaluation clock (epoch ms) for deterministic freshness checks.
+        #[arg(long = "now-ms", allow_hyphen_values = true, conflicts_with_all = ["fixture", "fixture_dir"])]
+        now_ms: Option<i64>,
+
+        /// Freshness window (ms) before an observed source is treated as stale.
+        #[arg(long = "freshness-ttl-ms", default_value_t = crate::swarm_live_observe::DEFAULT_FRESHNESS_TTL_MS)]
+        freshness_ttl_ms: u64,
+
+        /// Maximum bytes read per observed metadata file.
+        #[arg(long = "max-read-bytes", default_value_t = crate::swarm_live_observe::DEFAULT_MAX_READ_BYTES)]
+        max_read_bytes: u64,
+
+        /// Cooperative probe time budget (ms); 0 forces deterministic timeout classification.
+        #[arg(long = "probe-budget-ms", default_value_t = crate::swarm_live_observe::DEFAULT_PROBE_BUDGET_MS)]
+        probe_budget_ms: u64,
+
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
         fixture: Option<PathBuf>,
@@ -2303,6 +2328,58 @@ pub enum SwarmCommand {
         #[arg(long, visible_alias = "robot")]
         json: bool,
 
+        /// Isolated read-only CASS data directory to observe.
+        #[arg(long = "data-dir", value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        data_dir: Option<PathBuf>,
+
+        /// Selected workspace directory for read-only observation.
+        #[arg(long, value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        workspace: Option<PathBuf>,
+
+        /// Explicit read-only workflow event log file or directory (JSON/JSONL).
+        #[arg(long = "events-path", value_hint = ValueHint::AnyPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        events_path: Option<PathBuf>,
+
+        /// Lookback window in days.
+        #[arg(long = "window-days", default_value_t = crate::swarm_live_observe::DEFAULT_OBSERVATION_WINDOW_DAYS)]
+        window_days: u64,
+
+        /// Override evaluation clock (epoch ms) for deterministic window boundary checks.
+        #[arg(long = "now-ms", allow_hyphen_values = true, conflicts_with_all = ["fixture", "fixture_dir"])]
+        now_ms: Option<i64>,
+
+        /// Filter aggregated records to a specific agent.
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Filter aggregated records to a specific source.
+        #[arg(long)]
+        source: Option<String>,
+
+        /// Filter aggregated records to a specific workspace name.
+        #[arg(long = "workspace-filter")]
+        workspace_filter: Option<String>,
+
+        /// Exclude undated records (by default undated records are included per the undated-record rule).
+        #[arg(long = "exclude-undated")]
+        exclude_undated: bool,
+
+        /// Freshness window (ms) before an observed source is treated as stale.
+        #[arg(long = "freshness-ttl-ms", default_value_t = crate::swarm_live_observe::DEFAULT_FRESHNESS_TTL_MS)]
+        freshness_ttl_ms: u64,
+
+        /// Maximum workflow records read during bounded observation.
+        #[arg(long = "max-records", default_value_t = crate::swarm_live_observe::DEFAULT_MAX_OBSERVED_RECORDS)]
+        max_records: usize,
+
+        /// Maximum bytes read from workflow record sources.
+        #[arg(long = "max-read-bytes", default_value_t = crate::swarm_live_observe::DEFAULT_MAX_READ_BYTES)]
+        max_read_bytes: u64,
+
+        /// Cooperative probe time budget (ms); 0 forces deterministic timeout classification.
+        #[arg(long = "probe-budget-ms", default_value_t = crate::swarm_live_observe::DEFAULT_PROBE_BUDGET_MS)]
+        probe_budget_ms: u64,
+
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
         fixture: Option<PathBuf>,
@@ -2370,6 +2447,38 @@ pub enum SwarmCommand {
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
+
+        /// Isolated read-only CASS data directory to observe for preflight checks.
+        #[arg(long = "data-dir", value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        data_dir: Option<PathBuf>,
+
+        /// Selected workspace directory for read-only preflight observation.
+        #[arg(long, value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        workspace: Option<PathBuf>,
+
+        /// Isolated config directory checked passively for sources.toml writability.
+        #[arg(long = "config-dir", value_hint = ValueHint::DirPath, conflicts_with_all = ["fixture", "fixture_dir"])]
+        config_dir: Option<PathBuf>,
+
+        /// Limit output to a single macro id.
+        #[arg(long = "macro-id")]
+        macro_id: Option<String>,
+
+        /// Override evaluation clock (epoch ms) for deterministic freshness checks.
+        #[arg(long = "now-ms", allow_hyphen_values = true, conflicts_with_all = ["fixture", "fixture_dir"])]
+        now_ms: Option<i64>,
+
+        /// Freshness window (ms) before an observed source is treated as stale.
+        #[arg(long = "freshness-ttl-ms", default_value_t = crate::swarm_live_observe::DEFAULT_FRESHNESS_TTL_MS)]
+        freshness_ttl_ms: u64,
+
+        /// Maximum bytes read per observed metadata file.
+        #[arg(long = "max-read-bytes", default_value_t = crate::swarm_live_observe::DEFAULT_MAX_READ_BYTES)]
+        max_read_bytes: u64,
+
+        /// Cooperative probe time budget (ms); 0 forces deterministic timeout classification.
+        #[arg(long = "probe-budget-ms", default_value_t = crate::swarm_live_observe::DEFAULT_PROBE_BUDGET_MS)]
+        probe_budget_ms: u64,
 
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
@@ -12810,18 +12919,36 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::ResourcePlan {
             json,
+            data_dir,
+            workspace,
+            now_ms,
+            freshness_ttl_ms,
+            max_read_bytes,
+            probe_budget_ms,
             fixture,
             fixture_dir,
             fixture_id,
             action,
-        } => run_swarm_resource_plan(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-            action.as_deref(),
-        ),
+        } => {
+            let scope = crate::swarm_live_observe::SwarmLiveObservationScope {
+                data_dir,
+                workspace,
+                now_ms,
+                freshness_ttl_ms,
+                max_read_bytes,
+                probe_budget_ms,
+                ..Default::default()
+            };
+            run_swarm_resource_plan(
+                cli,
+                json,
+                &scope,
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+                action.as_deref(),
+            )
+        }
         SwarmCommand::PrivacyPreview {
             json,
             inventory_roots,
@@ -12861,16 +12988,48 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::WorkflowAnalytics {
             json,
+            data_dir,
+            workspace,
+            events_path,
+            window_days,
+            now_ms,
+            agent,
+            source,
+            workspace_filter,
+            exclude_undated,
+            freshness_ttl_ms,
+            max_records,
+            max_read_bytes,
+            probe_budget_ms,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_workflow_analytics(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let scope = crate::swarm_live_observe::SwarmLiveObservationScope {
+                data_dir,
+                workspace,
+                events_path,
+                window_days,
+                now_ms,
+                freshness_ttl_ms,
+                max_records,
+                max_read_bytes,
+                probe_budget_ms,
+                agent_filter: agent,
+                source_filter: source,
+                workspace_filter,
+                include_undated: !exclude_undated,
+                ..Default::default()
+            };
+            run_swarm_workflow_analytics(
+                cli,
+                json,
+                &scope,
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
         SwarmCommand::ReplayFixture {
             json,
             events_path,
@@ -12902,16 +13061,38 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         }
         SwarmCommand::Macros {
             json,
+            data_dir,
+            workspace,
+            config_dir,
+            macro_id,
+            now_ms,
+            freshness_ttl_ms,
+            max_read_bytes,
+            probe_budget_ms,
             fixture,
             fixture_dir,
             fixture_id,
-        } => run_swarm_macros(
-            cli,
-            json,
-            fixture.as_deref(),
-            fixture_dir.as_deref(),
-            &fixture_id,
-        ),
+        } => {
+            let scope = crate::swarm_live_observe::SwarmLiveObservationScope {
+                data_dir,
+                workspace,
+                config_dir,
+                now_ms,
+                freshness_ttl_ms,
+                max_read_bytes,
+                probe_budget_ms,
+                ..Default::default()
+            };
+            run_swarm_macros(
+                cli,
+                json,
+                &scope,
+                macro_id.as_deref(),
+                fixture.as_deref(),
+                fixture_dir.as_deref(),
+                &fixture_id,
+            )
+        }
         SwarmCommand::ReproCapsule {
             json,
             incident_path,
@@ -13388,6 +13569,7 @@ fn run_swarm_dependency_drift(
 fn run_swarm_resource_plan(
     cli: &Cli,
     json: bool,
+    scope: &crate::swarm_live_observe::SwarmLiveObservationScope,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13428,7 +13610,8 @@ fn run_swarm_resource_plan(
             action_filter.as_deref(),
         )
     } else {
-        crate::resource_plan::render_resource_plan_live(action_filter.as_deref())
+        let obs = crate::swarm_live_observe::SwarmLiveObservation::collect(scope);
+        crate::resource_plan::render_resource_plan_observed(&obs, action_filter.as_deref())
     };
 
     if let Some(fmt) = structured_format {
@@ -13666,6 +13849,7 @@ fn run_swarm_context_pack(
 fn run_swarm_workflow_analytics(
     cli: &Cli,
     json: bool,
+    scope: &crate::swarm_live_observe::SwarmLiveObservationScope,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13697,7 +13881,8 @@ fn run_swarm_workflow_analytics(
             source,
         )
     } else {
-        crate::workflow_analytics::render_workflow_analytics_live()
+        let obs = crate::swarm_live_observe::SwarmLiveObservation::collect(scope);
+        crate::workflow_analytics::render_workflow_analytics_observed(&obs)
     };
 
     if let Some(fmt) = structured_format {
@@ -13810,6 +13995,8 @@ fn run_swarm_replay_fixture(
 fn run_swarm_macros(
     cli: &Cli,
     json: bool,
+    scope: &crate::swarm_live_observe::SwarmLiveObservationScope,
+    macro_filter: Option<&str>,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
@@ -13838,7 +14025,8 @@ fn run_swarm_macros(
             .source_value(crate::swarm_status::SwarmProviderName::WorkflowMacros);
         crate::workflow_macros::render_workflow_macros_fixture(set.input().fixture_id(), source)
     } else {
-        crate::workflow_macros::render_workflow_macros_live()
+        let obs = crate::swarm_live_observe::SwarmLiveObservation::collect(scope);
+        crate::workflow_macros::render_workflow_macros_observed(&obs, macro_filter)
     };
 
     if let Some(fmt) = structured_format {

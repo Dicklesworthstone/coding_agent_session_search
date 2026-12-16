@@ -1,7 +1,7 @@
 use chrono::Utc;
 use serde_json::{Value, json};
 use std::fs;
-use std::process::Command;
+use std::path::Path;
 use std::thread;
 
 pub const SCHEMA_VERSION: &str = "cass.swarm.resource_plan.v1";
@@ -28,6 +28,7 @@ struct ResourceFacts {
     active_rebuild: Option<bool>,
     build_pressure: String,
     profile: Option<String>,
+    observation_meta: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,30 @@ struct ActionEstimate {
 #[must_use]
 pub fn render_resource_plan_live(action_filter: Option<&str>) -> Value {
     render_payload("live", "live", live_facts(), action_filter)
+}
+
+/// Render a live resource what-if plan populated from a shared bounded
+/// read-only [`crate::swarm_live_observe::SwarmLiveObservation`].
+#[must_use]
+pub fn render_resource_plan_observed(
+    obs: &crate::swarm_live_observe::SwarmLiveObservation,
+    action_filter: Option<&str>,
+) -> Value {
+    let facts = ResourceFacts {
+        fixture_problem: None,
+        cpu_count: obs.cpu_count,
+        memory_total_mb: obs.memory_total_mb,
+        memory_available_mb: obs.memory_available_mb,
+        disk_available_mb: obs.disk_available_mb,
+        db_size_mb: obs.db_size_mb,
+        message_count: obs.message_count,
+        semantic_model_installed: obs.semantic_model_installed,
+        active_rebuild: obs.active_rebuild,
+        build_pressure: obs.build_pressure.clone(),
+        profile: None,
+        observation_meta: Some(obs.observation_metadata_json()),
+    };
+    render_payload("live", "live", facts, action_filter)
 }
 
 #[must_use]
@@ -91,7 +116,7 @@ fn render_payload(
         .and_then(Value::as_str)
         .unwrap_or("partial");
 
-    json!({
+    let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "_meta": {
@@ -130,7 +155,11 @@ fn render_payload(
             "contains_secrets": false,
             "redaction_applied": false
         }
-    })
+    });
+    if let (Some(obj), Some(obs_meta)) = (payload.as_object_mut(), facts.observation_meta) {
+        obj.insert("observations".to_string(), obs_meta);
+    }
+    payload
 }
 
 fn selected_actions(action_filter: Option<&str>) -> Vec<&'static str> {
@@ -466,6 +495,7 @@ fn fixture_facts(source: Option<&Value>) -> ResourceFacts {
             active_rebuild: None,
             build_pressure: "unknown".to_string(),
             profile: None,
+            observation_meta: None,
         };
     };
 
@@ -483,6 +513,7 @@ fn fixture_facts(source: Option<&Value>) -> ResourceFacts {
             .unwrap_or("unknown")
             .to_string(),
         profile: value_str(source, &["host", "profile"]).map(str::to_string),
+        observation_meta: None,
     }
 }
 
@@ -502,6 +533,7 @@ fn live_facts() -> ResourceFacts {
         active_rebuild: None,
         build_pressure: "unknown".to_string(),
         profile: None,
+        observation_meta: None,
     }
 }
 
@@ -545,12 +577,5 @@ fn parse_meminfo_mb(value: &str) -> Option<u64> {
 }
 
 fn read_disk_available_mb() -> Option<u64> {
-    let output = Command::new("df").args(["-Pk", "."]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    let line = stdout.lines().nth(1)?;
-    let available_kb = line.split_whitespace().nth(3)?.parse::<u64>().ok()?;
-    Some(available_kb / 1024)
+    crate::swarm_live_observe::read_disk_available_mb_no_exec(Path::new("."), Path::new("."))
 }

@@ -336,7 +336,28 @@ const FORBIDDEN_DESTRUCTIVE: &[&str] = &[
 /// readiness, documenting the contract).
 #[must_use]
 pub fn render_workflow_macros_live() -> Value {
-    render_payload("live", "live", None, None)
+    render_payload("live", "live", None, None, false, None)
+}
+
+/// Render the workflow macro registry evaluated against bounded read-only
+/// live preflight facts from [`crate::swarm_live_observe::SwarmLiveObservation`].
+///
+/// Missing, denied, stale, or timed-out prerequisite sources retain `unknown`
+/// and never count as satisfied.
+#[must_use]
+pub fn render_workflow_macros_observed(
+    obs: &crate::swarm_live_observe::SwarmLiveObservation,
+    macro_filter: Option<&str>,
+) -> Value {
+    let facts = obs.preflight_facts_value();
+    render_payload(
+        "live",
+        "live",
+        Some(&facts),
+        macro_filter,
+        true,
+        Some(obs.observation_metadata_json()),
+    )
 }
 
 /// Render the registry from a checked-in swarm fixture source value.
@@ -349,7 +370,7 @@ pub fn render_workflow_macros_fixture(fixture_id: &str, source: Option<&Value>) 
     let macro_filter = source
         .and_then(|value| value.get("macro"))
         .and_then(Value::as_str);
-    render_payload(fixture_id, "fixture", facts, macro_filter)
+    render_payload(fixture_id, "fixture", facts, macro_filter, false, None)
 }
 
 fn render_payload(
@@ -357,6 +378,8 @@ fn render_payload(
     source_kind: &str,
     facts: Option<&Value>,
     macro_filter: Option<&str>,
+    tri_state_unknown: bool,
+    observation_meta: Option<Value>,
 ) -> Value {
     // Deterministic order: registry sorted by id.
     let mut selected: Vec<&WorkflowMacro> = MACROS
@@ -367,7 +390,7 @@ fn render_payload(
 
     let rendered: Vec<Value> = selected
         .iter()
-        .map(|entry| render_macro(entry, facts))
+        .map(|entry| render_macro(entry, facts, tri_state_unknown))
         .collect();
 
     // Registry self-validation: every macro must pass the recipe lint.
@@ -387,9 +410,15 @@ fn render_payload(
         .iter()
         .filter(|m| m.get("readiness").and_then(Value::as_str) == Some("blocked"))
         .count();
+    let unknown_count = rendered
+        .iter()
+        .filter(|m| m.get("readiness").and_then(Value::as_str) == Some("unknown"))
+        .count();
 
     let status = if !invalid.is_empty() || rendered.is_empty() || blocked_count > 0 {
         "warning"
+    } else if tri_state_unknown && unknown_count > 0 && ready_count == 0 {
+        "partial"
     } else {
         "ok"
     };
@@ -399,11 +428,26 @@ fn render_payload(
         "unknown-macro-id"
     } else if blocked_count > 0 {
         "satisfy-preflight-facts"
+    } else if tri_state_unknown && unknown_count > 0 && ready_count == 0 {
+        "inspect-unavailable-sources"
     } else {
         "select-macro-to-run"
     };
 
-    json!({
+    let mut summary = json!({
+        "status": status,
+        "macro_count": rendered.len(),
+        "registry_size": MACROS.len(),
+        "ready_count": ready_count,
+        "blocked_count": blocked_count,
+        "invalid_count": invalid.len(),
+        "recommended_action": recommended_action
+    });
+    if tri_state_unknown && let Some(summary_obj) = summary.as_object_mut() {
+        summary_obj.insert("unknown_count".to_string(), json!(unknown_count));
+    }
+
+    let mut payload = json!({
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "_meta": {
@@ -412,15 +456,7 @@ fn render_payload(
             "fixture_id": fixture_id,
             "contract": "advisory workflow macro registry"
         },
-        "summary": {
-            "status": status,
-            "macro_count": rendered.len(),
-            "registry_size": MACROS.len(),
-            "ready_count": ready_count,
-            "blocked_count": blocked_count,
-            "invalid_count": invalid.len(),
-            "recommended_action": recommended_action
-        },
+        "summary": summary,
         "macros": rendered,
         "invalid_macros": invalid,
         "mutation_contract": {
@@ -436,12 +472,22 @@ fn render_payload(
             "bead_id": "coding_agent_session_search-guided-ops-repro-trust-5u82n.10",
             "apply_mode_available": false
         }
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(obs_meta) = observation_meta {
+            obj.insert("observations".to_string(), obs_meta);
+        }
+        if tri_state_unknown && let Some(fact_map) = facts {
+            obj.insert("preflight_facts".to_string(), fact_map.clone());
+        }
+    }
+    payload
 }
 
-fn render_macro(entry: &WorkflowMacro, facts: Option<&Value>) -> Value {
-    let (readiness, missing) = readiness(entry, facts);
-    json!({
+fn render_macro(entry: &WorkflowMacro, facts: Option<&Value>, tri_state_unknown: bool) -> Value {
+    let (readiness, missing, blocked_facts, unknown_facts) =
+        evaluate_readiness(entry, facts, tri_state_unknown);
+    let mut rendered = json!({
         "id": entry.id,
         "title": entry.title,
         "intent_aliases": entry.intent_aliases,
@@ -461,26 +507,65 @@ fn render_macro(entry: &WorkflowMacro, facts: Option<&Value>) -> Value {
         "rollback_notes": entry.rollback_notes,
         "rch_rules": entry.rch_rules,
         "stop_conditions": entry.stop_conditions
-    })
+    });
+    if tri_state_unknown && let Some(obj) = rendered.as_object_mut() {
+        obj.insert("blocked_facts".to_string(), json!(blocked_facts));
+        obj.insert("unknown_facts".to_string(), json!(unknown_facts));
+    }
+    rendered
 }
 
-/// Evaluate readiness against supplied facts. Returns `(readiness, missing)`.
+/// Evaluate readiness against supplied facts. Returns
+/// `(readiness, missing, blocked_facts, unknown_facts)`.
+///
 /// With no facts at all, readiness is `unknown` (advisory, not blocked).
-fn readiness(entry: &WorkflowMacro, facts: Option<&Value>) -> (&'static str, Vec<String>) {
+/// When `tri_state_unknown` is true (live bounded observations), `false`
+/// prerequisites block the macro while `null`/absent prerequisites retain
+/// `unknown` and never count as satisfied.
+fn evaluate_readiness(
+    entry: &WorkflowMacro,
+    facts: Option<&Value>,
+    tri_state_unknown: bool,
+) -> (&'static str, Vec<String>, Vec<String>, Vec<String>) {
     let Some(facts) = facts.and_then(Value::as_object) else {
-        return ("unknown", Vec::new());
+        return ("unknown", Vec::new(), Vec::new(), Vec::new());
     };
-    let missing: Vec<String> = entry
-        .required_preflight_facts
-        .iter()
-        .filter(|fact| facts.get(**fact).and_then(Value::as_bool) != Some(true))
-        .map(|fact| (*fact).to_string())
-        .collect();
-    if missing.is_empty() {
-        ("ready", missing)
-    } else {
-        ("blocked", missing)
+    let mut missing = Vec::new();
+    let mut blocked = Vec::new();
+    let mut unknown = Vec::new();
+    for fact in entry.required_preflight_facts {
+        match facts.get(*fact) {
+            Some(Value::Bool(true)) => {}
+            Some(Value::Bool(false)) => {
+                missing.push((*fact).to_string());
+                blocked.push((*fact).to_string());
+            }
+            Some(Value::Null) => {
+                missing.push((*fact).to_string());
+                if tri_state_unknown {
+                    unknown.push((*fact).to_string());
+                } else {
+                    blocked.push((*fact).to_string());
+                }
+            }
+            _ => {
+                missing.push((*fact).to_string());
+                if tri_state_unknown {
+                    unknown.push((*fact).to_string());
+                } else {
+                    blocked.push((*fact).to_string());
+                }
+            }
+        }
     }
+    let state = if !blocked.is_empty() {
+        "blocked"
+    } else if !unknown.is_empty() {
+        "unknown"
+    } else {
+        "ready"
+    };
+    (state, missing, blocked, unknown)
 }
 
 /// Lint a macro recipe. Returns the list of problems (empty == valid).
