@@ -63,6 +63,8 @@ pub(crate) enum UndoError {
     },
     #[error("actions.jsonl unparseable at {0}")]
     ActionsParseError(String),
+    #[error("cleanup pruning has no restorable preimage")]
+    IrreversibleCleanup,
     /// Pass-12 fix: Op::Rename records the stable_kind "rename" but drops the
     /// destination `to` field on serialization. Without `to`, undo cannot
     /// rename the file back to its original location — restoring from backup
@@ -121,6 +123,11 @@ pub(crate) fn undo_run(
     }
 
     let (records, parse_errors) = read_actions(&original_run_dir)?;
+    if records.is_empty() && parse_errors.is_empty() {
+        return Err(UndoError::ActionsParseError(
+            "missing or empty actions.jsonl".to_owned(),
+        ));
+    }
     if !parse_errors.is_empty() {
         // Conservative: refuse to undo a run whose actions.jsonl is partially
         // unparseable — operator must inspect first.
@@ -128,6 +135,16 @@ pub(crate) fn undo_run(
             "{} bad lines in actions.jsonl",
             parse_errors.len()
         )));
+    }
+
+    // Inspect the entire run before touching any reversible sibling. Old
+    // cleanup journals only have Mutation, interrupted ones may only have intent.
+    if records.iter().any(|record| match record {
+        ActionRecord::CleanupIntent { .. } => true,
+        ActionRecord::Mutation { op, .. } => op == "prune-cleanup-target",
+        _ => false,
+    }) {
+        return Err(UndoError::IrreversibleCleanup);
     }
 
     // Initialize the undo run dir
@@ -521,6 +538,25 @@ fn tmp_nonce_undo() -> u64 {
 mod tests {
     use super::*;
     use crate::doctor_chokepoint::{MutationRequest, Op, mutate};
+
+    #[test]
+    fn gh607_missing_or_empty_actions_cannot_confirm_undo() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let run_id = RunId::from_parts("sha", 1_700_000_000_000);
+        let dir = create_run_dir(tmp.path(), &run_id)?;
+        for empty in [false, true] {
+            if empty {
+                fs::File::create_new(dir.join("actions.jsonl"))?;
+            }
+            assert!(matches!(
+                undo_run(tmp.path(), &run_id, "sha2"),
+                Err(UndoError::ActionsParseError(_))
+            ));
+            let runs = crate::doctor_runs::runs_index_dir(tmp.path());
+            assert_eq!(fs::read_dir(runs)?.count(), 1);
+        }
+        Ok(())
+    }
 
     #[test]
     fn round_trip_write_then_undo_restores_byte_identical() {

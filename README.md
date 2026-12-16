@@ -370,6 +370,12 @@ The deterministic hash embedder is available only when explicitly selected, such
 3. **Project**: Use hash to determine dimension index and sign (+1 or -1) in a 384-dimensional vector
 4. **Normalize**: L2 normalize to unit length for cosine similarity
 
+For single-tier hybrid searches over message bodies, only positive hash
+similarities contribute to rank fusion. Otherwise an unrelated message with
+zero overlap could earn a vote solely from its position in the vector results.
+Lexical matches keep their own votes. Standalone vector search still returns
+nearest neighbors, including ties at zero.
+
 **When to Use**:
 - Quick setup without downloading model files
 - Environments where ML inference overhead is unwanted
@@ -1241,9 +1247,15 @@ cass search "error" --robot --robot-meta --days 7 | jq '._meta.effective'
 #     "db_path_source": "default",          // --db | env:CASS_DB_PATH | --data-dir | env:CASS_DATA_DIR | env:XDG_DATA_HOME | default
 #     "time_window": { "since_ms": 1758067200000, "since_from": "--days 7", "until_ms": null, "until_from": null },
 #     "filters": { "agents": [], "workspaces": [], "source": "all", "sessions_from_paths": null },
+#     "rerank_requested": false,
 #     "auto_corrections": [] }              // each argv correction, worded like its stderr note
-#   `cass pack "error" --json` carries the same object for the search it ran in
-#   its own `_meta.effective` ("command": "pack", and no search-only "daemon"),
+#   Search adds reranker_id only after applying the complete score set.
+#   A missing model or an expired budget can leave rerank_requested true
+#   without reranker_id. Timing includes failed attempts.
+#   For completed semantic work, embedder_id and embedding_fingerprint
+#   identify the query embedder and SHA-256 of its identity bundle when available.
+#   `cass pack "error" --json` carries the shared interpretation in
+#   `_meta.effective` ("command": "pack", without search-only model or daemon fields),
 #   with home-directory paths, private hosts and secrets redacted like the rest
 #   of the pack (the db_path above reads "[REDACTED_PATH]/agent_search.db").
 
@@ -1362,12 +1374,33 @@ cass swarm status --json
 # Advisory packet for one bead; still create real reservations and Beads updates yourself
 cass swarm work-packet --json --bead coding_agent_session_search-example
 
+# Find prior messages that mention this exact Bead in the indexed workspace
+cass swarm context-pack --json --bead coding_agent_session_search-example \
+  --workspace "$(pwd)" --source local --max-tokens 1200 --timeout 5000
+
 # Coordination hygiene check before closeout or takeover review
 cass swarm lint --json --bead coding_agent_session_search-example
 
 # Read-only sibling dependency drift sentinel
 cass swarm dependency-drift --json
 ```
+
+`context-pack` requires both a Bead ID and an exact workspace for a live
+search. The default source ID is `local`. It checks up to 32 lexical hits
+against the current archive, excluding child IDs and messages flagged by
+the redaction policy. It never refreshes an index or loads a semantic model.
+Each selected `citation` identifies a source, conversation and one-based
+message. To reopen it, match those fields against `source_id`,
+`conversation_id` and `line_number` in a local search of the same archive,
+then use that hit's source path and `view --message-index`. The shared
+context pack omits filesystem paths.
+
+A successful search with no exact mentions reports zero candidates.
+Missing scope, unavailable data or an expired deadline returns `partial`
+with a null candidate count and a reason in `degradation.reason`.
+An unverified hit or reaching the 32-hit limit makes the result partial
+even when other citations pass. In those cases the count covers only
+verified matches in the bounded search.
 
 `swarm status`, `swarm work-packet`, `swarm lint`, `swarm evidence`,
 `swarm proof-debt` and `swarm failure-patterns` collect the same bounded
@@ -3626,7 +3659,9 @@ Five more commands are dispatched before the main parser (registered via `allow_
 
 | Command | Purpose |
 |---------|---------|
-| `serve --stdio [--mcp] (--data-dir DIR \| --index PATH)` | Persistent search service: reuses one read-only lexical index reader across a stream of newline-delimited JSON requests (or MCP with `--mcp`), with per-request deadlines (`--request-timeout-ms`), cross-process reader admission (`--admission-dir`, `--admission-slots`) and a resident-memory cap (`--max-resident-mib`). Search, status and startup never open the canonical database; `--db` opts in to canonical `view`/`view_batch` requests. Operations: `search`, `semantic_search`, `refine`, `view`, `view_batch`, `status`, `reload`, `unload`, `shutdown`. `search` is lexical; `semantic_search` needs `--semantic-embedder minilm\|multilingual-minilm\|hash\|external` plus `--data-dir` and `--db` (external also requires explicit endpoint consent), and `refine` needs `--reranker-model PATH` (installed local assets only, never downloaded). See `docs/SEARCH_SERVICE.md` |
+| `serve --stdio [--mcp] (--data-dir DIR \| --index PATH)` | Persistent search service for newline-delimited JSON or MCP. Reuses one read-only lexical reader for `search` with per-request deadlines (`--request-timeout-ms`), shared reader admission (`--admission-dir`, `--admission-slots`) and a memory cap (`--max-resident-mib`). Startup and `status` leave the database unopened. See [service configuration](docs/SEARCH_SERVICE.md) for `reload`, `unload` and `shutdown`. |
+| `serve --stdio --data-dir DIR --db PATH` | Enables canonical `view`, `view_batch` and [transcript paging](docs/CANONICAL_TRANSCRIPT_PAGING.md). These operations refuse messages requiring credential redaction. Transcript pages return up to 32 KiB and inspect complete bodies up to 8 MiB. For a protected rendering use `cass view` with `--message-index`. |
+| `serve --stdio --data-dir DIR --db PATH --semantic-embedder minilm\|multilingual-minilm\|hash\|external` | Enables `semantic_search`. External providers require explicit endpoint consent. To enable `refine`, supply `--reranker-model PATH` pointing to installed local assets. The service never downloads reranker models. |
 | `archive export\|verify\|search\|view\|import` | Bounded, versioned logical archive of the canonical rows: `export --output FILE --archive-id ID --include-private` streams a read-only snapshot to a new private JSONL file; `verify` checks framing, identities, counts and digest without a database; `search`/`view` read verified message bodies without restoring; `import` restores into a new database and never replaces an existing archive |
 | `codex-layout-migrate [--apply] [--json]` | Plan or apply canonical consolidation of duplicate Codex conversations caused by rollout path layout changes (`sessions/YYYY/MM/DD/...` vs flat rollouts) |
 | `lexical-quarantine [list\|inspect\|prune] [--json]` | Inspect or prune quarantined lexical index generations under `<data-dir>/quarantine/lexical/` |
@@ -3637,7 +3672,7 @@ Five more commands are dispatched before the main parser (registered via `allow_
 | Tool | Purpose |
 |------|---------|
 | `cass tui --asciicast FILE` | Record TUI output as an asciicast v2 artifact; there is no separate `cass cast` subcommand |
-| `scripts/bakeoff/cass_validation_e2e.sh` | Run the bake-off validation harness for lexical, semantic, hybrid, and reranked search scenarios |
+| [`scripts/bakeoff/cass_validation_e2e.sh`](docs/reference/cass_bakeoff_validation.md) | Score full questions with known answers. Check the requested search mode, model and applied reranker before accepting results. |
 | `scripts/bakeoff/cass_embedder_e2e.sh` | Exercise embedder bake-off flows against a generated validation corpus |
 | `scripts/bakeoff/cass_rerank_e2e.sh` | Exercise reranker bake-off flows and append results to the bake-off log |
 

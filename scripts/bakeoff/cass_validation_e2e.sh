@@ -11,36 +11,39 @@
 #   ./scripts/bakeoff/cass_validation_e2e.sh
 #
 # Environment:
-#   CASS_BIN             - cass binary/command (default: target/release/cass, target/debug/cass, or cass on PATH)
+#   CASS_BIN             - single cass executable (default: target/release/cass, target/debug/cass, or cass on PATH)
 #   CORPUS_PATH          - benchmark corpus JSON (default: /data/projects/xf/tests/fixtures/benchmark_corpus.json)
 #   DATA_DIR             - cass data dir to use (default: tmp/bakeoff_validation_<timestamp>)
-#   MAX_DOCS             - number of corpus docs to index (default: 500)
+#   MAX_DOCS             - number of corpus docs to index (default: all)
 #   MAX_QUERIES          - number of queries to evaluate (default: 50)
 #   LIMIT                - search limit (default: 10)
 #   MODE                 - search mode: semantic|hybrid|lexical (default: semantic)
 #   EMBEDDER             - embedder for index: hash, fastembed (default: fastembed)
-#   MODEL                - embedder model name for semantic search (default: empty/auto)
+#   MODEL                - pinned query model (defaults to the indexing model)
 #   RERANK               - set to 1 to enable reranking (default: 0)
 #   RERANKER             - reranker model name (optional)
-#   DAEMON               - set to 1 to enable daemon (default: 0)
-#   NO_DAEMON            - set to 1 to disable daemon (default: 0)
+#   EMBEDDING_FINGERPRINT - optional expected query embedder identity SHA-256
+#   DAEMON               - must be 0, daemon execution cannot be verified here
 #   NDCG_MIN             - minimum acceptable NDCG@10 (default: 0.25)
 #   LATENCY_P95_MAX_MS   - max acceptable p95 latency (default: 500)
-#   STRICT               - set to 1 to fail if thresholds not met (default: 1)
-#   SMOKE                - set to 1 for quick smoke run (overrides MAX_DOCS/MAX_QUERIES/LIMIT, disables doc append)
+#   STRICT               - 0 allows diagnostic runs only, never an eligible score
+#   SMOKE                - cap queries at 5, disable doc append and eligibility
+#   QUERY_SET            - full (default) or keyword (diagnostic control only)
+#   QUERY_TIMEOUT_S      - process deadline per question (default: 120)
 #   REPORT_JSON          - path for JSON report (default: <DATA_DIR>/validation_report.json)
 #   REPORT_DOC           - doc path to append summary (default: docs/reference/cass_bakeoff_validation.md)
-#   APPEND_DOCS          - set to 1 to append summary to docs (default: 1)
+#   APPEND_DOCS          - set to 1 to append a qualifying summary to docs (default: 0)
 
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
 CORPUS_PATH="${CORPUS_PATH:-/data/projects/xf/tests/fixtures/benchmark_corpus.json}"
 DATA_DIR="${DATA_DIR:-$REPO_ROOT/tmp/bakeoff_validation_$RUN_ID}"
-MAX_DOCS="${MAX_DOCS:-500}"
+MAX_DOCS="${MAX_DOCS:-all}"
 MAX_QUERIES="${MAX_QUERIES:-50}"
 LIMIT="${LIMIT:-10}"
 MODE="${MODE:-semantic}"
@@ -49,47 +52,24 @@ MODEL="${MODEL:-}"
 RERANK="${RERANK:-0}"
 RERANKER="${RERANKER:-}"
 DAEMON="${DAEMON:-0}"
-NO_DAEMON="${NO_DAEMON:-0}"
+NO_DAEMON="${NO_DAEMON:-1}"
+EMBEDDING_FINGERPRINT="${EMBEDDING_FINGERPRINT:-}"
 NDCG_MIN="${NDCG_MIN:-0.25}"
 LATENCY_P95_MAX_MS="${LATENCY_P95_MAX_MS:-500}"
 STRICT="${STRICT:-1}"
 SMOKE="${SMOKE:-0}"
 REPORT_JSON="${REPORT_JSON:-$DATA_DIR/validation_report.json}"
 REPORT_DOC="${REPORT_DOC:-$REPO_ROOT/docs/reference/cass_bakeoff_validation.md}"
-APPEND_DOCS="${APPEND_DOCS:-1}"
+APPEND_DOCS="${APPEND_DOCS:-0}"
+QUERY_SET="${QUERY_SET:-full}"
+QUERY_TIMEOUT_S="${QUERY_TIMEOUT_S:-120}"
 
 LOG_FILE="$DATA_DIR/validation.log"
 WORKSPACE_SLUG="${WORKSPACE_SLUG:--tmp-cass-validation}"
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
-
-log_info() { echo -e "${BLUE}[INFO]${NC} $*" | tee -a "$LOG_FILE"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $*" | tee -a "$LOG_FILE"; }
-log_fail() { echo -e "${RED}[FAIL]${NC} $*" | tee -a "$LOG_FILE"; }
-log_pass() { echo -e "${GREEN}[PASS]${NC} $*" | tee -a "$LOG_FILE"; }
-
-mkdir -p "$DATA_DIR"
-: > "$LOG_FILE"
-
-if [[ "$SMOKE" == "1" ]]; then
-    MAX_DOCS=200
-    MAX_QUERIES=20
-    LIMIT=5
-    APPEND_DOCS=0
-fi
-
+export QUERY_SET QUERY_TIMEOUT_S EMBEDDING_FINGERPRINT LOG_FILE
 export CORPUS_PATH DATA_DIR MAX_DOCS MAX_QUERIES LIMIT MODE EMBEDDER MODEL RERANK RERANKER DAEMON NO_DAEMON
 export NDCG_MIN LATENCY_P95_MAX_MS STRICT REPORT_JSON REPORT_DOC APPEND_DOCS RUN_ID WORKSPACE_SLUG SMOKE
-
-if [[ ! -f "$CORPUS_PATH" ]]; then
-    log_fail "Corpus file not found: $CORPUS_PATH"
-    exit 1
-fi
 
 if [[ -z "${CASS_BIN:-}" ]]; then
     if [[ -x "$REPO_ROOT/target/release/cass" ]]; then
@@ -99,170 +79,158 @@ if [[ -z "${CASS_BIN:-}" ]]; then
     elif command -v cass >/dev/null 2>&1; then
         CASS_BIN="$(command -v cass)"
     else
-        log_fail "cass binary not found. Build via rch, then rerun this script with CASS_BIN=/path/to/cass"
+        echo "cass binary not found. Set CASS_BIN to the executable path." >&2
         exit 1
     fi
 fi
 export CASS_BIN
 
-cass_cmd() {
-    # shellcheck disable=SC2086
-    $CASS_BIN "$@"
-}
-
-log_info "Cass validation run: $RUN_ID"
-log_info "Corpus: $CORPUS_PATH"
-log_info "Data dir: $DATA_DIR"
-log_info "Mode: $MODE"
-log_info "Embedder: $EMBEDDER"
-log_info "Model: ${MODEL:-auto}"
-log_info "Rerank: $RERANK (reranker: ${RERANKER:-auto})"
-log_info "Daemon: $DAEMON (no_daemon: $NO_DAEMON)"
-log_info "Docs: $REPORT_DOC"
-if [[ "$SMOKE" == "1" ]]; then
-    log_warn "Smoke mode enabled (MAX_DOCS=$MAX_DOCS, MAX_QUERIES=$MAX_QUERIES, LIMIT=$LIMIT, APPEND_DOCS=0)"
-fi
-log_info "Index isolation: HOME=$DATA_DIR (local-only), CASS_IGNORE_SOURCES_CONFIG=1"
-
-# If reranking is requested, ensure the local model bundle exists.
-RERANK_MISSING=0
-if [[ "$RERANK" == "1" ]]; then
-    RERANK_DIR="$DATA_DIR/models/ms-marco-MiniLM-L-6-v2"
-    REQUIRED_RERANK_FILES=(
-        "model.safetensors"
-        "tokenizer.json"
-        "config.json"
-        "special_tokens_map.json"
-        "tokenizer_config.json"
-    )
-    MISSING=()
-    for f in "${REQUIRED_RERANK_FILES[@]}"; do
-        if [[ ! -f "$RERANK_DIR/$f" ]]; then
-            MISSING+=("$f")
-        fi
-    done
-    if [[ ${#MISSING[@]} -gt 0 ]]; then
-        log_warn "Reranker model missing in $RERANK_DIR (${MISSING[*]}). Disabling rerank for this run."
-        RERANK=0
-        RERANKER=""
-        RERANK_MISSING=1
-    fi
-fi
-export RERANK_MISSING RERANK RERANKER
-
-# Generate Factory sessions from corpus
-log_info "Generating Factory sessions (max docs: $MAX_DOCS)"
-python3 - <<'PY' 2>&1 | tee -a "$LOG_FILE"
+# Read the corpus once. Indexing and every search use the same private home,
+# binary, immutable question sequence and relevance judgments.
+python3 - <<'PY'
+import hashlib
 import json
+import math
 import os
-from pathlib import Path
-from datetime import datetime, timezone
-
-corpus_path = Path(os.environ["CORPUS_PATH"])
-data_dir = Path(os.environ["DATA_DIR"])
-max_docs = int(os.environ.get("MAX_DOCS", "500"))
-workspace_slug = os.environ.get("WORKSPACE_SLUG", "-tmp-cass-validation")
-
-with corpus_path.open("r", encoding="utf-8") as f:
-    corpus = json.load(f)
-
-docs = corpus.get("corpus", [])[:max_docs]
-
-sessions_root = data_dir / ".factory" / "sessions" / workspace_slug
-sessions_root.mkdir(parents=True, exist_ok=True)
-
-now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-for doc in docs:
-    doc_id = str(doc.get("id", "unknown"))
-    text = doc.get("text", "")
-    session_path = sessions_root / f"{doc_id}.jsonl"
-
-    session_start = {
-        "type": "session_start",
-        "id": doc_id,
-        "title": f"cass-validation {doc_id}",
-        "owner": "cass_validation",
-        "cwd": "/tmp/cass_validation",
-    }
-    message = {
-        "type": "message",
-        "timestamp": now,
-        "message": {
-            "role": "assistant",
-            "content": text,
-        },
-    }
-
-    with session_path.open("w", encoding="utf-8") as out:
-        out.write(json.dumps(session_start, ensure_ascii=False))
-        out.write("\n")
-        out.write(json.dumps(message, ensure_ascii=False))
-        out.write("\n")
-
-print(f"Wrote {len(docs)} session files to {sessions_root}")
-PY
-
-# Index data
-log_info "Running cass index"
-INDEX_ARGS=("index" "--full" "--data-dir" "$DATA_DIR" "--json")
-if [[ "$MODE" == "semantic" || "$MODE" == "hybrid" ]]; then
-    INDEX_ARGS+=("--semantic" "--embedder" "$EMBEDDER")
-fi
-
-INDEX_OUTPUT="$DATA_DIR/index_output.json"
-if HOME="$DATA_DIR" CASS_IGNORE_SOURCES_CONFIG=1 cass_cmd "${INDEX_ARGS[@]}" >"$INDEX_OUTPUT" 2>>"$LOG_FILE"; then
-    log_pass "Index completed"
-else
-    log_fail "Index failed (see $LOG_FILE)"
-    exit 1
-fi
-
-# Compute metrics with python (runs cass search for each query)
-log_info "Running validation queries (max queries: $MAX_QUERIES, limit: $LIMIT)"
-python3 - <<'PY' 2>&1 | tee -a "$LOG_FILE"
-import json
-import os
-import shlex
+import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
 from datetime import datetime, timezone
 
-corpus_path = Path(os.environ["CORPUS_PATH"])
-data_dir = os.environ["DATA_DIR"]
-limit = int(os.environ.get("LIMIT", "10"))
-mode = os.environ.get("MODE", "semantic")
-model = os.environ.get("MODEL", "").strip()
-rerank = os.environ.get("RERANK", "0") == "1"
-reranker = os.environ.get("RERANKER", "").strip()
-rerank_missing = os.environ.get("RERANK_MISSING", "0") == "1"
-daemon = os.environ.get("DAEMON", "0") == "1"
-no_daemon = os.environ.get("NO_DAEMON", "0") == "1"
-max_queries = int(os.environ.get("MAX_QUERIES", "50"))
-ndcg_min = float(os.environ.get("NDCG_MIN", "0.25"))
-latency_p95_max_ms = float(os.environ.get("LATENCY_P95_MAX_MS", "500"))
-strict = os.environ.get("STRICT", "1") == "1"
-report_json = Path(os.environ["REPORT_JSON"])
-run_id = os.environ.get("RUN_ID", "unknown")
+cfg = os.environ
+data = Path(cfg["DATA_DIR"]).resolve()
+report_file = Path(cfg["REPORT_JSON"]).absolute()
+scores_file = report_file.with_name("per_query_scores.json")
+mode = cfg["MODE"]
+rerank = cfg["RERANK"] == "1"
+strict = cfg["STRICT"] == "1"
+smoke = cfg["SMOKE"] == "1"
+keyword = cfg["QUERY_SET"] == "keyword"
+reranker_id = "ms-marco-minilm-l6-v2"
+models = {"hash": "fnv1a-384", "minilm": "minilm-384",
+          "multilingual-minilm": "multilingual-minilm-384"}
+index_model = {"fastembed": "minilm"}.get(cfg["EMBEDDER"], cfg["EMBEDDER"])
+model = cfg["MODEL"] or index_model
+env = dict(PATH="/usr/bin:/bin", LANG="C.UTF-8", HOME=str(data),
+           XDG_DATA_HOME=str(data / "share"), XDG_CONFIG_HOME=str(data / "config"),
+           XDG_CACHE_HOME=str(data / "cache"), TMPDIR=str(data), CASS_DATA_DIR=str(data),
+           CASS_IGNORE_SOURCES_CONFIG="1", CASS_AUTO_REFRESH="0",
+           CODING_AGENT_SEARCH_NO_UPDATE_PROMPT="1")
 
-base_cmd = shlex.split(os.environ.get("CASS_BIN", "cass"))
 
-with corpus_path.open("r", encoding="utf-8") as f:
-    corpus = json.load(f)
+class Invalid(Exception):
+    """Only fixed diagnostic codes may reach the report."""
 
-queries = corpus.get("queries", [])[:max_queries]
-doc_ids = {str(d.get("id")) for d in corpus.get("corpus", [])[:int(os.environ.get("MAX_DOCS", "500"))]}
 
-latencies = []
-ndcg_scores = []
-per_query = []
-errors = []
+def require(condition, code):
+    if not condition:
+        raise Invalid(code)
+
+
+def parse(raw):
+    def unique(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), "duplicate-key")
+        return fields
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_new(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        print(json.dumps(value, indent=2, allow_nan=False), file=stream)
+
+
+def freeze(raw, max_queries):
+    corpus = parse(raw)
+    docs = corpus["corpus"]
+    require(isinstance(docs, list) and docs and isinstance(corpus["queries"], list),
+            "invalid-corpus")
+    cap = len(docs) if cfg["MAX_DOCS"] == "all" else int(cfg["MAX_DOCS"])
+    require(cap > 0, "invalid-doc-limit")
+    known = set()
+    ids = {}
+    for pos, doc in enumerate(docs):
+        key = doc["id"]
+        require(type(key) in (str, int) and str(key).strip() and str(key) not in known,
+                "invalid-document-id")
+        known.add(str(key))
+        if pos >= cap:
+            continue
+        require(isinstance(doc["text"], str) and doc["text"].strip(), "empty-document")
+        ids[str(key)] = f"d{pos:06d}"
+    questions = []
+    seen = set()
+    for pos, item in enumerate(corpus["queries"][:max_queries]):
+        text = item["text"]
+        require(isinstance(text, str) and text.strip() and "\0" not in text, "empty-query")
+        if "id" in item:
+            key = item["id"]
+            require(type(key) in (str, int) and str(key).strip() and str(key) not in seen,
+                    "invalid-query-id")
+            seen.add(str(key))
+        truth = {}
+        for key, grade in item["relevants"].items():
+            require(key in known, "unknown-truth-id")
+            require(type(grade) in (int, float) and 0 <= grade <= 100, "invalid-relevance")
+            if key in ids and grade > 0:
+                truth[ids[key]] = grade
+        questions.append((f"q{pos:06d}", text.split()[0] if keyword else text, truth))
+    require(questions, "empty-cohort")
+    return docs[:cap], ids, questions
+
+
+def verified_assets(binary, name):
+    # A successful verify command can still report a missing or broken model.
+    # Use the candidate's pinned manifest. Never repair or download anything.
+    proc = subprocess.run([binary, "models", "verify", "--model", name, "--data-dir", data, "--json"],
+                          cwd=data, env=env, capture_output=True, timeout=120, check=False)
+    require(proc.returncode == 0, "verification-failed")
+    result = parse(proc.stdout)
+    kind = "reranker" if name == "ms-marco" else "embedder"
+    require(result.get("files"), "missing-" + kind)
+    require(result["all_valid"] is True, "invalid-" + kind)
+    assets = {}
+    for item in result["files"]:
+        key = item["local_name"]
+        require(item["valid"] is True and item["actual_sha256"] == item["expected_sha256"]
+                and re.fullmatch("[0-9a-f]{64}", item["actual_sha256"])
+                and re.fullmatch("[a-zA-Z0-9_.-]+", key) and key not in assets, "invalid-" + kind)
+        assets[key] = item["actual_sha256"]
+    require({"model.safetensors", "tokenizer.json"}.issubset(assets), "invalid-" + kind)
+    return assets
+
+
+def index(binary, docs, ids, root):
+    root.mkdir(parents=True)
+    for doc in docs:
+        key = ids[str(doc["id"])]
+        start = dict(type="session_start", id=key, title="validation", owner="cass_validation",
+                     cwd="/tmp/cass_validation")
+        message = dict(type="message", timestamp="2026-01-01T00:00:00Z",
+                       message=dict(role="assistant", content=doc["text"]))
+        with (root / f"{key}.jsonl").open("x", encoding="utf-8") as out:
+            print(json.dumps(start), json.dumps(message), sep="\n", file=out)
+    args = [binary, "index", "--full", "--data-dir", data, "--json"]
+    if mode != "lexical":
+        args += ["--semantic", "--embedder", cfg["EMBEDDER"]]
+    proc = subprocess.run(args, cwd=data, env=env, capture_output=True, timeout=1800, check=False)
+    require(proc.returncode == 0, "index-failed")
+    result = parse(proc.stdout)
+    require(result["success"] is True and result["indexing_stats"]["scan_had_errors"] is False
+            and not result.get("warnings") and not result.get("warning")
+            and result["quarantined_conversations"] == 0
+            and result["conversations"] == result["messages"] == len(docs), "partial-index")
 
 
 def dcg_at_k(rels, k):
     out = 0.0
-    import math
     for i, rel in enumerate(rels[:k]):
         rel = rel if (isinstance(rel, (int, float)) and rel == rel) else 0.0
         if rel < 0:
@@ -295,188 +263,194 @@ def percentile(values, pct):
     return float(values[f] + (values[c] - values[f]) * (k - f))
 
 
-for q in queries:
-    q_raw = str(q.get("text", "")).strip()
-    if not q_raw:
-        continue
-    # Extract the topic keyword (first word) from synthetic queries like "metrics search query 0"
-    # This matches how the corpus generator creates queries: f"{topic} search query {i}"
-    q_text = q_raw.split()[0] if q_raw else q_raw
-    relevants = q.get("relevants", {}) or {}
-    relevants = {k: v for k, v in relevants.items() if str(k) in doc_ids}
-    ideal_rels = list(relevants.values())
+def verify(payload, text, files, row):
+    meta = payload["_meta"]
+    effective = meta["effective"]
+    require(payload["query"] == effective["query"] == text
+            and effective["auto_corrections"] == [] and effective["query_recoveries"] == [],
+            "query-changed")
+    require(effective["db_path"] == str(data / "agent_search.db")
+            and effective["daemon"]["use_existing"] is False, "scope-changed")
+    require(meta["timed_out"] is False and payload["budget"]["timed_out"] is False
+            and payload["budget"]["skipped_sections"] == []
+            and payload["hits_clamped"] is False, "partial-query")
+    require(not payload.get("warnings") and not meta.get("warnings")
+            and not payload.get("warning") and not meta.get("warning"), "query-warning")
+    require(meta["requested_search_mode"] == meta["search_mode"] == mode
+            and meta["mode_defaulted"] is False and meta["semantic_refinement"] is (mode != "lexical")
+            and all(meta[field] is None for field in ("fallback_tier", "fallback_reason",
+                    "semantic_fallback_reason", "lexical_degrade_reason"))
+            and meta["wildcard_fallback"] is False, "mode-degraded")
+    phases = meta["query_plan"]["phases"]
+    for leg in ("lexical", "semantic"):
+        require([p["realized"] for p in phases if p["phase"] == leg] == [mode in (leg, "hybrid")],
+                "missing-search-leg")
+    fresh = meta["index_freshness"]
+    require(fresh["fresh"] is True and fresh["partial"] is False
+            and fresh["rebuilding"] is False and fresh["pending_sessions"] == 0, "stale-index")
+    row["mode"] = mode
+    if mode != "lexical":
+        coverage = meta["semantic_coverage"]
+        require(coverage["status"] == "complete" and coverage["excluded_candidates"] == 0
+                and coverage["published_mutation_seq"] == coverage["current_mutation_seq"]
+                and coverage["published_max_message_id"] == coverage["current_max_message_id"]
+                and re.fullmatch("[0-9a-f]{64}", coverage["generation"])
+                and coverage["candidate_window_limited"] is False, "partial-semantic-coverage")
+        fingerprint = effective.get("embedding_fingerprint")
+        require(effective.get("embedder_id") == models[model]
+                and isinstance(fingerprint, str) and re.fullmatch("[0-9a-f]{64}", fingerprint),
+                "unverified-embedder")
+        require(not cfg["EMBEDDING_FINGERPRINT"] or cfg["EMBEDDING_FINGERPRINT"] == fingerprint,
+                "wrong-embedder-fingerprint")
+        row.update(embedder_id=models[model], embedding_fingerprint=fingerprint,
+                   generation=coverage["generation"])
+    require(effective.get("rerank_requested", False) is rerank
+            and effective.get("reranker_id") == (reranker_id if rerank else None),
+            "unverified-reranker")
+    row["reranker_id"] = effective.get("reranker_id")
+    hits = payload["hits"]
+    require(isinstance(hits, list) and len(hits) == payload["count"] <= limit, "invalid-hit-count")
+    ranks = []
+    for hit in hits:
+        key = files.get(hit["source_path"])
+        require(key and key not in ranks and hit["line_number"] == 1
+                and hit["source_id"] == "local" and hit["agent"] == "factory", "invalid-hit")
+        ranks.append(key)
+    row.update(ranks=ranks, hits=len(ranks))
 
-    cmd = base_cmd + [
-        "search",
-        q_text,
-        "--limit",
-        str(limit),
-        "--robot",
-        "--fields",
-        "minimal",
-        "--data-dir",
-        data_dir,
-        "--mode",
-        mode,
-    ]
 
-    if model:
-        cmd += ["--model", model]
+def measure(binary, text, files, row):
+    args = [binary, "search", "--robot", "--robot-meta", "--fields", "minimal",
+            "--no-maintenance", "--no-daemon", "--mode", mode, "--limit", str(limit),
+            "--data-dir", data]
+    if mode != "lexical":
+        args += ["--model", model]
     if rerank:
-        cmd += ["--rerank"]
-    if reranker:
-        cmd += ["--reranker", reranker]
-    if daemon:
-        cmd += ["--daemon"]
-    if no_daemon:
-        cmd += ["--no-daemon"]
-
-    # Pass CASS_DATA_DIR to ensure cass finds the correct index
-    env = os.environ.copy()
-    env["CASS_DATA_DIR"] = data_dir
-
+        args += ["--rerank", "--reranker", cfg["RERANKER"] or "ms-marco"]
     start = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    elapsed_ms = (time.perf_counter() - start) * 1000.0
-
-    if proc.returncode != 0:
-        errors.append({"query": q_text, "error": proc.stderr.strip()})
-        per_query.append({
-            "query": q_text,
-            "ndcg_at_10": 0.0,
-            "latency_ms": elapsed_ms,
-            "hits": 0,
-            "error": proc.stderr.strip(),
-        })
-        latencies.append(elapsed_ms)
-        ndcg_scores.append(0.0)
-        continue
-
     try:
-        payload = json.loads(proc.stdout.strip() or "{}")
-    except json.JSONDecodeError as e:
-        errors.append({"query": q_text, "error": f"json parse error: {e}"})
-        per_query.append({
-            "query": q_text,
-            "ndcg_at_10": 0.0,
-            "latency_ms": elapsed_ms,
-            "hits": 0,
-            "error": f"json parse error: {e}",
-        })
-        latencies.append(elapsed_ms)
-        ndcg_scores.append(0.0)
-        continue
+        proc = subprocess.run([*args, "--", text], cwd=data, env=env, capture_output=True,
+                              timeout=timeout, check=False)
+    finally:
+        row["latency_ms"] = (time.perf_counter() - start) * 1000
+    row["exit"] = proc.returncode
+    require(proc.returncode == 0 and not proc.stderr.strip(), "query-failed-or-warned")
+    verify(parse(proc.stdout), text, files, row)
 
-    hits = payload.get("hits", []) or []
-    ranked_rels = []
-    for hit in hits[:limit]:
-        source_path = str(hit.get("source_path", ""))
-        doc_id = Path(source_path).stem
-        ranked_rels.append(float(relevants.get(doc_id, 0.0)))
 
-    score = ndcg_at_k(ranked_rels, ideal_rels, 10)
-    latencies.append(elapsed_ms)
-    ndcg_scores.append(score)
+def problem(exc):
+    if isinstance(exc, Invalid):
+        return str(exc)
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "timeout"
+    return type(exc).__name__
 
-    per_query.append({
-        "query": q_text,
-        "ndcg_at_10": score,
-        "latency_ms": elapsed_ms,
-        "hits": len(hits),
-    })
 
-avg_ndcg = sum(ndcg_scores) / len(ndcg_scores) if ndcg_scores else 0.0
-p50 = percentile(latencies, 50)
-p95 = percentile(latencies, 95)
-
+failures = (Invalid, ValueError, KeyError, TypeError, AttributeError, OSError,
+            OverflowError, RecursionError, subprocess.SubprocessError)
+rows = []
 warnings = []
-eligible = True
-if avg_ndcg < ndcg_min:
-    eligible = False
-    warnings.append(f"ndcg_at_10 below threshold ({avg_ndcg:.4f} < {ndcg_min})")
-if p95 > latency_p95_max_ms:
-    eligible = False
-    warnings.append(f"latency_p95 above threshold ({p95:.2f}ms > {latency_p95_max_ms}ms)")
-if errors:
-    warnings.append(f"query errors: {len(errors)}")
-if rerank_missing:
-    warnings.append("reranker model missing; rerank disabled")
-if not strict:
-    warnings.append("cutoff exception: STRICT=0")
+report = dict(run_id=cfg["RUN_ID"], timestamp=datetime.now(timezone.utc).isoformat(),
+              eligible=False, query_count=0, warnings=warnings, rerank=rerank, smoke=smoke,
+              strict=strict, ndcg_at_10=None, latency_ms_p50=None, latency_ms_p95=None)
+data.mkdir(parents=True, exist_ok=True)
+if any(entry.name != "models" for entry in data.iterdir()):
+    raise SystemExit("Use a fresh DATA_DIR containing at most a models directory")
+outputs = {report_file.resolve(), scores_file.resolve(), Path(cfg["LOG_FILE"]).resolve()}
+if len(outputs) != 3 or any(path.exists() for path in outputs) or Path(cfg["REPORT_DOC"]).resolve() in outputs:
+    raise SystemExit("Use new, distinct report paths")
+report_file.parent.mkdir(parents=True, exist_ok=True)
+try:
+    require(all(cfg[key] in ("0", "1") for key in
+                ("RERANK", "DAEMON", "NO_DAEMON", "STRICT", "SMOKE", "APPEND_DOCS")), "bad-switch")
+    require(mode in ("lexical", "semantic", "hybrid"), "unknown-mode")
+    require(cfg["QUERY_SET"] in ("full", "keyword"), "unknown-query-set")
+    require(cfg["DAEMON"] == "0" and cfg["NO_DAEMON"] == "1", "daemon-execution-unverifiable")
+    if mode == "lexical":
+        require(not cfg["MODEL"] and not cfg["EMBEDDING_FINGERPRINT"], "incompatible-model")
+    else:
+        require(model == index_model and model in models, "incompatible-model")
+        require(not cfg["EMBEDDING_FINGERPRINT"]
+                or re.fullmatch("[0-9a-f]{64}", cfg["EMBEDDING_FINGERPRINT"]), "invalid-fingerprint")
+    require(not cfg["RERANKER"] or (rerank and cfg["RERANKER"].lower() in
+            ("ms-marco", "ms-marco-minilm", "ms-marco-minilm-l-6-v2", reranker_id)),
+            "incompatible-reranker")
+    slug = cfg["WORKSPACE_SLUG"]
+    require(re.fullmatch("[-a-zA-Z0-9_]+", slug), "invalid-workspace")
+    limit, cap = int(cfg["LIMIT"]), int(cfg["MAX_QUERIES"])
+    timeout = float(cfg["QUERY_TIMEOUT_S"])
+    require(limit >= 10 and cap > 0 and math.isfinite(timeout) and timeout > 0, "invalid-limits")
+    floor, ceiling = float(cfg["NDCG_MIN"]), float(cfg["LATENCY_P95_MAX_MS"])
+    require(0.25 <= floor <= 1 and 0 < ceiling <= 500, "invalid-thresholds")
+    report.update(mode=mode, query_set=cfg["QUERY_SET"], limit=limit, daemon=False, no_daemon=True,
+                  model_id=model if mode != "lexical" else None, reranker=reranker_id if rerank else None,
+                  ndcg_min=floor, latency_p95_max_ms=ceiling, query_timeout_s=timeout)
+    binary = Path(shutil.which(cfg["CASS_BIN"]) or cfg["CASS_BIN"]).resolve(strict=True)
+    report["binary_sha256"] = digest(binary)
+    corpus_file = Path(cfg["CORPUS_PATH"])
+    raw = corpus_file.read_bytes()
+    report["corpus_hash"] = hashlib.sha256(raw).hexdigest()
+    docs, ids, questions = freeze(raw, min(cap, 5) if smoke else cap)
+    rows = [dict(query_id=key, truth=truth, status="not-run") for key, _, truth in questions]
+    report.update(query_count=len(rows), document_count=len(docs),
+                  cohort_sha256=hashlib.sha256(json.dumps(questions, sort_keys=True).encode()).hexdigest())
+    require(all(row["truth"] for row in rows), "empty-truth")
+    if rerank:
+        report["reranker_assets"] = verified_assets(binary, "ms-marco")
+    if mode != "lexical" and model != "hash":
+        report["embedder_assets"] = verified_assets(binary, model)
+    root = data / ".factory" / "sessions" / slug
+    began = time.perf_counter()
+    index(binary, docs, ids, root)
+    report["index_ms"] = (time.perf_counter() - began) * 1000
+    files = {str(root / f"{key}.jsonl"): key for key in ids.values()}
+    for (_, text, truth), row in zip(questions, rows, strict=True):
+        try:
+            measure(binary, text, files, row)
+            gains = [truth.get(key, 0) for key in row["ranks"]]
+            row.update(status="ok", ndcg_at_10=ndcg_at_k(gains, truth.values(), 10))
+        except failures as exc:
+            row.update(status="failed", error=problem(exc))
+    require(digest(binary) == report["binary_sha256"], "binary-changed")
+    require(digest(corpus_file) == report["corpus_hash"], "corpus-changed")
+    if rerank:
+        require(report["reranker_assets"] == verified_assets(binary, "ms-marco"), "reranker-changed")
+    if "embedder_assets" in report:
+        require(report["embedder_assets"] == verified_assets(binary, model), "embedder-changed")
+    require(all(row["status"] == "ok" for row in rows), "incomplete-cohort")
+    require(len({row.get("embedding_fingerprint") for row in rows}) == 1, "mixed-embedders")
+    require(len({row.get("generation") for row in rows}) == 1, "mixed-generations")
+    latencies = [row["latency_ms"] for row in rows]
+    score = sum(row["ndcg_at_10"] for row in rows) / len(rows)
+    p95 = percentile(latencies, 95)
+    report.update(ndcg_at_10=score, latency_ms_p50=percentile(latencies, 50), latency_ms_p95=p95,
+                  embedding_fingerprint=rows[0].get("embedding_fingerprint"))
+    if score < floor:
+        warnings.append("ndcg-below-floor")
+    if p95 > ceiling:
+        warnings.append("latency-above-ceiling")
+except failures as exc:
+    warnings.append(problem(exc))
 
-report = {
-    "model_id": model or "auto",
-    "corpus_hash": __import__("hashlib").sha256(corpus_path.read_bytes()).hexdigest(),
-    "ndcg_at_10": round(avg_ndcg, 6),
-    "latency_ms_p50": int(round(p50)),
-    "latency_ms_p95": int(round(p95)),
-    "eligible": eligible,
-    "warnings": warnings,
-    "run_id": run_id,
-    "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-    "query_count": len(ndcg_scores),
-    "mode": mode,
-    "limit": limit,
-    "data_dir": data_dir,
-    "rerank": rerank,
-    "reranker": reranker or None,
-    "daemon": daemon,
-    "no_daemon": no_daemon,
-}
-
-report_json.parent.mkdir(parents=True, exist_ok=True)
-report_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-
-# Write per-query diagnostics
-per_query_path = report_json.with_name("per_query_scores.json")
-per_query_path.write_text(json.dumps(per_query, indent=2), encoding="utf-8")
-
-print(f"Report written to: {report_json}")
-print(f"Per-query scores: {per_query_path}")
-print(f"NDCG@10: {avg_ndcg:.4f} | p50: {p50:.2f}ms | p95: {p95:.2f}ms | eligible: {eligible}")
-
-if strict and not eligible:
+diagnostic = smoke or keyword or not strict or (mode != "lexical" and model == "hash")
+report["diagnostic_only"] = diagnostic
+report["eligible"] = not warnings and not diagnostic
+report["completed_queries"] = sum(row["status"] == "ok" for row in rows)
+write_new(scores_file, rows)
+report["scores_sha256"] = digest(scores_file)
+write_new(Path(cfg["LOG_FILE"]), report)
+write_new(report_file, report)
+print(json.dumps(report))
+if warnings and (strict or report["ndcg_at_10"] is None):
     raise SystemExit(2)
+if report["eligible"] and cfg["APPEND_DOCS"] == "1":
+    doc = Path(cfg["REPORT_DOC"])
+    if not doc.is_file():
+        raise SystemExit("No existing report document to append to")
+    with doc.open("a", encoding="utf-8") as stream:
+        print(f"\n## Run {report['run_id']}\n", file=stream)
+        for key in ("timestamp", "binary_sha256", "corpus_hash", "cohort_sha256", "scores_sha256",
+                    "document_count", "query_count", "model_id", "embedding_fingerprint", "mode",
+                    "reranker", "ndcg_at_10", "latency_ms_p50", "latency_ms_p95", "eligible"):
+            print(f"- {key} = {report[key]}", file=stream)
 PY
-
-# Append to docs if requested
-if [[ "$APPEND_DOCS" == "1" ]]; then
-    if [[ -f "$REPORT_DOC" ]]; then
-        log_info "Appending summary to $REPORT_DOC"
-        python3 - <<'PY' >> "$REPORT_DOC"
-import json
-import os
-from datetime import datetime, timezone
-
-report_path = os.environ["REPORT_JSON"]
-run_id = os.environ.get("RUN_ID", "unknown")
-
-with open(report_path, "r", encoding="utf-8") as f:
-    report = json.load(f)
-
-stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-print("\n## Run " + run_id)
-print(f"- Timestamp: {stamp}")
-print(f"- Model: {report.get('model_id')}")
-print(f"- Mode: {report.get('mode')}")
-print(f"- Rerank: {report.get('rerank')} (reranker: {report.get('reranker')})")
-print(f"- Daemon: {report.get('daemon')} (no_daemon: {report.get('no_daemon')})")
-print(f"- NDCG@10: {report.get('ndcg_at_10')}")
-print(f"- Latency p50: {report.get('latency_ms_p50')} ms")
-print(f"- Latency p95: {report.get('latency_ms_p95')} ms")
-print(f"- Eligible: {report.get('eligible')}")
-
-warnings = report.get("warnings", []) or []
-if warnings:
-    print("- Warnings:")
-    for w in warnings:
-        print(f"  - {w}")
-PY
-    else
-        log_warn "Report doc not found: $REPORT_DOC (skipping append)"
-    fi
-fi
-
-log_info "Validation complete"
-log_warn "Temp data dir preserved: $DATA_DIR (remove manually if desired)"

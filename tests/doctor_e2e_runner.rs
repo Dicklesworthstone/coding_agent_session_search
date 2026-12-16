@@ -2408,7 +2408,7 @@ fn doctor_e2e_runner_cleanup_low_disk_prunes_only_derived_and_logs() {
         "pass-13 cleanup-apply must journal exactly one run dir; got: {journal_paths:?}"
     );
     // Deeper assertion: read the on-disk journal file and verify it carries
-    // the canonical schema_version=1 RunStarted record, a Mutation record
+    // the schema_version=2 RunStarted record, a durable intent, a Mutation record
     // with the pass-13 `prune-cleanup-target` op label, and a RunEnded
     // record whose `exit_code_kind` reflects the applied outcome.
     let journal_relative = journal_paths[0].clone();
@@ -2425,6 +2425,33 @@ fn doctor_e2e_runner_cleanup_low_disk_prunes_only_derived_and_logs() {
             journal_path.display()
         )
     });
+    let records = journal_body
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("every cleanup journal line must parse");
+    let [start, intent, mutation, end]: &[serde_json::Value; 4] = records
+        .as_slice()
+        .try_into()
+        .expect("one cleanup action must have four ordered journal records");
+    assert_eq!(start["schema_version"], 2);
+    assert_eq!(start["kind"], "run-started");
+    assert_eq!(intent["kind"], "cleanup-intent");
+    assert_eq!(mutation["kind"], "mutation");
+    assert_eq!(end["kind"], "run-ended");
+    assert!(cleanup["journal_run_id"].is_string());
+    assert!(
+        records
+            .iter()
+            .all(|r| r["run_id"] == cleanup["journal_run_id"])
+    );
+    assert_eq!(
+        intent["action_id"],
+        cleanup["actions"][0]["mutation_receipt"]["action_id"]
+    );
+    assert_eq!(intent["operation_id"], mutation["fm_id"]);
+    assert_eq!(intent["path"], mutation["path"]);
+    assert_eq!(intent["started_at_ms"], mutation["started_at_ms"]);
     assert!(
         journal_body.contains("\"kind\":\"run-started\""),
         "pass-13 journal must contain RunStarted: {journal_body}"

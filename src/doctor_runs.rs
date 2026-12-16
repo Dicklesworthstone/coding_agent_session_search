@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 /// Schema version of the per-run artifact layout. Bumped on layout changes
 /// (e.g., adding new sibling files within `<run-id>/`).
-pub(crate) const RUN_ARTIFACT_SCHEMA_VERSION: u32 = 1;
+pub(crate) const RUN_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 
 /// Stable directory name for per-run artifacts under `<data_dir>/.doctor/`.
 pub(crate) const RUNS_DIRNAME: &str = "runs";
@@ -65,11 +65,9 @@ pub(crate) const LATEST_LINK_NAME: &str = "latest";
 
 /// A content-addressed identifier for a single `cass doctor` invocation.
 ///
-/// Format: `<ISO8601-with-dashes>__<6-hex-of-sha256(target_sha + iso_seconds)>`.
-/// Determinism: two invocations within the same wall-clock second on the same
-/// `target_sha` produce the same id; the second one will refuse to create the
-/// dir (it already exists) and the caller must wait one second or pass an
-/// explicit override.
+/// The prefix has second precision. The suffix hashes the seed and millisecond
+/// timestamp. Cleanup also includes the process ID in its seed and exclusively
+/// creates the action log so a collision cannot append to another run.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct RunId(String);
 
@@ -270,6 +268,15 @@ pub(crate) enum ActionRecord {
         applied_action_count: usize,
         ended_at_ms: i64,
     },
+    /// Durable before pruning. The corresponding Mutation retains the v1
+    /// wire format and matches on run, plan, path and start time.
+    CleanupIntent {
+        run_id: String,
+        operation_id: String,
+        action_id: String,
+        path: String,
+        started_at_ms: i64,
+    },
     /// One mutation receipt — the canonical record of a single disk write.
     Mutation {
         run_id: String,
@@ -354,18 +361,118 @@ pub(crate) fn append_band_completed(
 /// the atomicity guarantee. Pass-12+ may switch to `pwrite` + explicit
 /// file-locking if larger records are needed.
 pub(crate) fn append_action(run_dir: &Path, rec: &ActionRecord) -> std::io::Result<()> {
-    use std::io::Write;
     let path = run_dir.join(ACTIONS_JSONL_NAME);
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)?;
+    write_record(&mut file, rec)
+}
+
+fn write_record(file: &mut fs::File, rec: &ActionRecord) -> io::Result<()> {
+    use std::io::Write;
     let mut line = serde_json::to_string(rec)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     line.push('\n');
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
     Ok(())
+}
+
+/// Keep one file open from the exclusive run opener through the last receipt.
+/// An append failure must stop the run, including after a partial JSON line.
+pub(crate) struct CleanupJournal {
+    run_id: RunId,
+    path: PathBuf,
+    file: fs::File,
+    written: u64,
+    targets: std::collections::HashSet<PathBuf>,
+}
+
+impl CleanupJournal {
+    pub(crate) fn start(data_dir: &Path, target_sha: &str) -> io::Result<Self> {
+        let now = current_unix_ms();
+        let seed = format!("{target_sha}-cleanup-{}-{now}", std::process::id());
+        let run_id = RunId::from_parts(&seed, now);
+        let run_dir = run_dir_for(data_dir, &run_id);
+        if crate::existing_path_has_symlink_below_root(&run_dir, data_dir) {
+            return Err(io::Error::other("unsafe cleanup journal directory"));
+        }
+        let dir = create_run_dir(data_dir, &run_id)?;
+        let path = dir.join(ACTIONS_JSONL_NAME);
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)?;
+        let mut journal = Self {
+            run_id,
+            path,
+            file,
+            written: 0,
+            targets: Default::default(),
+        };
+        journal.append(&ActionRecord::RunStarted {
+            schema_version: RUN_ARTIFACT_SCHEMA_VERSION,
+            run_id: journal.id().to_owned(),
+            target_sha: target_sha.to_owned(),
+            mode: "cleanup-apply".to_owned(),
+            started_at_ms: now,
+        })?;
+        // Persist the new file and each directory entry up through doctor/.
+        for path in journal.path.ancestors().take_while(|p| *p != data_dir) {
+            crate::search::semantic_manifest::sync_parent_directory(path)?;
+        }
+        Ok(journal)
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        self.run_id.as_str()
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        operation_id: &str,
+        action_id: &str,
+        target: &Path,
+        started_at_ms: i64,
+    ) -> io::Result<()> {
+        if operation_id.is_empty() || action_id.is_empty() || !self.targets.insert(target.into()) {
+            return Err(io::Error::other(
+                "missing cleanup identity or repeated target",
+            ));
+        }
+        let path = target
+            .to_str()
+            .ok_or_else(|| io::Error::other("unrepresentable cleanup target"))?;
+        self.append(&ActionRecord::CleanupIntent {
+            run_id: self.id().to_owned(),
+            operation_id: operation_id.to_owned(),
+            action_id: action_id.to_owned(),
+            path: path.to_owned(),
+            started_at_ms,
+        })
+    }
+
+    pub(crate) fn append(&mut self, record: &ActionRecord) -> io::Result<()> {
+        if self.file.metadata()?.len() != self.written {
+            return Err(io::Error::other("cleanup journal length changed"));
+        }
+        write_record(&mut self.file, record)?;
+        let visible = fs::symlink_metadata(&self.path)?;
+        let opened = self.file.metadata()?;
+        if !visible.is_file() || visible.len() != opened.len() {
+            return Err(io::Error::other("cleanup journal changed during append"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (visible.dev(), visible.ino()) != (opened.dev(), opened.ino()) {
+                return Err(io::Error::other("cleanup journal was replaced"));
+            }
+        }
+        self.written = opened.len();
+        Ok(())
+    }
 }
 
 /// Read all records from `<run_dir>/actions.jsonl`. Bad lines are skipped (with
@@ -408,6 +515,70 @@ pub(crate) fn read_actions(
     Ok((records, errors))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct UnconfirmedCleanup {
+    pub action_id: String,
+    pub target_state: String,
+}
+
+/// Presence alone cannot prove who removed a target or whether a directory
+/// was partially pruned. Never synthesize a successful Mutation while reading.
+pub(crate) fn cleanup_target_state(data_dir: &Path, path: &Path) -> &'static str {
+    if !path.is_absolute()
+        || !path.starts_with(data_dir)
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || crate::existing_path_has_symlink_below_root(path, data_dir)
+    {
+        return "unknown";
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => "present",
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "absent",
+        Err(_) => "unknown",
+    }
+}
+
+pub(crate) fn unconfirmed_cleanup(
+    data_dir: &Path,
+    run_id: &str,
+    records: &[ActionRecord],
+) -> Vec<UnconfirmedCleanup> {
+    let mut pending = std::collections::BTreeMap::new();
+    for record in records {
+        match record {
+            ActionRecord::CleanupIntent {
+                run_id: id,
+                operation_id,
+                action_id,
+                path,
+                started_at_ms,
+            } if id == run_id => {
+                pending.insert((operation_id, path, started_at_ms), action_id);
+            }
+            ActionRecord::Mutation {
+                run_id: id,
+                fm_id,
+                op,
+                path,
+                started_at_ms,
+                ..
+            } if id == run_id && op == "prune-cleanup-target" => {
+                pending.remove(&(fm_id, path, started_at_ms));
+            }
+            _ => {}
+        }
+    }
+    pending
+        .into_iter()
+        .map(|((_, path, _), action_id)| UnconfirmedCleanup {
+            action_id: action_id.clone(),
+            target_state: cleanup_target_state(data_dir, Path::new(path)).to_owned(),
+        })
+        .collect()
+}
+
 /// Summary of a single run, suitable for `cass doctor ls`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RunSummary {
@@ -417,6 +588,8 @@ pub(crate) struct RunSummary {
     pub exit_code: Option<i32>,
     pub mode: Option<String>,
     pub action_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_cleanup: Vec<UnconfirmedCleanup>,
     pub status: &'static str,
     pub run_dir: String,
 }
@@ -433,7 +606,7 @@ pub(crate) fn list_runs(data_dir: &Path) -> std::io::Result<Vec<RunSummary>> {
     for entry in fs::read_dir(&runs_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry.file_type()?.is_dir() {
             continue;
         }
         let name = match path.file_name().and_then(|s| s.to_str()) {
@@ -444,14 +617,15 @@ pub(crate) fn list_runs(data_dir: &Path) -> std::io::Result<Vec<RunSummary>> {
         if RunId::parse(&name).is_none() {
             continue;
         }
-        out.push(summarize_run(&path, name));
+        out.push(summarize_run(data_dir, &path, name));
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.started_at_ms));
     Ok(out)
 }
 
-fn summarize_run(run_dir: &Path, name: String) -> RunSummary {
-    let (records, _errors) = read_actions(run_dir).unwrap_or_default();
+fn summarize_run(data_dir: &Path, run_dir: &Path, name: String) -> RunSummary {
+    let (records, errors) = read_actions(run_dir).unwrap_or_default();
+    let unconfirmed_cleanup = unconfirmed_cleanup(data_dir, &name, &records);
     let mut started_at_ms = None;
     let mut ended_at_ms = None;
     let mut exit_code = None;
@@ -481,7 +655,9 @@ fn summarize_run(run_dir: &Path, name: String) -> RunSummary {
             _ => {}
         }
     }
-    let status = if ended_at_ms.is_some() {
+    let status = if !errors.is_empty() || !unconfirmed_cleanup.is_empty() || records.is_empty() {
+        "incomplete"
+    } else if ended_at_ms.is_some() {
         "completed"
     } else if started_at_ms.is_some() {
         "incomplete"
@@ -495,6 +671,7 @@ fn summarize_run(run_dir: &Path, name: String) -> RunSummary {
         exit_code,
         mode,
         action_count: mutation_count,
+        unconfirmed_cleanup,
         status,
         run_dir: run_dir.to_string_lossy().to_string(),
     }
@@ -601,6 +778,69 @@ fn sha256_short_suffix(target_sha: &str, now_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gh607_lost_completion_is_visible_once_after_reopen() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let mut journal = CleanupJournal::start(data.path(), "test")?;
+        let first = data.path().join("first");
+        let second = data.path().join("second");
+        assert!(journal.prepare("", "a", &first, 1).is_err());
+        assert!(journal.prepare("plan", "", &first, 1).is_err());
+        journal.prepare("plan", "a", &first, 1)?;
+        let completion = |path: &Path, started_at_ms| ActionRecord::Mutation {
+            run_id: journal.id().to_string(),
+            fm_id: "plan".into(),
+            path: path.display().to_string(),
+            op: "prune-cleanup-target".into(),
+            before_blake3: None,
+            after_blake3: None,
+            started_at_ms,
+            ended_at_ms: started_at_ms + 1,
+        };
+        let first_done = completion(&first, 1);
+        let second_done = completion(&second, 3);
+        journal.append(&first_done)?;
+        assert!(journal.prepare("plan", "a", &first, 2).is_err());
+        journal.prepare("plan", "b", &second, 3)?;
+        // A real write failure after the second intent has reached disk.
+        journal.file = fs::File::open(&journal.path)?;
+        assert!(journal.append(&second_done).is_err());
+        let original = fs::read(&journal.path)?;
+        let path = journal.path.clone();
+        drop(journal);
+        for _ in 0..2 {
+            let runs = list_runs(data.path())?;
+            let [run] = runs.as_slice() else {
+                return Err(io::Error::other("expected one cleanup run"));
+            };
+            assert_eq!(run.status, "incomplete");
+            assert_eq!(run.action_count, 1);
+            let [missing] = run.unconfirmed_cleanup.as_slice() else {
+                return Err(io::Error::other("expected exactly one unconfirmed action"));
+            };
+            assert_eq!(missing.action_id, "b");
+            assert_eq!(missing.target_state, "absent");
+            assert_eq!(fs::read(&path)?, original);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh607_journal_propagates_disk_full() -> io::Result<()> {
+        let mut full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+        let intent = ActionRecord::CleanupIntent {
+            run_id: "test".into(),
+            operation_id: "plan".into(),
+            action_id: "a".into(),
+            path: "target".into(),
+            started_at_ms: 1,
+        };
+        let err = write_record(&mut full, &intent).expect_err("full disk must reject intent");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        Ok(())
+    }
 
     #[test]
     fn run_id_round_trip() {

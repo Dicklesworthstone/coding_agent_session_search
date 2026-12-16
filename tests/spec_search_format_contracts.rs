@@ -302,6 +302,110 @@ fn human_search_explicit_zero_timeout_overrides_a_positive_default() -> TestResu
 }
 
 #[test]
+fn robot_search_binds_query_identity_and_never_credits_missing_rerankers() -> TestResult {
+    use coding_agent_search::search::{embedder::Embedder, hash_embedder::HashEmbedder};
+    use serde_json::Value;
+
+    let tmp = TempDir::new()?;
+    let data = tmp.path().join("archive");
+    let root = tmp.path().join(".factory/sessions/-tmp-example");
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join("example.jsonl"),
+        concat!(
+            r#"{"type":"session_start","id":"example","title":"Example","owner":"test","cwd":"/tmp/example"}"#,
+            "\n",
+            r#"{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"assistant","content":"hello orchard"}}"#,
+            "\n"
+        ),
+    )?;
+    let index = Command::new(util::cass_bin())
+        .current_dir(tmp.path())
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .env_remove("CASS_DB_PATH")
+        .args([
+            "index",
+            "--full",
+            "--semantic",
+            "--embedder",
+            "hash",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(&data)
+        .output()?;
+    ensure(index.status.success(), "failed to index hash control")?;
+    let expected = HashEmbedder::default().identity()?.fingerprint();
+    for mode in ["semantic", "hybrid"] {
+        let result = human_read_only_search_command(&data, tmp.path())
+            .args(["--json", "--robot-meta", "--mode", mode, "--model", "hash"])
+            .output()?;
+        ensure(result.status.success(), "hash control search failed")?;
+        let payload: Value = serde_json::from_slice(&result.stdout)?;
+        let effective = payload
+            .pointer("/_meta/effective")
+            .ok_or_else(|| test_error("missing semantic search interpretation"))?;
+        ensure(
+            payload.get("count").and_then(Value::as_u64) == Some(1)
+                && payload
+                    .pointer("/_meta/search_mode")
+                    .and_then(Value::as_str)
+                    == Some(mode)
+                && effective.get("embedder_id").and_then(Value::as_str) == Some("fnv1a-384")
+                && effective
+                    .get("embedding_fingerprint")
+                    .and_then(Value::as_str)
+                    == Some(expected.as_str())
+                && effective.get("rerank_requested").and_then(Value::as_bool) == Some(false)
+                && effective.get("reranker_id").is_none(),
+            "robot metadata did not identify the admitted hash embedder",
+        )?;
+    }
+    let result = human_read_only_search_command(&data, tmp.path())
+        .args([
+            "--json",
+            "--robot-meta",
+            "--mode",
+            "lexical",
+            "--rerank",
+            "--reranker",
+            "ms-marco-MiniLM-L-6-v2",
+        ])
+        .output()?;
+    ensure(result.status.success(), "lexical evidence was discarded")?;
+    let payload: Value = serde_json::from_slice(&result.stdout)?;
+    let effective = payload
+        .pointer("/_meta/effective")
+        .ok_or_else(|| test_error("missing lexical search interpretation"))?;
+    ensure(
+        payload.get("count").and_then(Value::as_u64) == Some(1)
+            && effective.get("rerank_requested").and_then(Value::as_bool) == Some(true)
+            && effective.get("reranker_id").is_none()
+            && effective.get("embedder_id").is_none()
+            && effective.get("embedding_fingerprint").is_none(),
+        "unavailable model or unrelated installed tier credited for a lexical search",
+    )?;
+    let result = human_read_only_search_command(&data, tmp.path())
+        .args(["--json", "--rerank", "--reranker", "private-unknown-name"])
+        .output()?;
+    ensure(
+        result.status.code() == Some(2)
+            && result.stdout.is_empty()
+            && !String::from_utf8_lossy(&result.stderr).contains("private-unknown-name"),
+        "unknown reranker must fail without substitution or echoing the raw value",
+    )?;
+    let error: Value = serde_json::from_slice(&result.stderr)?;
+    ensure(
+        error.pointer("/error/code").and_then(Value::as_u64) == Some(2),
+        "missing reranker usage error",
+    )
+}
+
+#[test]
 fn timed_out_search_reranking_keeps_hits_and_sessions_fail_closed() -> TestResult {
     let tmp = TempDir::new()?;
     let data_dir = copy_search_demo_fixture(tmp.path())?;

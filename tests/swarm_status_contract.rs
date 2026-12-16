@@ -3247,6 +3247,45 @@ fn swarm_privacy_preview_normal_roots_are_ready() -> Result<(), Box<dyn Error>> 
 }
 
 #[test]
+fn gh608_live_context_refuses_ambiguous_scope_and_sessions_output() -> Result<(), Box<dyn Error>> {
+    let root = TempDir::new()?;
+    let data = root.path().join("unopened");
+    let command = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin!("cass"))
+            .env_clear()
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("CASS_DATA_DIR", &data)
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .args(args)
+            .timeout(Duration::from_secs(15))
+            .output()
+    };
+    let output = command(&["swarm", "context-pack", "--json"])?;
+    assert!(output.status.success());
+    let preview: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(preview["status"], "partial");
+    assert_eq!(preview["degradation"]["reason"], "scope-required");
+    assert_eq!(preview["safe_to_claim"], false);
+    for args in [
+        &["--bead", "bd-608"][..],
+        &["--workspace", "repo"],
+        &["--bead", "bd-608", "--workspace", "*"],
+        &["--bead", "bd-608", "--workspace", "repo", "--source", "all"],
+        &["--bead", "bd-608", "--workspace", "repo", "--fixture", "x"],
+        &["--bead", "bd-608 OR *", "--workspace", "repo"],
+    ] {
+        let output = command(&[&["swarm", "context-pack", "--json"][..], args].concat())?;
+        assert_eq!(output.status.code(), Some(2), "args={args:?}");
+    }
+    let sessions = command(&["--robot-format", "sessions", "swarm", "context-pack"])?;
+    assert_eq!(sessions.status.code(), Some(2));
+    assert!(sessions.stdout.is_empty());
+    assert!(!data.exists());
+    Ok(())
+}
+
+#[test]
 fn swarm_context_pack_selects_under_budget_and_excludes_high_risk() -> Result<(), Box<dyn Error>> {
     let now_ms: i64 = 1_749_456_000_000;
     let day_ms: i64 = 86_400_000;

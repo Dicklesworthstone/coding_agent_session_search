@@ -4223,6 +4223,7 @@ fn binary_dispatched_serve_and_archive_are_discoverable() {
         );
 
         let help = stdout(&["--help"]);
+        let help = console::strip_ansi_codes(&help);
         for name in ["serve", "archive"] {
             assert!(
                 help.lines()

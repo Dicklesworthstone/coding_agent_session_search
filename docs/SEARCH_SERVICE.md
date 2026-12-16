@@ -46,23 +46,27 @@ Responses explicitly report `snapshot_policy: "pinned_until_reload_or_forget"` a
 reader, not whether the archive is complete, current, or healthy.
 
 Privacy revocation overrides the ordinary pinned snapshot. Every data request
-checks the durable forget fence beside the index and, when configured, beside
+checks the durable privacy fence beside the index and, when configured, beside
 the explicit archive. A database or index symlink checks both the configured
 path's fence and the resolved target's fence. A change in an admitted path's presence
 or resolved target invalidates the reader; a dangling alias is unavailable.
 The service reads these bounded files without opening SQLite for lexical-only
 requests. It checks again after computation before admitting the complete
-reply. A request admitted before a concurrent forget publishes its fence may
-finish delivering that reply; a request that observes the fence discards its
+reply. A request admitted before a concurrent repair publishes its fence may
+finish delivering that reply. A request that observes the fence discards its
 entire result.
 
-Pending repair returns `forget-repair-pending`. An epoch change invalidates an
-already retained reader with `privacy-snapshot-invalidated`; an unreadable or
-invalid fence returns `privacy-state-unavailable`. These errors unload the
-retained lexical, semantic and reranking owners rather than falling back to
-their old content. Status, unload and shutdown remain available. Finish any
-interrupted forget separately, then reload or submit another valid request to
-open fresh assets. Reload during pending repair fails and leaves no old reader.
+When indexing repairs verified older Claude messages, the service returns
+`redaction-repair-pending` until the rebuilt index is published. Run
+`cass index` again after an interruption. A pending forget or a full recovery
+returns `forget-repair-pending`. Finish any interrupted forget separately.
+
+After publication, a reader that still holds the old index receives
+`privacy-snapshot-invalidated` on its next data request. Reload or submit
+another request to open fresh assets. An unreadable or invalid fence returns
+`privacy-state-unavailable`. All these errors unload the retained lexical,
+semantic and reranking resources. Status, unload and shutdown remain
+available. Reload during pending repair fails and releases the old reader.
 
 Search returns **index previews**, not canonical message bodies. It
 never supplies a database path to `SearchClient`, loads semantic models,
@@ -447,6 +451,13 @@ A view returns root source/conversation coordinates, `messages` with exact
 `content_bytes` and `more_before` / `more_after`. The latter fields are null
 when context is zero because no neighbour probe occurs. There is no
 whole-conversation count or archive-integrity claim.
+
+The service checks complete bodies and roles under the current credential
+policy, including records from earlier versions. If any field would need
+redaction, `canonical_protected_content` refuses the entire window, batch
+or [transcript page](CANONICAL_TRANSCRIPT_PAGING.md). For a protected
+rendering, use `cass view` with the same source, conversation ID and
+`--message-index`. An unrelated window can still be read on the same connection.
 
 The complete window is limited to **64 KiB of UTF-8 message-body bytes**.
 Byte-length guards run inside SQL before oversized content is transferred to

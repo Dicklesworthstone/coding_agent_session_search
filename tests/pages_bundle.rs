@@ -1602,9 +1602,12 @@ mod tests {
         );
         assert!(
             auth_js.contains("scheduleActiveSessionExpiry(expiry);")
+                && auth_js.contains("await lockArchive({")
+                && auth_js.contains("action: \"expired\",")
                 && auth_js.contains(
-                    "showError(\"Your session expired. Please unlock the archive again.\");"
-                ),
+                    "errorMessage: \"Your session expired. Please unlock the archive again.\","
+                )
+                && auth_js.contains("showError(errorMessage);"),
             "auth should actively enforce live session expiry instead of only checking expiry on page reload"
         );
         assert!(
@@ -1815,11 +1818,15 @@ mod tests {
     fn test_service_worker_fetch_keeps_network_success_when_cache_write_fails() {
         let sw_js = include_str!("../src/pages_assets/sw.js");
         assert!(
-            sw_js.contains("const cacheWrite = trackResourceMutation(resource, async () => {")
-                && sw_js.contains("await cache.put(request, responseForCache);")
+            sw_js.contains("const task = trackResourceMutation(resource, () => completion);")
+                && sw_js.contains("response: response.clone()")
+                && sw_js.contains("await cache.put(job.request, job.response);")
                 && sw_js.contains("log(LOG.WARN, \"Cache put error:\", error);")
-                && sw_js.contains("trackBackgroundTask(cacheWrite);")
-                && sw_js.contains("Promise.all(backgroundTasks)")
+                && sw_js.contains("job.finish();")
+                && sw_js.contains("trackBackgroundTask(cacheNetworkResponse(")
+                && sw_js.contains(
+                    "event.waitUntil(responsePromise.then(() => Promise.all(backgroundTasks))"
+                )
                 && sw_js.contains("return addSecurityHeaders(response);"),
             "service worker cache writes must stay best-effort for the response while remaining bound to the FetchEvent lifetime"
         );
@@ -3123,7 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_runtime_uses_pinned_official_vendor_apis() {
+    fn pages_runtime_uses_pinned_official_vendor_apis() -> Result<()> {
         let database_js = include_str!("../src/pages_assets/database.js");
         let deserialize_call = database_js
             .find("sqliteApi.capi.sqlite3_deserialize(")
@@ -3186,7 +3193,10 @@ mod tests {
                 && worker_js.contains("passwordBytes.fill(0);")
                 && worker_js.contains("result.hash.fill(0);")
                 && !worker_js.contains("await response.arrayBuffer()")
-                && worker_js.matches("await writer.abort(error);").count() == 1
+                && worker_js.matches("writer.abort(error)").count() == 1
+                && worker_js.contains(
+                    "await Promise.allSettled([reader.cancel(error), writer.abort(error), writePromise]);"
+                )
         );
 
         // The message handlers queue one unlock job at a time (edf9c7af);
@@ -3222,15 +3232,32 @@ mod tests {
         }
 
         let auth_js = include_str!("../src/pages_assets/auth.js");
+        let auth_function = |declaration: &str| {
+            auth_js
+                .split_once(declaration)
+                .and_then(|(_, tail)| tail.split_once("\n}\n"))
+                .map(|(body, _)| body)
+                .ok_or_else(|| anyhow::anyhow!("missing or unbounded {declaration}"))
+        };
+        let loader = auth_function("async function loadUnencryptedDatabase(")?;
+        let stream = auth_function("async function readResponseBytesExact(")?;
         assert!(
-            auth_js.contains("const expectedSize = getUnencryptedPayloadSize();")
-                && auth_js.contains("if (response.status !== 200) {")
-                && auth_js.contains("response.body.getReader()")
-                && auth_js.contains("bytes = new Uint8Array(expectedSize);")
-                && auth_js.contains("nextLength > expectedSize")
-                && auth_js.contains("if (totalLength !== expectedSize)")
-                && auth_js.contains("dbBytes.fill(0);")
-                && auth_js.contains("dbBytes?.fill(0);")
+            loader.contains("const expectedSize = getUnencryptedPayloadSize();")
+                && loader.contains("if (response.status !== 200) throw new Error(")
+                && loader.contains(
+                    "dbBytes = await readResponseBytesExact(response, expectedSize, \"Unencrypted database\", signal);"
+                )
+                && loader.contains("const wipe = () => dbBytes?.fill(0);")
+                && loader.contains("signal.addEventListener(\"abort\", wipe, { once: true });")
+                && loader.contains(
+                    "finally {\n    signal.removeEventListener(\"abort\", wipe);\n    wipe();"
+                )
+                && stream.contains("response.body.getReader()")
+                && stream.contains("bytes = new Uint8Array(expectedSize);")
+                && stream.contains("nextLength > expectedSize")
+                && stream.contains("if (totalLength !== expectedSize)")
+                && stream.contains("finally {\n        value.fill(0);")
+                && stream.contains("catch (error) {\n    bytes?.fill(0);")
                 && !auth_js.contains("isOpfsEnabled")
                 && !auth_js.contains("opfsEnabled")
                 && !auth_js.contains("new Uint8Array(await response.arrayBuffer())"),
@@ -3257,5 +3284,6 @@ mod tests {
                 && sw_js.contains("await cache.put(url, response);")
                 && sw_js.contains("if (failed) throw failed.reason;")
         );
+        Ok(())
     }
 }

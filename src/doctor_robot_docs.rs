@@ -85,19 +85,24 @@ re-plan and re-apply.
 
 ### `cass doctor ls --json`
 
-Lists all `.doctor/runs/<run-id>/` entries with status. Use this to find the
+Lists all `doctor/runs/<run-id>/` entries under the data directory. Use this to find the
 run-id for a recent invocation.
 
     cass doctor ls --json | jq '.runs[0]'
 
 Each run entry has `run_id`, `started_at_ms`, `ended_at_ms`, `mode`,
 `exit_code`, `action_count`, `status` (one of completed|incomplete|unknown).
+For interrupted cleanup, `unconfirmed_cleanup` lists action IDs with their
+current target state (`present`, `absent` or `unknown`). These actions lack
+a completion receipt and do not count toward `action_count`. An absent
+target alone cannot establish what happened.
 
 ### `cass doctor undo <run-id> --json`
 
-Restores the on-disk state from the per-run backups, byte-identically.
-Verifies hashes at each step — refuses to proceed if any tampering is
-detected.
+Restores reversible changes from the per-run backups and checks their
+hashes. Cleanup pruning leaves no undo backup. A run with a prune or
+cleanup intent refuses undo before touching any other files. Inspect it
+with `cass doctor --explain <run-id> --json`.
 
     cass doctor undo 2026-05-09T20-07-01Z__a3f9b2 --json
     cass doctor undo latest --json
@@ -110,8 +115,9 @@ Exit codes:
 
 ### `cass doctor diff [<ref>] --json`
 
-Read-only. Shows the diff between (a) the current state and (b) what a
-`--fix` would produce (no `<ref>`), or between two prior runs (with `<ref>`).
+Compares recorded mutations with the current files in read-only mode.
+Use `<run-id>` for a specific run or `<a>..<b>` to compare two runs.
+Unconfirmed cleanup appears separately from completed mutations.
 
 ### `cass doctor gc --before <iso8601> --yes --json`
 

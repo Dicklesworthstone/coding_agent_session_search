@@ -146,6 +146,8 @@ schemas: (auto-generated from contract)
       - actions: array
       - approval_fingerprint: string
       - approval_requirement: string
+      - journal_error: string
+      - journal_run_id: string
       - mode: string
       - operation_finished_at_ms: ?
       - operation_outcome: object
@@ -560,6 +562,32 @@ schemas: (auto-generated from contract)
       - status: string
       - total_candidate_count: integer
       - warnings: array
+    - raw_mirror_capture: object
+      - capture_enabled: boolean
+      - configuration: object
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - status: string
+      - last_run: ?
+        - capture_enabled: boolean
+        - capture_paused: boolean
+        - completed: boolean
+        - counters_exact: boolean
+        - finished_at_ms: ?
+        - last_pause: ?
+        - max_bytes: ?
+        - min_free_bytes: ?
+        - pause_attempts: integer
+        - requested_reservation_bytes: integer
+        - run_id: string
+        - schema_version: integer
+        - skipped_source_bytes: ?
+        - skipped_sources: integer
+        - skipped_sources_exact: boolean
+        - started_at_ms: integer
+        - updated_at_ms: integer
+      - receipt_status: string
+      - status: string
     - reason_code: ?
     - recommended_action: ?
     - remote_source_sync: object
@@ -1405,6 +1433,8 @@ schemas: (auto-generated from contract)
       - actions: array
       - approval_fingerprint: string
       - approval_requirement: string
+      - journal_error: string
+      - journal_run_id: string
       - mode: string
       - operation_finished_at_ms: ?
       - operation_outcome: object
@@ -2790,6 +2820,12 @@ schemas: (auto-generated from contract)
       - open_error: ?
       - open_skipped: boolean
       - opened: boolean
+      - schema: ?
+        - meta_version: ?
+        - migration_version: ?
+        - next_action: ?
+        - status: ?
+        - supported_version: integer
     - doctor_summary: object
       - active_repair: object
         - active: boolean
@@ -2938,6 +2974,7 @@ schemas: (auto-generated from contract)
         - requested_reservation_bytes: integer
         - run_id: string
         - schema_version: integer
+        - skipped_source_bytes: ?
         - skipped_sources: integer
         - skipped_sources_exact: boolean
         - started_at_ms: integer
@@ -3032,6 +3069,7 @@ schemas: (auto-generated from contract)
         - open_retryable: boolean
         - open_skipped: boolean
         - opened: boolean
+        - schema: ?
         - shm_present: boolean
         - wal_bytes: integer
       - index: object
@@ -3224,10 +3262,14 @@ schemas: (auto-generated from contract)
         - daemon: object
         - db_path: string
         - db_path_source: string
+        - embedder_id: string
+        - embedding_fingerprint: string
         - filters: object
         - query: string
         - query_recoveries: array
         - query_structure: ?
+        - rerank_requested: boolean
+        - reranker_id: string
         - time_window: object
       - elapsed_ms: integer
       - format: string
@@ -3333,10 +3375,14 @@ schemas: (auto-generated from contract)
         - daemon: object
         - db_path: string
         - db_path_source: string
+        - embedder_id: string
+        - embedding_fingerprint: string
         - filters: object
         - query: string
         - query_recoveries: array
         - query_structure: ?
+        - rerank_requested: boolean
+        - reranker_id: string
         - time_window: object
       - elapsed_ms: integer
       - explanation_cards: array
@@ -3502,6 +3548,12 @@ schemas: (auto-generated from contract)
       - open_skipped: boolean
       - opened: boolean
       - path: string
+      - schema: ?
+        - meta_version: ?
+        - migration_version: ?
+        - next_action: ?
+        - status: ?
+        - supported_version: integer
       - shm_present: boolean
       - wal_bytes: integer
     - doctor_summary: object
@@ -3667,6 +3719,7 @@ schemas: (auto-generated from contract)
         - requested_reservation_bytes: integer
         - run_id: string
         - schema_version: integer
+        - skipped_source_bytes: ?
         - skipped_sources: integer
         - skipped_sources_exact: boolean
         - started_at_ms: integer
@@ -3941,6 +3994,12 @@ schemas: (auto-generated from contract)
       - open_skipped: boolean
       - opened: boolean
       - path: string
+      - schema: ?
+        - meta_version: ?
+        - migration_version: ?
+        - next_action: ?
+        - status: ?
+        - supported_version: integer
       - shm_present: boolean
       - wal_bytes: integer
     - doctor_summary: object
@@ -4106,6 +4165,7 @@ schemas: (auto-generated from contract)
         - requested_reservation_bytes: integer
         - run_id: string
         - schema_version: integer
+        - skipped_source_bytes: ?
         - skipped_sources: integer
         - skipped_sources_exact: boolean
         - started_at_ms: integer
@@ -4350,6 +4410,7 @@ schemas: (auto-generated from contract)
         - open_retryable: boolean
         - open_skipped: boolean
         - opened: boolean
+        - schema: ?
         - shm_present: boolean
         - wal_bytes: integer
       - index: object

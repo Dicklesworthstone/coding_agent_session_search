@@ -973,6 +973,21 @@ pub type SemanticSearchWithCoverage = (
     Option<SemanticCoverageSnapshot>,
 );
 
+#[derive(Clone, Copy)]
+enum SemanticPage {
+    Results { offset: usize },
+    FusionCandidates,
+}
+
+impl SemanticPage {
+    fn offset(self) -> usize {
+        match self {
+            Self::Results { offset } => offset,
+            Self::FusionCandidates => 0,
+        }
+    }
+}
+
 /// Request-owned semantic results, including the independently admitted title
 /// channel. A body coverage certificate never certifies title coverage.
 #[derive(Debug, Clone)]
@@ -7488,6 +7503,49 @@ impl SearchClient {
         approximate: bool,
         tier_mode: SemanticTierMode,
     ) -> Result<SemanticSearchOutcome> {
+        self.semantic_page(
+            query,
+            filters,
+            limit,
+            SemanticPage::Results { offset },
+            field_mask,
+            approximate,
+            tier_mode,
+        )
+    }
+
+    /// Get the vector leg of a hybrid search. Pagination follows fusion.
+    pub fn search_semantic_for_fusion(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchOutcome> {
+        self.semantic_page(
+            query,
+            filters,
+            limit,
+            SemanticPage::FusionCandidates,
+            field_mask,
+            approximate,
+            tier_mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn semantic_page(
+        &self,
+        query: &str,
+        filters: SearchFilters,
+        limit: usize,
+        page: SemanticPage,
+        field_mask: FieldMask,
+        approximate: bool,
+        tier_mode: SemanticTierMode,
+    ) -> Result<SemanticSearchOutcome> {
         // A certified vector generation proves candidate identity, not reader
         // admission across forget. Retain the context's original epoch rather
         // than renewing its authority after repair.
@@ -7496,7 +7554,7 @@ impl SearchClient {
             query,
             filters,
             limit,
-            offset,
+            page,
             field_mask,
             approximate,
             tier_mode,
@@ -7513,7 +7571,7 @@ impl SearchClient {
         query: &str,
         filters: SearchFilters,
         limit: usize,
-        offset: usize,
+        page: SemanticPage,
         field_mask: FieldMask,
         approximate: bool,
         tier_mode: SemanticTierMode,
@@ -7532,7 +7590,7 @@ impl SearchClient {
                 query,
                 filters,
                 limit,
-                offset,
+                page.offset(),
                 field_mask,
                 approximate,
                 tier_mode,
@@ -7542,7 +7600,7 @@ impl SearchClient {
             query,
             filters,
             limit,
-            offset,
+            page,
             field_mask,
             approximate,
             tier_mode,
@@ -7561,11 +7619,12 @@ impl SearchClient {
         query: &str,
         filters: SearchFilters,
         limit: usize,
-        offset: usize,
+        page: SemanticPage,
         field_mask: FieldMask,
         approximate: bool,
         tier_mode: SemanticTierMode,
     ) -> Result<SemanticSearchWithCoverage> {
+        let offset = page.offset();
         let field_mask = effective_field_mask(field_mask);
         let canonical = canonicalize_for_embedding(query);
         if canonical.trim().is_empty() {
@@ -7718,7 +7777,7 @@ impl SearchClient {
                 let (hydrated, mut coverage) =
                     self.hydrate_semantic_hits_at_generation(&results, field_mask, retained)?;
                 let hits = hydrated.into_iter().map(|(_, hit)| hit).collect();
-                let (available_hits, paged_hits) = self.postprocess_hits_page(
+                let (available_hits, mut paged_hits) = self.postprocess_hits_page(
                     hits,
                     Some(query),
                     &filters,
@@ -7741,6 +7800,16 @@ impl SearchClient {
                 }
                 if let Some(coverage) = &mut coverage {
                     coverage.candidate_window_limited = needs_more;
+                }
+                // FNV feature hashing can fill the entire nearest-neighbor
+                // window with unrelated, orthogonal messages. RRF assigns a
+                // positive vote by rank alone. Discard that padding only for
+                // the raw hash leg, using the generation that served it.
+                if matches!(page, SemanticPage::FusionCandidates)
+                    && matches!(effective_tier_mode, SemanticTierMode::Single)
+                    && retained.is_some_and(|a| a.index().embedder_id().starts_with("fnv1a-"))
+                {
+                    paged_hits.retain(|hit| hit.score > 0.0);
                 }
                 tracing::trace!(
                     query_bytes = canonical.len(),
@@ -8543,11 +8612,10 @@ impl SearchClient {
             ann_stats: semantic_ann_stats,
             coverage,
             titles: title_search,
-        } = self.search_semantic_with_metadata(
+        } = self.search_semantic_for_fusion(
             semantic_query,
             filters,
             budget.semantic_candidates,
-            0,
             field_mask,
             approximate,
             semantic_tier_mode,

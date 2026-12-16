@@ -48,6 +48,7 @@
     "conversations": 0,
     "messages": 0,
     "path": "[TEST_HOME]/cass-data/agent_search.db",
+    "schema": null,
     "db_bytes": "[LIVE_BYTES]",
     "wal_bytes": "[LIVE_BYTES]",
     "shm_present": false,

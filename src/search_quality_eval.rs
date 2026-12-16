@@ -64,7 +64,7 @@ pub struct Qrel {
     pub id: String,
     /// The query text to issue.
     pub query: String,
-    /// Requested search mode label (`lexical` / `semantic` / `hybrid`), advisory.
+    /// Requested search mode. When set, the live result must confirm this mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// Document refs expected in the top-`k` (a stable id such as a file stem).
@@ -96,7 +96,7 @@ pub struct QueryRun {
     pub qrel: Qrel,
     /// The reduced, ranked hits the search returned.
     pub observed: Vec<ObservedHit>,
-    /// Realized search mode reported in `_meta.search_mode` (advisory).
+    /// Realized search mode reported in `_meta.search_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub realized_mode: Option<String>,
     /// Fallback tier reported in `_meta.fallback_tier` (e.g. `lexical`), if any.
@@ -142,8 +142,8 @@ pub struct QueryEvaluation {
     pub missing_refs: Vec<String>,
     /// Top-`k` observed refs that were not expected.
     pub unexpected_refs: Vec<String>,
-    /// True only when the judgment is non-empty and the top-`k` contains every
-    /// expected ref with no unexpected refs.
+    /// Requires a non-empty judgment, exactly the expected refs in the top
+    /// results, and the requested mode without a fallback.
     pub passed: bool,
 }
 
@@ -340,7 +340,13 @@ pub fn evaluate(run: &QueryRun) -> QueryEvaluation {
         .map(|r| (*r).to_string())
         .collect();
 
-    let passed = !expected_sorted.is_empty()
+    let mode_matches = qrel.mode.as_deref().is_none_or(|requested| {
+        matches!(requested, "lexical" | "semantic" | "hybrid")
+            && run.realized_mode.as_deref() == Some(requested)
+    });
+    let passed = mode_matches
+        && run.fallback_tier.is_none()
+        && !expected_sorted.is_empty()
         && qrel.k > 0
         && (recall - 1.0).abs() < METRIC_EPS
         && (precision - 1.0).abs() < METRIC_EPS
@@ -426,8 +432,8 @@ pub fn build_report_labeled(runs: &[QueryRun], label: Option<String>) -> Quality
 }
 
 /// Compute the regression/drift diff of `current` against `baseline`, joined by
-/// query id. A query regresses when any of recall/precision/MRR drops below its
-/// baseline (beyond [`METRIC_EPS`]) or a previously-retrieved ref goes missing.
+/// query id. A query regresses when it loses its pass, a metric declines beyond
+/// [`METRIC_EPS`], or a previously retrieved ref goes missing.
 pub fn diff_reports(baseline: &QualityReport, current: &QualityReport) -> RegressionDiff {
     let base_by_id: BTreeMap<&str, &QueryEvaluation> = baseline
         .queries
@@ -481,7 +487,8 @@ pub fn diff_reports(baseline: &QualityReport, current: &QualityReport) -> Regres
             .map(|r| (*r).to_string())
             .collect();
 
-        let regressed = recall_delta < -METRIC_EPS
+        let regressed = (base.passed && !cur.passed)
+            || recall_delta < -METRIC_EPS
             || precision_delta < -METRIC_EPS
             || mrr_delta < -METRIC_EPS
             || !newly_missing_refs.is_empty();
@@ -770,7 +777,7 @@ mod tests {
         let run = QueryRun {
             qrel: qrel("q2", "bar", &["a", "b"], 5),
             observed: vec![hit(1, "a", None), hit(2, "b", None)],
-            realized_mode: None,
+            realized_mode: Some("hybrid".to_string()),
             fallback_tier: None,
             latency_ms: 3,
         };
@@ -778,6 +785,36 @@ mod tests {
         assert!(approx(e.recall_at_k, 1.0));
         assert!(e.passed);
         assert!(e.missing_refs.is_empty());
+    }
+
+    #[test]
+    fn matching_refs_cannot_hide_a_lost_search_mode() -> anyhow::Result<()> {
+        let mut run = QueryRun {
+            qrel: qrel("mode", "bar", &["a"], 5),
+            observed: vec![hit(1, "a", None)],
+            realized_mode: Some("hybrid".to_string()),
+            fallback_tier: None,
+            latency_ms: 1,
+        };
+        let baseline = build_report(std::slice::from_ref(&run));
+        anyhow::ensure!(baseline.aggregate.passed_count == 1);
+        for (mode, fallback) in [
+            (None, None),
+            (Some("lexical"), None),
+            (Some("hybrid"), Some("lexical")),
+        ] {
+            run.realized_mode = mode.map(str::to_owned);
+            run.fallback_tier = fallback.map(str::to_owned);
+            let current = build_report(std::slice::from_ref(&run));
+            anyhow::ensure!(current.aggregate.failed_count == 1);
+            anyhow::ensure!(approx(current.aggregate.mean_precision_at_k, 1.0));
+            anyhow::ensure!(diff_reports(&baseline, &current).has_regression);
+        }
+        run.qrel.mode = None;
+        run.realized_mode = None;
+        run.fallback_tier = None;
+        anyhow::ensure!(evaluate(&run).passed);
+        Ok(())
     }
 
     #[test]
@@ -888,7 +925,9 @@ mod tests {
         ];
         let report = build_report(&runs);
         assert_eq!(report.aggregate.query_count, 2);
-        assert_eq!(report.aggregate.passed_count, 2);
+        // The second run has perfect recall but reports a lexical fallback.
+        assert_eq!(report.aggregate.passed_count, 1);
+        assert_eq!(report.aggregate.failed_count, 1);
         assert!(approx(report.aggregate.mean_recall_at_k, 1.0));
         assert!(approx(report.aggregate.mean_precision_at_k, 1.0));
         assert!(approx(report.aggregate.mean_latency_ms, 15.0));

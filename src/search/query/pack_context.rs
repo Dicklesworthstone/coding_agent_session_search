@@ -35,7 +35,112 @@ pub(crate) struct PackSearchHits {
     pub context: Result<Vec<PackAnswerContext>>,
 }
 
+#[derive(Default)]
+pub(crate) struct ScopedContextHits {
+    pub hits: Vec<SearchHit>,
+    pub unverified: usize,
+    pub limit_reached: bool,
+}
+
 impl SearchClient {
+    /// Verify only the matched messages for a scoped handoff. Never expand to
+    /// neighboring turns or open the original session files. The result count
+    /// before verification lets the caller distinguish omissions from no hits.
+    pub(crate) fn search_scoped_context(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+    ) -> Result<ScopedContextHits> {
+        if !self.has_tantivy() {
+            anyhow::bail!("lexical index unavailable");
+        }
+        let privacy = self.lexical_admission_snapshot()?;
+        let anchors = self.search(
+            query,
+            filters.clone(),
+            MAX_CONTEXT_ANCHORS,
+            0,
+            FieldMask::VERIFY_PACK,
+        )?;
+        if anchors.is_empty() {
+            Self::validate_lexical_privacy(&privacy)?;
+            return Ok(ScopedContextHits::default());
+        }
+        let guard = self.sqlite_guard()?;
+        let Some(connection) = guard.as_ref() else {
+            anyhow::bail!("canonical archive unavailable");
+        };
+        let mut snapshot = SearchReadTransaction::begin(connection)?;
+        let mut remaining = MAX_CONTEXT_HYDRATED_BYTES;
+        let mut expected = HashMap::new();
+        let mut wanted = Vec::new();
+        for hit in &anchors {
+            let (Some(conversation), Some(line)) = (hit.conversation_id, hit.line_number) else {
+                continue;
+            };
+            if conversation <= 0
+                || line == 0
+                || hit.content.len() > MAX_CONTEXT_BODY_BYTES as usize
+                || hit.content.is_empty()
+                || !Self::sqlite_fts5_hit_matches_filters(hit, filters)
+            {
+                continue;
+            }
+            let rows = snapshot.query_map_collect(
+                "SELECT id, length(CAST(content AS BLOB))
+                 FROM messages INDEXED BY sqlite_autoindex_messages_1
+                 WHERE conversation_id = ? AND idx = ? LIMIT 2",
+                &[
+                    ParamValue::from(conversation),
+                    ParamValue::from(i64::try_from(line - 1)?),
+                ],
+                |row| {
+                    Ok((
+                        semantic_message_id_from_db(row.get_typed(0)?)?,
+                        row.get_typed::<i64>(1)?,
+                    ))
+                },
+            )?;
+            let &[(message_id, bytes)] = rows.as_slice() else {
+                continue;
+            };
+            if bytes != hit.content.len() as i64
+                || bytes > remaining
+                || expected.contains_key(&message_id)
+            {
+                continue;
+            }
+            remaining -= bytes;
+            expected.insert(message_id, hit);
+            wanted.push(RankedMessageHydrationCandidate {
+                message_id,
+                score: hit.score,
+            });
+        }
+        let verified = self.hydrate_ranked_message_hits_in_transaction(
+            &snapshot,
+            &wanted,
+            FieldMask::FULL,
+            MatchType::Exact,
+        )?;
+        snapshot.rollback()?;
+        let hits = verified
+            .into_iter()
+            .filter(|(id, hit)| {
+                expected
+                    .get(id)
+                    .is_some_and(|anchor| same_pack_anchor(anchor, hit))
+            })
+            .map(|(_, hit)| project_hit_content(hit, FieldMask::FULL))
+            .collect::<Vec<_>>();
+        Self::validate_lexical_privacy(&privacy)?;
+        Ok(ScopedContextHits {
+            unverified: anchors.len().saturating_sub(hits.len()),
+            limit_reached: anchors.len() >= MAX_CONTEXT_ANCHORS,
+            hits,
+        })
+    }
+
     /// Search with original bodies for exact verification only. A protected
     /// display and a whitespace-normalized hash cannot prove byte identity.
     /// Protect all ranked hits even if the optional context reader fails.

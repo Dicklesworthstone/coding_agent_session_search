@@ -7,7 +7,7 @@
 //!
 //! This deliberately does **not** duplicate the answer-pack renderer in
 //! [`crate::search::pack_planner`]; it operates on already-extracted,
-//! metadata-first candidate refs (fixture- or caller-supplied) and emits a
+//! metadata-first candidate refs from fixtures or verified archive hits and emits a
 //! deterministic selection plan: selected refs with per-item inclusion
 //! rationale, excluded high-privacy-risk refs, budget-omitted refs, full budget
 //! accounting, and graceful-degradation notes when search assets or semantic
@@ -15,15 +15,22 @@
 //!
 //! Guarantees:
 //! * Read-only and deterministic: ordering is by integer score then id, never
-//!   wall-clock or float-comparison dependent. Freshness uses the fixture's
-//!   `now_ms`, not the system clock.
+//!   float-comparison dependent. Freshness uses one observation time per
+//!   request or the fixture's `now_ms`.
 //! * Privacy-first: high privacy-risk candidates are excluded before selection
 //!   and never contribute an excerpt to the output. Unknown explicit privacy
 //!   labels are excluded too. The entire emitted payload, including identifiers
 //!   and omitted/degraded metadata, passes through the swarm-evidence redactor.
 
+use std::path::PathBuf;
+use std::time::Instant;
+
 use chrono::Utc;
 use serde_json::{Value, json};
+
+use crate::search::privacy::PrivacySnapshot;
+use crate::search::query::{SearchFilters, SearchHit, SearchMode};
+use crate::sources::provenance::SourceFilter;
 
 /// Schema identifier for the context pack payload.
 pub const SCHEMA_VERSION: &str = "cass.swarm.context_pack.v1";
@@ -60,6 +67,7 @@ const WEIGHT_AUTHORITY: u64 = 20;
 #[derive(Debug, Clone)]
 struct Candidate {
     id: String,
+    citation: Option<Value>,
     kind: String,
     path: String,
     excerpt: String,
@@ -70,9 +78,37 @@ struct Candidate {
     semantic_only: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Collection {
+    Fixture,
+    MissingFixture,
+    Unavailable(&'static str),
+    Searched {
+        unverified: usize,
+        limit_reached: bool,
+    },
+}
+
+impl Collection {
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unavailable(reason) => Some(reason),
+            Self::MissingFixture => Some("missing-fixture"),
+            Self::Searched { unverified, .. } if unverified > 0 => {
+                Some("unverified-archive-matches")
+            }
+            Self::Searched {
+                limit_reached: true,
+                ..
+            } => Some("search-limit-reached"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PackFacts {
-    fixture_problem: Option<String>,
+    collection: Collection,
     bead_id: Option<String>,
     token_budget: u64,
     now_ms: Option<i64>,
@@ -91,12 +127,180 @@ struct Scored {
     stale: bool,
 }
 
-/// Render the live plan. Conservative: with no caller-supplied candidates it
-/// reports an empty, fully-degraded plan that still documents the budget
-/// contract. Live candidate extraction is the caller's responsibility.
-#[must_use]
-pub fn render_context_pack_live() -> Value {
-    render_payload("live", "live", live_facts())
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct LiveContextArgs {
+    /// Literal Bead ID to find in archived messages.
+    #[arg(long, requires = "workspace", conflicts_with_all = ["fixture", "fixture_dir"])]
+    bead: Option<String>,
+    /// Exact indexed workspace. Live collection requires this and --bead.
+    #[arg(long, requires = "bead")]
+    workspace: Option<String>,
+    /// Exact source ID. Defaults to local.
+    #[arg(long, requires = "bead")]
+    source: Option<String>,
+    /// Read this archive and its existing lexical index.
+    #[arg(long, requires = "bead")]
+    data_dir: Option<PathBuf>,
+    /// Estimated token budget, including the envelope (default 2000).
+    #[arg(long, requires = "bead")]
+    max_tokens: Option<u64>,
+    /// End-to-end read deadline in milliseconds (default 2000, maximum 30000).
+    #[arg(long, requires = "bead", value_parser = clap::value_parser!(u64).range(..=30_000))]
+    timeout: Option<u64>,
+}
+
+fn unavailable(mut facts: PackFacts, reason: &'static str) -> Value {
+    facts.candidates.clear();
+    facts.search_assets_ready = false;
+    facts.collection = Collection::Unavailable(reason);
+    render_payload("live", "live", facts)
+}
+
+/// Search a single workspace and source. Failures return a reason code only:
+/// storage errors may contain private paths or the original query.
+pub fn render_context_pack_live(
+    args: &LiveContextArgs,
+    db_override: Option<&PathBuf>,
+) -> crate::CliResult<Value> {
+    let started = Instant::now();
+    let (Some(bead), Some(workspace)) = (&args.bead, &args.workspace) else {
+        return Ok(unavailable(live_facts(), "scope-required"));
+    };
+    let source = args.source.as_deref().unwrap_or("local");
+    if workspace.trim().is_empty()
+        || workspace.trim() == "*"
+        || [bead.as_str(), source].iter().any(|id| {
+            id.len() > 256
+                || crate::swarm_work_packet_safe_arg(id).is_none()
+                || !id.bytes().any(|b| b.is_ascii_alphanumeric())
+                || redact(id) != *id
+        })
+        || matches!(source.to_ascii_lowercase().as_str(), "all" | "remote")
+    {
+        return Err(crate::CliError {
+            code: 2,
+            kind: "usage",
+            message: "Supply a literal Bead ID, an exact workspace and one source ID.".into(),
+            hint: None,
+            retryable: false,
+        });
+    }
+    let facts = PackFacts {
+        bead_id: Some(bead.clone()),
+        token_budget: args.max_tokens.unwrap_or(DEFAULT_TOKEN_BUDGET),
+        now_ms: Some(Utc::now().timestamp_millis()),
+        ..live_facts()
+    };
+    let timeout = args.timeout.unwrap_or(2_000);
+    let filters = SearchFilters {
+        workspaces: std::collections::HashSet::from([workspace.clone()]),
+        source_filter: SourceFilter::SourceId(source.to_owned()),
+        ..Default::default()
+    };
+    let data = crate::resolve_data_dir(&args.data_dir, db_override);
+    let db = db_override
+        .cloned()
+        .unwrap_or_else(|| data.join("agent_search.db"));
+    let bead = bead.clone();
+    let source = source.to_owned();
+    let worker_facts = facts.clone();
+    let remaining = timeout.saturating_sub(started.elapsed().as_millis() as u64);
+    let collect = move || {
+        if !db.is_file() {
+            return Err("archive-unavailable");
+        }
+        let index = crate::search::tantivy::expected_index_dir(&data);
+        let archive = PrivacySnapshot::for_database(&db).map_err(|_| "privacy-unavailable")?;
+        let lexical = PrivacySnapshot::for_index(&index).map_err(|_| "privacy-unavailable")?;
+        let setup = crate::open_cli_search_setup(
+            &data,
+            &db,
+            &index,
+            Some(SearchMode::Lexical),
+            Some(timeout),
+            started,
+            true,
+            true,
+        )
+        .map_err(|err| match err.kind {
+            "maintenance-required" => "maintenance-required",
+            _ => "search-unavailable",
+        })?;
+        if started.elapsed().as_millis() >= u128::from(timeout) {
+            return Err("deadline-exceeded");
+        }
+        let matches = setup
+            .client
+            .search_scoped_context(&format!("\"{bead}\""), &filters)
+            .map_err(|_| "search-unavailable")?;
+        let mut facts = worker_facts;
+        facts.search_assets_ready = true;
+        facts.collection = Collection::Searched {
+            unverified: matches.unverified,
+            limit_reached: matches.limit_reached,
+        };
+        facts.candidates = matches
+            .hits
+            .into_iter()
+            .filter_map(|hit| live_candidate(hit, &bead, &source))
+            .collect();
+        let value = render_payload("live", "live", facts);
+        archive.validate().map_err(|_| "privacy-invalidated")?;
+        lexical.validate().map_err(|_| "privacy-invalidated")?;
+        Ok(value)
+    };
+    let read = crate::run_read_only_search_worker(remaining, move || Ok(collect()));
+    Ok(match read {
+        Ok(Some(Ok(value))) => value,
+        Ok(Some(Err(reason))) => unavailable(facts, reason),
+        Ok(None) => unavailable(facts, "deadline-exceeded"),
+        Err(_) => unavailable(facts, "search-unavailable"),
+    })
+}
+
+fn live_candidate(hit: SearchHit, bead: &str, source: &str) -> Option<Candidate> {
+    let conversation = hit.conversation_id.filter(|id| *id > 0)?;
+    let message = hit.line_number.filter(|line| *line > 0)?;
+    if hit.source_id != source {
+        return None;
+    }
+    // The analyzer splits punctuation. A match for bd-1 must not select
+    // bd-10 or bd-1.2, and a sentence-ending period is not a child suffix.
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let (start, _) = hit.content.match_indices(bead).find(|(pos, _)| {
+        let (before, rest) = hit.content.split_at(*pos);
+        let after = rest.strip_prefix(bead).unwrap_or_default();
+        !before.ends_with(is_id)
+            && !before.ends_with('.')
+            && !after.starts_with(is_id)
+            && !after
+                .strip_prefix('.')
+                .is_some_and(|suffix| suffix.starts_with(is_id))
+    })?;
+    // Classify the whole protected message before taking an excerpt. Never
+    // expose the filename or a credential value separated from its key.
+    let risky = hit.content.contains("[REDACTED]") || redact(&hit.content) != hit.content;
+    let excerpt = if risky {
+        String::new()
+    } else {
+        let (before, _) = hit.content.split_at(start);
+        let offset = before.chars().count().saturating_sub(64);
+        hit.content.chars().skip(offset).take(384).collect()
+    };
+    Some(Candidate {
+        id: format!("c{conversation}-m{message}"),
+        citation: Some(json!({
+            "source_id": source, "conversation_id": conversation, "message_index": message,
+        })),
+        kind: "prior_session".into(),
+        path: format!("archive:conversation-{conversation}#message-{message}"),
+        excerpt,
+        created_at_ms: hit.created_at,
+        relevance: 1.0,
+        authority: 1.0,
+        privacy_risk: if risky { "high" } else { "low" }.into(),
+        semantic_only: false,
+    })
 }
 
 /// Render the plan from a checked-in swarm fixture source value.
@@ -173,6 +377,18 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: PackFacts) -> Valu
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or("partial");
+    let mut degradation = json!({
+        "semantic_available": facts.semantic_available,
+        "search_assets_ready": facts.search_assets_ready,
+        "mode": degradation_mode(&facts),
+        "note": degradation_note(&facts)
+    });
+    if source_kind == "live"
+        && let Some(reason) = facts.collection.reason()
+        && let Some(fields) = degradation.as_object_mut()
+    {
+        fields.insert("reason".into(), json!(reason));
+    }
 
     // Identifiers and omission metadata are untrusted evidence too. Apply the
     // shared structured redactor at the final boundary so no rendering branch
@@ -201,12 +417,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: PackFacts) -> Valu
         "excluded_high_risk": excluded_high_risk,
         "omitted": omitted,
         "degraded": degraded,
-        "degradation": {
-            "semantic_available": facts.semantic_available,
-            "search_assets_ready": facts.search_assets_ready,
-            "mode": degradation_mode(&facts),
-            "note": degradation_note(&facts)
-        },
+        "degradation": degradation,
         "ranking": {
             "weights": {
                 "relevance": WEIGHT_RELEVANCE,
@@ -216,6 +427,7 @@ fn render_payload(fixture_id: &str, source_kind: &str, facts: PackFacts) -> Valu
             "freshness_window_days": facts.freshness_window_days,
             "tie_break": "score desc, freshness desc, id asc"
         },
+        "safe_to_claim": false,
         "mutation_contract": {
             "read_only": true,
             "schedules_work": false,
@@ -248,8 +460,13 @@ fn score_candidate(candidate: &Candidate, facts: &PackFacts) -> Scored {
         / 100;
     // Redaction can expand a short secret into a longer marker. Charge the
     // rendered excerpt, not the original bytes; metadata remains an estimate.
-    let token_cost =
-        estimated_tokens(&redact(&candidate.excerpt)).saturating_add(REF_METADATA_TOKENS);
+    let citation_cost = candidate
+        .citation
+        .as_ref()
+        .map_or(0, |citation| estimated_tokens(&citation.to_string()));
+    let token_cost = estimated_tokens(&redact(&candidate.excerpt))
+        .saturating_add(REF_METADATA_TOKENS)
+        .saturating_add(citation_cost);
     Scored {
         candidate: candidate.clone(),
         score,
@@ -276,12 +493,12 @@ fn freshness_score(created_at_ms: Option<i64>, facts: &PackFacts) -> (u64, bool)
     }
     // Linear decay from 1000 (now) to 300 (window edge) inside the window.
     let remaining = window_ms - age_ms;
-    let decayed = 300 + (700 * remaining) / window_ms;
+    let decayed = 300 + (700 * i128::from(remaining)) / i128::from(window_ms);
     (decayed.clamp(300, 1000) as u64, false)
 }
 
 fn render_selected(scored: &Scored, rank: usize) -> Value {
-    json!({
+    let mut value = json!({
         "rank": rank,
         "id": scored.candidate.id,
         "kind": scored.candidate.kind,
@@ -293,7 +510,13 @@ fn render_selected(scored: &Scored, rank: usize) -> Value {
         "stale": scored.stale,
         "privacy_risk": scored.candidate.privacy_risk,
         "included_because": inclusion_reason(scored)
-    })
+    });
+    if let Some(citation) = &scored.candidate.citation
+        && let Some(fields) = value.as_object_mut()
+    {
+        fields.insert("citation".into(), citation.clone());
+    }
+    value
 }
 
 fn render_omitted(scored: &Scored, reason: &str) -> Value {
@@ -339,15 +562,22 @@ fn summarize(
     evidence_budget: u64,
 ) -> Value {
     let candidate_count = facts.candidates.len();
-    let status = if facts.fixture_problem.is_some() {
+    let reason = facts.collection.reason();
+    let status = if reason.is_some() {
         "partial"
     } else if excluded_high_risk > 0 || omitted > 0 || degraded > 0 {
         "warning"
     } else {
         "ok"
     };
-    let recommended_action = if facts.fixture_problem.is_some() {
-        "supply-context-pack-fixture"
+    let recommended_action = if let Some(reason) = reason {
+        match reason {
+            "missing-fixture" => "supply-context-pack-fixture",
+            "scope-required" => "supply-bead-and-workspace",
+            "deadline-exceeded" => "retry-with-longer-timeout",
+            "search-limit-reached" => "review-bounded-results",
+            _ => "inspect-archive-readiness",
+        }
     } else if candidate_count == 0 {
         "no-candidates-available"
     } else if excluded_high_risk == candidate_count {
@@ -359,9 +589,10 @@ fn summarize(
     } else {
         "review-selected-refs"
     };
-    json!({
+    let count_known = !matches!(facts.collection, Collection::Unavailable(_));
+    let mut summary = json!({
         "status": status,
-        "candidate_count": candidate_count,
+        "candidate_count": count_known.then_some(candidate_count),
         "selected_count": selected,
         "excluded_high_risk_count": excluded_high_risk,
         "omitted_count": omitted,
@@ -371,7 +602,17 @@ fn summarize(
         "budget_utilization_pct": (used_tokens * 100).checked_div(evidence_budget).unwrap_or(0),
         "citation_complete": selected > 0,
         "recommended_action": recommended_action
-    })
+    });
+    if let Collection::Searched {
+        unverified,
+        limit_reached,
+    } = facts.collection
+        && let Some(fields) = summary.as_object_mut()
+    {
+        fields.insert("unverified_count".into(), json!(unverified));
+        fields.insert("search_limit_reached".into(), json!(limit_reached));
+    }
+    summary
 }
 
 fn degradation_mode(facts: &PackFacts) -> &'static str {
@@ -406,7 +647,7 @@ fn clamp_unit(value: f64) -> f64 {
 
 fn live_facts() -> PackFacts {
     PackFacts {
-        fixture_problem: None,
+        collection: Collection::Unavailable("scope-required"),
         bead_id: None,
         token_budget: DEFAULT_TOKEN_BUDGET,
         now_ms: None,
@@ -420,7 +661,7 @@ fn live_facts() -> PackFacts {
 fn fixture_facts(source: Option<&Value>) -> PackFacts {
     let Some(source) = source else {
         return PackFacts {
-            fixture_problem: Some("context_pack fixture source is missing".to_string()),
+            collection: Collection::MissingFixture,
             ..live_facts()
         };
     };
@@ -432,7 +673,7 @@ fn fixture_facts(source: Option<&Value>) -> PackFacts {
         .unwrap_or_default();
 
     PackFacts {
-        fixture_problem: None,
+        collection: Collection::Fixture,
         bead_id: source
             .get("bead_id")
             .and_then(Value::as_str)
@@ -471,6 +712,7 @@ fn parse_candidate(value: &Value) -> Candidate {
         })
         .unwrap_or_else(|| "other:unknown".to_string());
     Candidate {
+        citation: None,
         id: value
             .get("id")
             .and_then(Value::as_str)
@@ -632,14 +874,45 @@ mod tests {
     }
 
     #[test]
-    fn live_is_empty_metadata_only_and_read_only() {
-        let out = render_context_pack_live();
-        assert_eq!(out["summary"]["candidate_count"], json!(0));
+    fn live_without_scope_does_not_claim_an_empty_search() {
+        let out = render_context_pack_live(&LiveContextArgs::default(), None).expect("preview");
+        assert_eq!(out["status"], "partial");
+        assert_eq!(out["degradation"]["reason"], "scope-required");
+        assert!(out["summary"]["candidate_count"].is_null());
         assert_eq!(
             out["degradation"]["mode"],
             json!("metadata-only-no-semantic")
         );
         assert_eq!(out["mutation_contract"]["touches_network"], json!(false));
+    }
+
+    #[test]
+    fn incomplete_search_cannot_claim_no_matches() {
+        for (unverified, limit_reached, reason) in [
+            (1, false, "unverified-archive-matches"),
+            (0, true, "search-limit-reached"),
+            (2, true, "unverified-archive-matches"),
+        ] {
+            let facts = PackFacts {
+                collection: Collection::Searched {
+                    unverified,
+                    limit_reached,
+                },
+                search_assets_ready: true,
+                ..live_facts()
+            };
+            let out = render_payload("live", "live", facts);
+            assert_eq!(out.get("status"), Some(&json!("partial")));
+            assert_eq!(out.pointer("/degradation/reason"), Some(&json!(reason)));
+            assert_eq!(
+                out.pointer("/summary/unverified_count"),
+                Some(&json!(unverified))
+            );
+            assert_eq!(
+                out.pointer("/summary/search_limit_reached"),
+                Some(&json!(limit_reached))
+            );
+        }
     }
 
     #[test]

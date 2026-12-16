@@ -531,7 +531,7 @@ impl SearchClient {
                         query,
                         filters.clone(),
                         config.body_candidates,
-                        0,
+                        SemanticPage::Results { offset: 0 },
                         field_mask,
                         approximate,
                         tier_mode,

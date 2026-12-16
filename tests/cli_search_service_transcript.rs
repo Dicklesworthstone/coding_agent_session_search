@@ -18,6 +18,7 @@ use wait_timeout::ChildExt;
 const WAIT: Duration = Duration::from_secs(120);
 const MAX_FRAME: usize = 1024 * 1024;
 const PAGE_BYTES: usize = 32 * 1024;
+const PRIVATE_MARKER: &str = "ArchiveIrisPrivateFixture";
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -247,7 +248,13 @@ impl Worker {
             .replies
             .recv_timeout(WAIT)
             .context("child response deadline or EOF")?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let reply: Value = serde_json::from_slice(&bytes)?;
+        ensure!(
+            !String::from_utf8_lossy(&bytes).contains(PRIVATE_MARKER)
+                && !reply.to_string().contains(PRIVATE_MARKER),
+            "protected text escaped in a response"
+        );
+        Ok(reply)
     }
 
     fn call(&mut self, op: &str, mut arguments: Value) -> Result<Value> {
@@ -304,6 +311,10 @@ impl Worker {
                 .join()
                 .map_err(|_| anyhow::anyhow!("stderr worker panicked"))??;
             ensure!(bytes.len() <= 65_536, "child stderr exceeded capture bound");
+            ensure!(
+                !String::from_utf8_lossy(&bytes).contains(PRIVATE_MARKER),
+                "protected text escaped in diagnostics"
+            );
         }
         Ok(())
     }
@@ -403,6 +414,84 @@ fn json_and_mcp_recover_large_transcripts_without_an_index_or_provider_files() -
         assert!(!fixture.source.exists());
         assert!(!fixture.root.path().join("index").exists());
         assert!(!fixture.root.path().join("models").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_service_rechecks_privacy_on_resume_and_isolates_each_request() -> Result<()> {
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::franken_sync::params;
+    use coding_agent_search::search::privacy::{begin_forget, complete_forget};
+
+    for mcp in [false, true] {
+        let fixture = Fixture::new()?;
+        let mut worker = Worker::start(&fixture, mcp)?;
+        let first = worker.result("transcript", fixture.selection())?;
+        let cursor = &first["next_cursor"];
+        let offset = usize::try_from(cursor["byte_offset"].as_u64().context("offset")?)?;
+        let total = usize::try_from(cursor["content_bytes"].as_u64().context("length")?)?;
+        // The next chunk now starts on a value with its label entirely in
+        // the previous page. The existing ID and length still match.
+        let label = "\npassword: |-\n  ";
+        let padding = offset.checked_sub(label.len()).context("short prefix")?;
+        let suffix = total
+            .checked_sub(offset + PRIVATE_MARKER.len())
+            .context("short tail")?;
+        let changed = format!(
+            "{}{label}{PRIVATE_MARKER}{}",
+            "p".repeat(padding),
+            " ".repeat(suffix)
+        );
+        let safe = "DB_PARAMETER=ControlSparrow";
+        let storage = FrankenStorage::open(&fixture.db)?;
+        for (idx, text) in [
+            (0_i64, safe.to_owned()),
+            (7, changed),
+            (101, format!("DB_PASSWORD={PRIVATE_MARKER}")),
+        ] {
+            storage.raw().execute_compat(
+                "UPDATE messages SET content = ?1 WHERE conversation_id = ?2 AND idx = ?3",
+                params![text, fixture.conversation, idx],
+            )?;
+        }
+        drop(storage);
+        let before = fixture.image()?;
+        let mut resume = fixture.selection();
+        resume["cursor"] = cursor.clone();
+        let mut clean = fixture.selection();
+        clean["message_index"] = json!(1);
+        let mut guarded = fixture.selection();
+        guarded["message_index"] = json!(102);
+        for (op, args) in [
+            ("transcript", resume),
+            ("transcript", fixture.selection()),
+            ("view", guarded.clone()),
+            ("view_batch", json!({"views":[clean,guarded]})),
+        ] {
+            let denied = worker.call(op, args)?;
+            assert_eq!(denied["ok"], false);
+            assert_eq!(denied["error"]["kind"], "canonical_protected_content");
+            assert!(denied.get("result").is_none());
+            assert!(!denied.to_string().contains(safe));
+            let good = worker.result("view", clean.clone())?;
+            assert_eq!(good["messages"][0]["content"], safe);
+        }
+        begin_forget(&fixture.db)?;
+        let pending = worker.call("view", clean.clone())?;
+        assert_eq!(pending["error"]["kind"], "forget-repair-pending");
+        assert!(pending.get("result").is_none());
+        complete_forget(&fixture.db)?;
+        let recovered = worker.result("view", clean)?;
+        assert_eq!(recovered["messages"][0]["content"], safe);
+        assert_eq!(worker.result("status", json!({}))?["open_attempts"], 0);
+        worker.finish()?;
+        let mut fresh = Worker::start(&fixture, mcp)?;
+        let denied = fresh.call("view", guarded)?;
+        assert_eq!(denied["error"]["kind"], "canonical_protected_content");
+        fresh.finish()?;
+        assert!(fixture.image()? == before);
+        assert!(!fixture.source.exists());
     }
     Ok(())
 }

@@ -3011,7 +3011,6 @@
           "arg_type": "option",
           "value_type": "enum",
           "required": false,
-          "default": "relative",
           "enum_values": [
             "relative",
             "basename",

@@ -2270,6 +2270,9 @@ pub enum SwarmCommand {
         #[arg(long, visible_alias = "robot")]
         json: bool,
 
+        #[command(flatten)]
+        scope: crate::context_pack::LiveContextArgs,
+
         /// Read provider input from a single swarm fixture file.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "fixture_dir")]
         fixture: Option<PathBuf>,
@@ -7897,6 +7900,12 @@ pub fn try_run_with_parsed_fast(parsed: ParsedCli) -> Result<CliResult<()>, Box<
         ));
     }
 
+    // Context collection is a passive read, including when a parent process
+    // has configured a trace file or automatic update checks.
+    if let Some(Commands::Swarm(cmd @ SwarmCommand::ContextPack { .. })) = cli.command.as_ref() {
+        return Ok(run_swarm_command(cmd.clone(), &cli));
+    }
+
     let command = cli.command.clone();
     if !matches!(
         command.as_ref(),
@@ -12727,12 +12736,14 @@ fn run_swarm_command(cmd: SwarmCommand, cli: &Cli) -> CliResult<()> {
         ),
         SwarmCommand::ContextPack {
             json,
+            scope,
             fixture,
             fixture_dir,
             fixture_id,
         } => run_swarm_context_pack(
             cli,
             json,
+            &scope,
             fixture.as_deref(),
             fixture_dir.as_deref(),
             &fixture_id,
@@ -13346,17 +13357,21 @@ fn run_swarm_privacy_preview(
 fn run_swarm_context_pack(
     cli: &Cli,
     json: bool,
+    scope: &crate::context_pack::LiveContextArgs,
     fixture: Option<&Path>,
     fixture_dir: Option<&Path>,
     fixture_id: &str,
 ) -> CliResult<()> {
-    let structured_format = resolve_subcommand_structured_format(cli, json).map(|fmt| {
-        if matches!(fmt, RobotFormat::Sessions) {
-            RobotFormat::Compact
-        } else {
-            fmt
-        }
-    });
+    let structured_format = resolve_subcommand_structured_format(cli, json);
+    if matches!(structured_format, Some(RobotFormat::Sessions)) {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::PackUnsupportedFormat.kind_str(),
+            message: "Swarm context packs do not support the sessions format.".to_string(),
+            hint: Some("Use `cass swarm context-pack --json`.".to_string()),
+            retryable: false,
+        });
+    }
 
     let payload = if let Some(path) = resolve_swarm_fixture_path(fixture, fixture_dir, fixture_id)?
     {
@@ -13374,7 +13389,7 @@ fn run_swarm_context_pack(
             .source_value(crate::swarm_status::SwarmProviderName::ContextPack);
         crate::context_pack::render_context_pack_fixture(set.input().fixture_id(), source)
     } else {
-        crate::context_pack::render_context_pack_live()
+        crate::context_pack::render_context_pack_live(scope, cli.db.as_ref())?
     };
 
     if let Some(fmt) = structured_format {
@@ -13394,6 +13409,19 @@ fn run_swarm_context_pack(
             .and_then(serde_json::Value::as_u64)
         {
             println!("Selected refs: {count}");
+        }
+        if let Some(selected) = payload
+            .get("selected")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in selected {
+                let field = |key: &str| {
+                    item.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                };
+                println!("  {:?}  {:?}", field("id"), field("excerpt"));
+            }
         }
     }
 
@@ -34332,7 +34360,7 @@ fn search_rerank_scores(
     daemon_embedder_id: Option<&str>,
     use_daemon: bool,
     auto_spawn_daemon: bool,
-) -> Option<Vec<f32>> {
+) -> Option<(String, Vec<f32>)> {
     use crate::search::fastembed_reranker::{FastEmbedReranker, LazyFastEmbedReranker};
     use crate::search::reranker::{Reranker, rerank_texts};
     use std::sync::Arc;
@@ -34368,6 +34396,10 @@ fn search_rerank_scores(
                     data_dir,
                 )
                 .ok()
+            } else if let Some(selected) = daemon_embedder_id {
+                // A bounded worker may reuse a daemon without spawning it.
+                // Keep the selected profile on this discovery path too.
+                crate::daemon::client::try_connect_for_embedder(selected, data_dir)
             } else {
                 crate::daemon::client::try_connect_for_data_dir(data_dir)
             };
@@ -34421,7 +34453,7 @@ fn search_rerank_scores(
                 hits_reranked = scores.len(),
                 "Reranking complete"
             );
-            Some(scores)
+            Some((reranker.id().to_owned(), scores))
         }
         Err(error) => {
             tracing::warn!(error = %error, "Reranking failed, returning original results");
@@ -35050,6 +35082,7 @@ fn configure_bounded_search_semantics(
                 embedder
             };
 
+        mode_meta.record_embedder(embedder.as_ref());
         if let Err(error) = client.set_semantic_artifacts_context(
             embedder,
             artifacts,
@@ -35342,6 +35375,21 @@ fn run_cli_search(
     // Start timing for robot_meta elapsed_ms
     let start_time = Instant::now();
 
+    // The executor below supports exactly one cross-encoder. Never silently
+    // substitute it for another requested model, even when a daemon is warm.
+    if semantic_opts.rerank
+        && let Some(name) = semantic_opts.reranker.as_deref()
+        && !matches!(resolve_cli_model_name(name), Ok("ms-marco"))
+    {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "Unsupported search reranker".to_string(),
+            hint: Some("Use --rerank --reranker ms-marco or omit --reranker.".to_string()),
+            retryable: false,
+        });
+    }
+
     let data_dir = resolve_data_dir(data_dir_override, db_override.as_ref());
     let index_path = crate::search::tantivy::expected_index_dir(&data_dir);
     let refresh_db_override = db_override.clone();
@@ -35428,7 +35476,7 @@ fn run_cli_search(
             requested: filters.session_paths.len(),
             matched: matched_session_paths,
         });
-    let effective = search_effective_interpretation(
+    let mut effective = search_effective_interpretation(
         "search",
         query,
         &db_path,
@@ -35487,8 +35535,19 @@ fn run_cli_search(
     // that the content overflowed it. Stored previews hold 400 characters
     // plus a marker, so a bound of at most 400 + 1 never adds hydration.
     let preview_content_budget = field_mask.preview_content_limit();
-    let field_mask =
-        field_mask.with_preview_content_limit(preview_content_budget.map(|chars| chars + 1));
+    let field_mask = if semantic_opts.rerank {
+        // The cross-encoder consumes the protected message body, even for
+        // sessions or a metadata-only projection. Rendering still obeys the
+        // requested fields and bounds. Keep those extra bodies out of cache.
+        crate::search::query::FieldMask::new(
+            true,
+            field_mask.wants_snippet(),
+            field_mask.wants_title(),
+            false,
+        )
+    } else {
+        field_mask.with_preview_content_limit(preview_content_budget.map(|chars| chars + 1))
+    };
 
     // Parse aggregate fields if provided
     let agg_fields = aggregate
@@ -35954,6 +36013,7 @@ fn run_cli_search(
                 embedder
             };
 
+            mode_meta.record_embedder(embedder.as_ref());
             if let Err(err) = client.set_semantic_artifacts_context(
                 embedder,
                 artifacts,
@@ -36362,6 +36422,17 @@ fn run_cli_search(
         maybe_test_search_delay();
     }
 
+    if mode_meta.semantic_refinement()
+        && let Some((id, fingerprint)) = &mode_meta.embedder
+        && let Some(fields) = effective.as_object_mut()
+    {
+        fields.insert("embedder_id".into(), serde_json::json!(id));
+        fields.insert(
+            "embedding_fingerprint".into(),
+            serde_json::json!(fingerprint),
+        );
+    }
+
     // Apply reranking if enabled (bd-2t2d). Loading and inference share the
     // original deadline; completed evidence stays usable if reranking stalls.
     let rerank_start = Instant::now();
@@ -36373,7 +36444,7 @@ fn run_cli_search(
         skipped_sections.push("reranking".to_string());
     } else if semantic_opts.rerank && !result.hits.is_empty() {
         // Keep the completed search evidence on the caller. The worker returns
-        // only scores, so a timeout cannot discard hits or partially change
+        // the producer and scores, so a timeout cannot discard hits or partially change
         // their scores/order.
         let docs: Vec<String> = result
             .hits
@@ -36415,7 +36486,7 @@ fn run_cli_search(
         } else {
             rerank()?
         };
-        if let Some(scores) = scores {
+        if let Some((reranker_id, scores)) = scores {
             for (hit, score) in result.hits.iter_mut().zip(scores) {
                 hit.score = score;
             }
@@ -36424,9 +36495,12 @@ fn run_cli_search(
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            if let Some(fields) = effective.as_object_mut() {
+                fields.insert("reranker_id".into(), serde_json::json!(reranker_id));
+            }
         }
     }
-    // Track reranking time (0 if not applied) (T7.4)
+    // Time includes failed attempts. Only reranker_id confirms scores were applied.
     let rerank_ms = if semantic_opts.rerank {
         rerank_start.elapsed().as_millis() as u64
     } else {
@@ -36968,6 +37042,13 @@ fn run_cli_search(
             effective,
             zero_result_diagnosis.as_ref(),
         )?;
+        if timed_out && display_result.hits.is_empty() {
+            eprintln!(
+                "note: search did not finish within its {} ms budget; the empty hit list is \
+                 incomplete, not a no-match result (budget.timed_out=true)",
+                budget.budget_ms
+            );
+        }
     } else if display_result.hits.is_empty() {
         // GH#414: when the --sessions-from filter provably selected zero
         // indexed sessions, say so — the empty result reflects the filter,
@@ -39690,6 +39771,9 @@ struct SearchModeMeta {
     fallback_reason: Option<String>,
     quality_tier_refined: bool,
     semantic_work_completed: bool,
+    /// Identity of the actual query embedder after daemon selection.
+    /// Published only for completed semantic work.
+    embedder: Option<(String, String)>,
     /// GH #441: set when a hybrid search dropped its lexical leg (for example
     /// `query_fuel_exhausted`) and answered from the semantic leg alone.
     lexical_degrade_reason: Option<&'static str>,
@@ -39829,10 +39913,18 @@ impl SearchModeMeta {
             fallback_reason: None,
             quality_tier_refined: true,
             semantic_work_completed: true,
+            embedder: None,
             lexical_degrade_reason: None,
             wildcard_fallback_skipped: None,
             semantic_coverage: None,
         }
+    }
+
+    fn record_embedder(&mut self, embedder: &dyn crate::search::embedder::Embedder) {
+        self.embedder = embedder
+            .identity()
+            .ok()
+            .map(|identity| (embedder.id().to_owned(), identity.fingerprint()));
     }
 
     fn semantic_refinement(&self) -> bool {
@@ -40379,6 +40471,10 @@ fn search_effective_interpretation(
     if let Some(semantic_opts) = semantic_opts
         && let Some(object) = effective.as_object_mut()
     {
+        object.insert(
+            "rerank_requested".to_string(),
+            serde_json::json!(semantic_opts.rerank),
+        );
         object.insert(
             "daemon".to_string(),
             serde_json::json!({
@@ -62950,6 +63046,12 @@ fn run_doctor_ls(
                 run.action_count,
                 run.mode.clone().unwrap_or_else(|| "-".to_string()),
             );
+            for action in &run.unconfirmed_cleanup {
+                println!(
+                    "  Unconfirmed cleanup {:?} (target {})",
+                    action.action_id, action.target_state
+                );
+            }
         }
         if runs.is_empty() {
             eprintln!(
@@ -63071,6 +63173,13 @@ fn run_doctor_undo(
                 hint: Some("The backup file was deleted out-of-band; this run cannot be undone.".to_string()),
                 retryable: false,
             },
+            crate::doctor_undo::UndoError::IrreversibleCleanup => CliError {
+                code: 4,
+                kind: "refused-unsafe",
+                message: "Cleanup targets have no undo backup. No files were restored.".to_string(),
+                hint: Some("Inspect the run with `cass doctor --explain <run-id> --json` and rebuild any needed derived artifacts.".to_string()),
+                retryable: false,
+            },
             crate::doctor_undo::UndoError::ActionsParseError(detail) => CliError {
                 code: 5,
                 kind: "data-corruption",
@@ -63187,7 +63296,7 @@ fn run_doctor_robot_triage(
     // Pass-10: real findings. Surface anything an agent could act on without
     // running the heavyweight doctor pipeline:
     //   1. data_dir missing entirely → recoverable with `cass doctor --json`
-    //   2. recent run incomplete → recoverable with `cass doctor --undo`
+    //   2. recent run incomplete → inspect its journal before any repair
     //   3. in-flight band on most-recent run → crash-recovery candidate
     //   4. quarantine dir non-empty → operator inspection candidate
     let mut findings: Vec<serde_json::Value> = Vec::new();
@@ -63208,10 +63317,10 @@ fn run_doctor_robot_triage(
             "severity": "P1",
             "kind": "incomplete-run",
             "message": format!(
-                "Most-recent run {} did not finish cleanly (no RunEnded event observed)",
+                "Most-recent run {} has an incomplete journal",
                 run.run_id
             ),
-            "recommended_action": format!("cass doctor --undo {} --json", run.run_id),
+            "recommended_action": format!("cass doctor --explain {} --json", run.run_id),
         }));
     }
 
@@ -63372,7 +63481,7 @@ fn run_doctor_diff(
     // hashes still match the on-disk files (i.e., did anyone modify the
     // touched files between this run and now?).
     let run_dir = std::path::PathBuf::from(&target.run_dir);
-    let (records, _errs) = crate::doctor_runs::read_actions(&run_dir).map_err(|e| CliError {
+    let (records, errors) = crate::doctor_runs::read_actions(&run_dir).map_err(|e| CliError {
         code: 14,
         kind: "io",
         message: format!("failed to read actions.jsonl: {e}"),
@@ -63386,6 +63495,16 @@ fn run_doctor_diff(
     let mut missing_count = 0usize;
     let mut still_absent_count = 0usize;
     let mut appeared_count = 0usize;
+    let mut unknown_count = 0usize;
+    let pending = crate::doctor_runs::unconfirmed_cleanup(&data_dir, &target.run_id, &records);
+    let mut refuses_undo = records.is_empty()
+        || !errors.is_empty()
+        || records.iter().any(|record| {
+            matches!(
+                record,
+                crate::doctor_runs::ActionRecord::CleanupIntent { .. }
+            )
+        });
     for r in &records {
         if let crate::doctor_runs::ActionRecord::Mutation {
             path,
@@ -63395,6 +63514,31 @@ fn run_doctor_diff(
         } = r
         {
             let path_buf = std::path::PathBuf::from(path);
+            if op == "prune-cleanup-target" {
+                refuses_undo = true;
+                // These are often directories. Failure to hash one does not
+                // establish absence, and pruning never created an undo backup.
+                let status = match crate::doctor_runs::cleanup_target_state(&data_dir, &path_buf) {
+                    "absent" => {
+                        still_absent_count += 1;
+                        "still-absent"
+                    }
+                    "present" => {
+                        appeared_count += 1;
+                        "appeared-after-delete"
+                    }
+                    _ => {
+                        unknown_count += 1;
+                        "unknown"
+                    }
+                };
+                entries.push(serde_json::json!({
+                    "path": path, "op": op, "status": status, "reversible": false,
+                    "expected_blake3": after_blake3, "current_blake3": null,
+                }));
+                continue;
+            }
+            refuses_undo |= op == "rename";
             let current_hash = doctor_diff_blake3_of_file(&path_buf);
             let status = match (current_hash.as_deref(), after_blake3.as_deref()) {
                 (Some(c), Some(e)) if c == e => {
@@ -63440,7 +63584,7 @@ fn run_doctor_diff(
     //   - drift > 0  → tampering detected; suggest `--explain` for forensics.
     //   - intact + still-absent > 0 (and no drift) → undo will succeed; suggest it.
     //   - everything else → no actionable next step beyond the full check.
-    let next_command = if drift_count > 0 {
+    let next_command = if drift_count > 0 || refuses_undo {
         format!("cass doctor --explain {} --json", target.run_id)
     } else if intact_count > 0 || still_absent_count > 0 {
         format!("cass doctor --undo {} --json", target.run_id)
@@ -63462,7 +63606,10 @@ fn run_doctor_diff(
             "missing": missing_count,
             "still_absent": still_absent_count,
             "appeared_after_delete": appeared_count,
+            "unknown": unknown_count,
+            "actions_jsonl_parse_errors": errors.len(),
         },
+        "unconfirmed_cleanup": pending,
         "entries": entries,
         "next_command": next_command,
     });
@@ -63481,10 +63628,20 @@ fn run_doctor_diff(
     } else {
         println!("Diff target: {}", target.run_id);
         println!("  status: {}", target.status);
+        for action in &pending {
+            println!(
+                "  Unconfirmed cleanup {:?} (target {})",
+                action.action_id, action.target_state
+            );
+        }
         println!(
             "  mutations: {} intact, {} drifted, {} missing",
             intact_count, drift_count, missing_count
         );
+        println!(
+            "  deleted targets: {still_absent_count} still absent, {appeared_count} present again, {unknown_count} unknown"
+        );
+        println!("  next: {next_command}");
     }
     Ok(())
 }
@@ -63921,10 +64078,12 @@ fn run_doctor_explain(
                 run_ended_code = Some(*exit_code);
             }
             crate::doctor_runs::ActionRecord::Mutation { .. } => mutation_count += 1,
+            crate::doctor_runs::ActionRecord::CleanupIntent { .. } => {}
             crate::doctor_runs::ActionRecord::BandStarted { .. } => band_starts += 1,
             crate::doctor_runs::ActionRecord::BandCompleted { .. } => band_completes += 1,
         }
     }
+    let pending = crate::doctor_runs::unconfirmed_cleanup(&data_dir, &resolved, &records);
     let envelope = serde_json::json!({
         "schema_version": 2,
         "doctor_contract_version": 1,
@@ -63940,6 +64099,7 @@ fn run_doctor_explain(
             "in_flight_band": in_flight_band,
             "actions_jsonl_parse_errors": parse_errs.len(),
         },
+        "unconfirmed_cleanup": pending,
         "actions": records,
         // Pass-11 fix (P3): the underlying parse-error tuple stores 0-indexed
         // enumerate offsets. Agents expect 1-indexed file line numbers to match
@@ -63963,6 +64123,12 @@ fn run_doctor_explain(
         println!("  mutations:      {mutation_count}");
         println!("  bands started:  {band_starts}");
         println!("  bands done:     {band_completes}");
+        for action in &pending {
+            println!(
+                "  Unconfirmed cleanup {:?} (target {})",
+                action.action_id, action.target_state
+            );
+        }
         if let Some(code) = run_ended_code {
             println!("  exit_code:      {code}");
         }
@@ -73137,6 +73303,9 @@ fn cleanup_apply_outcome_kind(result: &DiagCleanupApplyResult) -> DoctorRepairOu
 }
 
 fn cleanup_apply_retry_safety(result: &DiagCleanupApplyResult) -> DoctorRepairRetrySafety {
+    if result.journal_error.is_some() {
+        return DoctorRepairRetrySafety::RetryAfterInspection;
+    }
     match result.outcome_kind {
         DoctorRepairOutcomeKind::Applied | DoctorRepairOutcomeKind::NoOp => {
             DoctorRepairRetrySafety::SafeToRetry
@@ -73152,6 +73321,24 @@ fn cleanup_apply_retry_safety(result: &DiagCleanupApplyResult) -> DoctorRepairRe
 fn cleanup_apply_operation_outcome(
     result: &DiagCleanupApplyResult,
 ) -> DoctorOperationOutcomeReport {
+    if let Some(error) = &result.journal_error {
+        let kind = if result.pruned_asset_count > 0 {
+            DoctorOperationOutcomeKind::PartiallyFixed
+        } else {
+            DoctorOperationOutcomeKind::CleanupRefused
+        };
+        let mut report = doctor_operation_outcome_from_policy(kind);
+        report.reason.clone_from(error);
+        report.action_taken = format!("pruned {} cleanup target(s)", result.pruned_asset_count);
+        report.action_not_taken = "stopped cleanup after the journal failure".into();
+        report.safe_to_retry = false;
+        report.next_command = Some(result.journal_run_id.as_ref().map_or_else(
+            || "cass doctor --ls --json".to_string(),
+            |id| format!("cass doctor --explain {id} --json"),
+        ));
+        report.artifact_manifest_path = Some("cleanup_apply.receipt.artifact_manifest".into());
+        return report;
+    }
     match result.outcome_kind {
         DoctorRepairOutcomeKind::Applied => doctor_operation_outcome_with_details(
             DoctorOperationOutcomeKind::Fixed,
@@ -73420,6 +73607,10 @@ struct DiagQuarantineReport {
 
 #[derive(Debug, Clone, Serialize, Default)]
 struct DiagCleanupApplyResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    journal_error: Option<String>,
     mode: DoctorRepairMode,
     approval_requirement: DoctorApprovalRequirement,
     outcome_kind: DoctorRepairOutcomeKind,
@@ -74204,8 +74395,6 @@ fn apply_diag_quarantine_cleanup(
     index_path: &Path,
     rebuild_active: bool,
     provided_approval_fingerprint: Option<&str>,
-    journal_run_dir: Option<&Path>,
-    journal_run_id: Option<&str>,
 ) -> DiagCleanupApplyResult {
     use crate::indexer::lexical_generation::LexicalCleanupDisposition;
 
@@ -74357,6 +74546,26 @@ fn apply_diag_quarantine_cleanup(
         return result;
     }
 
+    let target_sha = option_env!("VERGEN_GIT_SHA").unwrap_or("unknown");
+    let mut journal = match crate::doctor_runs::CleanupJournal::start(data_dir, target_sha) {
+        Ok(journal) => journal,
+        Err(err) => {
+            cleanup_journal_failure(&mut result, "run-started", &err);
+            for mut action in result.planned_actions.clone() {
+                if !action.skipped {
+                    action.skipped = true;
+                    action.skip_reason.clone_from(&result.journal_error);
+                    result.skipped_asset_count += 1;
+                }
+                result.actions.push(action);
+            }
+            fill_cleanup_after_summary(&mut result, &before);
+            finalize_cleanup_apply_contract(&mut result, data_dir, db_path, index_path);
+            return result;
+        }
+    };
+    result.journal_run_id = Some(journal.id().to_owned());
+
     for artifact in before
         .retained_publish_backups
         .iter()
@@ -74381,9 +74590,8 @@ fn apply_diag_quarantine_cleanup(
         };
 
         let action_id = doctor_cleanup_action_id(&action);
-        let mutation_started_at_ms = doctor_now_ms();
-        let mut mutation_receipt = execute_doctor_fs_mutation(DoctorFsMutationRequest {
-            operation_id: &result.approval_fingerprint,
+        let request = DoctorFsMutationRequest {
+            operation_id: &plan.approval_fingerprint,
             action_id: &action_id,
             mutation_kind: DoctorFsMutationKind::PruneCleanupTarget,
             mode: DoctorRepairMode::CleanupApply,
@@ -74397,8 +74605,9 @@ fn apply_diag_quarantine_cleanup(
             expected_source_blake3: None,
             planned_bytes: action.planned_reclaimable_bytes,
             required_min_age_seconds: None,
-        });
-        let mutation_ended_at_ms = doctor_now_ms();
+        };
+        let mut mutation_receipt =
+            execute_doctor_fs_mutation_with_journal(&mut journal, &mut result, request);
         mutation_receipt.forensic_bundle =
             doctor_forensic_bundle_receipt_ref(&result.forensic_bundle);
         match mutation_receipt.status {
@@ -74415,20 +74624,6 @@ fn apply_diag_quarantine_cleanup(
                     reclaimed_bytes,
                     "pruned retained lexical publish backup outside retention cap"
                 );
-                if let (Some(run_dir), Some(run_id)) = (journal_run_dir, journal_run_id)
-                    && let Err(err) = journal_fs_mutation_receipt_to_actions_log(
-                        run_dir,
-                        run_id,
-                        &mutation_receipt,
-                        mutation_started_at_ms,
-                        mutation_ended_at_ms,
-                    )
-                {
-                    result.warnings.push(format!(
-                        "failed to journal cleanup mutation to actions.jsonl ({} run-dir): {err}",
-                        run_dir.display()
-                    ));
-                }
             }
             _ => {
                 let err = mutation_receipt.blocked_reasons.join("; ");
@@ -74499,9 +74694,8 @@ fn apply_diag_quarantine_cleanup(
             }
 
             let action_id = doctor_cleanup_action_id(&action);
-            let mutation_started_at_ms = doctor_now_ms();
-            let mut mutation_receipt = execute_doctor_fs_mutation(DoctorFsMutationRequest {
-                operation_id: &result.approval_fingerprint,
+            let request = DoctorFsMutationRequest {
+                operation_id: &plan.approval_fingerprint,
                 action_id: &action_id,
                 mutation_kind: DoctorFsMutationKind::PruneCleanupTarget,
                 mode: DoctorRepairMode::CleanupApply,
@@ -74515,8 +74709,9 @@ fn apply_diag_quarantine_cleanup(
                 expected_source_blake3: None,
                 planned_bytes: action.planned_reclaimable_bytes,
                 required_min_age_seconds: None,
-            });
-            let mutation_ended_at_ms = doctor_now_ms();
+            };
+            let mut mutation_receipt =
+                execute_doctor_fs_mutation_with_journal(&mut journal, &mut result, request);
             mutation_receipt.forensic_bundle =
                 doctor_forensic_bundle_receipt_ref(&result.forensic_bundle);
             match mutation_receipt.status {
@@ -74536,20 +74731,6 @@ fn apply_diag_quarantine_cleanup(
                         reclaimed_bytes,
                         "pruned reclaimable lexical generation"
                     );
-                    if let (Some(run_dir), Some(run_id)) = (journal_run_dir, journal_run_id)
-                        && let Err(err) = journal_fs_mutation_receipt_to_actions_log(
-                            run_dir,
-                            run_id,
-                            &mutation_receipt,
-                            mutation_started_at_ms,
-                            mutation_ended_at_ms,
-                        )
-                    {
-                        result.warnings.push(format!(
-                            "failed to journal cleanup mutation to actions.jsonl ({} run-dir): {err}",
-                            run_dir.display()
-                        ));
-                    }
                 }
                 _ => {
                     let err = mutation_receipt.blocked_reasons.join("; ");
@@ -74572,7 +74753,22 @@ fn apply_diag_quarantine_cleanup(
 
     let after = collect_diag_quarantine_report(data_dir, index_path);
     fill_cleanup_after_summary(&mut result, &after);
-    result.applied = result.pruned_asset_count > 0;
+    result.applied = cleanup_apply_outcome_kind(&result) == DoctorRepairOutcomeKind::Applied;
+    if result.journal_error.is_none() {
+        let kind = cleanup_apply_exit_code_kind(
+            result.applied,
+            result.pruned_asset_count,
+            !result.blocked_reasons.is_empty() || result.skipped_asset_count > 0,
+        );
+        if let Err(err) = journal.append(&crate::doctor_runs::ActionRecord::RunEnded {
+            run_id: journal.id().to_owned(),
+            exit_code: 0,
+            exit_code_kind: kind.to_owned(),
+            ended_at_ms: doctor_now_ms(),
+        }) {
+            cleanup_journal_failure(&mut result, "run-ended", &err);
+        }
+    }
     finalize_cleanup_apply_contract(&mut result, data_dir, db_path, index_path);
     result
 }
@@ -74674,38 +74870,59 @@ fn cleanup_apply_exit_code_kind(
     }
 }
 
-/// Pass-13 structural refactor: translate a `DoctorFsMutationReceipt` produced
-/// by the existing FsMutationExecutor into an `ActionRecord::Mutation` and
-/// append it to `<run_dir>/actions.jsonl` so `cass doctor --undo <run-id>`,
-/// `cass doctor --diff`, and `cass doctor --ls` see real production mutations
-/// (not only mutations from new pass-1+ fixers that flow through
-/// `doctor_chokepoint::mutate()`).
-///
-/// Only successful `Applied` mutations are journalled. Blocked / Failed /
-/// Refused / Skipped / Planned receipts are silently ignored — they didn't
-/// touch the filesystem, so there's nothing to undo. A journaling failure is
-/// returned to the caller; production callers downgrade the error to a
-/// warning rather than abort the cleanup (the mutation itself already
-/// succeeded; failing to journal is observability loss, not data loss).
-///
-/// **Scope.** Pass-13 wires journaling for the cleanup-apply path
-/// (`apply_diag_quarantine_cleanup`), which is the only `run_doctor_impl` path
-/// where `execute_doctor_fs_mutation` performs destructive ops on existing
-/// files. The archive-reconstruction `doctor_candidate_*` helpers also call
-/// `execute_doctor_fs_mutation`/`execute_doctor_fs_write_mutation` but write
-/// only into a fresh staging tree — their inverse is "remove the staging tree
-/// after dry-run rejection", which is already handled by the candidate
-/// lifecycle. Journaling those receipts is pass-14+ work if/when staging-tree
-/// drops become user-visible state changes.
-fn journal_fs_mutation_receipt_to_actions_log(
-    run_dir: &Path,
+fn cleanup_journal_failure(result: &mut DiagCleanupApplyResult, phase: &str, err: &io::Error) {
+    let reason = format!(
+        "cleanup journal failed at {phase} ({:?}). Inspect the run before retrying.",
+        err.kind()
+    );
+    result.apply_allowed = false;
+    result.applied = false;
+    result.blocked_reasons.push(reason.clone());
+    result.journal_error = Some(reason);
+}
+
+/// Both prune paths must commit intent before entering the filesystem
+/// executor. Preserve the real receipt on a post-effect error, stop the run,
+/// and leave the intent visible to read-only recovery.
+fn execute_doctor_fs_mutation_with_journal(
+    journal: &mut crate::doctor_runs::CleanupJournal,
+    result: &mut DiagCleanupApplyResult,
+    request: DoctorFsMutationRequest<'_>,
+) -> DoctorFsMutationReceipt {
+    let started = doctor_now_ms();
+    if result.journal_error.is_none()
+        && let Err(err) = journal.prepare(
+            request.operation_id,
+            request.action_id,
+            request.target_path,
+            started,
+        )
+    {
+        cleanup_journal_failure(result, "cleanup-intent", &err);
+    }
+    if let Some(reason) = &result.journal_error {
+        let mut receipt = doctor_fs_mutation_receipt_for_request(&request);
+        receipt.blocked_reasons.push(reason.clone());
+        return receipt;
+    }
+    let receipt = execute_doctor_fs_mutation(request);
+    if let Some(record) =
+        doctor_fs_mutation_record(journal.id(), &receipt, started, doctor_now_ms())
+        && let Err(err) = journal.append(&record)
+    {
+        cleanup_journal_failure(result, "mutation", &err);
+    }
+    receipt
+}
+
+fn doctor_fs_mutation_record(
     run_id: &str,
     receipt: &DoctorFsMutationReceipt,
     started_at_ms: i64,
     ended_at_ms: i64,
-) -> std::io::Result<()> {
+) -> Option<crate::doctor_runs::ActionRecord> {
     if !matches!(receipt.status, DoctorActionStatus::Applied) {
-        return Ok(());
+        return None;
     }
     let op_label: &str = match receipt.mutation_kind {
         DoctorFsMutationKind::PruneCleanupTarget => "prune-cleanup-target",
@@ -74731,19 +74948,16 @@ fn journal_fs_mutation_receipt_to_actions_log(
         | DoctorFsMutationKind::RestoreStagedFile => None,
     };
     let after_blake3 = receipt.actual_target_blake3.clone();
-    crate::doctor_runs::append_action(
-        run_dir,
-        &crate::doctor_runs::ActionRecord::Mutation {
-            run_id: run_id.to_string(),
-            fm_id: receipt.operation_id.clone(),
-            path: receipt.target_path.clone(),
-            op: op_label.to_string(),
-            before_blake3,
-            after_blake3,
-            started_at_ms,
-            ended_at_ms,
-        },
-    )
+    Some(crate::doctor_runs::ActionRecord::Mutation {
+        run_id: run_id.to_string(),
+        fm_id: receipt.operation_id.clone(),
+        path: receipt.target_path.clone(),
+        op: op_label.to_string(),
+        before_blake3,
+        after_blake3,
+        started_at_ms,
+        ended_at_ms,
+    })
 }
 
 fn execute_doctor_fs_mutation(request: DoctorFsMutationRequest<'_>) -> DoctorFsMutationReceipt {
@@ -78577,6 +78791,32 @@ mod doctor_asset_taxonomy_tests {
         assert_eq!(
             summary.slowest_operation.as_deref(),
             Some("candidate_staging")
+        );
+    }
+
+    #[test]
+    fn gh607_post_effect_journal_failure_requires_inspection() {
+        let mut result = DiagCleanupApplyResult {
+            applied: true,
+            apply_allowed: true,
+            pruned_asset_count: 1,
+            journal_run_id: Some("2026-10-30T00-00-00Z__123abc".into()),
+            ..Default::default()
+        };
+        cleanup_journal_failure(&mut result, "mutation", &io::ErrorKind::WriteZero.into());
+        result.outcome_kind = cleanup_apply_outcome_kind(&result);
+        assert_eq!(result.outcome_kind, DoctorRepairOutcomeKind::Partial);
+        assert!(!result.applied && !result.apply_allowed);
+        assert_eq!(
+            cleanup_apply_retry_safety(&result),
+            DoctorRepairRetrySafety::RetryAfterInspection
+        );
+        let report = cleanup_apply_operation_outcome(&result);
+        assert_eq!(report.kind, DoctorOperationOutcomeKind::PartiallyFixed);
+        assert!(!report.safe_to_retry);
+        assert_eq!(
+            report.next_command.as_deref(),
+            Some("cass doctor --explain 2026-10-30T00-00-00Z__123abc --json")
         );
     }
 
@@ -87947,6 +88187,20 @@ paths = ["~/.claude/projects"]
     // cleanup-apply mutations (not just mutations from new fixers that go
     // through `doctor_chokepoint::mutate()`).
     // -----------------------------------------------------------------------
+
+    fn journal_fs_mutation_receipt_to_actions_log(
+        run_dir: &Path,
+        run_id: &str,
+        receipt: &DoctorFsMutationReceipt,
+        started_at_ms: i64,
+        ended_at_ms: i64,
+    ) -> std::io::Result<()> {
+        if let Some(record) = doctor_fs_mutation_record(run_id, receipt, started_at_ms, ended_at_ms)
+        {
+            crate::doctor_runs::append_action(run_dir, &record)?;
+        }
+        Ok(())
+    }
 
     fn pass13_synthetic_receipt(
         kind: DoctorFsMutationKind,
@@ -100330,95 +100584,17 @@ pub(crate) fn run_doctor_impl(
 
     let cleanup_apply_started = Instant::now();
     let cleanup_apply_result = if cleanup_apply_requested && fix_can_mutate {
-        // Pass-13 structural refactor: create a per-run journal directory so the
-        // FsMutationExecutor's `Applied` receipts also land in `actions.jsonl`.
-        // `cass doctor --undo <run-id>` / `--ls` / `--diff` then see real
-        // production mutations from the cleanup-apply path, not only mutations
-        // produced by `doctor_chokepoint::mutate()` from new fixers.
-        //
-        // Journaling is best-effort: if the run-dir cannot be created we still
-        // run the cleanup (the FsMutationExecutor itself is the safety gate),
-        // we just lose the post-hoc observability for this invocation.
-        let target_sha = option_env!("VERGEN_GIT_SHA").unwrap_or("unknown");
-        let journal_run_id = crate::doctor_runs::RunId::new(target_sha);
-        let journal_run_id_str = journal_run_id.as_str().to_string();
-        let journal_run_dir = match crate::doctor_runs::create_run_dir(&data_dir, &journal_run_id) {
-            Ok(dir) => {
-                if let Err(err) = crate::doctor_runs::append_action(
-                    &dir,
-                    &crate::doctor_runs::ActionRecord::RunStarted {
-                        schema_version: crate::doctor_runs::RUN_ARTIFACT_SCHEMA_VERSION,
-                        run_id: journal_run_id_str.clone(),
-                        target_sha: target_sha.to_string(),
-                        mode: "cleanup-apply".to_string(),
-                        started_at_ms: doctor_now_ms(),
-                    },
-                ) {
-                    tracing::warn!(
-                        target: "cass::doctor::cleanup",
-                        run_id = %journal_run_id_str,
-                        error = %err,
-                        "failed to append RunStarted to cleanup-apply journal; subsequent records will lack a session-opener"
-                    );
-                }
-                Some(dir)
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: "cass::doctor::cleanup",
-                    run_id = %journal_run_id_str,
-                    error = %err,
-                    "failed to create per-run journal directory; cleanup-apply will proceed without journaling"
-                );
-                None
-            }
-        };
         let result = apply_diag_quarantine_cleanup(
             &data_dir,
             &db_path,
             &index_path,
             rebuild_active,
             requested_plan_fingerprint.as_deref(),
-            journal_run_dir.as_deref(),
-            journal_run_dir
-                .as_ref()
-                .map(|_| journal_run_id_str.as_str()),
         );
-        if let Some(run_dir) = journal_run_dir.as_deref() {
-            // RunEnded records the cleanup-apply outcome so `cass doctor --diff`
-            // and `--ls` distinguish a fully-applied run from a partially-
-            // applied run, a no-op, or one blocked by the apply gate. We keep
-            // exit_code = 0 because cleanup-apply is not the surface that
-            // produces a non-zero process exit — the outer doctor exit is
-            // computed separately from cleanup_status further down. The
-            // four-branch selection lives in `cleanup_apply_exit_code_kind`
-            // so it can be unit-tested without an e2e fixture.
-            let exit_code_kind = cleanup_apply_exit_code_kind(
-                result.applied,
-                result.pruned_asset_count,
-                !result.blocked_reasons.is_empty(),
-            );
-            if let Err(err) = crate::doctor_runs::append_action(
-                run_dir,
-                &crate::doctor_runs::ActionRecord::RunEnded {
-                    run_id: journal_run_id_str.clone(),
-                    exit_code: 0,
-                    exit_code_kind: exit_code_kind.to_string(),
-                    ended_at_ms: doctor_now_ms(),
-                },
-            ) {
-                tracing::warn!(
-                    target: "cass::doctor::cleanup",
-                    run_id = %journal_run_id_str,
-                    exit_code_kind,
-                    error = %err,
-                    "failed to append RunEnded to cleanup-apply journal; this run will appear as 'in-flight' to crash-recovery"
-                );
-            }
-        }
         let cleanup_status = if result.applied {
             "pass"
-        } else if result.before_reclaim_candidate_count > 0
+        } else if result.journal_error.is_some()
+            || result.before_reclaim_candidate_count > 0
             || result
                 .actions
                 .iter()
@@ -100432,6 +100608,12 @@ pub(crate) fn run_doctor_impl(
             format!(
                 "Pruned {} derivative cleanup artifact(s), reclaimed {} bytes",
                 result.pruned_asset_count, result.reclaimed_bytes
+            )
+        } else if result.pruned_asset_count > 0 {
+            format!(
+                "Pruned {} derivative cleanup artifact(s). Cleanup incomplete. {}",
+                result.pruned_asset_count,
+                result.blocked_reasons.join("; ")
             )
         } else if !result.blocked_reasons.is_empty() {
             format!(
@@ -100450,9 +100632,9 @@ pub(crate) fn run_doctor_impl(
                     .actions
                     .iter()
                     .any(|action| action.artifact_kind == "retained_publish_backup"),
-            fix_applied: result.applied,
+            fix_applied: result.pruned_asset_count > 0,
         });
-        if result.applied {
+        if result.pruned_asset_count > 0 {
             auto_fix_actions.push(cleanup_message);
             auto_fix_applied = true;
         }
@@ -106679,6 +106861,8 @@ fn response_schema_doctor_cleanup_apply() -> serde_json::Value {
             "operation_outcome": response_schema_doctor_operation_outcome(),
             "retry_safety": { "type": "string" },
             "approval_fingerprint": { "type": "string" },
+            "journal_run_id": { "type": "string" },
+            "journal_error": { "type": "string" },
             "operation_started_at_ms": { "type": ["integer", "null"] },
             "operation_finished_at_ms": { "type": ["integer", "null"] },
             "planned_actions": { "type": "array", "items": response_schema_opaque_object() },
@@ -108106,6 +108290,10 @@ fn response_schema_search_effective() -> serde_json::Value {
                     "auto_spawn": { "type": "boolean" }
                 }
             },
+            "rerank_requested": { "type": "boolean" },
+            "reranker_id": { "type": "string" },
+            "embedder_id": { "type": "string" },
+            "embedding_fingerprint": { "type": "string" },
             "auto_corrections": { "type": "array", "items": { "type": "string" } }
         }
     })

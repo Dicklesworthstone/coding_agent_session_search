@@ -57,9 +57,22 @@ cursor fields, invalid ranges, and inconsistent offsets are rejected. The next
 observed message must match the cursor's exact ID/index; a deleted or replaced
 anchor is not silently substituted with a surviving neighbour.
 
-The allowance bounds content transferred into the response, not the database
-engine's allocations, page I/O, or process RSS. SQL body slices and an extra
-metadata anchor are bounded independently. The service's whole-request deadline,
+Before returning any range, the service checks the entire message and role
+under the current credential policy. It repeats this check on continuation
+requests because the value of a credential can appear pages after its label.
+If the text would require redaction, the page fails with
+`canonical_protected_content`. Use `cass view` with `--message-index` for
+a protected rendering. Successful chunks keep their original byte offsets.
+
+The SQL read admits up to **8 MiB per complete message** for this check.
+Larger bodies return `canonical_inspection_limit`. Status reports the ceiling
+as `limits.transcript_inspection_bytes`. Reading many pages of one large
+message repeats this work. For private recovery of a larger message use a
+verified logical archive. Treat the recovered data as sensitive.
+
+The 32 KiB allowance bounds content transferred into the response. Database
+engine allocations, page I/O, and process RSS can exceed it.
+The service's whole-request deadline,
 cooperative canonical lookup budget, response-frame limit, shared reader
 admission, and sampled resident-memory supervision remain in force. A failed
 page returns no partial page result; pages already returned remain the caller's.

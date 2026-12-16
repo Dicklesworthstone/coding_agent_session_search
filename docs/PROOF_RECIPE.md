@@ -2,9 +2,8 @@
 
 Bead: `coding_agent_session_search-cass-fleet-resilience-20260608-uojcg.12.6`.
 
-The single named proof suite that implementers run **identically locally and
-in CI** for the resilience rollout, plus the log-completeness gate that makes
-the integrated resilience gate (`.11.5`) unable to pass by doing nothing.
+Use DSR to run the resilience suite. The integration test launches the
+test-built `cass` against isolated fixtures and checks its retained output.
 
 Pairs with:
 - **`.12.1`** — [`RESILIENCE_TEST_MATRIX.md`](RESILIENCE_TEST_MATRIX.md): which proof each family owes.
@@ -13,38 +12,25 @@ Pairs with:
 - **`.12.5`** — `src/search/e2e_scenarios.rs`: the CI/live scenarios.
 - **`.12.2`** — `src/e2e_runner.rs`: the bounded runner.
 
-All commands follow `AGENTS.md`: remote compilation via `rch`, an isolated
-`CARGO_TARGET_DIR`, and `-D warnings` on clippy.
-
 ## 0. Conventions
 
-- **Remote build/test:** prefix cargo with
-  `rch exec -- env CARGO_TARGET_DIR=<isolated-dir> ...`. Use a per-agent dir
-  (e.g. `/data/tmp/cass-check-target`) so concurrent agents don't collide.
-- **Success signal:** grep the output for `Finished` and the
-  `test result: ok.` line — do **not** trust a piped exit code (a `| tail`
-  pipeline masks cargo's status).
-- **Format:** edition 2024 (`rustfmt --edition 2024 <file>` /
-  `cargo fmt --check`).
+Run from the root of the exact checkout under review. Record the revision,
+source digest, worker, DSR receipt and per-stage results. A dry run only
+checks configuration. Missing results, timeouts and empty test selections
+leave the run unverified.
 
 ## 1. Compile / lint / format gate (after substantive code changes)
 
-```sh
-# Full compile of every target (lib, tests, benches):
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target cargo check --all-targets
-# Lint, warnings-as-errors, crate-wide:
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target cargo clippy --all-targets -- -D warnings
-# Format check:
-cargo fmt --check
-# Bug scan on changed files (exit 0 required; #[cfg(test)] helper panics and
-# intentional fake-secret fixtures are acceptable, triaged, criticals):
-ubs <changed-files> --ci
-```
+The command in §4 uses `scripts/gate.sh` for one remote RCH admission.
+It checks source identity, freshness, formatting, Clippy on all targets
+with warnings denied, library and binary tests, integrations, goldens and
+pinned UBS with `--ci --fail-on-warning`. Every required stage must succeed.
 
 ## 2. Targeted unit/integration tests by feature family
 
-Run the family you touched (fast; isolated target dir optional). The
-resilience contract cores live under `src/search/` and `src/indexer/`:
+Add the module names following `--lib` below to the space-separated
+`--lib-filter` in §4 for the families you changed. These are selector
+examples for the same DSR check.
 
 ```sh
 # Readiness & archive-risk (.1.x):           cargo test --lib search::readiness
@@ -71,74 +57,75 @@ resilience contract cores live under `src/search/` and `src/indexer/`:
 # E2E scenarios (.12.5):                      cargo test --lib search::e2e_scenarios
 ```
 
-Each prefixed with `rch exec -- env CARGO_TARGET_DIR=<dir>`. A green run is
-`test result: ok. N passed; 0 failed`.
+Each filter needs at least one passing test. Inspect the terminal counts
+for failures, ignored tests, measured tests and filtered cases.
 
 ## 3. Golden update flow
 
 Golden artifacts (pinned JSON/JSONL wire forms) change **only** through a
 reviewed run:
 
-```sh
-UPDATE_GOLDENS=1 rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target cargo test <golden-target>
-```
+For an intentional contract change, add `--regen-goldens` to the DSR gate
+command, inspect each changed byte and repeat the normal gate with that flag
+removed. An unexpected mismatch requires diagnosis before regeneration.
 
-A `UPDATE_GOLDENS=1` diff must be reviewed as an intentional contract change
-(it is a wire-format break otherwise). The default (unset) run asserts
-goldens unchanged.
+## 4. Run the deterministic resilience matrix
 
-## 4. Shared E2E runner (quick / full)
-
-The `.12.2` runner executes the `.12.5` scenarios against the real `cass`
-binary into an artifact directory under a bounded timeout, emitting one
-`.12.3` `ProofLogRecord` per command:
+The executable target is [`e2e_resilience_scenario_runner`](../tests/e2e_resilience_scenario_runner.rs).
+This Bash example creates a private DSR configuration for the checkout.
+The integration list retains the gate's five default targets and adds one
+named resilience test. Set the check timeout to the worker's approved
+budget if a cold build needs longer.
 
 ```sh
-# quick: the CI scenario set (no live host) — the default gate.
-cass-e2e-runner --mode quick --artifacts <dir> --timeout-ms <budget>
-# full: quick + opt-in live-host scenarios (operator only; never CI-required).
-cass-e2e-runner --mode full --live-hosts <hosts> --artifacts <dir>
+config=$(mktemp) || exit 1
+cat >> "$config" <<'YAML'
+tools:
+  cass-resilience:
+    repo: Dicklesworthstone/coding_agent_session_search
+    checks:
+      - "RCH_REQUIRE_REMOTE=1 bash scripts/gate.sh --lib-filter 'search::e2e_scenarios::tests:: e2e_runner::tests:: search::proof_log::tests::' --integration 'cli_robot,bookmarks_cli,search_metamorphic,pages_bundle,search_service,e2e_resilience_scenario_runner:deterministic_resilience_matrix_emits_complete_current_redacted_proof'"
+YAML
+DSR_REPOS_FILE="$config" dsr quality --tool cass-resilience -w "$PWD"
 ```
 
-`--mode quick` runs exactly `e2e_scenarios::ci_scenarios()` (every named
-fleet/archive state, deterministically, no live host). Live scenarios
-(`requires_live_host=true`) run only under `--mode full`.
+The test runs `RunMode::Quick` with per-command deadlines from
+[`ci_scenarios()`](../src/search/e2e_scenarios.rs). Expect **one integration
+test, eight distinct scenarios and eleven unique scenario/command pairs**.
+`live_remote_replay` requires a separately approved live host. The registry
+describes it but this test never executes it. There is no full-mode CLI.
 
 ## 5. Log-completeness gate (the integrated gate cannot pass by doing nothing)
 
-After a runner pass, the gate asserts the artifact directory's
-`ProofLogRecord`s are **complete**, not merely "no failures observed":
+Find the current `resilience-matrix-<pid>-<start-ms>` directory under
+`CASS_RESILIENCE_PROOF_DIR` on the worker, defaulting to
+`<worker temp>/cass-resilience-proof-artifacts`. The gate retrieves
+`tests/golden` automatically. Retain the private scenario directory
+separately on the worker. Use its run ID and time window to distinguish
+concurrent executions.
 
-1. **Coverage:** the set of `scenario_id`s with a record equals
-   `e2e_scenarios::ci_scenarios()` (quick) — a missing scenario is a gate
-   failure, not a silent skip.
-2. **No empty pass:** the record count is ≥ the expected scenario×command
-   count; zero records fails the gate (cannot pass by doing nothing).
-3. **Outcome integrity:** every record's `outcome` is `passed`. Any
-   `timed_out_partial`, `stale_artifact_reused`, `invalid_json`,
-   `did_not_run`, or `failed` fails the gate — these are distinguished by the
-   `.12.3` schema precisely so a timeout/stale/skip can never read as a pass.
-4. **Freshness:** records are from this run (`finished_at_ms` within the run
-   window), not a reused stale artifact.
-5. **Redaction:** `RetentionPolicy::is_redaction_safe` holds for every
-   retained record (no secret-bearing `sanitized_env` keys).
-
-A closure report cites the artifact directory + the per-scenario
-`ProofLogRecord` outcomes; "tests pass" prose without cited artifacts does
-not satisfy the closure checklist in `RESILIENCE_TEST_MATRIX.md`.
+1. Check that `scenario-manifest.json` and `scenario-manifest.jsonl` agree
+   with the current execution. Every required command must appear once.
+2. Each entry names `stdout.json`, `stderr.log`, `event.json`, a classified
+   `*.proof.json` and any fixture evidence. Schema 2 binds the command
+   identity and file contents with BLAKE3. Preserve the original manifest
+   with the DSR receipt so later changes can be detected.
+3. Inspect actual exit codes in the events. A diagnostic may deliberately
+   exit nonzero when the registry permits it and its assertions pass.
+   Missing assertions, stale evidence, failed redaction checks and
+   generated-only results fail validation.
+4. Cite the run ID, worker, source and binary digests, key counts and
+   sanitized outcomes. Keep raw streams, path-bearing manifests and
+   private fixtures on the worker.
 
 ## 6. The named suite (one command surface)
 
-Implementers and CI invoke the same logical suite:
-
-1. §1 compile/lint/format gate.
-2. §2 targeted family tests for changed families (or all, in CI).
-3. §4 `--mode quick` E2E runner into an artifact dir.
-4. §5 log-completeness gate over the artifacts.
-
-Local and CI differ only in scope (`--mode quick` vs a nightly `--mode full`)
-and target-dir isolation — never in the assertions. This is the recipe a
-closure must cite by exact command + artifact path.
+For §4 require `TEST_COUNT=test-e2e_resilience_scenario_runner PASSED=1 BINARIES=1`,
+`STAGE=test-e2e_resilience_scenario_runner EXIT=0`, the matching Rust test
+name and zero failed, ignored, measured and filtered tests in that target.
+Keep each other stage's result and the final `STAGE=job-complete EXIT=0`.
+Report skipped or filtered work separately. Verify the §5 artifacts before
+claiming scenario coverage.
 
 ## 7. Real-binary robot dispatch smoke gate (`.2.4`)
 
@@ -148,14 +135,8 @@ surfaces — the gap that let **pass-12** (`doctor --json` returning the agent
 handbook) slip past every golden/unit check, because those checked the right
 *emitter* while real dispatch pointed at the wrong one.
 
-```sh
-# Routine (sub-second per surface against an isolated empty data dir):
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target \
-  cargo test --test e2e_robot_smoke_gate
-# CI proof artifacts (.12.3 structured log + manifest via PhaseTracker):
-E2E_LOG=1 rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target \
-  cargo test --test e2e_robot_smoke_gate
-```
+Append `,e2e_robot_smoke_gate` to the integration list in §4. Enable
+`E2E_LOG=1` in the worker environment to retain the PhaseTracker logs.
 
 `tests/e2e_robot_smoke_gate.rs` runs the real `cass` binary across
 `api-version`, `capabilities`, `introspect`, `diag`, `health`, `status`,
@@ -214,22 +195,16 @@ trustworthy `pass`. An empty manifest (a gate that ran nothing) and any single
 `skipped` entry both return `false`. `worst_status()` surfaces the single most
 severe outcome for a one-line rollup.
 
-Wiring into a gate (reference adopter):
-
-```sh
-# Each scenario emits one `<label>.proof.json` into $CASS_PROOF_DIR:
-CASS_PROOF_DIR=<dir> rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-check-target \
-  cargo test --test e2e_repro_capsule_gate
-```
+Append `,e2e_repro_capsule_gate` to the integration list in §4. Set
+`CASS_PROOF_DIR` to a private, fresh directory on the worker to retain
+each `<label>.proof.json`.
 
 `tests/e2e_repro_capsule_gate.rs` is the reference adopter: its `run_capsule`
 emits a proof artifact per invocation when `CASS_PROOF_DIR` is set, and
 `proof_artifacts_emit_and_distinguish_pass_from_timeout` proves end-to-end that a
 real passing run emits a `pass` artifact while a timeout-before-assertions emits
-`timeout` (and sinks the manifest). A closure citing this layer points at the
-`$CASS_PROOF_DIR` artifact files + the exact `cargo test` command above — not
-prose. The lib classifier itself is proven by
-`cargo test --lib proof_artifact` (`test result: ok`).
+`timeout` (and sinks the manifest). Cite the retained artifacts and DSR
+receipt. Add `proof_artifact` to the library filters to exercise the classifier.
 
 ## 9. Local guided-operations dashboard (`5u82n.12`)
 
@@ -273,16 +248,10 @@ metadata, and the next proof command). Search/session content is never copied
 into that model; trust is metadata-only, paths/secrets are redacted, and local
 capsule links must be safe relative paths.
 
-Proof the fixture adapter, byte-for-byte deterministic HTML, hostile-input
-escaping, long-path behavior, empty/partial/blocked states, redaction, and the
-no-network/no-mutation contract with:
-
-```sh
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-dashboard-target \
-  cargo test --lib operations_dashboard
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-dashboard-target \
-  cargo test --test operations_dashboard_contract
-```
+Add `operations_dashboard` to the library filters and append
+`,operations_dashboard_contract` to the integration list in §4. Check the
+fixture adapter, deterministic HTML, escaping, long paths, empty, partial
+and blocked states, redaction and the absence of network access and writes.
 
 ## 10. Integrated guided-operations golden gate (`5u82n.13`)
 
@@ -294,15 +263,13 @@ summaries. The temporary artifact set is validated during the test; the stable,
 scrubbed robot rollup and reviewed command matrix live under
 `tests/golden/guided_ops/`.
 
-```sh
-rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-guided-golden-target \
-  cargo test --test e2e_guided_ops_golden_gate
-```
+Append `,e2e_guided_ops_golden_gate` to the integration list in §4.
 
 The pass contract requires an unchanged before/after HOME and data-directory
 snapshot, zero private-marker leaks, robot-safe recommendations, every command
 inside its timing budget, and a full `bv --robot-insights` result with zero
-dependency cycles. Regeneration is opt-in via `UPDATE_GUIDED_OPS_GOLDENS=1` and
+dependency cycles. If `bv` skips cycle analysis, run `br dep cycles --json`
+and retain that result separately. Regeneration is opt-in via `UPDATE_GUIDED_OPS_GOLDENS=1` and
 must be followed by byte-level review of both goldens and a second non-update
 run.
 
@@ -342,10 +309,6 @@ Only the closed, parameter-complete support-capsule mutation adapter is live in
 this slice. Other mutation identifiers remain honestly `adapter-unavailable`
 until they have equally strict typed inputs and rollback/proof coverage.
 
-Proof the real CLI contract, fixture no-mutation guarantee, deterministic
-transcript, and the readiness/privacy/cost/rch/stop/confirmation gates with:
-
-```sh
-RCH_REQUIRE_REMOTE=1 rch exec -- env CARGO_TARGET_DIR=/data/tmp/cass-guide-apply-target \
-  cargo test --locked --test e2e_guide_apply_gate
-```
+Append `,e2e_guide_apply_gate` to the integration list in §4 to check the
+CLI contract, fixture preservation, deterministic transcript and the
+readiness, privacy, cost, RCH, stop and confirmation checks.

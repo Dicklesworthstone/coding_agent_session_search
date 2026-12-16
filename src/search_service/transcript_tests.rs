@@ -138,6 +138,52 @@ fn transcript_large_unicode_messages_reassemble_exactly_including_nuls() -> Resu
 }
 
 #[test]
+fn transcript_checks_the_whole_original_message_even_for_a_supplied_cursor() -> Result<()> {
+    let header = "\npassword: |-\n  ";
+    let prefix = "a".repeat(MAX_PAGE_BYTES - header.len());
+    let body = format!("{prefix}{header}PloverPrivateFixture\npublic: yes");
+    let fixture = Fixture::new(&[(1, 0, "clean"), (2, 1, &body)])?;
+    let before = fixture.image()?;
+    let mut cursor = next(&read(&fixture.db, &page(None, 1))?)?.context("next message")?;
+    assert_eq!(cursor.message_id, 2);
+    cursor.byte_offset = MAX_PAGE_BYTES as u64;
+    cursor.content_bytes = Some(body.len() as u64);
+    for request in [page(None, 2), page(Some(&cursor), 1)] {
+        let error = read(&fixture.db, &request)
+            .err()
+            .context("expected refusal")?;
+        assert_eq!(error_kind(&error), "canonical_protected_content");
+        assert!(!format!("{error:#}").contains("PloverPrivateFixture"));
+    }
+    assert!(fixture.image()? == before);
+    Ok(())
+}
+
+#[test]
+fn transcript_rejects_protected_roles_and_oversized_original_bodies() -> Result<()> {
+    let fixture = Fixture::new(&[(1, 0, "clean"), (2, 2, "public")])?;
+    let writer = fixture.writer()?;
+    writer.execute("UPDATE messages SET role = 'DB_PASSWORD=PloverPrivateFixture' WHERE id = 2")?;
+    writer.close()?;
+    let failure = read(&fixture.db, &page(None, 2)).err().context("role")?;
+    assert_eq!(error_kind(&failure), "canonical_protected_content");
+    assert!(!format!("{failure:#}").contains("PloverPrivateFixture"));
+    let writer = fixture.writer()?;
+    writer.execute_compat(
+        "UPDATE messages SET role = 'agent', content = ?1 WHERE id = 2",
+        params!["v".repeat(MAX_INSPECT_BYTES + 1)],
+    )?;
+    writer.close()?;
+    let failure = read(&fixture.db, &page(None, 2)).err().context("body")?;
+    assert_eq!(error_kind(&failure), "canonical_inspection_limit");
+    assert_eq!(
+        read(&fixture.db, &page(None, 1))?["messages"][0]["content"],
+        "clean"
+    );
+    Ok(())
+}
+
+#[test]
 fn transcript_empty_conversations_succeed_but_unknown_identities_do_not() -> Result<()> {
     let fixture = Fixture::new(&[])?;
     let result = read(&fixture.db, &page(None, 1))?;

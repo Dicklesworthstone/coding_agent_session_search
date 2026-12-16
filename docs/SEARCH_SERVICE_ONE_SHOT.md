@@ -66,6 +66,11 @@ continue across pages rather than becoming truncated previews. Returned chunks
 carry message IDs, one-based message indices, byte offsets, full message byte
 lengths, and completeness flags. These indices are not raw-file line numbers.
 
+One-shot mode performs the same [whole-message credential check](CANONICAL_TRANSCRIPT_PAGING.md)
+as the persistent service. Protected text returns `canonical_protected_content`.
+A body larger than 8 MiB returns `canonical_inspection_limit`. Both errors
+produce a nonzero exit and a JSON error on stderr with no page on stdout.
+
 For the next page, pass the **entire** `result.next_cursor` object as the
 selector's `cursor`, retaining the same source path, source ID and conversation
 ID. Repeat only while the cursor is non-null. No automatic unbounded walk is

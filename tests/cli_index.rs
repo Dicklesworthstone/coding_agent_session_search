@@ -55,6 +55,171 @@ fn base_cmd(temp_home: &std::path::Path) -> Command {
 }
 
 #[test]
+fn gh608_swarm_context_reopens_one_scoped_message_without_refresh() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::{Value, json};
+
+    let root = TempDir::new()?;
+    let home = root.path();
+    let data = home.join("archive");
+    let trace = home.join("unexpected-trace");
+    let command = || {
+        let mut cmd = Command::new(util::cass_bin());
+        cmd.env_clear()
+            .current_dir(home)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("share"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(std::time::Duration::from_secs(90));
+        cmd
+    };
+    let pack = |bead: &str, extra: &[&str]| -> anyhow::Result<Value> {
+        let output = command()
+            .env("CASS_TRACE_FILE", &trace)
+            .args(["swarm", "context-pack", "--json", "--bead", bead])
+            .args(["--workspace", "/work/scoped"])
+            .args(extra)
+            .output()?;
+        ensure!(output.status.success(), "context failed: {}", output.status);
+        for bytes in [&output.stdout, &output.stderr] {
+            let rendered = String::from_utf8_lossy(bytes);
+            for forbidden in [
+                "other-space",
+                "unrelated-child",
+                "private-control",
+                "something-unpublishable",
+                home.to_str().context("test path")?,
+            ] {
+                ensure!(!rendered.contains(forbidden), "leaked private evidence");
+            }
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let missing = pack("bd-608", &[])?;
+    ensure!(missing["status"] == "partial");
+    ensure!(missing["summary"]["candidate_count"].is_null());
+    ensure!(!data.exists());
+    for (i, text) in [
+        "For bd-608 the journal decision was atomic.",
+        "bd-608.1 unrelated-child",
+        "bd-608 private-control DB_PASSWORD=something-unpublishable",
+        "bd-608 other-space",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let workspace = if i == 3 {
+            "/work/unrelated"
+        } else {
+            "/work/scoped"
+        };
+        let project = home
+            .join(".claude/projects")
+            .join(workspace.replace('/', "-"));
+        fs::create_dir_all(&project)?;
+        let path = project.join(format!("scope{i}.jsonl"));
+        let record = json!({
+            "type":"user", "sessionId":format!("scope{i}"),
+            "timestamp":"2026-10-30T12:00:00Z", "cwd":workspace,
+            "message":{"role":"user","content":text}
+        });
+        fs::write(&path, format!("{record}\n"))?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+    }
+    let indexed = command().args(["index", "--full", "--json"]).output()?;
+    ensure!(indexed.status.success(), "isolated index failed");
+    let fingerprint = || -> anyhow::Result<_> {
+        let mut files = std::collections::BTreeMap::new();
+        for file in walkdir::WalkDir::new(&data) {
+            let file = file?;
+            if file.file_type().is_file() {
+                files.insert(
+                    file.path().to_owned(),
+                    blake3::hash(&fs::read(file.path())?),
+                );
+            }
+        }
+        Ok(files)
+    };
+    let before = fingerprint()?;
+    ensure!(!before.is_empty());
+    let value = pack("bd-608", &["--timeout", "30000"])?;
+    ensure!(value["degradation"]["mode"] == "lexical-only");
+    ensure!(value["summary"]["candidate_count"] == 2);
+    ensure!(value["summary"]["excluded_high_risk_count"] == 1);
+    ensure!(value["summary"]["selected_count"] == 1);
+    ensure!(value["summary"]["citation_complete"] == true);
+    ensure!(value["safe_to_claim"] == false);
+    let selected = &value["selected"][0];
+    ensure!(selected["excerpt"] == "For bd-608 the journal decision was atomic.");
+    let citation = &selected["citation"];
+    ensure!(citation["source_id"] == "local");
+    ensure!(citation["message_index"] == 1);
+    let repeated = pack("bd-608", &["--timeout", "30000", "--source", "local"])?;
+    ensure!(value["selected"] == repeated["selected"]);
+    let tiny = pack("bd-608", &["--timeout", "30000", "--max-tokens", "64"])?;
+    ensure!(tiny["summary"]["selected_count"] == 0);
+    ensure!(tiny["summary"]["omitted_count"] == 1);
+    let empty = pack("bd-999", &["--timeout", "30000"])?;
+    ensure!(empty["summary"]["candidate_count"] == 0);
+    ensure!(empty["status"] == "ok");
+    let timed = pack("bd-608", &["--timeout", "0"])?;
+    ensure!(timed["degradation"]["reason"] == "deadline-exceeded");
+    ensure!(timed["summary"]["candidate_count"].is_null());
+    ensure!(!trace.exists());
+    ensure!(
+        fingerprint()? == before,
+        "passive reads changed the archive"
+    );
+
+    // Resolve the public tuple through an independent local search, then
+    // read that exact message from canonical storage without sharing its path.
+    let search = command()
+        .args([
+            "search",
+            "\"bd-608\"",
+            "--json",
+            "--no-maintenance",
+            "--mode",
+            "lexical",
+        ])
+        .args(["--workspace", "/work/scoped", "--source", "local"])
+        .output()?;
+    ensure!(search.status.success());
+    let search: Value = serde_json::from_slice(&search.stdout)?;
+    let hit = search["hits"]
+        .as_array()
+        .context("hits")?
+        .iter()
+        .find(|hit| {
+            hit["conversation_id"] == citation["conversation_id"]
+                && hit["line_number"] == citation["message_index"]
+                && hit["source_id"] == citation["source_id"]
+        })
+        .context("citation missing from local search")?;
+    let view = command()
+        .arg("view")
+        .arg(hit["source_path"].as_str().context("local source path")?)
+        .args(["--source", "local", "--conversation-id"])
+        .arg(citation["conversation_id"].to_string())
+        .args(["--message-index", "1", "-C", "0", "--json"])
+        .output()?;
+    ensure!(view.status.success());
+    ensure!(String::from_utf8_lossy(&view.stdout).contains("journal decision was atomic"));
+    Ok(())
+}
+
+#[test]
 fn index_help_prints_usage() {
     let tmp = TempDir::new().unwrap();
     let mut cmd = base_cmd(tmp.path());
@@ -205,6 +370,7 @@ fn index_creates_db_and_index() {
 fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Result<()> {
     use anyhow::Context;
     use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::search::privacy::{PrivacyError, PrivacySnapshot};
     use frankensqlite::compat::RowExt;
     use serde_json::{Value, json};
 
@@ -216,7 +382,9 @@ fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Resu
     fs::create_dir_all(&data)?;
     let path = project.join("claude123.jsonl");
     let literal = "IbisSyntheticControl781346";
-    let prompt = format!("privacycontrol\nDB_PASSWORD={literal}\nsibling: ordinary");
+    // The first line becomes the shared title on both lexical documents.
+    // Give the body its own control to detect duplicate message postings.
+    let prompt = format!("titlecontrol\nprivacycontrol\nDB_PASSWORD={literal}\nsibling: ordinary");
     let mut input = String::new();
     for (second, (role, content)) in [("user", prompt.as_str()), ("assistant", "Normal response")]
         .into_iter()
@@ -254,6 +422,8 @@ fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Resu
         cmd
     };
     let mut original = None;
+    let mut pinned = None;
+    let mut published = None;
     for (policy, full) in [
         ("off", true),
         ("full", false),
@@ -273,6 +443,19 @@ fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Resu
         );
         let report: Value = serde_json::from_slice(&result.stdout)?;
         assert_eq!(report["indexing_stats"]["scan_had_errors"], false);
+        let index_dir = coding_agent_search::search::tantivy::expected_index_dir(&data);
+        let snapshot = PrivacySnapshot::for_index(&index_dir)?;
+        if policy == "off" {
+            pinned = Some(snapshot);
+        } else {
+            let old = pinned.as_ref().context("old reader")?;
+            let error = old.validate().unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<PrivacyError>(),
+                Some(PrivacyError::SnapshotInvalidated { .. })
+            ));
+            published.get_or_insert(snapshot).validate()?;
+        }
         let storage = SqliteStorage::open(&data.join("agent_search.db"))?;
         let id: i64 = storage.raw().query_row_map(
             "SELECT id FROM conversations WHERE source_path = ?1",
@@ -289,26 +472,37 @@ fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Resu
         assert_eq!(rows[0].content.contains("[REDACTED]"), policy == "full");
         assert_eq!(fs::read_to_string(&path)?, input);
     }
-    let search = command("full")
-        .args([
-            "search",
-            "privacycontrol",
-            "--mode",
-            "lexical",
-            "--no-maintenance",
-            "--json",
-        ])
-        .output()?;
-    assert!(search.status.success());
-    let results: Value = serde_json::from_slice(&search.stdout)?;
-    let hits = results["hits"].as_array().context("lexical results")?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(
-        hits[0]["conversation_id"],
-        original.context("original ID")?.0
-    );
-    assert!(!String::from_utf8_lossy(&search.stdout).contains(literal));
-    assert!(!String::from_utf8_lossy(&search.stderr).contains(literal));
+    let original_id = original.context("original ID")?.0;
+    for (query, expected_lines) in [
+        ("privacycontrol", vec![1]),
+        ("titlecontrol", vec![1, 2]),
+        (literal, vec![]),
+    ] {
+        let search = command("full")
+            .args([
+                "search",
+                query,
+                "--mode",
+                "lexical",
+                "--no-maintenance",
+                "--json",
+            ])
+            .output()?;
+        assert!(search.status.success());
+        if query != literal {
+            assert!(!String::from_utf8_lossy(&search.stdout).contains(literal));
+            assert!(!String::from_utf8_lossy(&search.stderr).contains(literal));
+        }
+        let results: Value = serde_json::from_slice(&search.stdout)?;
+        let hits = results["hits"].as_array().context("lexical controls")?;
+        let mut lines = Vec::new();
+        for hit in hits {
+            assert_eq!(hit["conversation_id"], original_id);
+            lines.push(hit["line_number"].as_u64().context("hit line")?);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, expected_lines);
+    }
     Ok(())
 }
 

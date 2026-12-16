@@ -2768,6 +2768,17 @@
       "A verified mirror blob remains useful when the upstream provider file has been pruned."
     ]
   },
+  "raw_mirror_capture": {
+    "status": "unknown",
+    "capture_enabled": true,
+    "configuration": {
+      "status": "valid",
+      "max_bytes": 8589934592,
+      "min_free_bytes": 2147483648
+    },
+    "receipt_status": "missing",
+    "last_run": null
+  },
   "raw_mirror_backfill": {
     "schema_version": 1,
     "backfill_generation": 1,

@@ -290,6 +290,50 @@ fn transcript_one_shot_distinguishes_empty_from_missing_and_mismatched_identity(
 }
 
 #[test]
+fn transcript_one_shot_never_starts_inside_a_protected_value() -> Result<()> {
+    let label = "\n  password: >-\n    ";
+    let marker = "IbisPrivatePayload";
+    let text = format!(
+        "{}{label}{marker}\n  keep: safe",
+        "x".repeat(PAGE_BYTES - label.len())
+    );
+    let fixture = Fixture::new(&[(1, 0, "DB_PARAMETER=Oriole"), (2, 7, &text)])?;
+    let before = snapshot(fixture.root.path())?;
+    let mut first = selection();
+    first["limit"] = json!(1);
+    let safe = read_page(&fixture, &first)?;
+    assert_eq!(safe["messages"][0]["content"], "DB_PARAMETER=Oriole");
+    let mut resumed = selection();
+    resumed["cursor"] = safe["next_cursor"].clone();
+    resumed["cursor"]["byte_offset"] = json!(PAGE_BYTES);
+    resumed["cursor"]["content_bytes"] = json!(text.len());
+    for selected in [selection(), resumed] {
+        let (status, out, err) = execute(
+            fixture.root.path(),
+            &fixture.db,
+            &selected.to_string(),
+            false,
+        )?;
+        assert_eq!(status.code(), Some(1));
+        assert!(out.is_empty());
+        let failure: Value = serde_json::from_slice(&err)?;
+        assert_eq!(failure["error"]["kind"], "canonical_protected_content");
+        assert!(failure.get("result").is_none());
+        assert!(!String::from_utf8_lossy(&err).contains(marker));
+        assert!(!failure.to_string().contains(marker));
+        // Check each attempt separately. Do not dump protected file contents
+        // into the test log if the filesystem comparison fails.
+        let after = snapshot(fixture.root.path())?;
+        ensure!(before.keys().eq(after.keys()), "archive file set changed");
+        ensure!(
+            before.values().eq(after.values()),
+            "archive bytes changed after refusal"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn transcript_one_shot_refuses_a_resized_cursor_instead_of_substituting_a_neighbour() -> Result<()>
 {
     let fixture = Fixture::new(&[(1, 0, &"x".repeat(PAGE_BYTES + 20)), (2, 7, "neighbour")])?;

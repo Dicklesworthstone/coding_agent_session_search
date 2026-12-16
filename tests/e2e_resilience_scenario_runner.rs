@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use coding_agent_search::e2e_runner::{
-    ArtifactRunSpec, RunExpectation, RunMode, RunOutcome, RunSpec, ScenarioArtifactManifest,
-    run_capture, run_with_artifacts,
+    ArtifactRunSpec, RunExpectation, RunMode, RunOutcome, RunSpec, ScenarioArtifactEntry,
+    ScenarioArtifactManifest, run_capture, run_with_artifacts,
 };
 use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};
 use coding_agent_search::search::e2e_scenarios::{E2eScenario, ScenarioCommand, ci_scenarios};
@@ -793,6 +793,19 @@ fn deterministic_resilience_matrix_emits_complete_current_redacted_proof() -> Re
             .map_err(|error| format!("read {}: {error}", manifest_path.display()))?,
     )
     .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
+    if persisted != manifest {
+        return Err("persisted manifest differs from this execution".to_string());
+    }
+    let lines = fs::read_to_string(&manifest_jsonl_path)
+        .map_err(|error| format!("read manifest JSONL: {error}"))?;
+    let entries = lines
+        .lines()
+        .map(serde_json::from_str::<ScenarioArtifactEntry>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("parse manifest JSONL: {error}"))?;
+    if entries != persisted.entries {
+        return Err("JSONL records differ from the current manifest".to_string());
+    }
     if !persisted.is_clean_pass() {
         return Err(format!(
             "persisted manifest failed revalidation: {:?}",

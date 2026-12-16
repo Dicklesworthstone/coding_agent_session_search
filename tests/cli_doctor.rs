@@ -6716,6 +6716,39 @@ fn doctor_cleanup_apply_prunes_safe_derivative_cleanup_candidates() {
     let fingerprint = cleanup_fingerprint_from_preview(&preview);
     let payload = run_doctor_cleanup_apply(test_home.path(), &data_dir, &fingerprint);
 
+    let run_id = payload["cleanup_apply"]["journal_run_id"]
+        .as_str()
+        .expect("cleanup run");
+    let journal = data_dir
+        .join("doctor/runs")
+        .join(run_id)
+        .join("actions.jsonl");
+    let records = fs::read_to_string(journal)
+        .expect("cleanup journal")
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("records");
+    let [start, first, first_done, second, second_done, end]: &[Value; 6] = records
+        .as_slice()
+        .try_into()
+        .expect("expected exactly two journalled targets");
+    assert_eq!(start["kind"], "run-started");
+    assert_eq!(end["kind"], "run-ended");
+    assert_ne!(first["action_id"], second["action_id"]);
+    for (intent, done, expected) in [
+        (first, first_done, &older_backup),
+        (second, second_done, &superseded_dir),
+    ] {
+        assert_eq!(intent["kind"], "cleanup-intent");
+        assert_eq!(intent["operation_id"], fingerprint);
+        assert_eq!(intent["path"], expected.to_str().expect("fixture path"));
+        assert_eq!(done["kind"], "mutation");
+        assert_eq!(done["path"], intent["path"]);
+        assert_eq!(done["fm_id"], intent["operation_id"]);
+        assert_eq!(done["started_at_ms"], intent["started_at_ms"]);
+    }
+
     assert!(
         !older_backup.exists(),
         "older retained publish backup outside cap should be pruned"
@@ -7444,6 +7477,156 @@ fn doctor_cleanup_apply_reports_verification_failed_when_post_repair_probe_fails
         newer_backup.exists(),
         "retention-protected backup should remain even when post-repair probe fails"
     );
+}
+
+#[test]
+fn gh607_cleanup_requires_a_writable_journal_before_pruning() {
+    let home = tempfile::tempdir().expect("home");
+    let data = home.path().join("cass-data");
+    seed_healthy_empty_index(home.path(), &data);
+    let index = expected_index_dir(&data);
+    let target = index
+        .parent()
+        .expect("index parent")
+        .join("generation-superseded");
+    write_superseded_reclaimable_manifest(&target, "gen-superseded");
+    fs::write(target.join("segment.idx"), b"retain until journalled").expect("segment");
+    let preview = run_doctor_cleanup_preview(home.path(), &data);
+    let fingerprint = cleanup_fingerprint_from_preview(&preview);
+    fs::create_dir_all(data.join("doctor")).expect("doctor dir");
+    fs::write(data.join("doctor/runs"), b"unavailable").expect("obstruct runs directory");
+    let before = doctor_no_write_snapshot(&target);
+    let payload = run_doctor_cleanup_apply(home.path(), &data, &fingerprint);
+    let cleanup = &payload["cleanup_apply"];
+    assert_eq!(cleanup["applied"], false);
+    assert_eq!(cleanup["apply_allowed"], false);
+    assert_eq!(cleanup["pruned_asset_count"], 0);
+    assert_eq!(cleanup["outcome_kind"], "blocked");
+    assert!(
+        cleanup["journal_error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("run-started"))
+    );
+    assert!(!before.is_empty());
+    assert_eq!(doctor_no_write_snapshot(&target), before);
+}
+
+#[test]
+fn gh607_legacy_prune_refuses_undo_even_if_the_directory_reappears() {
+    let home = tempfile::tempdir().expect("home");
+    let data = home.path().join("cass-data");
+    let run = "2026-10-30T00-00-00Z__123abc";
+    let dir = data.join("doctor/runs").join(run);
+    fs::create_dir_all(&dir).expect("run dir");
+    let target = data.join("generation");
+    let start = json!({"kind":"run-started","run_id":run,"mode":"cleanup-apply","schema_version":1,"target_sha":"test","started_at_ms":1});
+    let prune = json!({"kind":"mutation","run_id":run,"fm_id":"plan","path":target,
+        "op":"prune-cleanup-target","before_blake3":null,"after_blake3":null,"started_at_ms":2,"ended_at_ms":3});
+    fs::write(dir.join("actions.jsonl"), format!("{start}\n{prune}\n")).expect("legacy journal");
+    let invoke = |flag: &str| {
+        cass_cmd(home.path())
+            .args(["doctor", flag, run, "--json", "--data-dir"])
+            .arg(&data)
+            .output()
+            .expect("doctor reader")
+    };
+    for status in ["still-absent", "appeared-after-delete"] {
+        if status == "appeared-after-delete" {
+            fs::create_dir(&target).expect("replacement");
+        }
+        let before = doctor_no_write_snapshot(&data);
+        let output = invoke("--diff");
+        assert!(output.status.success());
+        let diff: Value = serde_json::from_slice(&output.stdout).expect("diff");
+        assert_eq!(diff["entries"][0]["status"], status);
+        assert_eq!(diff["entries"][0]["reversible"], false);
+        assert_eq!(
+            diff["next_command"],
+            format!("cass doctor --explain {run} --json")
+        );
+        assert_eq!(invoke("--undo").status.code(), Some(4));
+        assert_eq!(before, doctor_no_write_snapshot(&data));
+    }
+}
+
+#[test]
+fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() {
+    let home = tempfile::tempdir().expect("home");
+    let data = home.path().join("cass-data");
+    let run = "2026-10-30T00-00-00Z__123abc";
+    let dir = data.join("doctor/runs").join(run);
+    fs::create_dir_all(&dir).expect("run dir");
+    let present = data.join("generation-present");
+    fs::create_dir_all(&present).expect("surviving target");
+    let gone = data.join("generation-absent");
+    let journal = dir.join("actions.jsonl");
+    let mut file = fs::File::create_new(&journal).expect("journal");
+    let records = [
+        json!({"kind":"run-started","run_id":run,"mode":"cleanup-apply","schema_version":2,"target_sha":"test","started_at_ms":1}),
+        json!({"kind":"cleanup-intent","run_id":run,"operation_id":"plan","action_id":"one","path":present,"started_at_ms":2}),
+        json!({"kind":"cleanup-intent","run_id":run,"operation_id":"plan","action_id":"two","path":gone,"started_at_ms":3}),
+    ];
+    for record in records {
+        writeln!(file, "{record}").expect("intent");
+    }
+    file.sync_all().expect("durable intent");
+    drop(file);
+    let before = doctor_no_write_snapshot(&dir);
+    let invoke = |args: &[&str]| {
+        cass_cmd(home.path())
+            .arg("doctor")
+            .args(args)
+            .args(["--json", "--data-dir"])
+            .arg(&data)
+            .output()
+            .expect("doctor reader")
+    };
+    for _ in 0..2 {
+        for args in [&["--ls"][..], &["--diff", run], &["--explain", run]] {
+            let output = invoke(args);
+            assert!(output.status.success());
+            let payload: Value = serde_json::from_slice(&output.stdout).expect("reader JSON");
+            let result = if args == ["--ls"] {
+                assert_eq!(payload["runs"][0]["status"], "incomplete");
+                assert_eq!(payload["runs"][0]["action_count"], 0);
+                &payload["runs"][0]
+            } else {
+                &payload
+            };
+            let pending = result["unconfirmed_cleanup"]
+                .as_array()
+                .expect("pending actions");
+            assert_eq!(pending.len(), 2);
+            assert!(pending.contains(&json!({"action_id":"one","target_state":"present"})));
+            assert!(pending.contains(&json!({"action_id":"two","target_state":"absent"})));
+            if args[0] == "--diff" {
+                assert_eq!(result["summary"]["total_mutations"], 0);
+                assert!(
+                    result["next_command"]
+                        .as_str()
+                        .is_some_and(|cmd| cmd.contains("--explain"))
+                );
+            }
+        }
+        let triage = invoke(&["--robot-triage"]);
+        assert!(triage.status.success());
+        let advice: Value = serde_json::from_slice(&triage.stdout).expect("triage JSON");
+        assert!(
+            advice["recommended_command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.contains("--explain") && cmd.contains(run))
+        );
+        assert_eq!(invoke(&["--undo", run]).status.code(), Some(4));
+    }
+    assert_eq!(before, doctor_no_write_snapshot(&dir));
+    assert_eq!(
+        fs::read_dir(data.join("doctor/runs"))
+            .expect("runs")
+            .count(),
+        1
+    );
+    assert!(present.is_dir());
+    assert!(!gone.exists());
 }
 
 #[cfg(unix)]

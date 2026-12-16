@@ -74,6 +74,7 @@
   "db": {
     "exists": false,
     "opened": false,
+    "schema": null,
     "conversations": 0,
     "messages": 0,
     "open_error": null,
@@ -418,6 +419,7 @@
       "wal_bytes": "[LIVE_BYTES]",
       "shm_present": false,
       "opened": false,
+      "schema": null,
       "conversations": 0,
       "messages": 0,
       "open_error": null,

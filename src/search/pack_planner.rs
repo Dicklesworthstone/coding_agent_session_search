@@ -2810,7 +2810,15 @@ fn rendered_evidence(
         freshness_age_seconds: candidate
             .created_at_ms
             .map(|created| request.generated_at_ms.saturating_sub(created).max(0) / 1_000),
-        match_type: candidate.match_type.clone(),
+        // An independently ranked reply can also arrive through a verified
+        // prompt anchor. Report how this evidence slot was actually chosen.
+        match_type: if item.selection.selected_reason == PackSelectedReason::DecisionReply
+            && !candidate.answer_context_anchors.is_empty()
+        {
+            "answer_context".to_string()
+        } else {
+            candidate.match_type.clone()
+        },
         verified: candidate.citation_verified,
     };
     let trust = pack_trust_assessment(candidate, request, correlation, query_workspace);

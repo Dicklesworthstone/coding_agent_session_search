@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 pub const E2E_RUNNER_SCHEMA_VERSION: u32 = 2;
 
 /// Stable schema version for the scenario artifact manifest.
-pub const E2E_SCENARIO_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const E2E_SCENARIO_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
 /// Execution mode. Quick/CI are deterministic and never require live hosts;
 /// Live is opt-in and must never be mandatory for CI.
@@ -353,6 +353,46 @@ pub struct ScenarioArtifactEntry {
     pub proof_path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_artifact_paths: Vec<String>,
+    /// Binds the command identity to the captured streams, event, proof and
+    /// fixtures. A failed command can leave an incomplete set of artifacts.
+    pub artifact_blake3: Option<String>,
+}
+
+impl ScenarioArtifactEntry {
+    // At emission the capture itself is authoritative. On replay read each
+    // file afresh so even valid JSON from another command fails validation.
+    fn artifact_digest(&self, captured: Option<[&[u8]; 4]>) -> Option<String> {
+        let mut hash = blake3::Hasher::new_derive_key("cass scenario artifacts v2");
+        let identity = serde_json::to_vec(&(
+            &self.run_id,
+            &self.scenario_id,
+            &self.command_id,
+            &self.fixture_id,
+            &self.issue_ids,
+            &self.privacy_note,
+        ))
+        .ok()?;
+        hash.update(&identity);
+        for (index, path) in [
+            &self.stdout_path,
+            &self.stderr_path,
+            &self.event_path,
+            &self.proof_path,
+        ]
+        .into_iter()
+        .chain(&self.extra_artifact_paths)
+        .enumerate()
+        {
+            hash.update(&(path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+            if let Some(bytes) = captured.as_ref().and_then(|files| files.get(index)) {
+                hash.update(blake3::hash(bytes).to_hex().as_bytes());
+            } else {
+                hash.update(regular_file_hash(Path::new(path))?.as_bytes());
+            }
+        }
+        Some(hash.finalize().to_hex().to_string())
+    }
 }
 
 /// Complete proof manifest for a deterministic scenario suite.
@@ -477,6 +517,7 @@ impl ScenarioArtifactManifest {
             ));
         }
 
+        let mut suite_binary = None;
         for entry in &self.entries {
             let label = entry_validation_label(entry);
             if entry.schema_version != E2E_SCENARIO_MANIFEST_SCHEMA_VERSION {
@@ -564,9 +605,33 @@ impl ScenarioArtifactManifest {
                 }
             }
 
+            if entry.artifact_blake3.is_none()
+                || entry.artifact_digest(None) != entry.artifact_blake3
+            {
+                push_validation_error(
+                    &mut errors,
+                    format_args!("{label}: missing or changed command evidence"),
+                );
+                continue;
+            }
             match fs::read(&entry.event_path) {
                 Ok(bytes) => match serde_json::from_slice::<RunEvent>(&bytes) {
                     Ok(event) => {
+                        if event.mode != self.mode || event.fixture_id != entry.fixture_id {
+                            push_validation_error(
+                                &mut errors,
+                                format_args!("{label}: event mode or fixture mismatch"),
+                            );
+                        }
+                        if let Some(hash) = &event.binary_hash
+                            && suite_binary.get_or_insert_with(|| hash.clone()).as_str()
+                                != hash.as_str()
+                        {
+                            push_validation_error(
+                                &mut errors,
+                                format_args!("{label}: different binary used within one suite"),
+                            );
+                        }
                         if event.outcome != entry.outcome {
                             push_validation_error(
                                 &mut errors,
@@ -597,7 +662,7 @@ impl ScenarioArtifactManifest {
                             || event
                                 .binary_hash
                                 .as_deref()
-                                .is_none_or(|hash| hash.len() != 64)
+                                .is_none_or(|hash| blake3::Hash::from_hex(hash).is_err())
                         {
                             push_validation_error(
                                 &mut errors,
@@ -797,7 +862,11 @@ fn binary_hash(spec: &RunSpec) -> Option<String> {
         // in either working directory does not establish executable identity.
         return None;
     }
-    if !fs::metadata(&path).ok()?.is_file() {
+    regular_file_hash(&path)
+}
+
+fn regular_file_hash(path: &Path) -> Option<String> {
+    if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut options = OpenOptions::new();
@@ -1268,15 +1337,9 @@ pub fn run_with_artifacts(
         stdout_path: Some(stdout_path.display().to_string()),
         stderr_path: Some(stderr_path.display().to_string()),
     };
-    let emitted =
-        crate::proof_artifact::emit_proof_artifact(&command_dir, &command_stem, proof_run)?;
-    if Path::new(&emitted.path) != proof_path {
-        return Err(io::Error::other(format!(
-            "proof path mismatch: expected {}, wrote {}",
-            proof_path.display(),
-            emitted.path
-        )));
-    }
+    let proof = crate::proof_artifact::ProofArtifact::from_run(proof_run);
+    let proof_bytes = serde_json::to_vec_pretty(&proof).map_err(io::Error::other)?;
+    write_new(&proof_path, &proof_bytes)?;
 
     let stdout_lower = capture.stdout.to_ascii_lowercase();
     let stderr_lower = capture.stderr.to_ascii_lowercase();
@@ -1293,7 +1356,7 @@ pub fn run_with_artifacts(
     let fresh_for_suite = capture.event.start_ms >= artifact.suite_started_ms
         && capture.event.end_ms >= capture.event.start_ms;
 
-    Ok(ScenarioArtifactEntry {
+    let mut entry = ScenarioArtifactEntry {
         schema_version: E2E_SCENARIO_MANIFEST_SCHEMA_VERSION,
         run_id: artifact.run_id.to_string(),
         scenario_id: artifact.scenario_id.to_string(),
@@ -1309,7 +1372,7 @@ pub fn run_with_artifacts(
         finished_at_ms: capture.event.end_ms,
         actual_exit_code: capture.event.exit_code,
         outcome: capture.event.outcome,
-        proof_status: emitted.status,
+        proof_status: proof.status,
         assertions_ran,
         generated_only: !assertions_ran,
         redaction_safe,
@@ -1323,7 +1386,15 @@ pub fn run_with_artifacts(
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
-    })
+        artifact_blake3: None,
+    };
+    entry.artifact_blake3 = entry.artifact_digest(Some([
+        capture.stdout.as_bytes(),
+        capture.stderr.as_bytes(),
+        &event_bytes,
+        &proof_bytes,
+    ]));
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -1635,6 +1706,68 @@ mod tests {
                 Some(blake3::hash(bytes).to_hex().to_string())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_rejects_relabelled_commands_and_changed_streams() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut expect = RunExpectation {
+            expect_json: true,
+            ..Default::default()
+        };
+        expect.assertions.push((
+            "exact output".into(),
+            Box::new(|out, err| out == "{}" && err.is_empty()),
+        ));
+        let entry = run_with_artifacts(
+            &sh_spec("printf '{}'", 5_000),
+            &expect,
+            &ArtifactRunSpec {
+                artifact_root: root.path(),
+                run_id: "current",
+                scenario_id: "healthy",
+                command_id: "first",
+                issue_ids: &["2l1b0.138"],
+                privacy_note: "Synthetic empty object.",
+                suite_started_ms: 1,
+                accepted_exit_codes: &[0],
+                forbidden_stream_markers: &[],
+                extra_artifact_paths: &[],
+            },
+            1,
+        )?;
+        let stdout = entry.stdout_path.clone();
+        let mut manifest = ScenarioArtifactManifest::new(
+            "current",
+            RunMode::Quick,
+            1,
+            vec!["healthy".into()],
+            vec!["healthy/first".into()],
+            1,
+        );
+        manifest.record(entry);
+        assert!(
+            manifest.is_clean_pass(),
+            "{:?}",
+            manifest.validation_errors()
+        );
+        let mut other = manifest.clone();
+        other.mode = RunMode::Live;
+        assert!(!other.is_clean_pass());
+        let mut renamed = manifest.clone();
+        renamed.expected_command_keys = vec!["healthy/second".into()];
+        for command in &mut renamed.entries {
+            command.command_id = "second".into();
+        }
+        assert!(!renamed.is_clean_pass());
+        // A trailing space leaves the object valid and all paths intact.
+        OpenOptions::new()
+            .append(true)
+            .open(stdout)?
+            .write_all(b" ")?;
+        assert!(!manifest.is_clean_pass());
+        Ok(())
     }
 
     #[cfg(unix)]

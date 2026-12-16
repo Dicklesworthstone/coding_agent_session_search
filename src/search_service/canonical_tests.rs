@@ -211,6 +211,42 @@ fn excluded_malformed_payloads_are_not_decoded_but_requested_ones_fail() -> Resu
 }
 
 #[test]
+fn protected_window_or_late_batch_member_refuses_the_complete_request() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let safe = "DB_PARAMETER=iris\0 δ";
+    fixture.content(12, safe)?;
+    for text in [
+        "config:\n  password: |-\n    IrisPrivateFixture\n  keep: yes",
+        "DB_PASSWORD=IrisPrivateFixture",
+        r#"tool output: {"password":"IrisPrivateFixture"}"#,
+    ] {
+        fixture.content(99, text)?;
+        let before = archive_image(&fixture.db)?;
+        let neighbour = View {
+            message_index: 100,
+            ..fixture.view(0)
+        };
+        for error in [
+            read(&fixture.db, &neighbour).err().context("target")?,
+            read(&fixture.db, &fixture.view(1))
+                .err()
+                .context("context")?,
+            read_batch(&fixture.db, &[fixture.view(0), neighbour])
+                .err()
+                .context("late batch member")?,
+        ] {
+            assert_eq!(error_kind(&error), "canonical_protected_content");
+            assert!(!format!("{error:#}").contains("IrisPrivateFixture"));
+        }
+        let window = read(&fixture.db, &fixture.view(0))?;
+        assert_eq!(window["messages"][0]["content"], safe);
+        assert_eq!(window["content_bytes"], safe.len());
+        assert!(archive_image(&fixture.db)? == before);
+    }
+    Ok(())
+}
+
+#[test]
 fn content_budget_counts_utf8_and_embedded_nuls_without_partial_success() -> Result<()> {
     let fixture = Fixture::new()?;
     let exact = "\0é".repeat(MAX_CONTENT_BYTES / 3) + "x";

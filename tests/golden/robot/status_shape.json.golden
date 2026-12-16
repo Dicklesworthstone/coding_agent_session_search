@@ -148,6 +148,9 @@
         "path": {
           "type": "string"
         },
+        "schema": {
+          "type": "null"
+        },
         "db_bytes": {
           "type": "integer"
         },

@@ -12,6 +12,7 @@ use coding_agent_search::franken_sync::compat::{
     ConnectionExt, OpenFlags, RowExt, open_with_flags,
 };
 use coding_agent_search::franken_sync::{Connection, params};
+use coding_agent_search::indexer::redact_secrets::redact_json;
 use serde_json::{Value, json};
 
 use super::protocol::MAX_IDENTITY_BYTES;
@@ -80,6 +81,10 @@ enum Refusal {
     )]
     PayloadTooLarge,
     #[error(
+        "the current credential policy protects a requested message; use cass view with --message-index for a protected rendering, or request a different window"
+    )]
+    ProtectedContent,
+    #[error(
         "canonical lookup exceeded its cooperative 3-second budget; no partial window was returned"
     )]
     Deadline,
@@ -91,8 +96,29 @@ pub(super) fn error_kind(error: &anyhow::Error) -> &'static str {
         Some(Refusal::IdentityMismatch) => "canonical_identity_mismatch",
         Some(Refusal::InvalidCoordinates) => "canonical_invalid_coordinates",
         Some(Refusal::PayloadTooLarge) => "canonical_payload_too_large",
+        Some(Refusal::ProtectedContent) => "canonical_protected_content",
         Some(Refusal::Deadline) => "canonical_deadline",
         None => "canonical_lookup_failed",
+    }
+}
+
+/// Service callers rely on exact archive bytes, including cursor offsets.
+/// Inspect the entire original string, including JSON encoded inside prose.
+/// Returning rewritten bytes here would make those coordinates misleading.
+fn admit_exact_text(text: String) -> Result<String> {
+    let original = Value::String(text);
+    match redact_json(&original) {
+        Value::String(checked) if original == checked => Ok(checked),
+        _ => Err(Refusal::ProtectedContent.into()),
+    }
+}
+
+fn admit_role(role: Option<String>) -> Result<String> {
+    let role = role.context("canonical role must be text of at most 128 bytes")?;
+    if role.eq_ignore_ascii_case("agent") {
+        Ok("assistant".into())
+    } else {
+        admit_exact_text(role)
     }
 }
 
@@ -425,12 +451,8 @@ fn read_window(
             content.len() == length,
             "canonical byte length differs from its complete content"
         );
-        let role = role.context("canonical role must be text of at most 128 bytes")?;
-        let role = if role.eq_ignore_ascii_case("agent") {
-            "assistant".to_string()
-        } else {
-            role
-        };
+        let role = admit_role(role)?;
+        let content = admit_exact_text(content)?;
         content_bytes += length;
         *remaining_bytes -= length;
         messages.push(json!({

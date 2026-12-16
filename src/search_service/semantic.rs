@@ -679,28 +679,37 @@ impl Session {
                 .as_ref()
                 .context("semantic reader is not loaded")?;
             self.semantic.queries_attempted = self.semantic.queries_attempted.saturating_add(1);
+            // The pinned native ANN backend leaks a data mapping during
+            // graph admission. A persistent worker cannot honor unload
+            // after that allocation. Keep both paths on exact search.
+            let mask = FieldMask::new(false, true, true, false);
+            let filters = search_filters(filters.clone());
+            let outcome = if mode == Mode::Hybrid {
+                client.search_semantic_for_fusion(
+                    query,
+                    filters,
+                    window,
+                    mask,
+                    false,
+                    SemanticTierMode::Single,
+                )
+            } else {
+                client.search_semantic_with_metadata(
+                    query,
+                    filters,
+                    limit + 1,
+                    offset,
+                    mask,
+                    false,
+                    SemanticTierMode::Single,
+                )
+            }?;
             let coding_agent_search::search::query::SemanticSearchOutcome {
                 hits,
                 ann_stats: stats,
                 coverage,
                 titles,
-            } = client.search_semantic_with_metadata(
-                query,
-                search_filters(filters.clone()),
-                if mode == Mode::Hybrid {
-                    window
-                } else {
-                    limit + 1
-                },
-                if mode == Mode::Hybrid { 0 } else { offset },
-                FieldMask::new(false, true, true, false),
-                // The pinned native ANN backend leaks a data mapping during
-                // graph admission. A persistent worker cannot honor unload
-                // after that allocation. Exact vector owners are reclaimable;
-                // do not invoke either ANN search or lazy ANN diagnostics.
-                false,
-                SemanticTierMode::Single,
-            )?;
+            } = outcome;
             ensure!(
                 stats.is_none(),
                 "exact semantic service unexpectedly invoked native ANN"

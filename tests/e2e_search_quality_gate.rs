@@ -9,8 +9,8 @@
 //! regression diff). This gate proves the *live* half: a checked-in corpus
 //! (`tests/fixtures/search_quality/corpus.json`) is seeded as real Codex
 //! sessions and indexed once by the real `cass` binary; checked-in relevance
-//! judgments (`qrels.json`) are then issued against that index via
-//! `cass search --json --robot-meta`, the returned hits are reduced to
+//! judgments (`qrels.json`) are then issued in their specified mode via
+//! `cass search --json --robot-meta`. The returned hits are reduced to
 //! metadata-only `ObservedHit`s, and the core assembles a `QualityReport`. The
 //! gate asserts:
 //!   * every judgment is satisfied on a real index (observed == expected),
@@ -66,10 +66,6 @@ const PLANTED_BODY_TEXT: &str = "private.user@example.invalid";
 /// on failure. Keeps the gate panic-free (no `assert!` panic surface).
 fn ensure(cond: bool, msg: impl FnOnce() -> String) -> TestResult {
     if cond { Ok(()) } else { Err(msg().into()) }
-}
-
-fn head(s: &str) -> String {
-    s.chars().take(400).collect()
 }
 
 /// Current wall-clock epoch milliseconds.
@@ -193,6 +189,10 @@ fn cass_cmd(home: &Path, codex_home: &Path, args: &[String]) -> Command {
         .env("XDG_CACHE_HOME", home.join("xdg-cache"))
         .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
         .env("CASS_SEMANTIC_EMBEDDER", "hash")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .env("CASS_AUTO_REFRESH", "0")
+        .env_remove("CASS_DB_PATH")
+        .env_remove("CASS_SEMANTIC_TITLES")
         .env("NO_COLOR", "1")
         .env("CODEX_HOME", codex_home)
         .env_remove("CLAUDE_CONFIG_DIR");
@@ -243,26 +243,57 @@ fn run_qrel(
     qrel: &Qrel,
 ) -> Result<QueryRun, Box<dyn Error>> {
     let limit = qrel.k.to_string();
-    let args = argv(
+    let mode = qrel.mode.as_deref().ok_or("fixture must specify a mode")?;
+    let mut args = argv(
         &[
             "search",
-            qrel.query.as_str(),
             "--json",
             "--robot-meta",
+            "--no-maintenance",
+            "--no-daemon",
+            "--mode",
+            mode,
             "--limit",
             limit.as_str(),
         ],
         data_dir,
     );
+    if mode != "lexical" {
+        args.extend(["--model".to_string(), "hash".to_string()]);
+    }
+    args.extend(["--".to_string(), qrel.query.clone()]);
     let cmd = cass_cmd(home, codex_home, &args);
     let label = format!("search_quality_{}", qrel.id);
     let started = Instant::now();
     let out = spawn_with_timeout_or_diag(cmd, &label, Some(data_dir), SEARCH_TIMEOUT);
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let payload: Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("{label}: stdout not JSON: {e}; head: {}", head(&stdout)))?;
+    ensure(out.status.success(), || format!("{label} search failed"))?;
+    let payload: Value = serde_json::from_slice(&out.stdout)?;
+    ensure(
+        payload.get("query").and_then(Value::as_str) == Some(qrel.query.as_str())
+            && meta_str(&payload, "requested_search_mode").as_deref() == Some(mode)
+            && payload
+                .pointer("/_meta/mode_defaulted")
+                .and_then(Value::as_bool)
+                == Some(false)
+            && payload.pointer("/_meta/timed_out").and_then(Value::as_bool) == Some(false)
+            && meta_str(&payload, "lexical_degrade_reason").is_none(),
+        || format!("{label} changed the query, defaulted its mode or lost a search leg"),
+    )?;
+    if mode != "lexical" {
+        ensure(
+            payload
+                .pointer("/_meta/semantic_refinement")
+                .and_then(Value::as_bool)
+                == Some(true)
+                && payload
+                    .pointer("/_meta/effective/embedder_id")
+                    .and_then(Value::as_str)
+                    == Some("fnv1a-384"),
+            || format!("{label} did not run the requested hash search"),
+        )?;
+    }
 
     let mut observed: Vec<ObservedHit> = Vec::new();
     for (idx, hit) in hits(&payload).iter().enumerate() {
@@ -270,9 +301,7 @@ fn run_qrel(
             .get("source_path")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(doc_ref) = doc_ref_from_path(source_path) else {
-            continue;
-        };
+        let doc_ref = doc_ref_from_path(source_path).ok_or("hit missing a valid session ref")?;
         let trust_tier = hit
             .get("trust")
             .and_then(|t| t.get("trust_tier"))
@@ -319,7 +348,15 @@ fn search_quality_suite_meets_qrels_and_emits_clean_artifacts() -> TestResult {
 
     // 2) Index once.
     let index_args = argv(
-        &["index", "--full", "--json", "--no-progress-events"],
+        &[
+            "index",
+            "--full",
+            "--semantic",
+            "--embedder",
+            "hash",
+            "--json",
+            "--no-progress-events",
+        ],
         &data_dir,
     );
     let index_cmd = cass_cmd(&home, &codex_home, &index_args);
@@ -329,17 +366,13 @@ fn search_quality_suite_meets_qrels_and_emits_clean_artifacts() -> TestResult {
         Some(&data_dir),
         INDEX_TIMEOUT,
     );
-    let index_stdout = String::from_utf8_lossy(&index_out.stdout);
-    let index_json: Value = serde_json::from_str(index_stdout.trim())
-        .map_err(|e| format!("index stdout not JSON: {e}; head: {}", head(&index_stdout)))?;
+    let index_json: Value = serde_json::from_slice(&index_out.stdout)?;
     ensure(
-        index_json.get("success").and_then(Value::as_bool) == Some(true),
-        || {
-            format!(
-                "index did not report success=true: {}",
-                head(&index_json.to_string())
-            )
-        },
+        index_out.status.success()
+            && index_json.get("success").and_then(Value::as_bool) == Some(true)
+            && index_json.get("conversations").and_then(Value::as_u64)
+                == Some(u64::try_from(corpus.len())?),
+        || "index did not include the complete quality corpus".to_string(),
     )?;
 
     // 3) Run every checked-in judgment against the live index.
@@ -382,9 +415,11 @@ fn search_quality_suite_meets_qrels_and_emits_clean_artifacts() -> TestResult {
     for q in &report.queries {
         ensure(q.passed, || {
             format!(
-                "qrel `{}` (query `{}`) failed quality: recall={:.3}, precision={:.3}, missing={:?}, unexpected={:?}, observed={:?}",
+                "qrel `{}` failed quality: requested={:?}, realized={:?}, fallback={:?}, recall={:.3}, precision={:.3}, missing={:?}, unexpected={:?}, observed={:?}",
                 q.id,
-                q.query,
+                q.requested_mode,
+                q.realized_mode,
+                q.fallback_tier,
                 q.recall_at_k,
                 q.precision_at_k,
                 q.missing_refs,

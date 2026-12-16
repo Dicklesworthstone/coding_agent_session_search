@@ -483,6 +483,7 @@ impl Session {
             matches!(
                 error.kind,
                 "forget-repair-pending"
+                    | "redaction-repair-pending"
                     | "privacy-snapshot-invalidated"
                     | "privacy-state-unavailable"
             )
@@ -578,6 +579,7 @@ impl Session {
                 "canonical_batch_content_bytes": canonical::MAX_CONTENT_BYTES,
                 "transcript_messages": canonical::transcript::MAX_MESSAGES,
                 "transcript_content_bytes": canonical::transcript::MAX_PAGE_BYTES,
+                "transcript_inspection_bytes": canonical::transcript::MAX_INSPECT_BYTES,
                 "request_timeout_ms": self.request_timeout.as_millis(),
                 "timeout_exit_code": deadline::TIMEOUT_EXIT_CODE,
                 "timeout_scope": self.timeout_scope,

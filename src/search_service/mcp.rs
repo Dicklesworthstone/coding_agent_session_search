@@ -386,13 +386,13 @@ fn tools_for_session(session: &Session) -> Vec<Value> {
         });
         catalog.push(json!({
             "name": "cass_view",
-            "description": "Read a complete canonical message with optional nearby messages. Copy all four coordinates from one search hit. Reads only the fixed startup --db; source_path is an identity, never a file to open. Context counts actual messages, including sparse indices. At most 20 messages on each side and 64 KiB of total UTF-8 body data; larger windows fail without truncation. This new archive read snapshot is not proof of lexical-index freshness.",
+            "description": "Read a complete canonical message with optional nearby messages. Copy all four coordinates from one search hit. Reads only the fixed startup --db. The source path identifies the record and is never opened. Context counts actual messages, including sparse indices. At most 20 messages on each side and 64 KiB of total UTF-8 body data. Oversized windows and messages requiring credential redaction fail the entire request. Lexical freshness remains unchecked.",
             "inputSchema": view_schema,
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
         }));
         catalog.push(json!({
             "name": "cass_view_batch",
-            "description": "Fetch 1-8 complete canonical windows in input order using one read-only archive open and transaction. Copy all four coordinates per window from search hits. The entire batch shares a 64 KiB UTF-8 body budget, one deadline and at most 128 requested message occurrences (sum of 2*context+1). Overlapping/repeated windows count again. Any missing, mismatched or oversized window fails the whole batch; no partial evidence is returned. Reads only the fixed startup --db, never raw source paths, models or vector assets. The shared archive snapshot does not certify lexical-index freshness.",
+            "description": "Fetch 1-8 complete canonical windows in input order using one read-only archive open and transaction. Copy all four coordinates per window from search hits. The entire batch shares a 64 KiB UTF-8 body budget, one deadline and at most 128 requested message occurrences (sum of 2*context+1). Overlapping/repeated windows count again. Any missing, mismatched, protected or oversized window fails the whole batch. Reads only the fixed startup --db, never raw source paths, models or vector assets. Lexical freshness remains unchecked.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false, "required": ["views"],
                 "properties": {
@@ -405,7 +405,7 @@ fn tools_for_session(session: &Session) -> Vec<Value> {
     if session.archive.is_some() {
         catalog.push(json!({
             "name": "cass_transcript",
-            "description": "Read a canonical conversation forward in bounded UTF-8 byte ranges, including messages too large for cass_view. Copy source_path, source_id and conversation_id from a search hit; source_path is an identity, never a file to open. Omit cursor on the first page, then copy next_cursor exactly while it is non-null. At most 32 KiB of body text and 32 message chunks per page. A partial_message is not a complete body: join chunks by message_id at their byte offsets until message_complete is true. Empty messages and sparse message indices are preserved. A page uses one read-only transaction but different pages are NOT one immutable snapshot; cursors check message identity and length, not same-length edits or earlier deletions. For a coherent export use a verified logical archive. No provider files, models, search index, downloads or writes. Worker deadlines and sampled memory supervision apply; the byte bound is not an engine-memory limit.",
+            "description": "Read a canonical conversation forward in bounded UTF-8 byte ranges, including messages too large for cass_view. Copy source_path, source_id and conversation_id from a search hit. Omit cursor on the first page, then copy next_cursor exactly while it is non-null. At most 32 KiB of body text and 32 message chunks per page. Each page checks complete messages for credentials and refuses protected messages or bodies over 8 MiB. Join partial_message chunks by message_id at their byte offsets until message_complete is true. Empty messages and sparse message indices are preserved. Each page uses its own read-only transaction. Cursors check identity and length only. Same-length edits or earlier deletions can go undetected. For a coherent export use a verified logical archive. No provider files, models, search index, downloads or writes. Worker deadlines and sampled memory supervision apply.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "required": ["source_path", "source_id", "conversation_id"],
@@ -573,27 +573,36 @@ mod transcript_catalog_tests {
     }
 
     #[test]
-    fn transcript_catalog_is_passive_and_bound_to_the_selected_archive() {
+    fn transcript_catalog_is_passive_and_bound_to_the_selected_archive() -> anyhow::Result<()> {
         let mut session = Session::new(PathBuf::from("unused-index"));
         let mut adapter = Adapter {
             lifecycle: Lifecycle::Ready,
             ..Adapter::default()
         };
-        assert!(
-            !tools_for_session(&session)
-                .iter()
-                .any(|tool| tool["name"] == "cass_transcript")
-        );
+        let is_transcript =
+            |tool: &&Value| matches!(tool["name"].as_str(), Some("cass_transcript"));
         assert_eq!(
-            adapter.handle(&mut session, call(json!({}))).unwrap()["error"]["code"],
-            -32602
+            tools_for_session(&session)
+                .iter()
+                .filter(is_transcript)
+                .count(),
+            0
         );
+        let disabled = adapter
+            .handle(&mut session, call(json!({})))
+            .ok_or_else(|| anyhow::anyhow!("missing disabled-tool response"))?;
+        assert_eq!(disabled["error"]["code"], -32602);
         session.archive = Some(PathBuf::from("unused-archive"));
         let catalog = tools_for_session(&session);
-        let tool = catalog
-            .iter()
-            .find(|tool| tool["name"] == "cass_transcript")
-            .unwrap();
+        let mut tools = catalog.iter().filter(is_transcript);
+        let tool = tools
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("transcript tool is missing"))?;
+        assert!(tools.next().is_none(), "duplicate transcript tool");
+        assert_eq!(
+            session.status()["limits"]["transcript_inspection_bytes"],
+            transcript::MAX_INSPECT_BYTES
+        );
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["openWorldHint"], false);
         let schema = &tool["inputSchema"];
@@ -612,6 +621,7 @@ mod transcript_catalog_tests {
         );
         assert_eq!(session.canonical_read_attempts, 0);
         assert_eq!(session.open_attempts, 0);
+        Ok(())
     }
 
     #[test]

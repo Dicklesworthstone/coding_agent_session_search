@@ -17,6 +17,9 @@ pub(in crate::search_service) const MAX_MESSAGES: usize = 32;
 // Leave ample room for both MCP representations, including worst-case escaping
 // of content, roles, and the two 4096-byte identity strings.
 pub(in crate::search_service) const MAX_PAGE_BYTES: usize = 32 * 1024;
+// Match the CLI follow-up record ceiling. A page boundary can fall between
+// a credential label and its value, even when a client supplies the cursor.
+pub(in crate::search_service) const MAX_INSPECT_BYTES: usize = 8 * 1024 * 1024;
 
 pub(in crate::search_service) fn default_limit() -> usize {
     16
@@ -101,12 +104,17 @@ enum Refusal {
     Changed,
     #[error("canonical transcript is not valid UTF-8 text or the cursor splits a code point")]
     InvalidContent,
+    #[error(
+        "the message exceeds the 8 MiB whole-message privacy check; use a verified logical archive for private recovery"
+    )]
+    InspectionLimit,
 }
 
 pub(in crate::search_service) fn error_kind(error: &anyhow::Error) -> &'static str {
     match error.downcast_ref::<Refusal>() {
         Some(Refusal::Changed) => "canonical_cursor_changed",
         Some(Refusal::InvalidContent) => "canonical_invalid_content",
+        Some(Refusal::InspectionLimit) => "canonical_inspection_limit",
         None => super::error_kind(error),
     }
 }
@@ -170,22 +178,20 @@ fn chunk(
     expected_bytes: Option<u64>,
     remaining: usize,
 ) -> Result<Chunk> {
-    let start = i64::try_from(offset)?
-        .checked_add(1)
-        .context("transcript byte position overflow")?;
+    // Recheck even a continuation in this transaction. A previous page
+    // cannot vouch for the bytes of a same-length replacement.
     let rows = connection.query_map_collect(
         "SELECT typeof(content), length(CAST(content AS BLOB)),
-         CASE WHEN typeof(content) <> 'text' THEN NULL
-              WHEN length(CAST(content AS BLOB)) = 0 THEN x''
-              ELSE substr(CAST(content AS BLOB), ?4, ?5) END,
-         CASE WHEN typeof(role) = 'text' AND length(CAST(role AS BLOB)) <= ?6 THEN role ELSE NULL END
+         CASE WHEN typeof(content) = 'text' AND length(CAST(content AS BLOB)) <= ?4
+              THEN CAST(content AS BLOB) ELSE NULL END,
+         CASE WHEN typeof(role) = 'text' AND length(CAST(role AS BLOB)) <= ?5 THEN role ELSE NULL END
          FROM messages WHERE conversation_id = ?1 AND id = ?2 AND idx = ?3 LIMIT 2",
-        params![conversation, anchor.id, anchor.idx, start, i64::try_from(remaining)?, super::MAX_ROLE_BYTES as i64],
+        params![conversation, anchor.id, anchor.idx, MAX_INSPECT_BYTES as i64, super::MAX_ROLE_BYTES as i64],
         |row| Ok((
             row.get_typed::<String>(0)?, row.get_typed::<Option<i64>>(1)?,
             row.get_typed::<Option<Vec<u8>>>(2)?, row.get_typed::<Option<String>>(3)?,
         )),
-    ).context("read canonical transcript byte range")?;
+    ).context("read bounded canonical transcript message")?;
     ensure!(
         rows.len() == 1,
         "canonical transcript identity changed within a read snapshot"
@@ -204,36 +210,25 @@ fn chunk(
     {
         return Err(Refusal::Changed.into());
     }
-    let mut bytes = bytes.context("canonical transcript byte range missing")?;
-    let expected = (length - offset).min(u64::try_from(remaining)?);
-    ensure!(
-        u64::try_from(bytes.len())? == expected,
-        "canonical transcript byte range has the wrong length"
-    );
-    if let Err(error) = std::str::from_utf8(&bytes) {
-        // Only an incomplete *trailing* code point before EOF is deferred.
-        // Invalid bytes, mid-code-point input cursors, and incomplete final
-        // text are failures, never replaced with U+FFFD or dropped.
-        if error.error_len().is_none() && offset + expected < length && error.valid_up_to() != 0 {
-            bytes.truncate(error.valid_up_to());
-        } else {
-            return Err(Refusal::InvalidContent.into());
-        }
+    if length > MAX_INSPECT_BYTES as u64 {
+        return Err(Refusal::InspectionLimit.into());
     }
-    let content = String::from_utf8(bytes).map_err(|_| Refusal::InvalidContent)?;
-    let end_byte = offset
-        .checked_add(u64::try_from(content.len())?)
-        .context("transcript byte position overflow")?;
-    let role = role.context("canonical role must be text of at most 128 bytes")?;
+    let bytes = bytes.context("canonical transcript body missing")?;
+    ensure!(
+        u64::try_from(bytes.len())? == length,
+        "canonical transcript body has the wrong length"
+    );
+    let role = super::admit_role(role)?;
+    let body =
+        super::admit_exact_text(String::from_utf8(bytes).map_err(|_| Refusal::InvalidContent)?)?;
+    let start = usize::try_from(offset)?;
+    let end = body.floor_char_boundary(start.saturating_add(remaining));
+    let content = body.get(start..end).ok_or(Refusal::InvalidContent)?;
     Ok(Chunk {
-        content,
-        role: if role.eq_ignore_ascii_case("agent") {
-            "assistant".into()
-        } else {
-            role
-        },
+        content: content.to_owned(),
+        role,
         total_bytes: length,
-        end_byte,
+        end_byte: u64::try_from(end)?,
     })
 }
 
