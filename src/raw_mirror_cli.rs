@@ -555,8 +555,9 @@ pub(crate) fn capture_status_warning(status: &Value) -> Option<String> {
     } else {
         ""
     };
-    let source_bytes = receipt["skipped_source_bytes"]
-        .as_u64()
+    let source_bytes = receipt
+        .get("skipped_source_bytes")
+        .and_then(Value::as_u64)
         .map(|bytes| format!("{qualifier}{bytes} source bytes at first refusal"))
         .unwrap_or_else(|| "source byte total unknown".to_owned());
     Some(format!(
