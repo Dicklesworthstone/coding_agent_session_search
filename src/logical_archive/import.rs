@@ -396,7 +396,7 @@ fn restore<R: BufRead>(
     let expected = export::tables(connection)?;
     ensure!(
         export::schema_version(connection)? == header.storage_schema_version,
-        "logical archive storage schema differs from this binary; cross-schema migration is not supported"
+        "initialized database schema differs from the exact archive schema"
     );
     let mut canonical = CanonicalValidator::new(header.clone())?;
     let mut validator = Validator::new(header).map_err(super::integrity_unless_io)?;
@@ -738,6 +738,7 @@ fn import_open_file(
         return Ok((result.0, result.1, false));
     }
     require_new_destination(destination)?;
+    super::migrate::require_exact_target(&header)?;
 
     let staging = tempfile::Builder::new()
         .prefix(".cass-restore-")

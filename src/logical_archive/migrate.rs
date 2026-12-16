@@ -209,6 +209,38 @@ fn parse_source_version(header: &Header) -> Result<u32> {
         .context("logical archive storage schema version is invalid")
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Exact import requires storage schema {target}. The archive declares schema {declared}.")]
+pub(super) struct ExactSchemaMismatch {
+    declared: u32,
+    target: u32,
+}
+
+impl ExactSchemaMismatch {
+    pub(super) fn hint(&self) -> String {
+        if require_reviewed_transition(self.declared, self.target).is_ok() {
+            "Verify the backup with `cass archive verify`. To opt into the reviewed conversion, repeat the import with --allow-compatible-schema and a new output path. The importer will still verify the layout and all rows.".to_owned()
+        } else {
+            "Use a binary matching the archive's storage schema and a new output path. This version pair has no reviewed conversion.".to_owned()
+        }
+    }
+}
+
+/// Reject an unsupported new restore before constructing the private database.
+/// Existing-destination comparisons retain their independent exact-match policy.
+pub(super) fn require_exact_target(header: &Header) -> Result<()> {
+    let declared = parse_source_version(header)?;
+    let target = target_version()?;
+    ensure!(
+        header.storage_schema_version == declared.to_string(),
+        "logical archive storage schema version must use canonical decimal notation"
+    );
+    if declared != target {
+        return Err(ExactSchemaMismatch { declared, target }.into());
+    }
+    Ok(())
+}
+
 fn require_reviewed_transition(source: u32, target: u32) -> Result<()> {
     ensure!(
         REVIEWED_SOURCE_VERSIONS.contains(&source) && target == REVIEWED_TARGET_VERSION,
@@ -1997,6 +2029,18 @@ mod tests {
             let root = tempfile::tempdir()?;
             let input = versioned_archive(root.path(), source, false, false)?;
             let destination = root.path().join("restored.db");
+            let exact =
+                super::super::import::import_file(&input, &destination, "reviewed-migration")
+                    .expect_err("a reviewed conversion still requires opt-in");
+            assert_eq!(
+                super::super::classify_failure(&exact),
+                (9, "logical-archive-error", false)
+            );
+            assert!(
+                super::super::failure_hint(&exact)
+                    .is_some_and(|hint| hint.contains("--allow-compatible-schema"))
+            );
+            assert!(!destination.exists());
             let outcome = import_compatible(&input, &destination, "reviewed-migration", false)?;
             let receipt = outcome.migration.context("migration receipt missing")?;
             assert_eq!(receipt.mode, mode);

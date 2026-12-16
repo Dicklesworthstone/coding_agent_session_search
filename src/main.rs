@@ -349,7 +349,7 @@ fn main() -> anyhow::Result<()> {
                     code,
                     kind,
                     message: error.to_string(),
-                    hint: None,
+                    hint: logical_archive::failure_hint(&error),
                     retryable,
                 }
                 .json_envelope();

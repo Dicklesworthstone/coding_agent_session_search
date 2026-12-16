@@ -185,6 +185,12 @@ pub struct ArchiveIntegrityError(String);
 #[error("{0}")]
 pub struct ArchiveBusyError(String);
 
+pub fn failure_hint(error: &anyhow::Error) -> Option<String> {
+    error
+        .downcast_ref::<migrate::ExactSchemaMismatch>()
+        .map(migrate::ExactSchemaMismatch::hint)
+}
+
 /// An integrity failure detected while decoding, with no underlying cause.
 fn integrity(message: impl std::fmt::Display) -> anyhow::Error {
     ArchiveIntegrityError(message.to_string()).into()

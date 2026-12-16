@@ -1803,6 +1803,117 @@ fn running_as_root() -> bool {
 }
 
 #[test]
+fn gh596_quiet_index_after_restore_seeds_the_highest_retained_message_id() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let home = tempfile::tempdir()?;
+    let data = home.path().join("restored");
+    fs::create_dir(&data)?;
+    let path = data.join("agent_search.db");
+    allocation_fixture(&path);
+    // Reproduce the post-conversion state on a populated current database.
+    // A reviewed v23 import carries neither of the destination-owned keys.
+    let setup = Connection::open(path.to_string_lossy().into_owned())?;
+    setup.execute(
+        "DELETE FROM meta WHERE key IN ('semantic_archive_state_v1', 'semantic_message_id_high_water_v1')",
+    )?;
+    setup.close()?;
+    let before = allocation_state(&path);
+    assert_eq!(before.get("embedding_jobs"), Some(&100));
+    assert_eq!(before.get("token_usage"), Some(&200));
+    let reader = SqliteStorage::open_readonly(&path)?;
+    assert!(reader.semantic_archive_state()?.is_none());
+    reader.close_without_checkpoint()?;
+
+    let mut first = None;
+    for _ in 0..2 {
+        let run = command(home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+            .env("CODEX_HOME", home.path().join(".codex"))
+            .args(["index", "--json", "--data-dir"])
+            .arg(&data)
+            .output()?;
+        assert_eq!(receipt(run)["success"], true);
+        let reader = SqliteStorage::open_readonly(&path)?;
+        let state = reader
+            .semantic_archive_state()?
+            .context("index authority")?;
+        assert_eq!(state.mutation_seq, 0);
+        if let Some(prior) = &first {
+            assert_eq!(prior, &state);
+        } else {
+            first = Some(state);
+        }
+        let high: String = reader.raw().query_row_map(
+            "SELECT value FROM meta WHERE key = 'semantic_message_id_high_water_v1'",
+            &[],
+            |row| row.get_typed(0),
+        )?;
+        assert_eq!(high, "10006");
+        let ids =
+            reader
+                .raw()
+                .query_map_collect("SELECT id FROM messages ORDER BY id", &[], |row| {
+                    row.get_typed::<i64>(0)
+                })?;
+        assert_eq!(ids, [10000, 10003, 10006]);
+        reader.close_without_checkpoint()?;
+        assert_eq!(allocation_state(&path), before);
+    }
+    Ok(())
+}
+
+#[test]
+fn gh596_exact_restore_only_offers_reviewed_conversions_and_still_checks_the_body() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.db");
+    drop(SqliteStorage::open(&source).unwrap());
+    let input = root.path().join("history.jsonl");
+    export(root.path(), &source, &input);
+    let original = fs::read(&input).unwrap();
+    let newline = original.iter().position(|byte| *byte == b'\n').unwrap();
+    for (version, reviewed) in [("19", false), ("23", true), ("25", false)] {
+        // Only the declaration changes. Even a reviewed version must fail
+        // full verification when the row set and digest contradict it.
+        let mut header: Value = serde_json::from_slice(&original[..newline]).unwrap();
+        header["header"]["storage_schema_version"] = Value::from(version);
+        let mut bytes = serde_json::to_vec(&header).unwrap();
+        bytes.extend_from_slice(&original[newline..]);
+        let declared = root.path().join(format!("v{version}.jsonl"));
+        fs::write(&declared, bytes).unwrap();
+        let target = root.path().join(format!("target-{version}.db"));
+        let refusal = import(root.path(), &declared, &target, false);
+        assert_eq!(refusal.status.code(), Some(9));
+        assert!(refusal.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&refusal.stderr).unwrap();
+        assert_eq!(error["error"]["kind"], "logical-archive-error");
+        assert_eq!(error["error"]["retryable"], false);
+        let hint = error["error"]["hint"].as_str().unwrap();
+        assert_eq!(hint.contains("--allow-compatible-schema"), reviewed);
+        assert!(!target.exists());
+        if reviewed {
+            let retry = command(root.path())
+                .args(["archive", "import"])
+                .arg(&declared)
+                .args([
+                    "--archive-id",
+                    "cli-archive",
+                    "--include-private",
+                    "--allow-compatible-schema",
+                    "--output",
+                ])
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(!retry.status.success());
+            let error: Value = serde_json::from_slice(&retry.stderr).unwrap();
+            assert!(error["error"]["hint"].is_null());
+            assert!(!target.exists());
+        }
+    }
+}
+
+#[test]
 fn real_binary_never_publishes_a_valid_prefix_or_an_unknown_version() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source.db");
