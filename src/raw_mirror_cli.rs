@@ -61,6 +61,10 @@ struct CaptureReceipt {
     pause_attempts: u64,
     skipped_sources: u64,
     skipped_sources_exact: bool,
+    /// Logical bytes at the first refusal of each distinct source. Older
+    /// receipts, counter overflow and exhausted identity tracking lack a total.
+    #[serde(default)]
+    skipped_source_bytes: Option<u64>,
     requested_reservation_bytes: u64,
     counters_exact: bool,
     last_pause: Option<CaptureBudget>,
@@ -88,6 +92,9 @@ impl CaptureReceipt {
             && self.skipped_sources <= self.pause_attempts
             && self.skipped_sources <= CAPTURE_SOURCE_LIMIT as u64
             && (self.capture_paused == (self.skipped_sources > 0))
+            && self.skipped_source_bytes.is_none_or(|bytes| {
+                self.skipped_sources_exact && (self.capture_paused || bytes == 0)
+            })
             && (self.capture_paused || self.requested_reservation_bytes == 0)
     }
 }
@@ -109,6 +116,7 @@ impl CaptureRunState {
         static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
         let now = chrono::Utc::now().timestamp_millis();
         let policy = super::RawMirrorRetentionPolicy::from_env().ok();
+        let capture_enabled = super::capture_enabled();
         Self {
             receipt: CaptureReceipt {
                 schema_version: 1,
@@ -121,13 +129,14 @@ impl CaptureRunState {
                 updated_at_ms: now,
                 finished_at_ms: None,
                 completed: false,
-                capture_enabled: super::capture_enabled(),
+                capture_enabled,
                 max_bytes: policy.map(|policy| policy.max_bytes),
                 min_free_bytes: policy.map(|policy| policy.min_free_bytes),
                 capture_paused: false,
                 pause_attempts: 0,
                 skipped_sources: 0,
                 skipped_sources_exact: true,
+                skipped_source_bytes: (capture_enabled && policy.is_some()).then_some(0),
                 requested_reservation_bytes: 0,
                 counters_exact: true,
                 last_pause: None,
@@ -168,8 +177,12 @@ impl CaptureRunState {
             if self.sources.len() < CAPTURE_SOURCE_LIMIT {
                 self.sources.insert(identity);
                 receipt.skipped_sources = self.sources.len() as u64;
+                receipt.skipped_source_bytes = receipt
+                    .skipped_source_bytes
+                    .and_then(|bytes| bytes.checked_add(paused.source_bytes));
             } else {
                 receipt.skipped_sources_exact = false;
+                receipt.skipped_source_bytes = None;
             }
         }
         receipt.last_pause = Some(paused.into());
@@ -542,8 +555,12 @@ pub(crate) fn capture_status_warning(status: &Value) -> Option<String> {
     } else {
         ""
     };
+    let source_bytes = receipt["skipped_source_bytes"]
+        .as_u64()
+        .map(|bytes| format!("{qualifier}{bytes} source bytes at first refusal"))
+        .unwrap_or_else(|| "source byte total unknown".to_owned());
     Some(format!(
-        "Raw-mirror capture paused in the last recorded run{incomplete}: {qualifier}{} sources, {counter_qualifier}{} refused attempts, {counter_qualifier}{} requested reservation bytes. Current admission was not probed. Review CASS_RAW_MIRROR_MAX_BYTES / CASS_RAW_MIRROR_MIN_FREE_BYTES.",
+        "Raw-mirror capture paused in the last recorded run{incomplete}. Observed {qualifier}{} sources, {source_bytes}, {counter_qualifier}{} refused attempts, {counter_qualifier}{} requested reservation bytes. Check current disk space and review CASS_RAW_MIRROR_MAX_BYTES / CASS_RAW_MIRROR_MIN_FREE_BYTES.",
         receipt["skipped_sources"],
         receipt["pause_attempts"],
         receipt["requested_reservation_bytes"]
@@ -620,6 +637,7 @@ mod tests {
 
     fn paused(requested_bytes: u64) -> RawMirrorCapturePaused {
         RawMirrorCapturePaused {
+            source_bytes: 100,
             used_bytes: 8_000,
             max_bytes: 8_192,
             available_bytes: 10_000,
@@ -732,6 +750,7 @@ mod tests {
         assert!(last.skipped_sources_exact && last.counters_exact);
         assert_eq!(last.pause_attempts, 5);
         assert_eq!(last.skipped_sources, 4);
+        assert_eq!(last.skipped_source_bytes, Some(400));
         assert_eq!(last.requested_reservation_bytes, 55);
         assert_eq!(last.last_pause.unwrap().requested_bytes, 17);
         let bytes = fs::read_to_string(data.path().join(CAPTURE_REPORT_FILE)).unwrap();
@@ -843,6 +862,7 @@ mod tests {
         let receipt = read_capture_receipt(data.path()).unwrap();
         assert_eq!(receipt.pause_attempts, 160);
         assert_eq!(receipt.skipped_sources, 8);
+        assert_eq!(receipt.skipped_source_bytes, Some(800));
         assert_eq!(receipt.requested_reservation_bytes, 480);
     }
 
@@ -857,6 +877,7 @@ mod tests {
         assert_eq!(state.sources.len(), CAPTURE_SOURCE_LIMIT);
         assert_eq!(state.receipt.skipped_sources, CAPTURE_SOURCE_LIMIT as u64);
         assert!(!state.receipt.skipped_sources_exact);
+        assert_eq!(state.receipt.skipped_source_bytes, None);
         assert_eq!(
             state.receipt.pause_attempts,
             CAPTURE_SOURCE_LIMIT as u64 + 3
@@ -871,6 +892,36 @@ mod tests {
         state.observe([0; 32], paused(1));
         assert_eq!(state.receipt.requested_reservation_bytes, u64::MAX);
         assert!(!state.receipt.counters_exact);
+    }
+
+    #[test]
+    fn gh542_source_bytes_never_wrap_or_invent_a_total_for_old_receipts() {
+        let mut state = CaptureRunState::new();
+        state.observe([1; 32], paused(7));
+        let mut old = serde_json::to_value(&state.receipt).unwrap();
+        old.as_object_mut().unwrap().remove("skipped_source_bytes");
+        let legacy: CaptureReceipt = serde_json::from_value(old).unwrap();
+        assert!(legacy.valid());
+        assert_eq!(legacy.skipped_source_bytes, None);
+
+        state.observe(
+            [1; 32],
+            RawMirrorCapturePaused {
+                source_bytes: 500,
+                ..paused(9)
+            },
+        );
+        assert_eq!(state.receipt.skipped_source_bytes, Some(100));
+        state.observe(
+            [2; 32],
+            RawMirrorCapturePaused {
+                source_bytes: u64::MAX,
+                ..paused(11)
+            },
+        );
+        assert_eq!(state.receipt.skipped_source_bytes, None);
+        assert_eq!(state.receipt.requested_reservation_bytes, 27);
+        assert!(state.receipt.valid());
     }
 
     #[test]

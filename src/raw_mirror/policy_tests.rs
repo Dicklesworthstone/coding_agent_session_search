@@ -393,7 +393,13 @@ fn growing_source_reads_only_the_admitted_length_and_publishes_nothing() {
     OpenOptions::new().append(true).open(&source).unwrap().write_all(&transcript(1, 1024 * 1024)).unwrap();
     let root = ensure_raw_mirror_root(&data).unwrap();
     let mut staging = Staging::new(&root);
-    let mut budget = Budget { root: &root, policy: policy(2 * 1024 * 1024), used: 0, inventoried: true };
+    let mut budget = Budget {
+        root: &root,
+        source_bytes: metadata.len(),
+        policy: policy(2 * 1024 * 1024),
+        used: 0,
+        inventoried: true,
+    };
     let result = prepare_bounded(
         &root,
         &input(&data, &source),
@@ -481,12 +487,33 @@ fn persisted_cache_is_still_usable_without_a_source_copy() {
 #[test]
 fn budget_math_fails_closed_on_overflow_and_low_space() {
     let temp = tempfile::tempdir().unwrap();
-    let mut budget = Budget { root: temp.path(), policy: policy(u64::MAX), used: u64::MAX - 4, inventoried: true };
+    let mut budget = Budget {
+        root: temp.path(),
+        source_bytes: 80,
+        policy: policy(u64::MAX),
+        used: u64::MAX - 4,
+        inventoried: true,
+    };
     assert!(budget.reserve_with_available(8, u64::MAX).is_err());
     budget.used = 0;
     budget.policy.min_free_bytes = 100;
     assert!(budget.reserve_with_available(1, 100).is_err());
     assert!(budget.reserve_with_available(1, 4197).is_ok());
+    for cap in [4096, 4097, 4098] {
+        budget.used = 0;
+        budget.policy.max_bytes = cap;
+        let result = budget.reserve_with_available(1, 4197);
+        if cap < 4097 {
+            let error = result.unwrap_err();
+            let paused = error.downcast_ref::<RawMirrorCapturePaused>().unwrap();
+            assert_eq!(paused.requested_bytes, 4097);
+            assert_eq!(paused.source_bytes, 80);
+            assert_eq!(budget.used, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(budget.used, 4097);
+        }
+    }
 }
 
 #[cfg(unix)]

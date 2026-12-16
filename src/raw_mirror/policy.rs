@@ -30,6 +30,9 @@ fn byte_setting(name: &str, default: u64) -> Result<u64> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RawMirrorCapturePaused {
+    /// Logical bytes admitted for this source, before compression, chunk
+    /// reuse or publication overhead. A stable prefix excludes any later tail.
+    pub source_bytes: u64,
     pub used_bytes: u64,
     pub max_bytes: u64,
     pub available_bytes: u64,
@@ -300,6 +303,7 @@ fn measured_usage_walks(root: &Path) -> u64 {
 
 struct Budget<'a> {
     root: &'a Path,
+    source_bytes: u64,
     policy: RawMirrorRetentionPolicy,
     used: u64,
     inventoried: bool,
@@ -318,6 +322,7 @@ impl Budget<'_> {
             || requested > available.saturating_sub(self.policy.min_free_bytes)
         {
             return Err(RawMirrorCapturePaused {
+                source_bytes: self.source_bytes,
                 used_bytes: self.used,
                 max_bytes: self.policy.max_bytes,
                 available_bytes: available,
@@ -762,6 +767,7 @@ pub(super) fn prepare_for_test(
     let mut staging = Staging::new(root);
     let mut budget = Budget {
         root,
+        source_bytes: metadata.len(),
         policy: RawMirrorRetentionPolicy::from_env()?,
         used: 0,
         inventoried: false,
@@ -916,13 +922,18 @@ fn capture_with_prefix(
     if let Some(receipt) = prefix {
         receipt.validate_source()?;
     }
-    let reader_metadata = if prefix.is_some() { &current } else { &metadata };
+    let reader_metadata = if prefix.is_some() {
+        &current
+    } else {
+        &metadata
+    };
     // Validate coordination even on a cache hit, but do not rewrite it until
     // this capture actually needs to publish something. Repeated watch scans
     // of unchanged sources must not create staging trees or mutation events.
     read_usage_generation(&root)?;
     let mut budget = Budget {
         root: &root,
+        source_bytes: prefix.map_or(metadata.len(), |receipt| receipt.committed_bytes),
         policy,
         used: 0,
         inventoried: false,

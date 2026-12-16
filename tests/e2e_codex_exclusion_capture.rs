@@ -522,6 +522,8 @@ fn raw_mirror_switch_indexes_without_raw_copies_and_doctor_discloses_it() {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
         let risk = &report["coverage_risk"];
         assert_eq!(risk["status"], "raw_mirror_capture_disabled", "{report}");
+        assert_eq!(report["raw_mirror_capture"]["status"], "capture_disabled");
+        assert!(report["raw_mirror_capture"]["last_run"]["skipped_source_bytes"].is_null());
         assert_eq!(risk["raw_mirror_capture_disabled"], true, "{risk}");
         assert_eq!(risk["db_without_raw_mirror_count"], 3, "{risk}");
         let coverage_check = report["checks"]
@@ -595,6 +597,17 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
 
         let receipt_path = fixture.home.path().join("data/raw-mirror-capture.json");
         let receipt_before = fs::read(&receipt_path).unwrap();
+        let source_bytes: u64 = [&fixture.hidden, &fixture.archived, &fixture.public]
+            .into_iter()
+            .map(|source| fs::metadata(source).unwrap().len())
+            .sum();
+        let summary_event = events
+            .iter()
+            .find(|value| value["event"] == "raw_mirror_capture_summary")
+            .unwrap();
+        let observed = &summary_event["raw_mirror_capture"];
+        assert_eq!(observed["skipped_source_bytes"], source_bytes);
+        assert!(observed["requested_reservation_bytes"].as_u64().unwrap() > source_bytes);
         let mut observed_run_id = None;
         for surface in ["status", "health"] {
             let mut probe = fixture.command(streaming, "");
@@ -618,6 +631,7 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
             assert_eq!(capture["receipt_status"], "recorded", "{capture}");
             assert_eq!(capture["configuration"]["max_bytes"], 1_048_576);
             let run = &capture["last_run"];
+            assert_eq!(run, observed);
             assert_eq!(run["max_bytes"], 0);
             assert_eq!(run["completed"], true);
             assert_eq!(run["capture_paused"], true);
@@ -644,10 +658,28 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
                 "{surface} must explain the missing raw protection: {report}"
             );
         }
+        let doctor_capture = || {
+            let mut probe = fixture.command(streaming, "");
+            probe
+                .env("CASS_RAW_MIRROR_MAX_BYTES", "1048576")
+                .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")
+                .args(["doctor", "check", "--json"]);
+            let output = assert_cmd::Command::from_std(probe)
+                .timeout(Duration::from_secs(120))
+                .output()
+                .unwrap();
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["doctor_command"]["read_only"], true);
+            report["raw_mirror_capture"].clone()
+        };
+        let paused = doctor_capture();
+        assert_eq!(paused["status"], "last_run_paused");
+        assert_eq!(paused["configuration"]["max_bytes"], 1_048_576);
+        assert_eq!(&paused["last_run"], observed);
         assert_eq!(
             fs::read(&receipt_path).unwrap(),
             receipt_before,
-            "status and health must not rewrite the receipt"
+            "status, health and doctor must not rewrite the receipt"
         );
 
         let pending_captures = || {
@@ -676,6 +708,10 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
         assert_eq!(receipt["completed"], true);
         assert_eq!(receipt["capture_paused"], false);
         assert_eq!(receipt["skipped_sources"], 0);
+        assert_eq!(receipt["skipped_source_bytes"], 0);
+        let resumed = doctor_capture();
+        assert_eq!(resumed["status"], "last_run_no_pause_observed");
+        assert_eq!(resumed["last_run"], receipt);
         assert_eq!(receipt["pause_attempts"], 0);
         assert!(receipt["last_pause"].is_null());
         assert_ne!(Some(receipt["run_id"].clone()), observed_run_id);

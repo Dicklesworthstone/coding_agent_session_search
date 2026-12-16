@@ -887,10 +887,22 @@ before treating a snapshot as recovery authority.
 
 `CASS_RAW_MIRROR_MAX_BYTES` defaults to 8 GiB and counts stored file bytes,
 including manifests and capture caches. `CASS_RAW_MIRROR_MIN_FREE_BYTES`
-defaults to 2 GiB of free disk space. When a budget refuses a capture,
-indexing can still proceed and `cass status --json` reports the refusal under
-`raw_mirror_capture`. Review the budget and free space before changing
-retention settings.
+defaults to 2 GiB of free disk space. A searchable archive can still lack raw
+copies. Check `raw_mirror_capture` in `cass status --json`, `cass health --json`
+or `cass doctor check --json`. The current configuration and the last recorded
+run are separate. Raising the limit leaves the previous pause visible until
+a later run updates the receipt.
+
+`last_run.skipped_sources` counts distinct sources refused at least once.
+`skipped_source_bytes` sums their logical sizes at first refusal, using only
+the admitted prefix for a growing transcript. A null total is unknown.
+Incomplete observations give lower bounds. `requested_reservation_bytes`
+includes retries and allocation overhead. A later retry can succeed, so use
+doctor's coverage report to check which sources still lack recovery copies.
+Size the mirror for protected captures plus expected changes between retention
+runs. When the latest protected copies alone exceed the cap, pruning older
+copies may still leave capture paused. Verify recovery coverage before
+removing any original transcripts.
 
 #### Configuration File
 

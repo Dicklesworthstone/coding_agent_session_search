@@ -22786,30 +22786,42 @@ struct ArchiveSchemaPreflight {
 
 impl ArchiveSchemaPreflight {
     fn from_markers(meta_version: Option<i64>, migration_version: Option<i64>) -> Self {
-        use crate::storage::sqlite::{CURRENT_SCHEMA_VERSION, MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION};
+        use crate::storage::sqlite::{
+            CURRENT_SCHEMA_VERSION, MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION,
+        };
 
         let supported_version = CURRENT_SCHEMA_VERSION;
         let (status, next_action) = match (meta_version, migration_version) {
             (meta, ledger) if meta.max(ledger) > Some(supported_version) => (
                 "newer_than_supported",
-                Some("Use the writer that created this newer archive. Keep this binary read-only and restore a complete pre-upgrade snapshot before downgrading."),
+                Some(
+                    "Use the writer that created this newer archive. Keep this binary read-only and restore a complete pre-upgrade snapshot before downgrading.",
+                ),
             ),
             (Some(meta), Some(ledger)) if meta != ledger => (
                 "markers_disagree",
-                Some("Stop writers and repeat the version check. If the markers still disagree, preserve the entire directory and inspect a copy with the original writer before resuming."),
+                Some(
+                    "Stop writers and repeat the version check. If the markers still disagree, preserve the entire directory and inspect a copy with the original writer before resuming.",
+                ),
             ),
             (Some(version), Some(_)) if version == supported_version => ("current", None),
             (Some(version), Some(_)) if version >= MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION => (
                 "upgrade_pending",
-                Some("Stop writers, snapshot the whole data directory including sidecars and any external database, then rehearse cass index --json on a private copy with enough free space."),
+                Some(
+                    "Stop writers, snapshot the whole data directory including sidecars and any external database, then rehearse cass index --json on a private copy with enough free space.",
+                ),
             ),
             (Some(version), Some(_)) if version > 0 => (
                 "legacy",
-                Some("Preserve the complete archive and use a compatible writer to export it before attempting an upgrade."),
+                Some(
+                    "Preserve the complete archive and use a compatible writer to export it before attempting an upgrade.",
+                ),
             ),
             _ => (
                 "unverified",
-                Some("Could not verify both schema markers. Inspect a quiescent copy with the original writer before upgrading."),
+                Some(
+                    "Could not verify both schema markers. Inspect a quiescent copy with the original writer before upgrading.",
+                ),
             ),
         };
         Self {
@@ -91839,7 +91851,9 @@ fn run_status(
             {
                 println!(
                     "  Schema: {status} (meta {}, migrations {}, supported {})",
-                    schema["meta_version"], schema["migration_version"], schema["supported_version"]
+                    schema["meta_version"],
+                    schema["migration_version"],
+                    schema["supported_version"]
                 );
             }
             if open_skipped {
@@ -100776,6 +100790,9 @@ pub(crate) fn run_doctor_impl(
     });
 
     let rebuild_quarantine = crate::search::lexical_quarantine_diagnostics::collect(&data_dir);
+    // Historical capture attempts and current recovery coverage answer
+    // different questions. Keep the receipt out of repair and health scoring.
+    let raw_mirror_capture = crate::raw_mirror::capture_status(&data_dir);
     if let Some(fmt) = structured_format {
         let mut quarantine_report = if command_surface == doctor::DoctorCommandSurface::Check {
             collect_diag_quarantine_report_without_cleanup_plan(&data_dir, &index_path)
@@ -100902,6 +100919,7 @@ pub(crate) fn run_doctor_impl(
             "source_inventory": source_inventory,
             "remote_source_sync": remote_source_sync,
             "raw_mirror": raw_mirror,
+            "raw_mirror_capture": raw_mirror_capture,
             "raw_mirror_backfill": output_backfill,
             "coverage_summary": coverage_summary,
             "sole_copy_warnings": output_sole_copy_warnings,
@@ -100941,6 +100959,10 @@ pub(crate) fn run_doctor_impl(
         // Human-readable output
         print_doctor_human_line(wrap, "CASS Doctor".bold().to_string());
         println!();
+        if let Some(warning) = crate::raw_mirror::capture_status_warning(&raw_mirror_capture) {
+            print_doctor_human_line(wrap, warning.yellow().to_string());
+            println!();
+        }
         if !rebuild_quarantine.complete
             || rebuild_quarantine
                 .inventory
@@ -107066,6 +107088,10 @@ fn response_schema_raw_mirror_capture() -> serde_json::Value {
                         "description": "Distinct source identities with at least one refused capture attempt in this run; later retries may have succeeded."
                     },
                     "skipped_sources_exact": { "type": "boolean" },
+                    "skipped_source_bytes": {
+                        "type": ["integer", "null"],
+                        "description": "Logical bytes at the first refusal of each distinct source, limited to the admitted prefix when applicable. Incomplete runs report a lower bound. Null when the total is unknown."
+                    },
                     "requested_reservation_bytes": {
                         "type": "integer",
                         "description": "Sum of denied storage reservations, including retries and overhead; not a count of unique source-content bytes."
@@ -109640,6 +109666,7 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
             "source_inventory": response_schema_doctor_source_inventory(),
             "remote_source_sync": response_schema_doctor_remote_source_sync(),
             "raw_mirror": response_schema_doctor_raw_mirror(),
+            "raw_mirror_capture": response_schema_raw_mirror_capture(),
             "raw_mirror_backfill": response_schema_doctor_raw_mirror_backfill(),
             "coverage_summary": response_schema_doctor_coverage_summary(),
             "sole_copy_warnings": { "type": "array", "items": response_schema_opaque_object() },
