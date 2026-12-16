@@ -44,7 +44,7 @@ const MAX_COMPLETED_ARTIFACT_BYTES: u64 = 1024 * 1024;
 
 /// Separate stable archive identity from its changing DB/WAL write epoch.
 /// Budgets may change on retry; projection semantics may not.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     version: u32,
@@ -52,6 +52,40 @@ pub(super) struct Binding {
     schema_hash: String,
     packet_version: u32,
     content_cap_bytes: usize,
+}
+
+/// Every check of a saved binding against a fresh capture compares through
+/// this. The Unix device number alone may differ (GH #615): btrfs gives a
+/// subvolume a new anonymous device number each time it is mounted, and other
+/// mounts can be renumbered too, so a reboot made a verified index
+/// incompatible and every `search --no-maintenance` refuse. GH #536 made the
+/// same call for source observations. The inode and birth time still pin the
+/// file: an archive restored or copied to the path has a new inode or a new
+/// birth time. Without a recorded birth time the device stays part of the
+/// identity.
+impl PartialEq for Binding {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.schema_hash == other.schema_hash
+            && self.packet_version == other.packet_version
+            && self.content_cap_bytes == other.content_cap_bytes
+            && same_archive(&self.archive_identity, &other.archive_identity)
+    }
+}
+
+impl Eq for Binding {}
+
+fn same_archive(left: &Value, right: &Value) -> bool {
+    if left == right {
+        return true;
+    }
+    let without_device = |identity: &Value| {
+        let mut identity = identity.as_object()?.clone();
+        identity.remove("device")?;
+        (identity.get("platform")?.as_str()? == "unix" && identity.get("created_ns")?.is_string())
+            .then_some(identity)
+    };
+    without_device(left).is_some_and(|left| without_device(right) == Some(left))
 }
 
 impl Binding {

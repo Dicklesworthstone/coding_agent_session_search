@@ -2717,3 +2717,145 @@ fn status_and_health_report_archive_footprint_from_metadata() {
         "{payload}"
     );
 }
+
+/// GH #615: a reboot that renumbers the archive's mount (btrfs gives a
+/// subvolume a new anonymous device number each time it is mounted) must not
+/// make a verified lexical index incompatible. To cass, a remount is exactly a
+/// saved device number that differs from the archive's current one, so the
+/// test rewrites the saved number. A different birth time still means a
+/// different archive and is still refused.
+#[cfg(unix)]
+#[test]
+fn gh615_a_new_device_number_after_a_remount_keeps_the_lexical_index_ready() {
+    use serde_json::Value;
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    // Keep dotenv inside the private HOME.
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join(".env"))
+        .unwrap();
+    let data = home.join("data");
+    let source = home.join(".codex/sessions/2025/11/25/rollout-test.jsonl");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(
+        &source,
+        include_str!("fixtures/codex_real/sessions/2025/11/25/rollout-test.jsonl"),
+    )
+    .unwrap();
+    let cass = || {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(home)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_SEMANTIC_DOWNLOAD_POLICY", "opt_in")
+            .env("FRANKENSEARCH_MODEL_DIR", "")
+            .env("RUST_MIN_STACK", "134217728")
+            .timeout(Duration::from_secs(60));
+        cmd
+    };
+    let indexed = cass()
+        .args(["index", "--full", "--json", "--no-progress-events"])
+        .output()
+        .unwrap();
+    assert!(indexed.status.success(), "{indexed:?}");
+    let index_status = |label: &str| {
+        let status = cass().args(["status", "--json"]).output().unwrap();
+        assert!(status.status.success(), "{label}: {status:?}");
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        status["index"].clone()
+    };
+    let search = || {
+        cass()
+            .args([
+                "search",
+                "soldier",
+                "--json",
+                "--mode",
+                "lexical",
+                "--no-maintenance",
+                "--no-daemon",
+                "--limit",
+                "3",
+            ])
+            .output()
+            .unwrap()
+    };
+    let before = index_status("before");
+    assert_eq!(before["status"], "ready", "{before}");
+    assert!(search().status.success());
+
+    // Rewrite the binding in both saved lexical states, as a reboot leaves it.
+    let index = expected_index_dir(&data);
+    let rewrite = |change: &dyn Fn(&mut Value)| {
+        let mut rewritten = 0;
+        for name in [
+            ".lexical-rebuild-state.json",
+            ".lexical-published-state.json",
+        ] {
+            let path = index.join(name);
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let mut state: Value = serde_json::from_slice(&bytes).unwrap();
+            change(&mut state["resume_binding"]["archive_identity"]);
+            fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+            rewritten += 1;
+        }
+        assert!(
+            rewritten > 0,
+            "no saved lexical state under {}",
+            index.display()
+        );
+    };
+    let device = fs::metadata(data.join("agent_search.db")).unwrap().dev();
+    let saved: Value =
+        serde_json::from_slice(&fs::read(index.join(".lexical-rebuild-state.json")).unwrap())
+            .unwrap();
+    let identity = &saved["resume_binding"]["archive_identity"];
+    assert_eq!(identity["device"], json!(device), "{saved}");
+    let birth_time_recorded = identity["created_ns"].is_string();
+    rewrite(&|identity| identity["device"] = json!(device + 18));
+
+    let remounted = index_status("remounted");
+    if !birth_time_recorded {
+        // Without a birth time the inode alone could be reused by another
+        // archive, so the device number stays part of the identity.
+        eprintln!("GH615: this file system records no birth time; device stays strict");
+        assert_eq!(remounted["status"], "incompatible", "{remounted}");
+        return;
+    }
+    assert_eq!(remounted["status"], "ready", "{remounted}");
+    assert_eq!(remounted["fresh"], before["fresh"], "{remounted}");
+    let hits = search();
+    assert!(hits.status.success(), "{hits:?}");
+    let hits: Value = serde_json::from_slice(&hits.stdout).unwrap();
+    assert!(
+        !hits["hits"].as_array().unwrap().is_empty(),
+        "remounted archive lost its lexical hits: {hits}"
+    );
+
+    // Another birth time is another file at the same path: still refused.
+    rewrite(&|identity| identity["created_ns"] = json!("1"));
+    let replaced = index_status("replaced");
+    assert_eq!(replaced["status"], "incompatible", "{replaced}");
+    let refused = search();
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "maintenance-required", "{error}");
+}
