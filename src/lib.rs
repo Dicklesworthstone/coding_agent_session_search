@@ -23236,8 +23236,8 @@ fn probe_state_db_strict_bounded_scoped(
             ..StateDbSnapshot::default()
         };
     }
-    // The watermark scope never pays for the integrity probe or the row
-    // counts: health reads two meta rows and nothing else.
+    // Health reads bounded metadata, including both schema markers and
+    // pending replay work. It skips the integrity probe and row counts.
     let include_counts = include_counts && !watermarks_only;
     let integrity_probe_allowed =
         !watermarks_only && doctor_archive_bundle_bytes(db_path) <= STATUS_COUNT_SCAN_MAX_DB_BYTES;
@@ -23367,7 +23367,7 @@ mod health_watermark_probe_tests {
         (db_path, wal_len)
     }
 
-    /// k2k20 (health half): the watermark lane reads its two meta rows
+    /// k2k20 (health half): the watermark lane reads bounded metadata
     /// through the strict opener and leaves a dirty WAL exactly as it found
     /// it. Positive observable: watermarks are read. Planted negative: the
     /// WAL byte length is unchanged, i.e. no recovery checkpoint ran.
@@ -23394,6 +23394,7 @@ mod health_watermark_probe_tests {
         assert_eq!(snapshot.open_error, None);
         assert_eq!(snapshot.last_indexed_at, Some(1_700_000_000_000));
         assert_eq!(snapshot.last_scan_ts, Some(1_700_000_001_000));
+        assert_eq!(snapshot.schema.map(|s| s.status), Some("unverified"));
         let wal_path = crate::storage::sqlite::database_sidecar_path(&db_path, "-wal");
         let after_len = std::fs::symlink_metadata(&wal_path)
             .map(|meta| meta.len())
@@ -23626,16 +23627,15 @@ fn probe_state_db(
 }
 
 /// `coding_agent_session_search` (#301 truthfulness reconciliation):
-/// `watermarks_only` opens the canonical DB but reads ONLY the two
-/// cheap single-row `meta` watermarks (`last_scan_ts`,
-/// `last_indexed_at`) — never the COUNT(*) full-table scans. It is the
-/// bridge that lets `cass health` consume the SAME staleness inputs as
-/// `cass status` (so the two truth surfaces can no longer disagree)
-/// while still honoring health's <50ms budget. The returned snapshot
-/// keeps `open_skipped=true` + `counts_skipped=true` + zero counts so
-/// the gi4oy/d0rmo health contract (null counts, assumed-good open
-/// signal) is preserved byte-for-byte — only the watermark fields are
-/// populated. When the open fails with a RETRYABLE (busy/lock-class)
+/// `watermarks_only` reads the same scan and index timestamps as
+/// `cass status` so both commands can identify stale projections.
+/// The strict reader also checks schema markers, deferred repairs
+/// and pending replay work under the same deadline. It skips table
+/// counts and the integrity probe to stay within the health budget.
+/// The returned snapshot keeps `open_skipped=true` and
+/// `counts_skipped=true` on success. Counts remain null on the wire
+/// even though the reader opened the archive to inspect metadata.
+/// When the open fails with a RETRYABLE (busy/lock-class)
 /// error, the watermark-only path degrades to the assumed-good elision
 /// (open_skipped=true) rather than surfacing the open error, matching
 /// the prior skip-open semantics on the fast readiness surface. Hard
@@ -23662,7 +23662,7 @@ fn probe_state_db_modes(
     // `wal_checkpoint(TRUNCATE)`) ran unbounded on the caller's thread — the
     // 13-minute silent `cass health` on a 9.3 GB archive. It now shares the
     // strict, mutation-free, hard-deadline owner-thread probe with `status`,
-    // scoped to the two single-row meta watermarks it always read.
+    // scoped to bounded metadata reads.
     probe_state_db_strict_bounded_scoped(db_path, reason, timeout, include_counts, watermarks_only)
 }
 
@@ -94418,7 +94418,7 @@ mod cli_read_db_tests {
     /// reported `stale`. Now health does a watermarks-only probe so the
     /// staleness inputs are identical. Guard both halves: the verdicts
     /// match AND health still honors its gi4oy/d0rmo contract (the open
-    /// is assumed-good with null counts; only the watermarks are read).
+    /// is assumed-good with null counts and bounded metadata reads).
     #[test]
     fn health_and_status_agree_on_scan_ahead_of_projection_stale() {
         let (temp, db_path) = seed_cli_db();
