@@ -754,6 +754,7 @@ pub(crate) fn open_current_schema_storage_with_timeout(
     }
 
     storage.repair_missing_current_schema_objects()?;
+    storage.initialize_semantic_authority_if_missing()?;
     storage.apply_config()?;
     Ok(Some(storage))
 }
@@ -1903,13 +1904,17 @@ pub fn lookup_semantic_parent_identities_on_async(
 #[error(
     "Archive schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}. Use a compatible writer or restore a complete pre-upgrade snapshot."
 )]
-pub(crate) struct NewerArchiveSchema {
-    pub(crate) version: i64,
+pub struct NewerArchiveSchema {
+    pub version: i64,
 }
 
 /// Error type for schema migration operations.
 #[derive(Debug, Error)]
 pub enum MigrationError {
+    /// The archive belongs to a newer writer. Rebuilding could discard data.
+    #[error(transparent)]
+    NewerSchema(#[from] NewerArchiveSchema),
+
     /// The schema requires a full rebuild. The database has been backed up.
     #[error("Rebuild required: {reason}")]
     RebuildRequired {
@@ -4360,6 +4365,8 @@ pub struct LegacyOmpReclassificationResult {
 /// Result of checking schema compatibility.
 #[derive(Debug, Clone)]
 pub enum SchemaCheck {
+    /// Either schema marker is ahead of this writer. Preserve the archive.
+    NewerSchema(i64),
     /// Schema is up to date, no migration needed.
     Compatible,
     /// Schema needs migration but can be done incrementally.
@@ -4419,6 +4426,16 @@ fn check_schema_compatibility(
     )?;
 
     let result = (|| {
+        // A newer writer may already have committed its migration without
+        // updating (or even retaining) the legacy meta table. Never route
+        // that case through the backup-and-remove path.
+        let (version, latest) = archive_schema_markers(&conn)?;
+        if let Some(newer) = version.max(latest)
+            && newer > SCHEMA_VERSION
+        {
+            return Ok(SchemaCheck::NewerSchema(newer));
+        }
+
         // Check if meta table exists
         let meta_exists: i32 = conn.query_row_map(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
@@ -4446,16 +4463,6 @@ fn check_schema_compatibility(
             ));
         }
 
-        // Get the schema version
-        let version: Option<i64> = conn
-            .query_row_map(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
-                fparams![],
-                |row| Ok(row.get_typed::<String>(0)?.parse().ok()),
-            )
-            .ok()
-            .flatten();
-
         match version {
             Some(v) if v == SCHEMA_VERSION => Ok(SchemaCheck::Compatible),
             Some(v) if (MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION..SCHEMA_VERSION).contains(&v) => {
@@ -4467,24 +4474,17 @@ fn check_schema_compatibility(
                     v, MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION
                 )))
             }
-            Some(v) => {
-                // v > SCHEMA_VERSION - database is from a newer version
-                Ok(SchemaCheck::NeedsRebuild(format!(
-                    "Schema version {} is newer than supported version {}",
-                    v, SCHEMA_VERSION
-                )))
-            }
-            None => Ok(SchemaCheck::NeedsRebuild(
+            _ => Ok(SchemaCheck::NeedsRebuild(
                 "Schema version not found or invalid".to_string(),
             )),
         }
     })();
 
-    if let Err(close_err) = conn.close_in_place() {
+    if let Err(close_err) = conn.close_without_checkpoint_in_place() {
         tracing::warn!(
             error = %close_err,
             db_path = %path.display(),
-            "check_schema_compatibility: close_in_place failed; falling back to best-effort close"
+            "check_schema_compatibility: close_without_checkpoint_in_place failed; falling back to best-effort close"
         );
         conn.close_best_effort_in_place();
     }
@@ -6406,12 +6406,23 @@ impl FrankenStorage {
         // Keep meta.schema_version in sync for backward compatibility.
         self.sync_meta_schema_version(current)?;
 
-        if current >= 24 && semantic_archive_state_in_connection(&self.conn)?.is_none() {
+        if current >= 24 {
+            self.initialize_semantic_authority_if_missing()?;
+        }
+
+        Ok(())
+    }
+
+    /// A reviewed logical import can have current schema markers and an empty
+    /// change journal without an archive identity. Both writer paths must
+    /// initialize it even if indexing discovers no new messages. The transaction
+    /// checks again before seeding the identity and highest retained message ID.
+    fn initialize_semantic_authority_if_missing(&self) -> Result<()> {
+        if self.semantic_archive_state()?.is_none() {
             let mut tx = self.conn.transaction()?;
             ensure_semantic_archive_state(&tx)?;
             tx.commit()?;
         }
-
         Ok(())
     }
 
@@ -6755,7 +6766,8 @@ impl FrankenStorage {
             .store(retry_at_bytes, Ordering::Relaxed);
     }
 
-    /// Open database with migration, backing up if schema is incompatible.
+    /// Open with migration or back up a rebuildable archive. A newer
+    /// schema is always refused in place, even when only one marker is ahead.
     pub fn open_or_rebuild(path: &Path) -> std::result::Result<Self, MigrationError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -6764,6 +6776,9 @@ impl FrankenStorage {
         if path.exists() {
             let check_result = check_schema_compatibility(path);
             match check_result {
+                Ok(SchemaCheck::NewerSchema(version)) => {
+                    return Err(NewerArchiveSchema { version }.into());
+                }
                 Ok(SchemaCheck::Compatible) | Ok(SchemaCheck::NeedsMigration) => {
                     // Continue with normal open
                 }
@@ -7832,13 +7847,13 @@ const MIGRATION_NAMES: [(i64, &str); 24] = [
 /// databases may lack either table, but a failed read is not an empty table.
 pub(crate) fn archive_schema_markers(
     conn: &FrankenConnection,
-) -> Result<(Option<i64>, Option<i64>)> {
+) -> std::result::Result<(Option<i64>, Option<i64>), crate::franken_sync::FrankenError> {
     use crate::franken_sync::FrankenError;
 
     let meta = match read_meta_schema_version(conn) {
         Ok(version) => version,
         Err(FrankenError::NoSuchTable { .. }) => None,
-        Err(err) => return Err(err).context("reading meta schema version"),
+        Err(err) => return Err(err),
     };
     let latest = match conn.query(LATEST_SCHEMA_MIGRATION_SQL) {
         Ok(rows) => rows
@@ -7846,7 +7861,7 @@ pub(crate) fn archive_schema_markers(
             .map(|row| row.get_typed::<i64>(0))
             .transpose()?,
         Err(FrankenError::NoSuchTable { .. }) => None,
-        Err(err) => return Err(err).context("reading latest schema migration"),
+        Err(err) => return Err(err),
     };
     Ok((meta, latest))
 }
@@ -55721,7 +55736,9 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
 
     #[test]
     fn gh596_v23_migration_and_interrupted_meta_sync_preserve_message_identity() -> Result<()> {
-        for interrupted in [false, true] {
+        // Ordinary upgrade, interruption after the migration commit, and
+        // reviewed import with both markers current but no destination identity.
+        for (meta, committed) in [(23, 23), (23, 24), (24, 24)] {
             let directory = TempDir::new()?;
             let path = directory.path().join("upgrade.db");
             let conn = FrankenConnection::open(path.to_string_lossy().into_owned())?;
@@ -55761,25 +55778,28 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             };
             let original = turns(&storage)?;
             assert_eq!(original.len(), 2);
-            if interrupted {
-                // Stop at the actual commit boundary before sync_meta_schema_version.
+            if committed == 24 {
                 run_attributed_migration_steps(storage.raw(), POST_TAIL_CACHE_MIGRATION_STEPS)?;
+            }
+            if meta == 24 {
+                storage.sync_meta_schema_version(meta)?;
             }
             storage.close()?;
             let reader = FrankenStorage::open_strict_readonly(&path)?;
-            let committed = if interrupted {
-                CURRENT_SCHEMA_VERSION
-            } else {
-                23
-            };
             assert_eq!(
                 archive_schema_markers(reader.raw())?,
-                (Some(23), Some(committed))
+                (Some(meta), Some(committed))
             );
+            assert!(reader.semantic_archive_state()?.is_none());
             assert_eq!(turns(&reader)?, original);
             reader.close_without_checkpoint()?;
             for _ in 0..2 {
-                let upgraded = FrankenStorage::open(&path)?;
+                let upgraded = if meta == 24 {
+                    open_current_schema_storage_with_timeout(&path, Duration::from_secs(10))?
+                        .context("current markers must admit the index writer")?
+                } else {
+                    FrankenStorage::open(&path)?
+                };
                 assert_eq!(
                     archive_schema_markers(upgraded.raw())?,
                     (Some(CURRENT_SCHEMA_VERSION), Some(CURRENT_SCHEMA_VERSION))

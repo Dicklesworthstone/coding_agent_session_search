@@ -167,23 +167,44 @@ fn test_missing_meta_triggers_rebuild() {
 }
 
 #[test]
-fn test_future_schema_triggers_rebuild() {
-    let tmp = TempDir::new().unwrap();
-    let db_path = tmp.path().join("future.db");
-
-    {
-        let conn = Connection::open(db_path.to_string_lossy().as_ref()).unwrap();
-        conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
-            .unwrap();
-        conn.execute("INSERT INTO meta VALUES ('schema_version', '9999')")
-            .unwrap();
-    }
-
-    let result = SqliteStorage::open_or_rebuild(&db_path);
-    match result {
-        Err(MigrationError::RebuildRequired { reason, .. }) => {
-            assert!(reason.contains("newer than supported"));
+fn gh596_future_marker_blocks_rebuild_even_without_meta() -> anyhow::Result<()> {
+    for (meta, ledger) in [
+        (Some("9999"), false),
+        (None, true),
+        (Some("24"), true),
+        (Some("1"), true),
+    ] {
+        let tmp = TempDir::new()?;
+        let db_path = tmp.path().join("future.db");
+        {
+            use coding_agent_search::franken_sync::compat::{ConnectionExt, ParamValue};
+            let conn = Connection::open(db_path.to_string_lossy().as_ref())?;
+            if let Some(version) = meta {
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")?;
+                conn.execute_compat(
+                    "INSERT INTO meta VALUES ('schema_version', ?1)",
+                    &[ParamValue::from(version)],
+                )?;
+            }
+            if ledger {
+                conn.execute("CREATE TABLE _schema_migrations (version INTEGER PRIMARY KEY)")?;
+                conn.execute("INSERT INTO _schema_migrations VALUES (9999)")?;
+            }
+            conn.execute("CREATE TABLE retained (body TEXT)")?;
+            conn.execute("INSERT INTO retained VALUES ('preserve this row')")?;
+            conn.close()?;
         }
-        _ => panic!("Should have required rebuild due to future version"),
+        let original = std::fs::read(&db_path)?;
+        assert!(!original.is_empty());
+        for _ in 0..2 {
+            let Err(MigrationError::NewerSchema(error)) = SqliteStorage::open_or_rebuild(&db_path)
+            else {
+                anyhow::bail!("expected a future-version refusal for {meta:?}, {ledger}");
+            };
+            assert_eq!(error.version, 9999);
+            assert!(error.to_string().contains("newer than supported"));
+            assert_eq!(std::fs::read(&db_path)?, original);
+        }
     }
+    Ok(())
 }

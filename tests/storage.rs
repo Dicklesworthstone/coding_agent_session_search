@@ -396,28 +396,39 @@ fn last_scan_ts_overwrite() {
 }
 
 #[test]
-fn open_ignores_stale_meta_schema_version_once_schema_migrations_exist() {
+fn gh596_open_repairs_a_lagging_meta_marker_but_refuses_a_future_one() -> anyhow::Result<()> {
+    use coding_agent_search::storage::sqlite::{CURRENT_SCHEMA_VERSION, NewerArchiveSchema};
+
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = tmp.path().join("schema.db");
 
-    // First open initializes schema to current version
-    let storage = SqliteStorage::open(&db_path).expect("initial open");
-    // Poison the schema_version to an unsupported future value
-    storage
-        .raw()
-        .execute("UPDATE meta SET value = '999' WHERE key = 'schema_version'")
-        .unwrap();
-    drop(storage); // Close connection before reopening
+    let storage = SqliteStorage::open(&db_path)?;
+    storage.raw().execute_compat(
+        "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+        &[ParamValue::from((CURRENT_SCHEMA_VERSION - 1).to_string())],
+    )?;
+    storage.close()?;
 
-    let reopen = SqliteStorage::open(&db_path);
-    assert!(
-        reopen.is_ok(),
-        "open() should rely on _schema_migrations, not the legacy meta mirror"
-    );
-    assert_eq!(
-        reopen.unwrap().schema_version().unwrap(),
-        coding_agent_search::storage::sqlite::CURRENT_SCHEMA_VERSION
-    );
+    let reopened = SqliteStorage::open(&db_path)?;
+    assert_eq!(reopened.schema_version()?, CURRENT_SCHEMA_VERSION);
+    let repaired: String = reopened.raw().query_row_map(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        &[],
+        |row| row.get_typed(0),
+    )?;
+    assert_eq!(repaired, CURRENT_SCHEMA_VERSION.to_string());
+    reopened
+        .raw()
+        .execute("UPDATE meta SET value = '999' WHERE key = 'schema_version'")?;
+    reopened.close()?;
+    let original = std::fs::read(&db_path)?;
+    let failure = SqliteStorage::open(&db_path)
+        .err()
+        .ok_or_else(|| anyhow::anyhow!("future schema was silently downgraded"))?;
+    let refusal = failure.downcast::<NewerArchiveSchema>()?;
+    assert_eq!(refusal.version, 999);
+    assert_eq!(std::fs::read(&db_path)?, original);
+    Ok(())
 }
 
 // =============================================================================
@@ -1618,7 +1629,7 @@ fn open_or_rebuild_requires_rebuild_for_legacy_v4_schema() {
 }
 
 #[test]
-fn open_or_rebuild_triggers_rebuild_for_future_version() {
+fn gh596_open_or_rebuild_preserves_future_version_in_place() -> anyhow::Result<()> {
     let tmp = tempfile::TempDir::new().unwrap();
     let db_path = tmp.path().join("future.db");
 
@@ -1634,29 +1645,18 @@ fn open_or_rebuild_triggers_rebuild_for_future_version() {
         .expect("create future schema");
     }
 
-    // Open with open_or_rebuild - should trigger rebuild
-    let result = SqliteStorage::open_or_rebuild(&db_path);
-
-    match result {
-        Err(MigrationError::RebuildRequired {
-            reason,
-            backup_path,
-        }) => {
-            assert!(
-                reason.contains("999"),
-                "reason should mention future version: {}",
-                reason
-            );
-            assert!(backup_path.is_some(), "backup should be created");
-            let backup = backup_path.unwrap();
-            assert!(backup.exists(), "backup file should exist");
-        }
-        Ok(_) => panic!("should have triggered rebuild for future version"),
-        Err(e) => panic!("unexpected error: {}", e),
+    let before = std::fs::read(&db_path)?;
+    assert!(!before.is_empty());
+    let Err(MigrationError::NewerSchema(error)) = SqliteStorage::open_or_rebuild(&db_path) else {
+        anyhow::bail!("future schema must be refused before rebuild");
+    };
+    assert_eq!(error.version, 999);
+    assert!(error.to_string().contains("999"));
+    assert_eq!(std::fs::read(&db_path)?, before);
+    for entry in std::fs::read_dir(tmp.path())? {
+        assert!(!entry?.file_name().to_string_lossy().contains(".backup."));
     }
-
-    // Original database should be deleted
-    assert!(!db_path.exists(), "original db should be deleted");
+    Ok(())
 }
 
 #[test]

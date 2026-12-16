@@ -1689,16 +1689,17 @@ fn make_codex_session(
 }
 
 #[test]
-fn gh596_schema_preflight_and_refusals_preserve_the_selected_archive() {
+fn gh596_schema_preflight_and_refusals_preserve_the_selected_archive() -> anyhow::Result<()> {
+    use anyhow::Context;
     use coding_agent_search::franken_sync::compat::{ConnectionExt, ParamValue};
     use coding_agent_search::storage::sqlite::CURRENT_SCHEMA_VERSION;
     use serde_json::Value;
 
-    let tmp = TempDir::new().unwrap();
+    let tmp = TempDir::new()?;
     let home = tmp.path();
-    fs::write(home.join(".env"), "").unwrap();
+    fs::write(home.join(".env"), "")?;
     let data_dir = home.join("private data");
-    fs::create_dir(&data_dir).unwrap();
+    fs::create_dir(&data_dir)?;
     let db_path = home.join("external archive.db");
     let run = |args: &[&str]| {
         base_cmd(home)
@@ -1710,52 +1711,62 @@ fn gh596_schema_preflight_and_refusals_preserve_the_selected_archive() {
             .args(["--json", "--data-dir"])
             .arg(&data_dir)
             .output()
-            .unwrap()
     };
-    let bundle = || {
-        ["", "-wal", "-shm"].map(|suffix| {
+    let bundle = || -> std::io::Result<_> {
+        let mut files = Vec::new();
+        for suffix in ["", "-wal", "-shm"] {
             let mut path = db_path.as_os_str().to_owned();
             path.push(suffix);
-            match fs::read(path) {
+            files.push(match fs::read(path) {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => panic!("reading archive bundle: {error}"),
-            }
-        })
+                Err(error) => return Err(error),
+            });
+        }
+        Ok(files)
     };
-    let storage = SqliteStorage::open(&db_path).unwrap();
-    storage
-        .raw()
-        .execute_compat(
-            "INSERT INTO _schema_migrations(version, name) VALUES (?1, 'future_step')",
-            &[ParamValue::from(CURRENT_SCHEMA_VERSION + 1)],
-        )
-        .unwrap();
-    storage.close().unwrap();
-    let before = bundle();
-    assert!(before[0].is_some());
+    let storage = SqliteStorage::open(&db_path)?;
+    storage.raw().execute_compat(
+        "INSERT INTO _schema_migrations(version, name) VALUES (?1, 'future_step')",
+        &[ParamValue::from(CURRENT_SCHEMA_VERSION + 1)],
+    )?;
+    storage.close()?;
+    let before = bundle()?;
+    assert!(before.first().is_some_and(Option::is_some));
     for (surface, field) in [("status", "database"), ("health", "db")] {
-        let output = run(&[surface]);
-        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let output = run(&[surface])?;
+        let payload: Value = serde_json::from_slice(&output.stdout)?;
         let schema = &payload[field]["schema"];
         assert_eq!(schema["meta_version"], CURRENT_SCHEMA_VERSION);
         assert_eq!(schema["migration_version"], CURRENT_SCHEMA_VERSION + 1);
         assert_eq!(schema["status"], "newer_than_supported");
-        let commands = payload["recommended_commands"].as_array().unwrap();
+        let commands = payload["recommended_commands"]
+            .as_array()
+            .context("expected recommendations")?;
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0]["safety"], "read-only");
-        let command = commands[0]["command"].as_str().unwrap();
+        let recommendation = commands.first().context("missing schema check")?;
+        assert_eq!(recommendation["safety"], "read-only");
+        let command = recommendation["command"]
+            .as_str()
+            .context("missing command")?;
         assert!(command.contains("external archive.db"));
         assert!(command.contains("private data"));
-        assert_eq!(bundle(), before);
+        assert_eq!(bundle()?, before);
     }
-    let refused = run(&["index", "--no-progress-events"]);
+    let refused = run(&["index", "--no-progress-events"])?;
     assert_eq!(refused.status.code(), Some(5), "{refused:?}");
-    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
-    assert_eq!(error["error"]["kind"], "archive-schema-too-new");
-    assert_eq!(error["error"]["retryable"], false);
-    assert_eq!(bundle(), before);
+    // A started index run writes one result to stdout. With progress events
+    // disabled there is no second structured error on stderr.
+    let result: Value = serde_json::from_slice(&refused.stdout)?;
+    assert_eq!(result["success"], false);
+    assert_eq!(result["kind"], "archive-schema-too-new");
+    assert_eq!(result["retryable"], false);
+    let hint = result["hint"].as_str().context("missing version hint")?;
+    assert!(hint.contains("external archive.db"));
+    assert!(hint.contains("private data"));
+    assert_eq!(bundle()?, before);
     assert!(!data_dir.join("agent_search.db").exists());
+    Ok(())
 }
 
 /// GH #586: a targeted watch must preserve the complete older generation and
