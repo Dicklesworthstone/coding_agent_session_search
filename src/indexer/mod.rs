@@ -24636,15 +24636,9 @@ fn open_storage_for_index(
     }
 
     if existing_archive_bytes.is_some() {
-        match non_destructive_meta_schema_version(db_path) {
+        match non_destructive_archive_schema_version(db_path) {
             Ok(Some(version)) if version > crate::storage::sqlite::CURRENT_SCHEMA_VERSION => {
-                return Err(canonical_archive_unhealthy_for_index_error(
-                    db_path,
-                    &format!(
-                        "schema_version {version} is newer than supported version {}",
-                        crate::storage::sqlite::CURRENT_SCHEMA_VERSION
-                    ),
-                ));
+                return Err(crate::storage::sqlite::NewerArchiveSchema { version }.into());
             }
             Ok(_) => {}
             Err(err) if anyhow_chain_indicates_retryable_storage_contention(&err) => {
@@ -24723,7 +24717,7 @@ fn index_storage_open_error_reason(err: &anyhow::Error) -> String {
         .unwrap_or(message)
 }
 
-fn non_destructive_meta_schema_version(db_path: &Path) -> Result<Option<i64>> {
+fn non_destructive_archive_schema_version(db_path: &Path) -> Result<Option<i64>> {
     let mut conn = match crate::storage::sqlite::open_franken_raw_readonly_connection_with_timeout(
         db_path,
         Duration::from_secs(10),
@@ -24751,32 +24745,20 @@ fn non_destructive_meta_schema_version(db_path: &Path) -> Result<Option<i64>> {
         }
     };
 
-    let result = match conn.query("SELECT value FROM meta WHERE key = 'schema_version';") {
-        Ok(rows) => Ok(rows
-            .first()
-            .and_then(|row| row.get_typed::<String>(0).ok())
-            .and_then(|raw| raw.parse::<i64>().ok())),
-        Err(err) if storage_error_mentions_missing_table_or_column(&err) => Ok(None),
-        Err(err) => Err(anyhow::anyhow!(
-            "reading canonical archive schema_version before index: {err}"
-        )),
-    };
+    let result = crate::storage::sqlite::archive_schema_markers(&conn)
+        .map(|(meta, latest)| meta.max(latest))
+        .context("reading canonical archive schema_version before index");
 
     if let Err(close_err) = conn.close_without_checkpoint_in_place() {
         tracing::debug!(
             error = %close_err,
             db_path = %db_path.display(),
-            "non_destructive_meta_schema_version: close_without_checkpoint_in_place failed"
+            "non_destructive_archive_schema_version: close_without_checkpoint_in_place failed"
         );
         conn.close_best_effort_in_place();
     }
 
     result
-}
-
-fn storage_error_mentions_missing_table_or_column(err: &impl std::fmt::Display) -> bool {
-    let message = err.to_string().to_ascii_lowercase();
-    message.contains("no such table") || message.contains("no such column")
 }
 
 fn anyhow_chain_indicates_retryable_storage_contention(err: &anyhow::Error) -> bool {

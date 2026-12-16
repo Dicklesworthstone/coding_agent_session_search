@@ -739,15 +739,9 @@ pub(crate) fn open_current_schema_storage_with_timeout(
     );
     storage.apply_open_stage_busy_timeout();
 
-    let version = storage
-        .raw()
-        .query("SELECT value FROM meta WHERE key = 'schema_version';")
-        .ok()
-        .and_then(|rows| rows.first().cloned())
-        .and_then(|row| row.get_typed::<String>(0).ok())
-        .and_then(|raw| raw.parse::<i64>().ok());
-
-    if version != Some(CURRENT_SCHEMA_VERSION) {
+    let markers = archive_schema_markers(storage.raw())?;
+    let current = Some(CURRENT_SCHEMA_VERSION);
+    if markers != (current, current) {
         if let Err(close_err) = storage.close_without_checkpoint_in_place() {
             tracing::debug!(
                 error = %close_err,
@@ -759,7 +753,6 @@ pub(crate) fn open_current_schema_storage_with_timeout(
         return Ok(None);
     }
 
-    transition_from_meta_version(&storage.conn)?;
     storage.repair_missing_current_schema_objects()?;
     storage.apply_config()?;
     Ok(Some(storage))
@@ -1905,6 +1898,14 @@ pub fn lookup_semantic_parent_identities_on_async(
 // -------------------------------------------------------------------------
 // Migration Error Types (P1.5)
 // -------------------------------------------------------------------------
+
+#[derive(Debug, Error)]
+#[error(
+    "Archive schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}. Use a compatible writer or restore a complete pre-upgrade snapshot."
+)]
+pub(crate) struct NewerArchiveSchema {
+    pub(crate) version: i64,
+}
 
 /// Error type for schema migration operations.
 #[derive(Debug, Error)]
@@ -3778,7 +3779,9 @@ fn finalize_seeded_canonical_bundle_via_rusqlite(
     Ok((conversations_imported, messages_imported))
 }
 
-fn read_meta_schema_version(conn: &FrankenConnection) -> Result<Option<i64>> {
+fn read_meta_schema_version(
+    conn: &FrankenConnection,
+) -> std::result::Result<Option<i64>, crate::franken_sync::FrankenError> {
     let version: Option<String> = conn
         .query_row_map(
             "SELECT value FROM meta WHERE key = 'schema_version'",
@@ -4236,6 +4239,8 @@ fn has_db_sidecar_suffix(name: &str) -> bool {
 /// Public schema version constant for external checks.
 pub const CURRENT_SCHEMA_VERSION: i64 = 24;
 pub(crate) const MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION: i64 = 13;
+pub(crate) const LATEST_SCHEMA_MIGRATION_SQL: &str =
+    "SELECT version FROM _schema_migrations ORDER BY version DESC LIMIT 1";
 const SEMANTIC_ARCHIVE_STATE_META_KEY: &str = "semantic_archive_state_v1";
 const SEMANTIC_MESSAGE_ID_HIGH_WATER_META_KEY: &str = "semantic_message_id_high_water_v1";
 
@@ -7822,6 +7827,30 @@ const MIGRATION_NAMES: [(i64, &str); 24] = [
     (24, "semantic_coverage"),
 ];
 
+/// A writer can stop between a committed migration and the meta update.
+/// Check both markers before any backfill, repair, or migration. Older
+/// databases may lack either table, but a failed read is not an empty table.
+pub(crate) fn archive_schema_markers(
+    conn: &FrankenConnection,
+) -> Result<(Option<i64>, Option<i64>)> {
+    use crate::franken_sync::FrankenError;
+
+    let meta = match read_meta_schema_version(conn) {
+        Ok(version) => version,
+        Err(FrankenError::NoSuchTable { .. }) => None,
+        Err(err) => return Err(err).context("reading meta schema version"),
+    };
+    let latest = match conn.query(LATEST_SCHEMA_MIGRATION_SQL) {
+        Ok(rows) => rows
+            .first()
+            .map(|row| row.get_typed::<i64>(0))
+            .transpose()?,
+        Err(FrankenError::NoSuchTable { .. }) => None,
+        Err(err) => return Err(err).context("reading latest schema migration"),
+    };
+    Ok((meta, latest))
+}
+
 /// Transitions an existing database from `meta` table schema versioning to the
 /// `_schema_migrations` table used by `MigrationRunner`.
 ///
@@ -7831,7 +7860,7 @@ const MIGRATION_NAMES: [(i64, &str); 24] = [
 /// This function handles the real code path.
 ///
 /// Behavior:
-/// - If `_schema_migrations` already exists → skip (already transitioned)
+/// - If `_schema_migrations` has rows → skip (already transitioned)
 /// - If `meta` table has `schema_version > 0` → create `_schema_migrations`
 ///   and backfill entries for versions `1..=current_version`
 /// - Legacy V10-V12 databases are represented as V13 in `_schema_migrations`
@@ -7844,29 +7873,19 @@ fn transition_from_meta_version(conn: &FrankenConnection) -> Result<()> {
     // Avoid sqlite_master enumeration here. Databases with FTS virtual tables
     // can trigger frankensqlite parse-recovery on sqlite_master reads, which is
     // enough to break the transition on otherwise-healthy legacy cass DBs.
-    if conn
-        .query("SELECT version FROM \"_schema_migrations\";")
-        .is_ok()
+    let (meta, latest) = archive_schema_markers(conn)?;
+    if let Some(version) = meta.max(latest)
+        && version > CURRENT_SCHEMA_VERSION
     {
+        return Err(NewerArchiveSchema { version }.into());
+    }
+    if latest.is_some() {
         return Ok(());
     }
 
-    // Check if the meta table exists.
-    if conn.query("SELECT key FROM meta;").is_err() {
-        // No meta table → fresh database, let MigrationRunner handle it.
+    let Some(current_version) = meta else {
         return Ok(());
-    }
-
-    // Read the current schema version from the meta table.
-    let rows = conn
-        .query("SELECT value FROM meta WHERE key = 'schema_version';")
-        .with_context(|| "reading schema_version from meta")?;
-
-    let current_version: i64 = rows
-        .first()
-        .and_then(|row| row.get_typed::<String>(0).ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    };
 
     if current_version == 0 {
         // Check if tables actually exist (corrupted state: tables present but version=0).
@@ -55697,6 +55716,79 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         assert!(stamps.contains_key("/fixture/session[600].jsonl"));
         assert!(storage.forgotten_conversation_keys()?.is_empty());
         assert!(storage.forget_derived_rebuild_pending()?);
+        Ok(())
+    }
+
+    #[test]
+    fn gh596_v23_migration_and_interrupted_meta_sync_preserve_message_identity() -> Result<()> {
+        for interrupted in [false, true] {
+            let directory = TempDir::new()?;
+            let path = directory.path().join("upgrade.db");
+            let conn = FrankenConnection::open(path.to_string_lossy().into_owned())?;
+            run_attributed_migration_steps(&conn, BASE_MIGRATION_STEPS)?;
+            apply_conversation_tail_state_cache_migration(&conn)?;
+            let old_steps: Vec<_> = POST_TAIL_CACHE_MIGRATION_STEPS
+                .iter()
+                .copied()
+                .filter(|(version, _, _)| *version <= 23)
+                .collect();
+            run_attributed_migration_steps(&conn, &old_steps)?;
+            let storage = FrankenStorage::new(conn, path.clone());
+            storage.apply_config()?;
+            storage.sync_meta_schema_version(23)?;
+            seed_forget_fixture(
+                &storage,
+                &forget_fixture_conversation(
+                    "/fixture/upgrade.jsonl",
+                    Some("keep"),
+                    Some("/work/upgrade"),
+                    &[Some(10), Some(20)],
+                ),
+            )?;
+            let turns = |storage: &FrankenStorage| {
+                storage.raw().query_map_collect(
+                    "SELECT id, conversation_id, idx, content FROM messages ORDER BY id",
+                    &[],
+                    |row| {
+                        Ok((
+                            row.get_typed::<i64>(0)?,
+                            row.get_typed::<i64>(1)?,
+                            row.get_typed::<i64>(2)?,
+                            row.get_typed::<String>(3)?,
+                        ))
+                    },
+                )
+            };
+            let original = turns(&storage)?;
+            assert_eq!(original.len(), 2);
+            if interrupted {
+                // Stop at the actual commit boundary before sync_meta_schema_version.
+                run_attributed_migration_steps(storage.raw(), POST_TAIL_CACHE_MIGRATION_STEPS)?;
+            }
+            storage.close()?;
+            let reader = FrankenStorage::open_strict_readonly(&path)?;
+            let committed = if interrupted {
+                CURRENT_SCHEMA_VERSION
+            } else {
+                23
+            };
+            assert_eq!(
+                archive_schema_markers(reader.raw())?,
+                (Some(23), Some(committed))
+            );
+            assert_eq!(turns(&reader)?, original);
+            reader.close_without_checkpoint()?;
+            for _ in 0..2 {
+                let upgraded = FrankenStorage::open(&path)?;
+                assert_eq!(
+                    archive_schema_markers(upgraded.raw())?,
+                    (Some(CURRENT_SCHEMA_VERSION), Some(CURRENT_SCHEMA_VERSION))
+                );
+                assert_eq!(turns(&upgraded)?, original);
+                assert!(semantic_archive_state_in_connection(upgraded.raw())?.is_some());
+                upgraded.close()?;
+            }
+        }
         Ok(())
     }
 

@@ -22773,8 +22773,62 @@ const STATUS_COUNT_SCAN_MAX_DB_BYTES: u64 = 256 * 1024 * 1024;
 const CLI_DB_QUERY_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
 const CLI_DIAG_DB_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Version evidence only. A readable lexical generation can outlive a writer
+/// upgrade, and matching markers alone do not certify structural integrity.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+struct ArchiveSchemaPreflight {
+    meta_version: Option<i64>,
+    migration_version: Option<i64>,
+    supported_version: i64,
+    status: &'static str,
+    next_action: Option<&'static str>,
+}
+
+impl ArchiveSchemaPreflight {
+    fn from_markers(meta_version: Option<i64>, migration_version: Option<i64>) -> Self {
+        use crate::storage::sqlite::{CURRENT_SCHEMA_VERSION, MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION};
+
+        let supported_version = CURRENT_SCHEMA_VERSION;
+        let (status, next_action) = match (meta_version, migration_version) {
+            (meta, ledger) if meta.max(ledger) > Some(supported_version) => (
+                "newer_than_supported",
+                Some("Use the writer that created this newer archive. Keep this binary read-only and restore a complete pre-upgrade snapshot before downgrading."),
+            ),
+            (Some(meta), Some(ledger)) if meta != ledger => (
+                "markers_disagree",
+                Some("Stop writers and repeat the version check. If the markers still disagree, preserve the entire directory and inspect a copy with the original writer before resuming."),
+            ),
+            (Some(version), Some(_)) if version == supported_version => ("current", None),
+            (Some(version), Some(_)) if version >= MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION => (
+                "upgrade_pending",
+                Some("Stop writers, snapshot the whole data directory including sidecars and any external database, then rehearse cass index --json on a private copy with enough free space."),
+            ),
+            (Some(version), Some(_)) if version > 0 => (
+                "legacy",
+                Some("Preserve the complete archive and use a compatible writer to export it before attempting an upgrade."),
+            ),
+            _ => (
+                "unverified",
+                Some("Could not verify both schema markers. Inspect a quiescent copy with the original writer before upgrading."),
+            ),
+        };
+        Self {
+            meta_version,
+            migration_version,
+            supported_version,
+            status,
+            next_action,
+        }
+    }
+}
+
+fn archive_schema_action(state: &serde_json::Value) -> Option<&str> {
+    state.pointer("/database/schema/next_action")?.as_str()
+}
+
 #[derive(Debug, Default)]
 struct StateDbSnapshot {
+    schema: Option<ArchiveSchemaPreflight>,
     conversation_count: i64,
     message_count: i64,
     last_scan_ts: Option<i64>,
@@ -23247,6 +23301,31 @@ fn finalize_health_watermark_snapshot(
 mod health_watermark_probe_tests {
     use super::*;
 
+    #[test]
+    fn gh596_schema_preflight_distinguishes_missing_conflicting_and_future_markers() {
+        let first = crate::storage::sqlite::MIN_IN_PLACE_MIGRATION_SCHEMA_VERSION;
+        let latest = crate::storage::sqlite::CURRENT_SCHEMA_VERSION;
+
+        for (meta, ledger, expected) in [
+            (None, None, "unverified"),
+            (Some(latest), None, "unverified"),
+            (None, Some(latest), "unverified"),
+            (Some(0), Some(0), "unverified"),
+            (Some(first - 1), Some(first - 1), "legacy"),
+            (Some(first), Some(first), "upgrade_pending"),
+            (Some(23), Some(23), "upgrade_pending"),
+            (Some(23), Some(24), "markers_disagree"),
+            (Some(24), Some(23), "markers_disagree"),
+            (Some(latest), Some(latest), "current"),
+            (None, Some(latest + 1), "newer_than_supported"),
+            (Some(latest + 1), Some(latest), "newer_than_supported"),
+        ] {
+            let probe = ArchiveSchemaPreflight::from_markers(meta, ledger);
+            assert_eq!(probe.status, expected, "{meta:?} {ledger:?}");
+            assert_eq!(probe.next_action.is_none(), expected == "current");
+        }
+    }
+
     /// Write real rows, then close WITHOUT the final checkpoint so the WAL
     /// keeps unreplayed frames — the unclean-shutdown artifact the ordinary
     /// read opener would "recover" with a `wal_checkpoint(TRUNCATE)`.
@@ -23396,6 +23475,21 @@ fn probe_state_db_strict_worker(
         .filter(|runs| *runs > 0);
     snapshot.lexical_repair_deferred_reason =
         meta_value("lexical_repair_deferred_reason").filter(|detail| !detail.is_empty());
+
+    // Use the same strict reader and hard deadline as the watermarks. A
+    // migration commits before its meta marker is advanced, so report both.
+    set_phase("schema_markers");
+    let meta_version = meta_value("schema_version").and_then(|s| s.parse().ok());
+    let migration_version = owner_query_row_map_retry(
+        &conn,
+        crate::storage::sqlite::LATEST_SCHEMA_MIGRATION_SQL,
+        |row| row.get_typed::<i64>(0),
+    )
+    .ok();
+    snapshot.schema = Some(ArchiveSchemaPreflight::from_markers(
+        meta_version,
+        migration_version,
+    ));
 
     // The primary-key range and LIMIT keep this independent of archive size
     // and of the number/size of debt payloads. Even malformed debt is pending:
@@ -25120,6 +25214,7 @@ fn state_meta_json_inner(
             "wal_bytes": db_wal_bytes,
             "shm_present": db_shm_present,
             "opened": db_opened,
+            "schema": db_snapshot.schema,
             "conversations": state_db_count_json(conversation_count, counts_skipped),
             "messages": state_db_count_json(message_count, counts_skipped),
             "open_error": db_open_error,
@@ -25626,6 +25721,9 @@ fn apply_state_database_count_snapshot(state: &mut serde_json::Value, refreshed:
         "opened".to_string(),
         serde_json::Value::Bool(refreshed.opened),
     );
+    if let Some(schema) = refreshed.schema {
+        database.insert("schema".to_string(), serde_json::json!(schema));
+    }
     database.insert(
         "conversations".to_string(),
         state_db_count_json(refreshed.conversation_count, refreshed.counts_skipped),
@@ -26237,6 +26335,24 @@ fn readiness_recommended_commands(
                 run_when: "Run when ingest_quarantine.circuit_breaker_active=true.",
                 success_signal: "quarantine JSON identifies excluded conversations and their retry eligibility",
                 parse_fields: &["circuit_breaker_active", "quarantined_conversations", "entries", "status"],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
+    // A stale projection can coincide with a pending writer upgrade. Do not
+    // hand automation a write command for an unreviewed archive.
+    if let Some(action) = archive_schema_action(state) {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "verify-archive-schema",
+                command: cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+                purpose: action,
+                safety: "read-only",
+                run_when: "After the operator checks the snapshot and writer version.",
+                success_signal: "database.schema.status=current with the intended writer",
+                parse_fields: &["database.schema", "index.status", "index.reason"],
                 retry_after_ms: None,
             },
         ));
@@ -32004,10 +32120,10 @@ fn inspect_lexical_assets_for_search_read_only(
             "search requires lexical maintenance, but --no-maintenance forbids it: {}",
             diagnosis.reason
         ),
-        hint: Some(
-            "Run `cass index --full --json` in a mutating workflow, or retry without --no-maintenance to permit normal self-healing."
-                .to_string(),
-        ),
+        hint: Some(format!(
+            "Run `{}` and compare database.schema with index.reason. Before permitting repairs after an upgrade, stop writers and snapshot the entire archive including sidecars.",
+            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+        )),
         retryable: true,
     })
 }
@@ -32072,7 +32188,7 @@ fn search_existing_lexical_generation_is_usable(
         .is_none_or(|diagnosis| diagnosis.permits_existing_index_during_active_rebuild()))
 }
 
-fn admit_search_lexical_repair(db_path: &Path, reason: &str) -> CliResult<()> {
+fn admit_search_lexical_repair(data_dir: &Path, db_path: &Path, reason: &str) -> CliResult<()> {
     crate::search::inline_repair::admit(
         db_path,
         crate::indexer::incremental_authoritative_lexical_repair_max_db_bytes(),
@@ -32084,11 +32200,11 @@ fn admit_search_lexical_repair(db_path: &Path, reason: &str) -> CliResult<()> {
         message: format!(
             "Automatic lexical repair was not started after detecting {reason}: {error:#}"
         ),
-        hint: Some(
-            "Run `cass index --full --json` with the same --db and --data-dir as this search. \
-             Explicit full indexing is not subject to the search repair budget."
-                .to_owned(),
-        ),
+        hint: Some(format!(
+            "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
+            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+            cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+        )),
         retryable: true,
     })
 }
@@ -32252,7 +32368,7 @@ fn ensure_lexical_assets_for_search_admitting(
     // An archive over the inline budget gets its full rebuild started in the
     // background, so the refusal is not the end of it.
     if !diagnosis.existing_index_search_allowed
-        && let Err(mut error) = admit_search_lexical_repair(db_path, &reason)
+        && let Err(mut error) = admit_search_lexical_repair(data_dir, db_path, &reason)
     {
         if let Some(note) = start_background_lexical_repair_for_search(
             data_dir,
@@ -32424,7 +32540,7 @@ fn ensure_lexical_assets_for_search_admitting(
 
             // The database or WAL can grow while the other indexer holds the
             // lock. A prior admission is not a permit for an unbounded retry.
-            admit_search_lexical_repair(db_path, &reason)?;
+            admit_search_lexical_repair(data_dir, db_path, &reason)?;
             repair_lexical_index_for_search_with_stall_watchdog(db_path, data_dir)
                 .map_err(|retry_err| search_lexical_repair_failed_error(&reason, retry_err))?
         }
@@ -37351,7 +37467,8 @@ fn run_cli_pack(
             .map_err(|mut error| {
                 if structured_pack && error.kind == "maintenance-required" {
                     error.hint = Some(format!(
-                        "Run `cass --db {} index --full --json --data-dir {}` in a mutating workflow, then retry this pack. Structured pack output does not repair archive assets.",
+                        "Check `{}` first. After verifying database.schema and taking a quiescent snapshot, run `cass --db {} index --full --json --data-dir {}` only if a lexical rebuild is needed, then retry this pack.",
+                        cass_dataset_command(&worker_data_dir, &worker_db_path, &["status", "--json"]),
                         shell_quote_arg(&worker_db_path.display().to_string()),
                         shell_quote_arg(&worker_data_dir.display().to_string()),
                     ));
@@ -91385,6 +91502,8 @@ fn run_status(
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
         ingest_quarantine_recommended_action
+    } else if let Some(action) = archive_schema_action(&state) {
+        Some(action.to_owned())
     } else if !index_exists {
         Some("Run 'cass index --full' to rebuild the search index".to_string())
     } else if index_engine_incompatible {
@@ -91522,6 +91641,7 @@ fn run_status(
                 "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
                 "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
                 "path": db_path.display().to_string(),
+                "schema": state.pointer("/database/schema"),
                 // WS-B.4a: physical footprint from metadata (see state meta).
                 "db_bytes": state.get("database").and_then(|d| d.get("db_bytes")).cloned().unwrap_or(serde_json::json!(0)),
                 "wal_bytes": state.get("database").and_then(|d| d.get("wal_bytes")).cloned().unwrap_or(serde_json::json!(0)),
@@ -91714,6 +91834,14 @@ fn run_status(
     }
     if db_exists {
         if db_opened {
+            if let Some(schema) = state.pointer("/database/schema")
+                && let Some(status) = schema.get("status").and_then(serde_json::Value::as_str)
+            {
+                println!(
+                    "  Schema: {status} (meta {}, migrations {}, supported {})",
+                    schema["meta_version"], schema["migration_version"], schema["supported_version"]
+                );
+            }
             if open_skipped {
                 println!("  Open skipped for fast status on large database");
             } else if counts_skipped {
@@ -92247,6 +92375,10 @@ fn run_triage(
         Some("Index rebuild is already in progress".to_string())
     } else if canonical_archive_corrupt {
         Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
+    } else if let Some(action) = archive_schema_action(&state)
+        && !ingest_quarantine_critical
+    {
+        Some(action.to_owned())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
@@ -92927,6 +93059,8 @@ fn run_health(
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
     } else if ingest_quarantine_critical {
         ingest_quarantine_recommended_action
+    } else if let Some(action) = archive_schema_action(&state) {
+        Some(action.to_owned())
     } else if index_engine_incompatible {
         // b4uax: mirror run_status — a legacy Tantivy generation needs the
         // one-time full rebuild, and an incremental refresh cannot help.
@@ -92989,6 +93123,8 @@ fn run_health(
             "index empty but database has messages — inspect the canonical archive before rebuilding".to_string()
         } else if ingest_quarantine_critical {
             "index empty but database has messages — inspect ingest quarantine before rebuilding".to_string()
+        } else if archive_schema_action(&state).is_some() {
+            "index empty but database has messages — check db.schema before rebuilding".to_string()
         } else {
             "index empty but database has messages — run 'cass index --full'".to_string()
         });
@@ -93106,6 +93242,7 @@ fn run_health(
             "db": {
                 "exists": db_exists,
                 "opened": db_opened,
+                "schema": state.pointer("/database/schema"),
                 "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
                 "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
                 "open_error": db_open_error,
@@ -104625,6 +104762,20 @@ fn response_schema_ingest_quarantine() -> serde_json::Value {
     })
 }
 
+fn response_schema_archive_preflight() -> serde_json::Value {
+    serde_json::json!({
+        "type": ["object", "null"],
+        "description": "Read-only version markers. Null when the probe was skipped or did not finish.",
+        "properties": {
+            "meta_version": { "type": ["integer", "null"] },
+            "migration_version": { "type": ["integer", "null"] },
+            "supported_version": { "type": "integer" },
+            "status": { "enum": ["current", "upgrade_pending", "newer_than_supported", "markers_disagree", "legacy", "unverified"] },
+            "next_action": { "type": ["string", "null"] }
+        }
+    })
+}
+
 fn response_schema_state_database() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -104633,6 +104784,7 @@ fn response_schema_state_database() -> serde_json::Value {
             "db_bytes": { "type": "integer" },
             "wal_bytes": { "type": "integer" },
             "shm_present": { "type": "boolean" },
+            "schema": response_schema_archive_preflight(),
             "opened": { "type": "boolean" },
             "conversations": { "type": ["integer", "null"] },
             "messages": { "type": ["integer", "null"] },
@@ -104662,6 +104814,7 @@ fn response_schema_health_db() -> serde_json::Value {
         "type": "object",
         "properties": {
             "exists": { "type": "boolean" },
+            "schema": response_schema_archive_preflight(),
             "opened": { "type": "boolean" },
             "conversations": { "type": ["integer", "null"] },
             "messages": { "type": ["integer", "null"] },
@@ -117635,6 +117788,18 @@ fn run_index_with_data(
     let mut active_index_error = None::<ActiveIndexRunDetails>;
     let mut res = match index_handle.join() {
         Ok(result) => result.map_err(|e| {
+            if let Some(error) = e.downcast_ref::<crate::storage::sqlite::NewerArchiveSchema>() {
+                return CliError {
+                    code: 5,
+                    kind: "archive-schema-too-new",
+                    message: error.to_string(),
+                    hint: Some(format!(
+                        "Check database.schema with `{}`. Keep this archive read-only until a compatible writer is available.",
+                        cass_dataset_command(&data_dir, &db_path, &["status", "--json"]),
+                    )),
+                    retryable: false,
+                };
+            }
             if e.downcast_ref::<indexer::IndexInterrupted>().is_some() {
                 return CliError {
                     code: shutdown_signals.received.unwrap_or(130),

@@ -1688,6 +1688,76 @@ fn make_codex_session(
     file
 }
 
+#[test]
+fn gh596_schema_preflight_and_refusals_preserve_the_selected_archive() {
+    use coding_agent_search::franken_sync::compat::{ConnectionExt, ParamValue};
+    use coding_agent_search::storage::sqlite::CURRENT_SCHEMA_VERSION;
+    use serde_json::Value;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("private data");
+    fs::create_dir(&data_dir).unwrap();
+    let db_path = home.join("external archive.db");
+    let run = |args: &[&str]| {
+        base_cmd(home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .arg("--db")
+            .arg(&db_path)
+            .args(args)
+            .args(["--json", "--data-dir"])
+            .arg(&data_dir)
+            .output()
+            .unwrap()
+    };
+    let bundle = || {
+        ["", "-wal", "-shm"].map(|suffix| {
+            let mut path = db_path.as_os_str().to_owned();
+            path.push(suffix);
+            match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("reading archive bundle: {error}"),
+            }
+        })
+    };
+    let storage = SqliteStorage::open(&db_path).unwrap();
+    storage
+        .raw()
+        .execute_compat(
+            "INSERT INTO _schema_migrations(version, name) VALUES (?1, 'future_step')",
+            &[ParamValue::from(CURRENT_SCHEMA_VERSION + 1)],
+        )
+        .unwrap();
+    storage.close().unwrap();
+    let before = bundle();
+    assert!(before[0].is_some());
+    for (surface, field) in [("status", "database"), ("health", "db")] {
+        let output = run(&[surface]);
+        let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let schema = &payload[field]["schema"];
+        assert_eq!(schema["meta_version"], CURRENT_SCHEMA_VERSION);
+        assert_eq!(schema["migration_version"], CURRENT_SCHEMA_VERSION + 1);
+        assert_eq!(schema["status"], "newer_than_supported");
+        let commands = payload["recommended_commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["safety"], "read-only");
+        let command = commands[0]["command"].as_str().unwrap();
+        assert!(command.contains("external archive.db"));
+        assert!(command.contains("private data"));
+        assert_eq!(bundle(), before);
+    }
+    let refused = run(&["index", "--no-progress-events"]);
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let error: Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "archive-schema-too-new");
+    assert_eq!(error["error"]["retryable"], false);
+    assert_eq!(bundle(), before);
+    assert!(!data_dir.join("agent_search.db").exists());
+}
+
 /// GH #586: a targeted watch must preserve the complete older generation and
 /// canonical archive until an authoritative schema repair is requested.
 #[test]
@@ -1913,6 +1983,31 @@ fn unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive() {
         format!("{stale_schema:#}").contains("lexical artifact schema mismatch"),
         "expected rejection of the old tokenizer sentinel: {stale_schema:#}"
     );
+
+    let before_refusal = fs::read(&db_path).unwrap();
+    let refused = base_cmd(home)
+        .args([
+            "search",
+            "nginx",
+            "--mode",
+            "lexical",
+            "--no-maintenance",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let error: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "maintenance-required");
+    let hint = error["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("status --json"));
+    assert!(hint.contains("database.schema"));
+    assert!(hint.contains(data_dir.to_str().unwrap()));
+    assert_eq!(fs::read(&db_path).unwrap(), before_refusal);
+    assert!(validated_searchable_index_summary(&index_path).is_err());
 
     // Keep the transcript intact outside every connector root. The second
     // index run can recover its Unicode words only from agent_search.db.
