@@ -13680,7 +13680,9 @@ fn build_dashboard_live_options(
     privacy_exclude_agents: &[String],
 ) -> crate::operations_dashboard::OperationsDashboardLiveOptions {
     let search_input = match search_results {
-        Some(path) => crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf()),
+        Some(path) => {
+            crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf())
+        }
         None => crate::operations_dashboard::ScopedSourceInput::Unrequested,
     };
     let capsules_input = match capsules_path {
@@ -13688,8 +13690,7 @@ fn build_dashboard_live_options(
             Ok(meta) if meta.is_dir() => {
                 crate::operations_dashboard::ScopedSourceInput::FromDirectory(path.to_path_buf())
             }
-            Ok(_) => crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf()),
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 crate::operations_dashboard::ScopedSourceInput::FromJsonFile(path.to_path_buf())
             }
         },
