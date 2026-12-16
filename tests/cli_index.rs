@@ -1908,7 +1908,7 @@ fn unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive() {
         &home.join(".codex"),
         "2026/11/05",
         "rollout-unicode-rebuild.jsonl",
-        "Проверь сервер и перезапусти nginx. Привет, как дела? Hello world",
+        "İİ 🌎 Проверь сервер и перезапусти nginx. Привет, как дела? Hello world",
     );
     let source_bytes = fs::read(&source).unwrap();
     let run_full_index = || {
@@ -2067,6 +2067,38 @@ fn unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive() {
             hits.iter()
                 .all(|hit| hit["source_path"].as_str() == Some(archived_source.as_ref()))
         );
+    }
+
+    // The leading dotted capitals each expand during lowercasing. The match
+    // must still cover the source word in both full and preview-only output.
+    for fields in ["content,snippet", "snippet"] {
+        let output = base_cmd(home)
+            .args([
+                "search",
+                "СЕРВЕР",
+                "--mode",
+                "lexical",
+                "--no-maintenance",
+                "--json",
+                "--fields",
+                fields,
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let hits = result["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert!(
+                hit["snippet"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("**сервер**"))
+            );
+        }
     }
 }
 

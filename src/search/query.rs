@@ -4848,7 +4848,7 @@ fn snippet_from_preview_without_full_content(
         return None;
     }
 
-    cached_prefix_snippet(stored_preview, query, 160)
+    matching_prefix_snippet(stored_preview, query, 160)
 }
 
 fn stored_preview_is_complete_content(stored_preview: &str) -> bool {
@@ -9199,14 +9199,9 @@ impl SearchClient {
                     };
                     rendered
                         .map(|html| html.replace("<b>", "**").replace("</b>", "**"))
-                        .or_else(|| cached_prefix_snippet(&effective_content, sanitized_query, 160))
                         .unwrap_or_else(|| {
                             quick_prefix_snippet(&effective_content, sanitized_query, 160)
                         })
-                } else if let Some(sn) =
-                    cached_prefix_snippet(&effective_content, sanitized_query, 160)
-                {
-                    sn
                 } else {
                     quick_prefix_snippet(&effective_content, sanitized_query, 160)
                 }
@@ -10872,122 +10867,54 @@ fn is_prefix_only(query: &str) -> bool {
 }
 
 fn quick_prefix_snippet(content: &str, query: &str, max_chars: usize) -> String {
-    // Handle empty query case first
-    if query.is_empty() {
+    matching_prefix_snippet(content, query, max_chars).unwrap_or_else(|| {
         let mut chars = content.chars();
-        let snippet: String = chars.by_ref().take(max_chars).collect();
-        return if chars.next().is_some() {
-            format!("{snippet}…")
-        } else {
-            snippet
-        };
-    }
-
-    let lc_content = content.to_lowercase();
-    let lc_query = query.to_lowercase();
-
-    if let Some(pos) = lc_content.find(&lc_query) {
-        // Convert byte index in the lowercased string to a character index.
-        let match_start_char_idx = lc_content[..pos].chars().count();
-        let query_char_len = lc_query.chars().count();
-
-        // Determine where to start the snippet (aim for 15 chars before match)
-        let start_char = match_start_char_idx.saturating_sub(15);
-        let mut chars_iter = content.chars().skip(start_char);
-        let mut snippet = String::new();
-        let mut chars_taken = 0;
-        let mut current_idx = start_char;
-
-        while chars_taken < max_chars {
-            if current_idx == match_start_char_idx {
-                snippet.push_str("**");
-                for _ in 0..query_char_len {
-                    if let Some(ch) = chars_iter.next() {
-                        snippet.push(ch);
-                        chars_taken += 1;
-                        current_idx += 1;
-                    }
-                }
-                snippet.push_str("**");
-                if chars_taken >= max_chars {
-                    break;
-                }
-                continue;
-            }
-
-            if let Some(ch) = chars_iter.next() {
-                snippet.push(ch);
-                chars_taken += 1;
-                current_idx += 1;
-            } else {
-                break;
-            }
-        }
-
-        if chars_iter.next().is_some() {
-            format!("{snippet}…")
-        } else {
-            snippet
-        }
-    } else {
-        let mut chars = content.chars();
-        let snippet: String = chars.by_ref().take(max_chars).collect();
+        let mut snippet: String = chars.by_ref().take(max_chars).collect();
         if chars.next().is_some() {
-            format!("{snippet}…")
-        } else {
-            snippet
+            snippet.push('…');
         }
-    }
+        snippet
+    })
 }
 
-fn cached_prefix_snippet(content: &str, query: &str, max_chars: usize) -> Option<String> {
-    if query.trim().is_empty() {
+fn matching_prefix_snippet(content: &str, query: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 || query.trim().is_empty() {
         return None;
     }
     let lc_content = content.to_lowercase();
     let lc_query = query.to_lowercase();
-    lc_content.find(&lc_query).map(|pos| {
-        let match_start_char_idx = lc_content[..pos].chars().count();
-        let query_char_len = lc_query.chars().count();
+    let pos = lc_content.find(&lc_query)?;
 
-        let start_char = match_start_char_idx.saturating_sub(15);
-        let mut chars_iter = content.chars().skip(start_char);
-        let mut snippet = String::new();
-        let mut chars_taken = 0;
-        let mut current_idx = start_char;
-
-        while chars_taken < max_chars {
-            if current_idx == match_start_char_idx {
-                snippet.push_str("**");
-                for _ in 0..query_char_len {
-                    if let Some(ch) = chars_iter.next() {
-                        snippet.push(ch);
-                        chars_taken += 1;
-                        current_idx += 1;
-                    }
-                }
-                snippet.push_str("**");
-                if chars_taken >= max_chars {
-                    break;
-                }
-                continue;
-            }
-
-            if let Some(ch) = chars_iter.next() {
-                snippet.push(ch);
-                chars_taken += 1;
-                current_idx += 1;
-            } else {
-                break;
-            }
-        }
-
-        if chars_iter.next().is_some() {
-            format!("{snippet}…")
-        } else {
-            snippet
-        }
-    })
+    // A lowercase character offset is not necessarily a source offset. For
+    // example, İ expands to i and a combining dot. Map both endpoints back to
+    // the original characters, including matches inside a single expansion.
+    // Keep whole-string lowercasing for context-sensitive Greek final sigma.
+    let (first, length) = if content.is_ascii() {
+        (pos, lc_query.len())
+    } else {
+        let mut origins = content
+            .chars()
+            .enumerate()
+            .flat_map(|(i, ch)| ch.to_lowercase().map(move |_| i));
+        let first = origins.nth(lc_content.get(..pos)?.chars().count())?;
+        let last = origins
+            .take(lc_query.chars().count() - 1)
+            .last()
+            .unwrap_or(first);
+        (first, last - first + 1)
+    };
+    let width = length.min(max_chars);
+    let before = first.min(15).min(max_chars - width);
+    let mut chars = content.chars().skip(first - before);
+    let mut snippet: String = chars.by_ref().take(before).collect();
+    snippet.push_str("**");
+    snippet.extend(chars.by_ref().take(width));
+    snippet.push_str("**");
+    snippet.extend(chars.by_ref().take(max_chars - before - width));
+    if chars.next().is_some() {
+        snippet.push('…');
+    }
+    Some(snippet)
 }
 
 fn filters_fingerprint(filters: &SearchFilters) -> String {
@@ -21099,6 +21026,44 @@ public: sibling' WHERE id = 13;"#,
             should_try_wildcard_fallback(1, 0, 0, 3),
             "limit zero preserves the legacy sparse-threshold semantics"
         );
+    }
+
+    #[test]
+    fn gh586_snippet_highlights_original_characters_after_lowercase_expansion() {
+        let only = FieldMask::new(false, true, false, false);
+        for (content, query, expected) in [
+            ("İİ 🌎 сервер ok", "СЕРВЕР", "İİ 🌎 **сервер** ok"),
+            ("İ z", "z", "İ **z**"),
+            ("İİİ z", "z", "İİİ **z**"),
+            ("⚙ İx!", "İX", "⚙ **İx**!"),
+            ("aİb", "i\u{307}", "a**İ**b"),
+            ("aİb", "i", "a**İ**b"),
+            ("aİb", "\u{307}b", "a**İb**"),
+            ("İ ΟΣ", "ος", "İ **ΟΣ**"),
+            ("ke\u{301}rlek", "ke\u{301}r", "**ke\u{301}r**lek"),
+            ("plain ASCII", "ascii", "plain **ASCII**"),
+        ] {
+            assert_eq!(quick_prefix_snippet(content, query, 160), expected);
+            assert_eq!(
+                snippet_from_preview_without_full_content(only, content, query).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn gh586_snippet_budget_clips_source_characters_and_balances_highlights() {
+        assert_eq!(quick_prefix_snippet("İ z", "z", 1), "**z**");
+        assert_eq!(quick_prefix_snippet("🌎abc", "ABC", 2), "**ab**…");
+        assert_eq!(quick_prefix_snippet("🌎abc", "abc", 0), "…");
+        assert_eq!(quick_prefix_snippet("🌎abc", "", 2), "🌎a…");
+        assert_eq!(quick_prefix_snippet("🌎abc", "absent", 2), "🌎a…");
+        assert_eq!(quick_prefix_snippet("", "empty", 4), "");
+        assert_eq!(matching_prefix_snippet("abc", " ", 3), None);
+        assert_eq!(matching_prefix_snippet("abc", "missing", 3), None);
+        let content = format!("{}日本語 tail", "İ".repeat(40));
+        let expected = format!("{}**日本語** t…", "İ".repeat(15));
+        assert_eq!(quick_prefix_snippet(&content, "日本語", 20), expected);
     }
 
     #[test]
