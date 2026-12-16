@@ -616,3 +616,123 @@ fn gh597_persisted_prefix_device_recovers_without_losing_history_or_accepting_re
         }
     }
 }
+
+/// GH #614: when a transcript is copied/replaced onto a new inode between runs
+/// (including with preserved mtime and appended JSONL records), `cass index`
+/// must verify the entire previously committed prefix byte-for-byte, rebind to
+/// the new inode, index the appended tail, and restore no-op reuse on the next
+/// run — while still failing closed with exit code 9 if any byte in the old
+/// committed prefix was rewritten on the replacement inode.
+#[cfg(unix)]
+#[test]
+fn gh614_persisted_prefix_replaced_and_grown_recovers_and_rejects_prefix_rewrites() {
+    use std::os::unix::fs::MetadataExt;
+
+    fn prefix_entry(home: &Path, path: &Path, field: &str) -> (String, Value) {
+        let path = path.canonicalize().unwrap();
+        source_ledger(home)
+            .into_iter()
+            .find_map(|(key, observation)| {
+                let saved: Value = serde_json::from_str(&observation).unwrap();
+                let saved_path = Path::new(saved[field]["source_path"].as_str()?);
+                (saved_path.canonicalize().unwrap() == path).then_some((key, saved))
+            })
+            .expect("the real CLI must persist a source prefix receipt")
+    }
+
+    let reusable = env!("CASS_SOURCE_INGEST_REUSE") == "true";
+    for (provider, field) in [("codex", "codex_prefix"), ("claude_code", "claude_prefix")] {
+        for streaming in ["0", "1"] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path();
+            let directory = home.join(if provider == "claude_code" {
+                ".claude/projects/ledger"
+            } else {
+                ".codex/sessions/2026/12/08"
+            });
+            fs::create_dir_all(&directory).unwrap();
+            let first = transcript(&directory, provider, 0);
+            transcript(&directory, provider, 1);
+            index(home, streaming, "initial", 0, 2);
+            let initial = archive(home, 2, false);
+            let old_receipt = prefix_entry(home, &first, field).1[field].clone();
+            let old_inode = old_receipt["inode"].as_u64().unwrap();
+            let old_mtime = fs::metadata(&first).unwrap().modified().unwrap();
+
+            // Simulate a batch copy that kept the original mtime while replacing
+            // the inode and carrying newly appended records after the receipt.
+            let mut grown = fs::read_to_string(&first).unwrap();
+            grown.push_str(&format!("{}\n", row(provider, 0, 1)));
+            let retained = home.join(format!(
+                "retained-{}-{streaming}.bak",
+                first.file_name().unwrap().to_string_lossy()
+            ));
+            fs::rename(&first, &retained).unwrap();
+            fs::write(&first, &grown).unwrap();
+            fs::File::open(&first)
+                .unwrap()
+                .set_modified(old_mtime)
+                .unwrap();
+            let new_inode = fs::metadata(&first).unwrap().ino();
+            assert_ne!(new_inode, old_inode, "copy must produce a new inode");
+
+            index(
+                home,
+                streaming,
+                "replaced-and-grown",
+                usize::from(reusable),
+                if reusable { 1 } else { 2 },
+            );
+            let grown_archive = archive(home, 2, true);
+            for (message, ids) in &initial {
+                assert_eq!(grown_archive.get(message), Some(ids));
+            }
+            assert_searchable(home, "ghledger000message001z");
+            let updated_receipt = prefix_entry(home, &first, field).1[field].clone();
+            assert_eq!(updated_receipt["inode"].as_u64(), Some(new_inode));
+            assert!(
+                updated_receipt["committed_bytes"].as_u64().unwrap()
+                    > old_receipt["committed_bytes"].as_u64().unwrap()
+            );
+
+            // Subsequent run sees the rebound receipt and cleanly no-ops.
+            index(
+                home,
+                streaming,
+                "replaced-and-grown-noop",
+                if reusable { 2 } else { 0 },
+                if reusable { 0 } else { 2 },
+            );
+            assert_eq!(archive(home, 2, true), grown_archive);
+
+            // Negative control: replacing onto yet another new inode with a
+            // mutated byte inside the previously committed prefix MUST still
+            // fail closed with exit code 9 without touching the archive or ledger.
+            let retained_two = home.join(format!(
+                "retained-two-{}-{streaming}.bak",
+                first.file_name().unwrap().to_string_lossy()
+            ));
+            fs::rename(&first, &retained_two).unwrap();
+            let tampered = format!(
+                "{}{}\n",
+                grown.replace("message000z", "message999z"),
+                row(provider, 0, 2)
+            );
+            fs::write(&first, &tampered).unwrap();
+            fs::File::open(&first)
+                .unwrap()
+                .set_modified(old_mtime)
+                .unwrap();
+            assert_ne!(fs::metadata(&first).unwrap().ino(), new_inode);
+
+            for _ in 0..2 {
+                cass(home, streaming)
+                    .args(["index", "--json"])
+                    .assert()
+                    .code(9);
+                assert_eq!(archive(home, 2, true), grown_archive);
+                assert_eq!(prefix_entry(home, &first, field).1[field], updated_receipt);
+            }
+        }
+    }
+}
