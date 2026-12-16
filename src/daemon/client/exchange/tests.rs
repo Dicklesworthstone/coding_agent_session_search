@@ -22,7 +22,7 @@ fn pair(timeout: Duration) -> io::Result<(UdsDaemonClient, UnixStream)> {
     peer.set_read_timeout(Some(Duration::from_secs(3)))?;
     peer.set_write_timeout(Some(Duration::from_secs(3)))?;
     let client = client(timeout);
-    *client.connection.lock() = Some(socket);
+    *client.connection.lock() = Some(socket.into());
     client.available.store(true, Ordering::SeqCst);
     *client.last_health_check.lock() = Some(Instant::now());
     Ok((client, peer))
@@ -441,6 +441,195 @@ fn mismatched_embedding_model_closes_without_echoing_the_peer_identity() -> io::
     server
         .join()
         .map_err(|_| io::Error::other("peer responder panicked"))??;
+    Ok(())
+}
+
+#[test]
+fn selected_profile_rejects_unsigned_vectors_with_matching_metadata() -> io::Result<()> {
+    for batch in [false, true] {
+        let (mut client, mut peer) = pair(Duration::from_secs(2))?;
+        client.config.expected_embedder_id = Some("minilm-384".into());
+        let server = std::thread::spawn(move || {
+            let request = receive(&mut peer)?;
+            let Request::Embed { texts, .. } = request.payload else {
+                return Err(io::Error::other("expected embedding request"));
+            };
+            reply(
+                &mut peer,
+                FramedMessage::new(
+                    request.request_id,
+                    Response::Embed(EmbedResponse {
+                        embeddings: vec![vec![0.5; 384]; texts.len()],
+                        model: "minilm-384".into(),
+                        elapsed_ms: 1,
+                    }),
+                ),
+            )
+        });
+        let result = if batch {
+            client.embed_batch(&["first", "second"], "batch").map(drop)
+        } else {
+            client.embed("first", "one").map(drop)
+        };
+        assert!(matches!(result, Err(DaemonError::UnverifiableRemoteSpace)));
+        invalidated(&client);
+        server
+            .join()
+            .map_err(|_| io::Error::other("peer failed"))??;
+    }
+    Ok(())
+}
+
+#[test]
+fn attested_calls_bind_method_inputs_and_signature_before_socket_reuse() -> anyhow::Result<()> {
+    use frankensearch::{
+        AttestedDaemonEmbeddingResponseV1, DAEMON_CONNECTION_IDENTITY_SCHEMA_V1, DaemonChallengeV1,
+        DaemonConnectionIdentityV1, DaemonOperationV1, Embedder as _, HashAlgorithm, HashEmbedder,
+        ModelCategory,
+    };
+    let data = tempfile::tempdir()?;
+    let (mut client, mut peer) = pair(Duration::from_secs(3))?;
+    client.config.socket_path = data.path().join("attest.sock");
+    let (authority, generation) =
+        crate::daemon::initialize_daemon_attestation_authority(data.path())?;
+    let connection = DaemonConnectionIdentityV1 {
+        schema_version: DAEMON_CONNECTION_IDENTITY_SCHEMA_V1,
+        endpoint_fingerprint: crate::daemon::daemon_socket_endpoint_fingerprint(
+            &client.config.socket_path,
+        ),
+        executable_fingerprint: "22".repeat(32),
+        protocol_revision: crate::daemon::DAEMON_ATTESTATION_PROTOCOL_REVISION.to_owned(),
+        key_id: authority.key_id().to_owned(),
+        generation,
+        embedding_identity: HashEmbedder::new(3, HashAlgorithm::FnvModular)
+            .identity()?
+            .clone(),
+        model_category: ModelCategory::HashEmbedder,
+    };
+    let server = std::thread::spawn(move || -> anyhow::Result<()> {
+        let hello = receive(&mut peer)?;
+        anyhow::ensure!(matches!(hello.payload, Request::ConnectionIdentity));
+        reply(
+            &mut peer,
+            FramedMessage::new(
+                hello.request_id,
+                Response::ConnectionIdentity(connection.clone()),
+            ),
+        )?;
+        // Refused requests must not have reached the peer or poisoned the
+        // stream. Only the correctly paired calls below can arrive here.
+        for step in 0..4 {
+            let request = receive(&mut peer)?;
+            let (challenge, rows) = match (step, request.payload) {
+                (
+                    0 | 3,
+                    Request::EmbedAttested {
+                        texts, challenge, ..
+                    },
+                ) => {
+                    anyhow::ensure!(texts == ["first"]);
+                    (challenge, vec![vec![0.5, 0.25, 0.75]])
+                }
+                (
+                    1,
+                    Request::EmbedAttested {
+                        texts, challenge, ..
+                    },
+                ) => {
+                    anyhow::ensure!(texts == ["first", "second"]);
+                    (challenge, vec![vec![0.25; 3], vec![0.5; 3]])
+                }
+                (
+                    2,
+                    Request::RerankAttested {
+                        query,
+                        documents,
+                        challenge,
+                        ..
+                    },
+                ) => {
+                    anyhow::ensure!(query == "query" && documents == ["first", "second"]);
+                    (challenge, vec![vec![0.0, 0.0]])
+                }
+                _ => anyhow::bail!("unexpected operation reached the wire"),
+            };
+            let key = if step == 3 {
+                &[0x55; 32][..]
+            } else {
+                authority.secret()
+            };
+            let proof = AttestedDaemonEmbeddingResponseV1::signed(
+                challenge,
+                connection.clone(),
+                rows,
+                key,
+            )?;
+            reply(
+                &mut peer,
+                FramedMessage::new(request.request_id, Response::AttestedEmbedding(proof)),
+            )?;
+        }
+        anyhow::ensure!(peer.read(&mut [0])? == 0);
+        Ok(())
+    });
+    let (identity, _) = client.attestation_channel(data.path())?;
+    let issue = |nonce: &str, op, inputs: &[&str]| {
+        DaemonChallengeV1::for_inputs(nonce.repeat(32), op, inputs, &identity)
+    };
+    let one = issue("31", DaemonOperationV1::Embed, &["first"])?;
+    let pair = issue("32", DaemonOperationV1::EmbedBatch, &["first", "second"])?;
+    let rank = issue(
+        "33",
+        DaemonOperationV1::Rerank,
+        &["query", "first", "second"],
+    )?;
+    let health = issue("34", DaemonOperationV1::Health, &[])?;
+    let mut stale = one.clone();
+    stale.expected_connection_fingerprint = "44".repeat(32);
+    for refused in [
+        client.handshake_attested(&health).map(drop),
+        client.embed_attested("second", &one).map(drop),
+        client.embed_attested("first", &stale).map(drop),
+        client.embed_batch_attested(&["first"], &one).map(drop),
+        client
+            .embed_batch_attested(&["second", "first"], &pair)
+            .map(drop),
+        client
+            .rerank_attested("other", &["first", "second"], &rank)
+            .map(drop),
+        client
+            .rerank_attested("query", &["second", "first"], &rank)
+            .map(drop),
+        client.embed("first", "unsigned").map(drop),
+        client.rerank("query", &["first"], "unsigned").map(drop),
+    ] {
+        assert!(matches!(refused, Err(DaemonError::UnverifiableRemoteSpace)));
+    }
+    assert_eq!(
+        client.embed_attested("first", &one)?.vectors,
+        [vec![0.5, 0.25, 0.75]]
+    );
+    assert_eq!(
+        client
+            .embed_batch_attested(&["first", "second"], &pair)?
+            .vectors,
+        [vec![0.25; 3], vec![0.5; 3]]
+    );
+    assert_eq!(
+        client
+            .rerank_attested("query", &["first", "second"], &rank)?
+            .vectors,
+        [vec![0.0, 0.0]]
+    );
+    let last = issue("35", DaemonOperationV1::Embed, &["first"])?;
+    assert!(matches!(
+        client.embed_attested("first", &last),
+        Err(DaemonError::UnverifiableRemoteSpace)
+    ));
+    invalidated(&client);
+    server
+        .join()
+        .map_err(|_| io::Error::other("peer failed"))??;
     Ok(())
 }
 

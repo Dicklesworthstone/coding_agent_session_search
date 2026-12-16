@@ -12,13 +12,13 @@ use std::io::Read;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use frankensearch::{
     AttestedDaemonEmbeddingResponseV1, DaemonChallengeV1, DaemonConnectionIdentityV1,
-    DaemonEmbeddingAttestationV1, PinnedDaemonVerifierV1,
+    DaemonEmbeddingAttestationV1, DaemonOperationV1, PinnedDaemonVerifierV1,
 };
 use fs2::FileExt;
 use parking_lot::Mutex;
@@ -79,10 +79,8 @@ pub struct DaemonClientConfig {
     pub data_dir: Option<PathBuf>,
     /// Embedder identity required by the caller's vector index.
     ///
-    /// The daemon protocol reports the model that produced every embedding.
-    /// When this is set, a response from a different model is rejected instead
-    /// of feeding a same-width but semantically incompatible vector into the
-    /// caller's index (#347).
+    /// Selecting an index requires a verified producer. A matching model
+    /// label and dimension alone cannot authorize an unsigned result (#347).
     pub expected_embedder_id: Option<String>,
 }
 
@@ -133,10 +131,30 @@ impl DaemonClientConfig {
     }
 }
 
+// A proof belongs to this socket. Replacing the stream always discards it,
+// even when a health probe has already marked the new connection available.
+struct DaemonStream {
+    socket: UnixStream,
+    authenticated: bool,
+}
+
+impl From<UnixStream> for DaemonStream {
+    fn from(socket: UnixStream) -> Self {
+        Self {
+            socket,
+            authenticated: false,
+        }
+    }
+}
+
 /// Unix Domain Socket client for the semantic daemon.
 pub struct UdsDaemonClient {
     config: DaemonClientConfig,
-    connection: Mutex<Option<UnixStream>>,
+    // A reconnect may replace the socket, never the producer a caller selected.
+    // Keep the key local. The connection is still a candidate until the signed
+    // handshake and health checks in the verified embedder have completed.
+    attestation: OnceLock<(DaemonConnectionIdentityV1, super::DaemonAttestationKeyV1)>,
+    connection: Mutex<Option<DaemonStream>>,
     available: AtomicBool,
     ever_connected: AtomicBool,
     request_counter: AtomicU64,
@@ -149,6 +167,7 @@ impl UdsDaemonClient {
     pub fn new(config: DaemonClientConfig) -> Self {
         Self {
             config,
+            attestation: OnceLock::new(),
             connection: Mutex::new(None),
             available: AtomicBool::new(false),
             ever_connected: AtomicBool::new(false),
@@ -195,6 +214,17 @@ impl UdsDaemonClient {
         connection: &DaemonConnectionIdentityV1,
     ) -> Result<(), DaemonError> {
         connection.validate()?;
+        if !connection.embedding_identity.storage.format.starts_with("in-memory-")
+            || connection.endpoint_fingerprint
+            != daemon_socket_endpoint_fingerprint(&self.config.socket_path)
+            || connection.protocol_revision != DAEMON_ATTESTATION_PROTOCOL_REVISION
+            || self
+                .attestation
+                .get()
+                .is_some_and(|(pinned, _)| pinned != connection)
+        {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
         if let Some(expected) = self.config.expected_embedder_id.as_deref() {
             let declared =
                 crate::search::fastembed_embedder::FastEmbedder::declared_identity_for(expected)
@@ -230,23 +260,43 @@ impl UdsDaemonClient {
             Response::ConnectionIdentity(identity) => identity,
             other => return Err(unexpected_response(other)),
         };
-        self.validate_attested_identity(&identity)?;
-        if identity.endpoint_fingerprint
-            != daemon_socket_endpoint_fingerprint(&self.config.socket_path)
-            || identity.protocol_revision != DAEMON_ATTESTATION_PROTOCOL_REVISION
-        {
-            return Err(DaemonError::UnverifiableRemoteSpace);
-        }
-
         let authority = load_daemon_attestation_key(data_dir)
             .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
         if authority.key_id() != identity.key_id.as_str() {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
+        let (pinned, authority) = self
+            .attestation
+            .get_or_init(|| (identity.clone(), authority));
+        if pinned != &identity {
             return Err(DaemonError::UnverifiableRemoteSpace);
         }
         let verifier = authority
             .pinned_verifier()
             .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
         Ok((identity, verifier))
+    }
+
+    /// Check the actual method and input order before sending any text. A
+    /// correctly signed challenge can still belong to a different invocation.
+    fn check_challenge(
+        &self,
+        challenge: &DaemonChallengeV1,
+        operation: DaemonOperationV1,
+        inputs: &[&str],
+    ) -> Result<(), DaemonError> {
+        challenge.validate()?;
+        if challenge.operation != operation
+            || usize::try_from(challenge.input_count).ok() != Some(inputs.len())
+            || challenge.ordered_request_sha256
+                != frankensearch::core::daemon_ordered_request_sha256(operation, inputs)
+            || self.attestation.get().is_none_or(|(identity, _)| {
+                challenge.expected_connection_fingerprint != identity.fingerprint()
+            })
+        {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
+        Ok(())
     }
 
     /// Request daemon shutdown. The exchange closes its owned stream before
@@ -349,6 +399,7 @@ impl DaemonClient for UdsDaemonClient {
         &self,
         challenge: &DaemonChallengeV1,
     ) -> Result<DaemonEmbeddingAttestationV1, DaemonError> {
+        self.check_challenge(challenge, DaemonOperationV1::Handshake, &[])?;
         match self.send_request(Request::HandshakeAttested {
             challenge: challenge.clone(),
         })? {
@@ -361,6 +412,7 @@ impl DaemonClient for UdsDaemonClient {
         &self,
         challenge: &DaemonChallengeV1,
     ) -> Result<DaemonEmbeddingAttestationV1, DaemonError> {
+        self.check_challenge(challenge, DaemonOperationV1::Health, &[])?;
         match self.send_request(Request::HealthAttested {
             challenge: challenge.clone(),
         })? {
@@ -374,6 +426,7 @@ impl DaemonClient for UdsDaemonClient {
         text: &str,
         challenge: &DaemonChallengeV1,
     ) -> Result<AttestedDaemonEmbeddingResponseV1, DaemonError> {
+        self.check_challenge(challenge, DaemonOperationV1::Embed, &[text])?;
         match self.send_request(Request::EmbedAttested {
             texts: vec![text.to_string()],
             model: "default".to_string(),
@@ -390,6 +443,7 @@ impl DaemonClient for UdsDaemonClient {
         texts: &[&str],
         challenge: &DaemonChallengeV1,
     ) -> Result<AttestedDaemonEmbeddingResponseV1, DaemonError> {
+        self.check_challenge(challenge, DaemonOperationV1::EmbedBatch, texts)?;
         match self.send_request(Request::EmbedAttested {
             texts: texts.iter().map(|text| (*text).to_string()).collect(),
             model: "default".to_string(),
@@ -407,6 +461,10 @@ impl DaemonClient for UdsDaemonClient {
         documents: &[&str],
         challenge: &DaemonChallengeV1,
     ) -> Result<AttestedDaemonEmbeddingResponseV1, DaemonError> {
+        let mut inputs = Vec::with_capacity(documents.len() + 1);
+        inputs.push(query);
+        inputs.extend_from_slice(documents);
+        self.check_challenge(challenge, DaemonOperationV1::Rerank, &inputs)?;
         match self.send_request(Request::RerankAttested {
             query: query.to_string(),
             documents: documents
@@ -922,7 +980,7 @@ mod tests {
             data_dir: Some(data_dir.path().to_path_buf()),
             ..Default::default()
         }));
-        *client.connection.lock() = Some(client_stream);
+        *client.connection.lock() = Some(client_stream.into());
         client.available.store(true, Ordering::SeqCst);
         *client.last_health_check.lock() = Some(Instant::now());
         let (candidate, verifier) = client.attestation_channel(data_dir.path())?;
@@ -963,7 +1021,9 @@ mod tests {
         // Real transport and authenticated protocol, with a synthetic hash
         // producer. This proves retained-client recovery and admission, not
         // neural inference or retrieval quality.
-        for change_generation in [false, true] {
+        // Cover both a replacement at reconnect and drift after a valid
+        // reconnect handshake, as well as recovery of the original producer.
+        for (changed_at_handshake, change_generation) in [(false, false), (true, true), (false, true)] {
             let data_dir = tempfile::tempdir()?;
             let socket_path = data_dir.path().join("recovery.sock");
             let listener = UnixListener::bind(&socket_path)?;
@@ -1000,7 +1060,7 @@ mod tests {
                         };
                         peer.set_read_timeout(Some(Duration::from_secs(3)))?;
                         peer.set_write_timeout(Some(Duration::from_secs(3)))?;
-                        let steps = if attempt == 0 { 5 } else { 2 };
+                        let steps = if attempt == 0 { 5 } else { 3 };
                         for step in 0..steps {
                             let mut prefix = [0; 4];
                             peer.read_exact(&mut prefix)?;
@@ -1039,9 +1099,27 @@ mod tests {
                                     // call must recover through is_available().
                                     break;
                                 }
+                                (1, 1, Request::HandshakeAttested { challenge }) => {
+                                    nonces.push(challenge.request_nonce.clone());
+                                    let mut actual = connection.clone();
+                                    if changed_at_handshake {
+                                        actual.generation += 1;
+                                    }
+                                    let challenge = DaemonChallengeV1::for_inputs(
+                                        challenge.request_nonce,
+                                        DaemonOperationV1::Handshake,
+                                        &[],
+                                        &actual,
+                                    )?;
+                                    let mut proof = DaemonEmbeddingAttestationV1::unsigned(
+                                        challenge, actual, &[],
+                                    )?;
+                                    proof.sign_hmac_sha256(authority.secret())?;
+                                    Response::Attestation(proof)
+                                }
                                 (
                                     1,
-                                    1,
+                                    2,
                                     Request::EmbedAttested {
                                         texts, challenge, ..
                                     },
@@ -1075,6 +1153,13 @@ mod tests {
                                 request.request_id,
                                 response,
                             ))?)?;
+                            if attempt == 1 && step == 1 && changed_at_handshake {
+                                ensure(
+                                    peer.read(&mut [0])? == 0,
+                                    "query reached a replacement producer",
+                                )?;
+                                break;
+                            }
                         }
                     }
                     Ok(nonces)
@@ -1116,13 +1201,14 @@ mod tests {
                 .join()
                 .map_err(|_| test_error("recovery server panicked"))?
                 .map_err(test_error)?;
-            ensure_eq(nonces.len(), 2, "both attempts must reach the wire")?;
+            let expected_nonces = if changed_at_handshake { 2 } else { 3 };
+            ensure_eq(nonces.len(), expected_nonces, "unexpected wire sequence")?;
             ensure_eq(
                 nonces
                     .into_iter()
                     .collect::<std::collections::HashSet<_>>()
                     .len(),
-                2,
+                expected_nonces,
                 "recovery must use a fresh nonce",
             )?;
             if change_generation {
@@ -1384,7 +1470,7 @@ mod tests {
                 expected_embedder_id: Some(selected.to_owned()),
                 ..Default::default()
             });
-            *client.connection.lock() = Some(stream);
+            *client.connection.lock() = Some(stream.into());
             client.available.store(true, Ordering::SeqCst);
             let server = std::thread::spawn(move || -> std::io::Result<()> {
                 let mut prefix = [0; 4];
@@ -1432,7 +1518,7 @@ mod tests {
         });
         let mut connection = DaemonConnectionIdentityV1 {
             schema_version: DAEMON_CONNECTION_IDENTITY_SCHEMA_V1,
-            endpoint_fingerprint: "11".repeat(32),
+            endpoint_fingerprint: daemon_socket_endpoint_fingerprint(&client.config.socket_path),
             executable_fingerprint: "22".repeat(32),
             protocol_revision: DAEMON_ATTESTATION_PROTOCOL_REVISION.to_owned(),
             key_id: "native-profile-test".into(),
@@ -1462,11 +1548,17 @@ mod tests {
     fn validly_signed_wrong_profile_control_response_invalidates_selected_connection() -> TestResult
     {
         let data = tempfile::tempdir()?;
+        let client = UdsDaemonClient::new(DaemonClientConfig {
+            socket_path: data.path().join("profile.sock"),
+            auto_spawn: false,
+            expected_embedder_id: Some("minilm-384".into()),
+            ..Default::default()
+        });
         let (authority, generation) =
             crate::daemon::initialize_daemon_attestation_authority(data.path())?;
         let connection = DaemonConnectionIdentityV1 {
             schema_version: DAEMON_CONNECTION_IDENTITY_SCHEMA_V1,
-            endpoint_fingerprint: "11".repeat(32),
+            endpoint_fingerprint: daemon_socket_endpoint_fingerprint(&client.config.socket_path),
             executable_fingerprint: "22".repeat(32),
             protocol_revision: DAEMON_ATTESTATION_PROTOCOL_REVISION.to_owned(),
             key_id: authority.key_id().to_owned(),
@@ -1477,20 +1569,21 @@ mod tests {
                 )?,
             model_category: ModelCategory::TransformerEmbedder,
         };
+        let mut selected = connection.clone();
+        selected.embedding_identity =
+            crate::search::fastembed_embedder::FastEmbedder::declared_identity_for("minilm")?;
+        client.validate_attested_identity(&selected)?;
         let challenge = DaemonChallengeV1::for_inputs(
             "33".repeat(32),
             DaemonOperationV1::Handshake,
             &[],
-            &connection,
+            &selected,
         )?;
+        let key = load_daemon_attestation_key(data.path())?;
+        assert!(client.attestation.set((selected, key)).is_ok());
         let (stream, mut peer) = UnixStream::pair()?;
         peer.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let client = UdsDaemonClient::new(DaemonClientConfig {
-            auto_spawn: false,
-            expected_embedder_id: Some("minilm-384".into()),
-            ..Default::default()
-        });
-        *client.connection.lock() = Some(stream);
+        *client.connection.lock() = Some(stream.into());
         client.available.store(true, Ordering::SeqCst);
         let server = std::thread::spawn(move || -> std::io::Result<()> {
             let mut prefix = [0; 4];
@@ -1501,6 +1594,13 @@ mod tests {
             let Request::HandshakeAttested { challenge } = request.payload else {
                 return Err(std::io::Error::other("expected attested handshake"));
             };
+            let challenge = DaemonChallengeV1::for_inputs(
+                challenge.request_nonce,
+                DaemonOperationV1::Handshake,
+                &[],
+                &connection,
+            )
+            .map_err(std::io::Error::other)?;
             let mut proof = DaemonEmbeddingAttestationV1::unsigned(challenge, connection, &[])
                 .map_err(std::io::Error::other)?;
             proof
@@ -1530,7 +1630,7 @@ mod tests {
             auto_spawn: false,
             ..Default::default()
         });
-        *client.connection.lock() = Some(client_stream);
+        *client.connection.lock() = Some(client_stream.into());
         client.available.store(true, Ordering::SeqCst);
         *client.last_health_check.lock() = Some(Instant::now());
 
@@ -1595,7 +1695,7 @@ mod tests {
             auto_spawn: false,
             ..Default::default()
         });
-        *client.connection.lock() = Some(client_stream);
+        *client.connection.lock() = Some(client_stream.into());
         client.available.store(true, Ordering::SeqCst);
         *client.last_health_check.lock() = Some(Instant::now());
 
@@ -1644,7 +1744,7 @@ mod tests {
             auto_spawn: false,
             ..Default::default()
         });
-        *client.connection.lock() = Some(client_stream);
+        *client.connection.lock() = Some(client_stream.into());
         client.available.store(true, Ordering::SeqCst);
 
         let server = std::thread::spawn(move || -> std::io::Result<()> {

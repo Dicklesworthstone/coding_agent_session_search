@@ -19,6 +19,20 @@ producer drift, deadline, shutdown, or later-chunk failure cannot produce a sign
 successful prefix. The signing key, challenge, wire schema and protocol revision
 are unchanged. This does not add a separate reranker identity protocol.
 
+The socket client pins one connection identity and its local authority when
+`attestation_channel` succeeds. A reconnect must prove that same identity,
+including its generation. Start a new client to select another producer.
+Before sending an attested call, the client checks the operation, input count
+and ordered input digest against the challenge. A singleton batch remains
+distinct from a single input. Reranking binds the query before the documents.
+The client authenticates the reply while it owns the socket. A bad signature
+closes that connection, and the verified fallback checks the proof again.
+
+Unsigned results are confined to transient clients with no selected profile,
+data directory or attestation channel. A pinned client rejects unsigned calls
+before sending them. These checks cover daemon inference. They do not bind a
+search index's corpus or individual shards to the daemon generation.
+
 The existing input limits, chunk sizes, one-foreground-request admission,
 shutdown checks and request deadline remain in force. No new worker, lock held
 across native inference, retry loop, automatic download, or hash fallback is

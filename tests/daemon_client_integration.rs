@@ -848,11 +848,28 @@ mod native_daemon_process {
             .embed(texts[0], "native-wrong-space")
             .expect_err("same dimension must not admit a different native model");
         assert!(matches!(error, DaemonError::InvalidInput(_)));
-        assert!(error.to_string().contains(&format!("expected {wrong_id}")));
         assert!(
             error
                 .to_string()
-                .contains(&format!("received {expected_id}"))
+                .contains("does not match the selected embedding profile")
+        );
+        for diagnostic in [error.to_string(), format!("{error:?}")] {
+            assert!(!diagnostic.contains(wrong_id));
+            assert!(!diagnostic.contains(&expected_id));
+            assert!(!diagnostic.contains(texts[0]));
+        }
+        assert!(matches!(
+            wrong_client.attestation_channel(&data),
+            Err(DaemonError::UnverifiableRemoteSpace)
+        ));
+        assert!(matches!(
+            client.embed(texts[0], "native-no-unsigned-downgrade"),
+            Err(DaemonError::UnverifiableRemoteSpace)
+        ));
+        assert_vector_bits(
+            &verified.embed_sync(texts[0])?,
+            &expected_vectors[0],
+            "verified connection after refused unsigned inference",
         );
         drop(wrong_client);
 

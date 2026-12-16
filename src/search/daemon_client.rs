@@ -35,6 +35,13 @@ impl IdentityCheckedLocalEmbedder {
         expected: EmbeddingIdentityBundleV1,
     ) -> SearchResult<Self> {
         expected.validate()?;
+        // VectorStorageIdentityV1 also admits on-disk artifacts. SyncEmbed
+        // returns native f32 values, even for a producer that overrides the
+        // default bound methods. Validation checks the scalar and byte order
+        // for in-memory formats.
+        if !expected.storage.format.starts_with("in-memory-") {
+            return Err(Self::identity_mismatch());
+        }
         let expected_dimension = usize::try_from(expected.space.dimension).map_err(|_| {
             SearchError::UnverifiableRemoteSpace {
                 producer: "<redacted-daemon-producer>".to_string(),
@@ -334,9 +341,9 @@ mod tests {
             input,
             storage: VectorStorageIdentityV1 {
                 schema_version: VECTOR_STORAGE_IDENTITY_SCHEMA_V1,
-                format: "fsvi-v2".into(),
-                quantization: QuantizationFormat::F16,
-                endianness: "little-endian".into(),
+                format: "in-memory-f32-v1".into(),
+                quantization: QuantizationFormat::F32,
+                endianness: "native-f32-values".into(),
                 vector_normalization: "l2-f32-v1".into(),
                 dimension: 4,
             },
@@ -518,6 +525,25 @@ mod tests {
             // batch when only its final response carries a foreign identity.
             assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[test]
+    fn fallback_refuses_persisted_storage_even_when_the_producers_agree() -> SearchResult<()> {
+        for scalar in [QuantizationFormat::F16, QuantizationFormat::F32] {
+            let mut inner = response(vec![1.0, 0.0, 0.0, 0.0], Vec::new());
+            let mut persisted = identity();
+            persisted.storage.format = "fsvi-v2".into();
+            persisted.storage.quantization = scalar;
+            persisted.storage.endianness = "little-endian".into();
+            persisted.validate()?;
+            Arc::get_mut(&mut inner).unwrap().identity = persisted.clone();
+            assert!(matches!(
+                IdentityCheckedLocalEmbedder::new(inner.clone(), persisted),
+                Err(SearchError::UnverifiableRemoteSpace { .. })
+            ));
+            assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        }
+        Ok(())
     }
 
     #[test]

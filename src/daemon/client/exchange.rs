@@ -14,7 +14,7 @@ use fs2::FileExt;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::transport::{self, Deadline, MAX_FRAME_BYTES};
-use super::{UdsDaemonClient, connection_not_established, remove_stale_daemon_socket};
+use super::{DaemonStream, UdsDaemonClient, connection_not_established, remove_stale_daemon_socket};
 use crate::daemon::daemon_spawn_guard_lock_path;
 use crate::daemon::protocol::{
     ErrorCode, FramedMessage, PROTOCOL_VERSION, Request, Response, decode_message,
@@ -57,7 +57,7 @@ impl UdsDaemonClient {
     fn connection_until(
         &self,
         deadline: &Deadline,
-    ) -> Result<MutexGuard<'_, Option<UnixStream>>, DaemonError> {
+    ) -> Result<MutexGuard<'_, Option<DaemonStream>>, DaemonError> {
         // Do not alter another caller's stream/availability if admission expires.
         let mut connection = loop {
             check(deadline)?;
@@ -71,7 +71,7 @@ impl UdsDaemonClient {
         check(deadline)?;
         if connection
             .as_ref()
-            .is_some_and(|stream| stream.peer_addr().is_ok())
+            .is_some_and(|stream| stream.socket.peer_addr().is_ok())
         {
             self.ever_connected.store(true, Ordering::SeqCst);
             return Ok(connection);
@@ -81,7 +81,7 @@ impl UdsDaemonClient {
         let connecting = deadline.capped(self.config.connect_timeout);
         let stream = self.open_until(&connecting)?;
         check(deadline)?;
-        *connection = Some(stream);
+        *connection = Some(stream.into());
         *self.last_health_check.lock() = None;
         self.ever_connected.store(true, Ordering::SeqCst);
         self.available.store(true, Ordering::SeqCst);
@@ -205,23 +205,53 @@ impl UdsDaemonClient {
         self.send_request_with_timeout(request, self.config.request_timeout)
     }
 
+    fn fresh_handshake(&self, request_id: &str) -> Result<FramedMessage<Request>, DaemonError> {
+        use frankensearch::{DaemonChallengeV1, DaemonOperationV1};
+        use ring::rand::{SecureRandom as _, SystemRandom};
+
+        let (identity, _) = self
+            .attestation
+            .get()
+            .ok_or(DaemonError::UnverifiableRemoteSpace)?;
+        let mut nonce = [0_u8; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
+        let challenge = DaemonChallengeV1::for_inputs(
+            hex::encode(nonce),
+            DaemonOperationV1::Handshake,
+            &[],
+            identity,
+        )?;
+        Ok(FramedMessage::new(
+            format!("{request_id}-proof"),
+            Request::HandshakeAttested { challenge },
+        ))
+    }
+
     pub(super) fn send_request_with_timeout(
         &self,
         request: Request,
         timeout: Duration,
     ) -> Result<Response, DaemonError> {
         let deadline = Deadline::new(timeout.min(self.config.request_timeout));
+        if matches!(request, Request::Embed { .. } | Request::Rerank { .. })
+            && self.attestation.get().is_some()
+        {
+            return Err(DaemonError::UnverifiableRemoteSpace);
+        }
         let request_id = format!(
             "cass-{}",
             self.request_counter.fetch_add(1, Ordering::Relaxed)
         );
-        let message = FramedMessage::new(&request_id, request);
+        let message = FramedMessage::new(request_id, request);
         let encoded = transport::encode(&message, &deadline)
             .map_err(|error| io_error(error, "request encoding"))?;
-        let mut guard = self.connection_until(&deadline)?;
-        let result = (|| -> Result<Response, DaemonError> {
-            let stream = guard.as_mut().ok_or_else(connection_not_established)?;
-            transport::write_all(stream, &encoded, &deadline)
+        let exchange = |stream: &mut UnixStream,
+                        message: &FramedMessage<Request>,
+                        encoded: &[u8]|
+         -> Result<Response, DaemonError> {
+            transport::write_all(stream, encoded, &deadline)
                 .map_err(|error| io_error(error, "request write"))?;
             let mut prefix = [0; 4];
             transport::read_exact(stream, &mut prefix, &deadline)
@@ -251,9 +281,10 @@ impl UdsDaemonClient {
                     response.version
                 )));
             }
-            if response.request_id != request_id {
+            if response.request_id != message.request_id {
                 return Err(DaemonError::Failed(format!(
-                    "response request ID mismatch: expected {request_id}"
+                    "response request ID mismatch: expected {}",
+                    message.request_id
                 )));
             }
             validate_response_kind(&message.payload, &response.payload)?;
@@ -268,6 +299,36 @@ impl UdsDaemonClient {
             }
             check(&deadline)?;
             Ok(response.payload)
+        };
+        let mut guard = self.connection_until(&deadline)?;
+        let result = (|| -> Result<Response, DaemonError> {
+            let stream = guard.as_mut().ok_or_else(connection_not_established)?;
+            // The reranker does not perform the verified embedder's initial
+            // handshake. A reconnect also loses that proof. Authenticate
+            // before sending any attested inference text on a fresh socket,
+            // holding the same stream and the original request deadline.
+            if !stream.authenticated
+                && matches!(
+                    message.payload,
+                    Request::EmbedAttested { .. } | Request::RerankAttested { .. }
+                )
+            {
+                let proof = self.fresh_handshake(&message.request_id)?;
+                let bytes = transport::encode(&proof, &deadline)
+                    .map_err(|error| io_error(error, "handshake encoding"))?;
+                if !matches!(
+                    exchange(&mut stream.socket, &proof, &bytes)?,
+                    Response::Attestation(_)
+                ) {
+                    return Err(DaemonError::UnverifiableRemoteSpace);
+                }
+                stream.authenticated = true;
+            }
+            let response = exchange(&mut stream.socket, &message, &encoded)?;
+            if matches!(response, Response::Attestation(_)) {
+                stream.authenticated = true;
+            }
+            Ok(response)
         })();
         let response = match result {
             Ok(response) => response,
@@ -353,9 +414,9 @@ fn validate_response_kind(request: &Request, response: &Response) -> Result<(), 
     }
 }
 
-/// Check raw model outputs while the exchange still owns its socket. Signed
-/// responses get structural binding checks here; authentication with the pinned
-/// local key remains mandatory in the verified fallback wrapper.
+/// Authenticate before releasing the socket so even a structurally valid
+/// envelope with a bad signature retires this connection. The verified
+/// fallback wrapper independently checks the producer before consuming it.
 fn validate_inference_response(
     client: &UdsDaemonClient,
     request: &Request,
@@ -363,6 +424,16 @@ fn validate_inference_response(
 ) -> Result<(), DaemonError> {
     let invalid = || {
         DaemonError::Failed("daemon inference response has invalid identity, count, dimensions or non-finite values".into())
+    };
+    let verify = |proof: &frankensearch::DaemonEmbeddingAttestationV1,
+                  challenge: &frankensearch::DaemonChallengeV1,
+                  vectors: &[Vec<f32>]| {
+        let (identity, authority) = client
+            .attestation
+            .get()
+            .ok_or(DaemonError::UnverifiableRemoteSpace)?;
+        proof.validate_against(challenge, identity, vectors)?;
+        proof.authenticate_hmac_sha256(authority.secret())
     };
     match (request, response) {
         (Request::ConnectionIdentity, Response::ConnectionIdentity(connection)) => {
@@ -407,22 +478,25 @@ fn validate_inference_response(
             Request::EmbedAttested { challenge, .. } | Request::RerankAttested { challenge, .. },
             Response::AttestedEmbedding(output),
         ) => {
-            client.validate_attested_identity(&output.attestation.connection)?;
-            output
-                .attestation
-                .validate_against(challenge, &output.attestation.connection, &output.vectors)
-                .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
+            verify(&output.attestation, challenge, &output.vectors)?;
         }
         (
             Request::HandshakeAttested { challenge } | Request::HealthAttested { challenge },
             Response::Attestation(output),
         ) => {
-            client.validate_attested_identity(&output.connection)?;
-            output
-                .validate_against(challenge, &output.connection, &[])
-                .map_err(|_| DaemonError::UnverifiableRemoteSpace)?;
+            verify(output, challenge, &[])?;
         }
         _ => {}
+    }
+    // Raw responses can only serve explicitly transient, unbound clients.
+    // A matching name and width cannot prove the selected index identity.
+    // Recheck the pin here in case it was installed during this exchange.
+    if matches!(response, Response::Embed(_) | Response::Rerank(_))
+        && (client.config.expected_embedder_id.is_some()
+            || client.config.data_dir.is_some()
+            || client.attestation.get().is_some())
+    {
+        return Err(DaemonError::UnverifiableRemoteSpace);
     }
     Ok(())
 }
