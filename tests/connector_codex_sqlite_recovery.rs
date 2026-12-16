@@ -1056,12 +1056,27 @@ fn codex_sqlite_recovery_does_not_publish_empty_or_opaque_threads() -> Result<()
 fn codex_sqlite_recovery_reports_unusable_source_metadata_without_delivery() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.seed(A, "metadatamustbeverified")?;
+    let connector = CodexConnector::new().with_sqlite_recovery(true);
+    let valid = connector.scan(&fixture.context())?;
+    anyhow::ensure!(
+        matches!(valid.as_slice(), [only] if recovered(only)),
+        "the intact fixture must deliver a recovered conversation"
+    );
+
+    // Reopening the fixture to seed it can leave a WAL even after close.
+    // Preserve that file outside this private home before testing a directory
+    // at the same path. The failure must come from the scan, not create_dir.
     let invalid_sidecar = fixture.home.join("thread_history_1.sqlite-wal");
+    if invalid_sidecar.try_exists()? {
+        fs::rename(
+            &invalid_sidecar,
+            fixture.root.path().join("saved-history-wal"),
+        )?;
+    }
     fs::create_dir(&invalid_sidecar)?;
     let before = bundle(&fixture.home)?;
     let mut delivered = 0;
-    let error = CodexConnector::new()
-        .with_sqlite_recovery(true)
+    let error = connector
         .scan_with_callback(&fixture.context(), &mut |_| {
             delivered += 1;
             Ok(())

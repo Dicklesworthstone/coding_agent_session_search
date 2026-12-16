@@ -21278,6 +21278,10 @@ fn run_index_with_storage_ownership(
     // must serve what its completed checkpoint certified.
     verify_lexical_generation_not_hollow_after_run(&index_path, &opts.db_path)?;
 
+    if post_scan_lexical_publication_completed && exact_completed_lexical_checkpoint {
+        crate::search::privacy::complete_redaction(&opts.db_path)?;
+    }
+
     if legacy_omp_upgrade.lexical_rebuild_required {
         if !exact_completed_lexical_checkpoint {
             anyhow::bail!(
@@ -38851,13 +38855,16 @@ fn reindex_paths_with_semantic_delta(
                     progress.check_stop()?;
                 }
                 *t_index_guard = None;
-                rebuild_tantivy_from_db_deferred_startup_with_options(
+                let publication = rebuild_tantivy_from_db_deferred_startup_with_options(
                     &opts.db_path,
                     &opts.data_dir,
                     count_total_conversations_exact(&storage)?,
                     opts.progress.clone(),
                     None,
                 )?;
+                if publication.exact_checkpoint_persisted {
+                    crate::search::privacy::complete_redaction(&opts.db_path)?;
+                }
                 *t_index_guard = Some(open_lexical_index_with_heartbeat(
                     index_path,
                     opts.progress.as_ref(),
@@ -45469,9 +45476,22 @@ pub mod persist {
         index_path: Option<&Path>,
         convs: &[Conversation],
     ) -> Result<()> {
+        // A workspace repair earlier in this batch must not short-circuit a
+        // later privacy transition. Only the latter revokes retained readers.
+        let mut needs_checkpoint = false;
+        let mut redaction = false;
         for conv in convs {
+            if needs_checkpoint && conv.agent_slug != "claude_code" {
+                continue;
+            }
             let revision_needed = match conv.agent_slug.as_str() {
-                "claude_code" => storage.claude_redaction_repair_needed(conv)?,
+                "claude_code" => {
+                    if storage.claude_redaction_repair_needed(conv)? {
+                        redaction = true;
+                        break;
+                    }
+                    false
+                }
                 "codebuff" => storage.codebuff_message_revisions_needed(conv)?,
                 // Re-segmentation replaces message rows (k05sp); their
                 // documents must not outlive them in the lexical index.
@@ -45483,18 +45503,18 @@ pub mod persist {
                 "chatgpt" | "opencode" => storage.snapshot_message_revisions_needed(conv)?,
                 _ => continue,
             };
-            if !revision_needed
-                && !storage.provider_workspace_repair_needed(
+            needs_checkpoint = needs_checkpoint
+                || revision_needed
+                || storage.provider_workspace_repair_needed(
                     &conv.agent_slug,
                     &conv.source_id,
                     conv.external_id.as_deref(),
                     &conv.source_path,
                     conv.workspace.as_deref(),
                     &conv.metadata_json,
-                )?
-            {
-                continue;
-            }
+                )?;
+        }
+        if needs_checkpoint || redaction {
             let index_path = index_path.context(
                 "Native message revision or workspace change requires the canonical index directory",
             )?;
@@ -45511,7 +45531,9 @@ pub mod persist {
             state.set_execution_mode(super::LexicalRebuildExecutionMode::CanonicalMetadataRepair);
             super::persist_lexical_rebuild_state(index_path, &state)?;
             super::sync_parent_directory(&super::lexical_rebuild_state_path(index_path))?;
-            return Ok(());
+            if redaction {
+                crate::search::privacy::begin_redaction(&db_path, index_path)?;
+            }
         }
         Ok(())
     }

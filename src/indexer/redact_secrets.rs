@@ -327,8 +327,11 @@ static SECRET_REGEX_SET: Lazy<RegexSet> = Lazy::new(|| {
 static YAML_BLOCK_SCALAR_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(concat!(
         r"(?m)^ *(?:- +)*",
-        r#"(?P<key>[A-Za-z_][A-Za-z0-9_.-]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*')"#,
-        r":[ \t]*(?P<properties>(?:(?:!|&)[^ \t\r\n]+[ \t]+)*)[|>]",
+        r#"(?:(?P<key>[A-Za-z_][A-Za-z0-9_.-]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:''|[^'\r\n])*'):"#,
+        // v0.12.0 treated a long anchor/tag as an assignment value,
+        // replacing both the label and that property with one marker.
+        r"|(?P<masked>(?:[A-Za-z_][A-Za-z0-9_.-]*\.)?\[REDACTED\])[ \t]+)",
+        r"[ \t]*(?P<properties>(?:(?:!|&)[^ \t\r\n]+[ \t]+)*)[|>]",
         r"(?P<modifiers>(?:[1-9][+-]?|[+-][1-9]?)?)[ \t]*(?:#[^\r\n]*)?\r?$",
     ))
     .expect("YAML block scalar header regex")
@@ -361,7 +364,8 @@ fn yaml_secret_blocks(input: &str) -> impl Iterator<Item = YamlSecretBlock> + '_
             if header.start() < consumed_until {
                 return None;
             }
-            let key = captures.name("key")?;
+            let masked = captures.name("masked");
+            let key = captures.name("key").or(masked)?;
             let decoded_key = if key.as_str().starts_with('"') {
                 Cow::Owned(serde_json::from_str::<String>(key.as_str()).ok()?)
             } else if let Some(quoted) = key
@@ -373,7 +377,7 @@ fn yaml_secret_blocks(input: &str) -> impl Iterator<Item = YamlSecretBlock> + '_
             } else {
                 Cow::Borrowed(key.as_str())
             };
-            if !is_sensitive_json_field(&decoded_key)
+            if (masked.is_none() && !is_sensitive_json_field(&decoded_key))
                 || input.as_bytes().get(header.end()) != Some(&b'\n')
             {
                 return None;
@@ -434,11 +438,23 @@ pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
     mut replacement: impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
     let matches = SECRET_REGEX_SET.matches(input);
-    apply_match_streams(input, &matches, additional_patterns, &mut replacement)
+    apply_match_streams(
+        input,
+        &matches,
+        additional_patterns,
+        yaml_secret_blocks(input),
+        &mut replacement,
+    )
 }
 
 fn apply_replacements<'a>(input: &'a str, matches: &regex::SetMatches) -> Cow<'a, str> {
-    apply_match_streams(input, matches, std::iter::empty(), &mut |_| REDACTED)
+    apply_match_streams(
+        input,
+        matches,
+        std::iter::empty(),
+        yaml_secret_blocks(input),
+        &mut |_| REDACTED,
+    )
 }
 
 /// Replace strictly overlapping original matches with one marker. Keep only
@@ -448,6 +464,7 @@ fn apply_match_streams<'a, 'r>(
     input: &'a str,
     matches: &regex::SetMatches,
     additional_patterns: impl IntoIterator<Item = &'r Regex>,
+    yaml_blocks: impl Iterator<Item = YamlSecretBlock>,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
     let mut streams: Vec<_> = additional_patterns
@@ -461,7 +478,7 @@ fn apply_match_streams<'a, 'r>(
             )
         }))
         .collect();
-    let mut yaml = yaml_secret_blocks(input).peekable();
+    let mut yaml = yaml_blocks.peekable();
     if streams
         .iter_mut()
         .all(|(_, stream)| stream.peek().is_none())
@@ -715,6 +732,22 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
 /// policy as metadata, without wrapping the input in a temporary JSON value.
 pub(crate) fn redact_content(input: &str) -> String {
     redact_content_with_text_redactor(input, &mut |text| redact_text(text).into_owned())
+}
+
+/// Reproduce v0.12.0 on private parser scratch space for digest verification
+/// only. This older projection lacks YAML block protection and must never be
+/// displayed or persisted.
+pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
+    *content = redact_content_with_text_redactor(content, &mut |text| {
+        apply_match_streams(
+            text,
+            &SECRET_REGEX_SET.matches(text),
+            std::iter::empty(),
+            std::iter::empty(),
+            &mut |_| REDACTED,
+        )
+        .into_owned()
+    });
 }
 
 /// Older archives can predate the current rules. Recheck display text
@@ -1280,7 +1313,7 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 ///
 /// The fingerprint is `redact-v7:<blake3-hex>` where the hash covers
 /// every credential and YAML-header pattern source string concatenated with
-/// NUL separators and the replacement marker. The `v6` epoch also covers
+/// NUL separators and the replacement marker. The `v7` epoch also covers
 /// indentation-aware YAML block scalars, credential labels paired with a
 /// sibling value, and cookies stored as name/value records.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
@@ -1690,6 +1723,31 @@ mod tests {
             "before password: &credential >-\n  unrelated",
         ] {
             assert!(!redact_text(ordinary).contains("&credential"));
+        }
+    }
+
+    #[test]
+    fn yaml_block_scalar_protects_headers_masked_by_v012() {
+        for (header, indent) in [
+            ("[REDACTED] |-", "      "),
+            ("[REDACTED] !!str >2- # comment", "  "),
+            ("config.[REDACTED] |", "      "),
+            ("  - [REDACTED] &other |+", "      "),
+        ] {
+            let input = format!("{header}\n      opaque-first\n      opaque-tail\npublic: visible");
+            let protected = format!("{header}\n{indent}[REDACTED]\npublic: visible");
+            assert_eq!(redact_content(&input), protected);
+            assert_eq!(redact_content(&protected), protected);
+            assert_eq!(yaml_secret_spans(&input).count(), 1);
+            assert_eq!(yaml_secret_spans(&protected).count(), 0);
+        }
+        for benign in [
+            "[INFO] |\n  visible",
+            "[REDACTED] | grep text\n  visible",
+            "note: [REDACTED] |\n  visible",
+            "[REDACTED] |\npublic: visible",
+        ] {
+            assert_eq!(redact_content(benign), benign);
         }
     }
 

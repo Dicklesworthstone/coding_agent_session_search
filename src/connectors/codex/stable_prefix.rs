@@ -365,7 +365,6 @@ impl StablePrefixReceipt {
     }
 
     /// Recreate only the previously admitted bytes. Never consume a later EOF.
-    #[cfg(test)]
     pub(crate) fn capture_view(&self) -> Result<StablePrefixSnapshot> {
         self.validate_shape()?;
         let file = open_source(self.provider, &self.source_path)?;

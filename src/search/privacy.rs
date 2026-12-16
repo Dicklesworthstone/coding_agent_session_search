@@ -1,4 +1,4 @@
-//! Durable admission for readers that can retain text across `cass forget`.
+//! Durable admission for readers that retain text across forget or redaction.
 //!
 //! The epoch is published before canonical deletion and stays pending until
 //! every required derived surface has been rebuilt. It lives beside the
@@ -31,7 +31,12 @@ pub enum PrivacyError {
     )]
     RepairPending { path: PathBuf },
     #[error(
-        "privacy-snapshot-invalidated: forget invalidated this retained reader; reopen or reload it before reading {}",
+        "redaction-repair-pending: archive redaction is being published; retry cass index after an interruption before reading {}",
+        path.display()
+    )]
+    RedactionPending { path: PathBuf },
+    #[error(
+        "privacy-snapshot-invalidated: archive privacy changed; reopen or reload this reader before reading {}",
         path.display()
     )]
     SnapshotInvalidated { path: PathBuf },
@@ -43,6 +48,7 @@ impl PrivacyError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::RepairPending { .. } => "forget-repair-pending",
+            Self::RedactionPending { .. } => "redaction-repair-pending",
             Self::SnapshotInvalidated { .. } => "privacy-snapshot-invalidated",
             Self::StateUnavailable { .. } => "privacy-state-unavailable",
         }
@@ -53,6 +59,7 @@ impl PrivacyError {
 pub fn is_privacy_error_message(message: &str) -> bool {
     [
         "forget-repair-pending:",
+        "redaction-repair-pending:",
         "privacy-snapshot-invalidated:",
         "privacy-state-unavailable:",
     ]
@@ -66,6 +73,10 @@ struct State {
     version: u32,
     epoch: u64,
     pending: bool,
+    // Only a redaction started by this index run can finish at lexical
+    // publication. A forget also requires all its derived rollups to finish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redaction_only: bool,
 }
 
 impl Default for State {
@@ -74,6 +85,7 @@ impl Default for State {
             version: STATE_VERSION,
             epoch: 0,
             pending: false,
+            redaction_only: false,
         }
     }
 }
@@ -150,6 +162,9 @@ fn read_state(path: &Path) -> Result<State> {
         return Err(unavailable(path, "the fence exceeds 1024 bytes"));
     }
     let state: State = serde_json::from_slice(&bytes).map_err(|error| unavailable(path, error))?;
+    if state.redaction_only && !state.pending {
+        return Err(unavailable(path, "redaction fence must be pending"));
+    }
     if state.version != STATE_VERSION || state.epoch == 0 {
         return Err(unavailable(path, "unsupported fence version or zero epoch"));
     }
@@ -274,6 +289,9 @@ impl PrivacySnapshot {
 
     fn at(path: PathBuf) -> Result<Self> {
         let state = read_state(&path)?;
+        if state.redaction_only {
+            return Err(PrivacyError::RedactionPending { path }.into());
+        }
         if state.pending {
             return Err(PrivacyError::RepairPending { path }.into());
         }
@@ -303,6 +321,12 @@ impl PrivacySnapshot {
 
     fn validate_fence(path: &Path, epoch: u64) -> Result<()> {
         let current = read_state(path)?;
+        if current.redaction_only {
+            return Err(PrivacyError::RedactionPending {
+                path: path.to_path_buf(),
+            }
+            .into());
+        }
         if current.pending {
             return Err(PrivacyError::RepairPending {
                 path: path.to_path_buf(),
@@ -326,24 +350,45 @@ pub fn begin_forget(database: &Path) -> Result<()> {
     if database == Path::new(":memory:") {
         return Ok(());
     }
+    begin_repair(&mutation_fence(database)?, false)
+}
+
+/// The writer must fence both database and index-only clients before any
+/// transaction can replace a previously visible credential. An interrupted
+/// run enters the existing full pending-repair path at the next index startup.
+pub(crate) fn begin_redaction(database: &Path, index: &Path) -> Result<()> {
     let path = mutation_fence(database)?;
-    let current = read_state(&path)?;
+    let index = fs::canonicalize(index).map_err(|error| unavailable(&path, error))?;
+    if state_path_for_index(&index) != path {
+        return Err(unavailable(
+            &path,
+            "archive and index need a shared privacy fence",
+        ));
+    }
+    begin_repair(&path, true)
+}
+
+fn begin_repair(path: &Path, redaction_only: bool) -> Result<()> {
+    let mut current = read_state(path)?;
     if current.pending {
+        // A full repair (including crash recovery) always takes precedence.
+        current.redaction_only &= redaction_only;
         // A prior attempt may have failed its final directory fsync after
         // installing the pending file. Re-establish durability before another
         // caller is allowed to commit canonical deletion.
-        return write_state(&path, current);
+        return write_state(path, current);
     }
     let epoch = current
         .epoch
         .checked_add(1)
-        .ok_or_else(|| unavailable(&path, "the privacy epoch is exhausted"))?;
+        .ok_or_else(|| unavailable(path, "the privacy epoch is exhausted"))?;
     write_state(
-        &path,
+        path,
         State {
             version: STATE_VERSION,
             epoch,
             pending: true,
+            redaction_only,
         },
     )
 }
@@ -370,12 +415,26 @@ pub fn complete_forget(database: &Path) -> Result<()> {
     if database == Path::new(":memory:") {
         return Ok(());
     }
+    complete_repair(database, false)
+}
+
+/// Called under the index writer lease after an authoritative publication.
+/// Never release a forget fence, even when it shares this database and epoch.
+pub(crate) fn complete_redaction(database: &Path) -> Result<()> {
+    if !read_state(&state_path_for_database(database))?.redaction_only {
+        return Ok(());
+    }
+    complete_repair(database, true)
+}
+
+fn complete_repair(database: &Path, redaction_only: bool) -> Result<()> {
     let path = mutation_fence(database)?;
     let mut current = read_state(&path)?;
-    if !current.pending {
+    if !current.pending || (redaction_only && !current.redaction_only) {
         return Ok(());
     }
     current.pending = false;
+    current.redaction_only = false;
     write_state(&path, current)
 }
 
@@ -385,6 +444,71 @@ mod tests {
 
     fn kind(error: &anyhow::Error) -> &'static str {
         error.downcast_ref::<PrivacyError>().unwrap().kind()
+    }
+
+    #[test]
+    fn redaction_revokes_pinned_readers_without_clearing_a_forget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("agent_search.db");
+        let index = root.path().join("index/v9-quill");
+        fs::create_dir_all(&index)?;
+        fs::write(&db, [])?;
+        let pinned = PrivacySnapshot::for_index(&index)?;
+        let archive = PrivacySnapshot::for_database(&db)?;
+        begin_redaction(&db, &index)?;
+        assert!(repair_pending(&db)?);
+        let fence = state_path_for_database(&db);
+        let pending = fs::read(&fence)?;
+        begin_redaction(&db, &index)?;
+        assert_eq!(fs::read(&fence)?, pending);
+        for error in [
+            pinned.validate().unwrap_err(),
+            archive.validate().unwrap_err(),
+            PrivacySnapshot::for_index(&index).unwrap_err(),
+            PrivacySnapshot::for_database(&db).unwrap_err(),
+        ] {
+            assert_eq!(kind(&error), "redaction-repair-pending");
+            assert!(is_privacy_error_message(&error.to_string()));
+        }
+        complete_redaction(&db)?;
+        assert!(!repair_pending(&db)?);
+        for old in [pinned, archive] {
+            assert_eq!(
+                kind(&old.validate().unwrap_err()),
+                "privacy-snapshot-invalidated"
+            );
+        }
+        let published = PrivacySnapshot::for_index(&index)?;
+        assert_eq!(published.epoch, 1);
+        complete_redaction(&db)?;
+        published.validate()?;
+        // Startup recovery upgrades an interrupted redaction to full repair.
+        begin_redaction(&db, &index)?;
+        begin_forget(&db)?;
+        begin_redaction(&db, &index)?;
+        complete_redaction(&db)?;
+        assert!(repair_pending(&db)?);
+        assert_eq!(
+            kind(&published.validate().unwrap_err()),
+            "forget-repair-pending"
+        );
+        complete_forget(&db)?;
+        assert_eq!(PrivacySnapshot::for_database(&db)?.epoch, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn redaction_refuses_an_index_with_a_different_reader_fence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("agent_search.db");
+        let index = root.path().join("elsewhere/index/v9-quill");
+        fs::create_dir_all(&index)?;
+        fs::write(&db, [])?;
+        let error = begin_redaction(&db, &index).unwrap_err();
+        assert_eq!(kind(&error), "privacy-state-unavailable");
+        assert!(!repair_pending(&db)?);
+        assert!(!state_path_for_index(&index).exists());
+        Ok(())
     }
 
     #[test]
@@ -492,6 +616,7 @@ mod tests {
                 version: STATE_VERSION,
                 epoch: u64::MAX,
                 pending: false,
+                redaction_only: false,
             },
         )?;
         let before = fs::read(&path)?;
@@ -672,6 +797,7 @@ mod tests {
                 version: STATE_VERSION,
                 epoch: 1,
                 pending: true,
+                redaction_only: false,
             },
         )?;
         assert!(repair_pending(&alias)?);
@@ -689,6 +815,7 @@ mod tests {
                 version: STATE_VERSION,
                 epoch: 1,
                 pending: false,
+                redaction_only: false,
             },
         )?;
         assert_eq!(

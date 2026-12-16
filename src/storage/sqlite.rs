@@ -23400,8 +23400,8 @@ struct ClaudeRedactionPlan {
     changed: Vec<(usize, i64, i64)>,
 }
 
-/// A legacy projection may be replaced only when it proves the complete
-/// unredacted parser tuple stream AND the original source bytes. In particular,
+/// A legacy projection must match the complete raw or v0.12.0 tuple stream
+/// and prove the original source bytes. In particular,
 /// two different secrets mapping to the same marker are not interchangeable.
 /// Missing evidence falls through to the ordinary strict prefix comparison.
 fn claude_redaction_plan(
@@ -23493,6 +23493,8 @@ fn claude_redaction_plan(
         }
     }
     let mut digest = ProjectionDigest::default();
+    let mut already_masked = false;
+    let mut matches_raw_projection = true;
     let mut changed = Vec::new();
     for (position, msg) in conv.messages.iter().enumerate() {
         if i64::try_from(position)? != msg.idx {
@@ -23524,14 +23526,27 @@ fn claude_redaction_plan(
             _ => role_as_str(&msg.role),
         };
         digest.push(msg.idx, role, msg.author.as_deref(), msg.created_at, &body)?;
+        already_masked |= body.contains("[REDACTED]");
         if body != msg.content {
-            if redact_content(&body) != msg.content {
-                return Ok(None);
-            }
+            matches_raw_projection &= redact_content(&body) == msg.content;
             changed.push((position, message_id, i64::try_from(body.len())?));
         }
     }
-    if changed.is_empty() || digest.finish() != receipt.messages_blake3 {
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let archived_digest = digest.finish();
+    let verified = if archived_digest == receipt.messages_blake3 {
+        matches_raw_projection
+    } else {
+        already_masked
+            && crate::connectors::claude_code::matches_v012_archive(
+                &receipt,
+                &archived_digest,
+                &conv.messages,
+            )?
+    };
+    if !verified {
         return Ok(None);
     }
     receipt.validate_source()?;

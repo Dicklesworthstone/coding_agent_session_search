@@ -96,6 +96,15 @@ impl Fixture {
             bytes.push('\n');
         }
         std::fs::write(&source, bytes)?;
+        if first.is_some() && provider == StablePrefixProvider::ClaudeCode {
+            // Only inactive sources can prove EOF. A freshly written input
+            // would make even the positive cases exercise partial refusal.
+            let idle = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            fs::File::options()
+                .write(true)
+                .open(&source)?
+                .set_modified(idle)?;
+        }
         let ctx = ScanContext::with_roots(
             directory.path().join("cass"),
             vec![ScanRoot::local(source)],
@@ -148,6 +157,8 @@ impl Fixture {
         let fixture =
             Self::with_first_message(2, false, true, StablePrefixProvider::ClaudeCode, Some(raw))?;
         let receipt = source_prefix_receipt(&fixture.conversation)?.context("Claude receipt")?;
+        assert!(!receipt.partial);
+        assert_eq!(receipt.committed_bytes, receipt.admitted_bytes);
         let mut legacy = fixture.legacy(2);
         legacy.metadata_json["cass"] = serde_json::json!({
             "raw_mirror": {
@@ -271,6 +282,100 @@ fn claude_prefix_redaction_preserves_ids_metadata_and_repeat_admission() -> Resu
         assert_eq!(fixture.rows(id)?, rows);
         assert_eq!(fs::read(&incoming.source_path)?, source);
     }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_verifies_the_whole_v012_archive_before_repair() -> Result<()> {
+    let scalar = "password: |-\n  second-opaque-value";
+    let assignment = "DB_PASSWORD=first-opaque-value";
+    for (raw, batched) in [
+        (format!("{scalar}\n{assignment}\npublic: visible"), true),
+        (format!("{assignment}\n{scalar}\npublic: visible"), false),
+    ] {
+        let (fixture, mut legacy) = Fixture::claude_legacy(&raw)?;
+        let incoming = &fixture.conversation;
+        // Captured v0.12.0 behavior, independent of the replay implementation.
+        let archived = raw.replace(assignment, "[REDACTED]");
+        legacy.messages[0].content = archived.clone();
+        legacy.messages[0].extra_json["message"]["content"] = archived.clone().into();
+        legacy.metadata_json = incoming.metadata_json.clone();
+        let id = fixture.seed(&legacy)?;
+        let before = fixture.storage.fetch_messages(id)?;
+        assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+        assert_eq!(fixture.storage.fetch_messages(id)?[0].content, archived);
+        let outcome = fixture.ingest(incoming, batched)?;
+        assert_eq!(outcome.conversation_id, id);
+        assert_eq!(outcome.updated_indices, [0]);
+        assert!(outcome.inserted_indices.is_empty());
+        let after = fixture.storage.fetch_messages(id)?;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].id, before[0].id);
+        assert_eq!(after[0].content, incoming.messages[0].content);
+        assert_eq!(after[0].content.matches("[REDACTED]").count(), 2);
+        assert!(after[0].content.contains("public: visible"));
+        assert!(!after[0].extra_json.to_string().contains("opaque-value"));
+        assert_eq!(after[1].id, before[1].id);
+        assert_eq!(after[1].content, before[1].content);
+        let rows = fixture.rows(id)?;
+        assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+        let repeat = fixture.ingest(incoming, batched)?;
+        assert!(repeat.updated_indices.is_empty() && repeat.inserted_indices.is_empty());
+        assert_eq!(fixture.rows(id)?, rows);
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_recovers_masked_yaml_headers_only_from_verified_source() -> Result<()> {
+    let raw = "password: &credential |-\n  second-opaque-value\npublic: visible";
+    let archived = "[REDACTED] |-\n  second-opaque-value\npublic: visible";
+    let (fixture, mut legacy) = Fixture::claude_legacy(raw)?;
+    let incoming = &fixture.conversation;
+    legacy.messages[0].content = archived.to_owned();
+    legacy.messages[0].extra_json["message"]["content"] = archived.into();
+    let id = fixture.seed(&legacy)?;
+    let before = fixture.rows(id)?;
+    let mut edited = incoming.clone();
+    edited.messages[0].content.push_str(" extra");
+    assert!(!fixture.storage.claude_redaction_repair_needed(&edited)?);
+    assert!(fixture.ingest(&edited, true).is_err());
+    assert_eq!(fixture.rows(id)?, before);
+    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+    assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+    assert_eq!(fixture.ingest(incoming, true)?.updated_indices, [0]);
+    let after = fixture.storage.fetch_messages(id)?;
+    assert_eq!(
+        after[0].content,
+        "password: &credential |-\n  [REDACTED]\npublic: visible"
+    );
+    assert!(!after[0].extra_json.to_string().contains("opaque-value"));
+    assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_refuses_v012_edits_with_the_same_current_mask() -> Result<()> {
+    let raw = "password: |-\n  second-opaque-value\nDB_PASSWORD=first-opaque-value";
+    let (fixture, mut legacy) = Fixture::claude_legacy(raw)?;
+    let incoming = &fixture.conversation;
+    legacy.messages[0].content = "password: |-\n  changed-opaque-value\n[REDACTED]".to_owned();
+    assert_eq!(
+        crate::indexer::redact_secrets::redact_content(&legacy.messages[0].content),
+        incoming.messages[0].content
+    );
+    let id = fixture.seed(&legacy)?;
+    let rows = fixture.rows(id)?;
+    let metadata = fixture.metadata_columns(id)?;
+    assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+    let error = fixture
+        .ingest(incoming, true)
+        .err()
+        .context("same-mask edit was admitted")?;
+    assert!(error.downcast_ref::<CodexCanonicalRefusal>().is_some());
+    assert_eq!(fixture.rows(id)?, rows);
+    assert_eq!(fixture.metadata_columns(id)?, metadata);
+    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
     Ok(())
 }
 
