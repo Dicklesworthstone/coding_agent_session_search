@@ -2484,6 +2484,154 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
     }
 }
 
+/// GH #603: plain `cass index` skips the content audit on an archive over the
+/// automatic-audit limit, so even a run that finds nothing new (it still writes
+/// its scan watermarks) leaves status `unverified`. That is by design; the run
+/// and status must say why, and how to re-certify. A limit of 0 stands in for
+/// a large archive.
+#[test]
+fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let codex_home = home.join(".codex");
+    let command = |audit_limit: Option<&str>| {
+        let mut cmd = base_cmd(home);
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", &codex_home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728");
+        if let Some(limit) = audit_limit {
+            cmd.env(
+                "CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES",
+                limit,
+            );
+        }
+        cmd.arg("--data-dir").arg(&data_dir);
+        cmd
+    };
+    let index_json = |mut cmd: Command, extra: &[&str], stage: &str| -> serde_json::Value {
+        let output = cmd
+            .arg("index")
+            .args(extra)
+            .args(["--json", "--no-progress-events"])
+            .output()
+            .expect("run index");
+        assert!(
+            output.status.success(),
+            "{stage}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(payload["success"], true, "{stage}: {payload}");
+        payload
+    };
+    let status = |audit_limit: Option<&str>| -> serde_json::Value {
+        let output = command(audit_limit)
+            .args(["status", "--json", "--stale-threshold", "3600"])
+            .output()
+            .expect("read status");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    make_codex_session(
+        &codex_home,
+        "2026/11/05",
+        "rollout-gh603.jsonl",
+        "gh603certifiedcontent",
+    );
+    index_json(command(None), &["--full"], "full");
+    let state = status(Some("0"));
+    assert_eq!(state["index"]["status"], "ready", "{state}");
+
+    // An ordinary run with nothing new to read: it is unverified afterwards,
+    // and its JSON says the audit was skipped for size, with what fixes it.
+    let payload = index_json(command(Some("0")), &[], "unchanged");
+    let certification = &payload["indexing_stats"]["lexical_certification"];
+    assert_eq!(certification["status"], "unverified", "{payload}");
+    assert_eq!(
+        certification["content_audit"], "skipped_size_limit",
+        "{payload}"
+    );
+    assert_eq!(
+        certification["max_automatic_audit_db_size_bytes"], 0,
+        "{payload}"
+    );
+    assert!(
+        certification["db_size_bytes"].as_u64().unwrap_or(0) > 0,
+        "{payload}"
+    );
+    let next_action = certification["next_action"].as_str().unwrap_or_default();
+    assert!(
+        next_action.contains("cass index --full")
+            && next_action.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1"),
+        "{payload}"
+    );
+
+    // Status names the size limit and the remedy while the archive is over
+    // the limit, and keeps the generic reason for an archive under it.
+    let state = status(Some("0"));
+    assert_eq!(state["index"]["status"], "unverified", "{state}");
+    let reason = state["index"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES")
+            && reason.contains("cass index --full")
+            && reason.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1"),
+        "{state}"
+    );
+    let state = status(None);
+    assert_eq!(state["index"]["status"], "unverified", "{state}");
+    let reason = state["index"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        !reason.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES"),
+        "{state}"
+    );
+
+    // Plain output says so too, instead of a bare "index completed".
+    let output = command(Some("0"))
+        .arg("index")
+        .output()
+        .expect("run plain index");
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("lexical status is now unverified")
+            && stderr.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1"),
+        "{stderr}"
+    );
+
+    // One ordinary run with the audit forced re-certifies the same archive.
+    let mut forced = command(Some("0"));
+    forced.env("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR", "1");
+    let payload = index_json(forced, &[], "forced audit");
+    let certification = &payload["indexing_stats"]["lexical_certification"];
+    assert!(
+        matches!(
+            certification["status"].as_str(),
+            Some("renewed" | "current")
+        ),
+        "{payload}"
+    );
+    assert!(certification.get("next_action").is_none(), "{payload}");
+    let state = status(Some("0"));
+    assert_eq!(state["index"]["status"], "ready", "{state}");
+    assert_eq!(state["index"]["fresh"], true, "{state}");
+}
+
 #[test]
 #[serial]
 fn watch_once_indexes_real_aider_session_with_deferred_tantivy_open() {

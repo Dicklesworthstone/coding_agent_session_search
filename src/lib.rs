@@ -31174,6 +31174,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_FTS_INLINE_BUDGET_SECS=<N>          wall-clock budget in seconds per index run for inline fts_messages shadow writes (default 300; 0 disables)".to_string(),
             "  CASS_FTS_REPAIR_PAGE_BUDGET_SECS=<N>     per-page budget in seconds for paged fts_messages shadow repair/rebuild (default 120; 0 disables)".to_string(),
             "  CASS_FTS_SHADOW_MAX_MESSAGES=<N>         max indexable message count for retaining the fts_messages SQL-fallback shadow (default 100000; 0 disables)".to_string(),
+            "  CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1  make plain `cass index` run the authoritative lexical repair and content audit whatever the archive size".to_string(),
             "  CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES=<N>  max archive bytes for inline authoritative lexical repair during search/index (default 1073741824 = 1 GiB)".to_string(),
             "  CASS_INDEX_FINALIZE_ABORT_SECS=<N>       abort grace in seconds during finalize WAL-checkpoint / rebuild-tail windows (default 1800; 0 report-only)".to_string(),
             "  CASS_INDEX_FINAL_WAL_CHECKPOINT_TIMEOUT_SECS=<N>  wall-clock budget in seconds for final wal_checkpoint(TRUNCATE) during index (default 900; 0 keeps default)".to_string(),
@@ -119488,9 +119489,30 @@ fn run_index_with_data(
                 })
             })
             .unwrap_or(false);
+        // GH #603: any archive write (a run that found nothing new still
+        // writes its scan watermarks) leaves lexical status `unverified` when
+        // the archive is too large for plain indexing's content audit. Say
+        // so here rather than leaving it for the next status check.
+        let certification_skipped = index_progress
+            .stats
+            .lock()
+            .map(|stats| {
+                stats
+                    .lexical_certification
+                    .as_ref()
+                    .is_some_and(|certification| {
+                        certification.content_audit == "skipped_size_limit"
+                    })
+            })
+            .unwrap_or(false);
         if lexical_deferred {
             eprintln!(
                 "index completed WITHOUT refreshing lexical search: this archive exceeds the automatic-repair size threshold, so the authoritative lexical rebuild was deferred. Run `cass index --full` to make new sessions searchable."
+            );
+        } else if certification_skipped {
+            eprintln!(
+                "index completed; lexical status is now unverified: this run wrote to the archive, and on an archive over the automatic content-audit size limit `cass index` skips the audit that would re-certify it. The published index stays searchable. To re-certify it, {}.",
+                crate::indexer::LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION
             );
         } else {
             eprintln!("index completed");

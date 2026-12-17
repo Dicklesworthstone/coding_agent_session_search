@@ -1934,6 +1934,17 @@ behavior. A confirmed archive-identity or projection-contract mismatch
 requires repair. The archive-fingerprint cache cannot renew an older
 checkpoint's authority under a newer database identity.
 
+Plain `cass index` runs that content audit itself, after its own writes, on an
+archive up to `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`. On
+a larger archive it skips the audit to keep routine runs bounded, so even a
+run that found nothing new (it still writes its scan watermarks) leaves status
+`unverified`. The run reports this in `indexing_stats.lexical_certification`
+(`status: "unverified"`, `content_audit: "skipped_size_limit"`, with the
+database size and the limit), its plain output says so, and the status reason
+names the limit. `cass index --full`, or one `cass index` with
+`CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1`, re-audits the archive and
+re-certifies the index.
+
 Newly indexed batches are committed and checkpointed durably. A further
 interruption preserves those batches too. Readers keep the prior published
 generation until the candidate, its manifest, and its completed receipt are
@@ -4258,6 +4269,7 @@ Forgetting is always an explicit operation. CASS does not automatically delete o
 | `CASS_SEARCH_EXACT_TOTAL_COUNT_MAX_DOCS` | 5000000 (50000 in v0.9.0 and earlier) | Largest index (in documents) for which a full result page still reports an exact `total_matches`; above it the count is `limit + 1`, a lower bound (`_meta.cursor_manifest.count_precision` says which). `0` disables exact counting. See *Match Counts: Exact or Lower Bound* |
 | `CASS_SEARCH_BUDGET_MS` | 120000 | Default robot-mode search budget when `--timeout` is not given. A search that runs out of it exits 0 with `budget.timed_out: true`, which means "no complete answer", not "no matches" |
 | `CASS_SEARCH_ACTIVE_REBUILD_WAIT_MS` | 30000 | How long a human-mode search, or a robot search whose index is still readable, waits for an active lexical rebuild before returning exit 7 `index-busy`. With `--timeout`, the wait also stops at nine tenths of the time remaining. A robot search with no searchable generation does not wait |
+| `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR` | unset | Set to `1` to make a plain `cass index` run the authoritative lexical repair and the content audit whatever the archive size. One such run re-certifies an index that status reports `unverified` after ordinary runs on a large archive |
 | `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` | 1073741824 (1 GiB) | Largest archive (database plus WAL) that a search may repair inline; plain `cass index` compares the database file alone against the same value to decide whether to defer the authoritative lexical repair to `--full`. Over it, search refuses with `maintenance-required` and starts a detached `cass index --full --background` (see *When the Index Is Missing*) |
 | **Semantic Search** | | |
 | `CASS_SEMANTIC_EMBEDDER` | auto | Select `hash`, `minilm`, `multilingual-minilm`, or explicit `external` (also requires endpoint consent) |

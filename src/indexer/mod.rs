@@ -1131,6 +1131,35 @@ pub struct LexicalRepairStats {
     pub observed_tantivy_docs: Option<usize>,
 }
 
+/// How an index run left the completed lexical generation's certification,
+/// for JSON output (GH #603). Any archive write, even the scan watermarks of
+/// a run that found nothing new, changes the archive's physical identity.
+/// The generation stays certified only when a read-only content audit
+/// re-checks it, and plain `cass index` skips that audit on an archive larger
+/// than `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LexicalCertificationStats {
+    /// `current` (archive unchanged since the generation was certified),
+    /// `renewed` (the content audit ran and re-certified it) or `unverified`.
+    pub status: &'static str,
+    /// `not_needed`, `ran`, or `skipped_size_limit` when the archive is larger
+    /// than the automatic-audit limit.
+    pub content_audit: &'static str,
+    /// Archive database size compared with the limit (when skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_size_bytes: Option<u64>,
+    /// `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` (when skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_automatic_audit_db_size_bytes: Option<u64>,
+    /// What re-certifies the generation, when this run left it unverified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
+}
+
+/// Re-certifies a generation that plain indexing left unverified because the
+/// archive is over the automatic content-audit limit (GH #603).
+pub(crate) const LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION: &str = "run `cass index --full`, or one `cass index` with CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1, to re-audit the archive and re-certify the lexical index";
+
 /// Structured proof for `cass index --semantic --watch-once <path>`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SemanticWatchOnceStats {
@@ -1191,6 +1220,10 @@ pub struct IndexingStats {
     /// Automatic lexical repair/catch-up performed before normal indexing work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lexical_repair: Option<LexicalRepairStats>,
+    /// How this run left the completed lexical generation's certification
+    /// (GH #603). Omitted when there was no completed generation to certify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexical_certification: Option<LexicalCertificationStats>,
     /// Targeted semantic watch-once publish proof.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_watch_once: Option<SemanticWatchOnceStats>,
@@ -2345,6 +2378,18 @@ pub(crate) fn incremental_authoritative_lexical_repair_max_db_bytes() -> u64 {
 
 fn force_incremental_authoritative_lexical_repair_enabled() -> bool {
     dotenvy_truthy("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR")
+}
+
+/// Unverified-status reason for a changed archive that plain `cass index` will
+/// not re-audit, because it is over the automatic content-audit limit (GH #603).
+const LEXICAL_SOURCE_CHANGED_OVER_AUDIT_LIMIT_REASON: &str = "lexical source changed after its last content audit, and plain `cass index` skips that audit on an archive larger than CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES (default 1 GiB); run `cass index --full`, or one `cass index` with CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1, to re-certify";
+
+/// Whether a plain `cass index` would skip the content audit that re-certifies
+/// a changed archive: the same size rule both index paths apply (GH #603).
+fn plain_index_skips_lexical_content_audit(db_path: &Path) -> bool {
+    !force_incremental_authoritative_lexical_repair_enabled()
+        && db_size_bytes_for_incremental_lexical_repair_policy(db_path)
+            > incremental_authoritative_lexical_repair_max_db_bytes()
 }
 
 fn incremental_missing_watermark_full_scan_max_db_bytes() -> u64 {
@@ -13903,8 +13948,14 @@ fn completed_lexical_checkpoint_freshness_for_state(
         ));
     }
     if !state.completed_source_matches(db_path) {
+        // GH #603: on a large archive, plain `cass index` leaves this state
+        // behind on purpose, so name what re-certifies it.
         return Ok(Unverified(
-            "lexical source epoch changed or is unverified; content verification is required",
+            if plain_index_skips_lexical_content_audit(db_path) {
+                LEXICAL_SOURCE_CHANGED_OVER_AUDIT_LIMIT_REASON
+            } else {
+                "lexical source epoch changed or is unverified; content verification is required"
+            },
         ));
     }
     // An atomic index swap or a count-only checkpoint refresh must not combine
@@ -23366,15 +23417,16 @@ fn run_index_with_storage_ownership(
         None,
     )
     .is_none();
-    if !lexical_resume::certify_after_index(
+    let certification = lexical_resume::certify_after_index_outcome(
         &opts.db_path,
         &index_path,
         allow_final_content_audit,
         opts.progress.clone(),
         Some(Arc::clone(&progress_bump)),
     )
-    .context("verifying completed lexical content after final archive checkpoint")?
-    {
+    .context("verifying completed lexical content after final archive checkpoint")?;
+    record_lexical_certification(opts.progress.as_ref(), certification, &opts.db_path);
+    if !certification.is_certified() {
         tracing::warn!(
             db_path = %opts.db_path.display(),
             allow_final_content_audit,
@@ -23395,15 +23447,16 @@ fn certify_completed_watch_once_index(
     progress_bump: &Arc<AtomicI64>,
 ) -> Result<()> {
     let allow_full_audit = watch_once_lexical_content_audit_allowed(opts);
-    if !lexical_resume::certify_after_index(
+    let certification = lexical_resume::certify_after_index_outcome(
         &opts.db_path,
         index_path,
         allow_full_audit,
         opts.progress.clone(),
         Some(Arc::clone(progress_bump)),
     )
-    .context("verifying completed lexical content after watch-once archive checkpoint")?
-    {
+    .context("verifying completed lexical content after watch-once archive checkpoint")?;
+    record_lexical_certification(opts.progress.as_ref(), certification, &opts.db_path);
+    if !certification.is_certified() {
         tracing::warn!(
             db_path = %opts.db_path.display(),
             allow_full_audit,
@@ -23411,6 +23464,54 @@ fn certify_completed_watch_once_index(
         );
     }
     Ok(())
+}
+
+/// Report how this run left the completed lexical generation (GH #603). Both
+/// callers skip the content audit only for an archive over the automatic-audit
+/// size limit, so a skipped audit is reported with that cause.
+fn record_lexical_certification(
+    progress: Option<&Arc<IndexingProgress>>,
+    certification: lexical_resume::Certification,
+    db_path: &Path,
+) {
+    use lexical_resume::Certification;
+
+    let Some(progress) = progress else {
+        return;
+    };
+    let report = |status: &'static str,
+                  content_audit: &'static str,
+                  next_action: Option<&'static str>| LexicalCertificationStats {
+        status,
+        content_audit,
+        db_size_bytes: None,
+        max_automatic_audit_db_size_bytes: None,
+        next_action,
+    };
+    let stats = match certification {
+        Certification::NoCompletedGeneration => return,
+        Certification::Current => report("current", "not_needed", None),
+        Certification::Renewed => report("renewed", "ran", None),
+        Certification::AuditNotRenewed => report(
+            "unverified",
+            "ran",
+            Some("run `cass index --full` for an authoritative content check and rebuild"),
+        ),
+        Certification::AuditSkipped => LexicalCertificationStats {
+            db_size_bytes: Some(db_size_bytes_for_incremental_lexical_repair_policy(db_path)),
+            max_automatic_audit_db_size_bytes: Some(
+                incremental_authoritative_lexical_repair_max_db_bytes(),
+            ),
+            ..report(
+                "unverified",
+                "skipped_size_limit",
+                Some(LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION),
+            )
+        },
+    };
+    if let Ok(mut indexing_stats) = progress.stats.lock() {
+        indexing_stats.lexical_certification = Some(stats);
+    }
 }
 
 fn watch_once_lexical_content_audit_allowed(opts: &IndexOptions) -> bool {
