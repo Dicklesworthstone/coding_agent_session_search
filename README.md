@@ -3186,11 +3186,31 @@ The current SQLite schema is version 24. The `_schema_migrations` table records 
 
 #### Upgrading from v0.11.0 to v0.12.0
 
-The database moves from schema 23 to 24 on a supported writer open. The
-Unicode lexical index has its own version. Search with `--no-maintenance`
-can exit 5 with `error.kind=maintenance-required` because the old lexical
-index needs rebuilding, even when the database is readable. Ordinary search
-can repair derived assets while leaving the database at 23.
+The database moves from schema 23 to 24 on a supported writer open, but **the
+database schema is not what stops search**: v0.12.0 can search a schema-23
+database without migrating it. What v0.12.0 cannot reuse is a lexical index
+built by v0.11.0 because v0.12.0 changed the lexical tokenizer format
+(`…-hyphen-…` -> `…-unicode-hyphen-…`).
+
+- On a **writable** data directory, ordinary `cass search` rebuilds the lexical
+  index automatically (leaving the DB at schema 23), which can take substantial
+  time on large archives.
+- On a **read-only** data directory or with `--no-maintenance`, `cass search`
+  exits `5` (`lexical-rebuild` or `maintenance-required`) until the lexical
+  index is rebuilt with the new binary (`cass index --full` on a writable copy).
+- **Absolute path pinning:** The lexical checkpoint records the database's
+  absolute path. A copy published at a different path from where it was indexed
+  needs a lexical rebuild even when both sides run the same `cass` version —
+  run the migrating `cass index` at the path the copy will be served from.
+- **Zero-downtime rollout for read-only copies:** Install v0.12.0 on a side
+  path, keep v0.11.0 serving, migrate and test a writable copy at the serving
+  path with v0.12.0, and swap the binary last.
+- **Rollback behavior:** v0.11.0 can read (search) a schema-24 database after
+  rebuilding the lexical index into its own format on a writable directory
+  (alternating v0.11.0 and v0.12.0 on one writable directory rebuilds on every
+  switch), but v0.11.0 `cass index` refuses schema-24 (`schema_version 24 is
+  newer than supported version 23`), so rolling back for indexing requires a
+  pre-migration snapshot.
 
 1. Keep the original executable. Stop watchers, background indexing and other
    writers. Run the following read-only check with the new binary. Set

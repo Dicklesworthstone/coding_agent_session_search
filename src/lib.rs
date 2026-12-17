@@ -23610,6 +23610,10 @@ struct StateDbSnapshot {
     opened: bool,
     open_error: Option<String>,
     open_retryable: bool,
+    /// GH #596: true when the database file itself is readable with a valid
+    /// SQLite header, but its parent directory is read-only/unwritable so
+    /// strict SQLite/WAL opening could not proceed without write access.
+    open_blocked_read_only: bool,
     counts_skipped: bool,
     /// `coding_agent_session_search-gi4oy`: true when state_meta_json
     /// elided the FrankenStorage open. `opened` is set to true based on
@@ -23901,6 +23905,60 @@ fn unpublished_wal_sidecar_bytes(db_path: &Path) -> Option<u64> {
     (meta.file_type().is_file() && meta.len() > 32).then_some(meta.len())
 }
 
+/// GH #596: true when `err` (or any cause in its chain) represents a read-only
+/// filesystem or permission-denied error (such as opening a WAL-mode SQLite
+/// database inside a read-only directory or mount).
+fn error_chain_is_read_only_or_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && (matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) || matches!(io.raw_os_error(), Some(13 | 30)))
+        {
+            return true;
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("permission denied")
+            || lower.contains("read-only file system")
+            || lower.contains("readonly database")
+            || lower.contains("attempt to write a readonly database")
+            || lower.contains("os error 13")
+            || lower.contains("os error 30")
+            || lower.contains("access is denied")
+    })
+}
+
+/// GH #596: true iff `db_path` itself can be opened read-only and either is
+/// empty or carries the 16-byte SQLite header magic. Distinguishes a healthy
+/// database residing in an unwritable directory from an unreadable (`000`) or
+/// corrupt database file.
+fn db_file_has_readable_sqlite_header(db_path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(db_path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        match file.read(&mut header[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    read_total == 0 || (read_total == 16 && &header == b"SQLite format 3\0")
+}
+
+/// GH #596: true when strict readonly opening failed solely because the
+/// archive directory/mount is read-only while the database file itself is
+/// readable with a valid SQLite header.
+fn db_file_is_readable_in_unwritable_dir(db_path: &Path, err: &anyhow::Error) -> bool {
+    error_chain_is_read_only_or_permission_denied(err)
+        && db_file_has_readable_sqlite_header(db_path)
+}
+
 /// Message for a strict readonly open failure on the status lane. A hard
 /// failure next to an unpublished WAL sidecar is the unclean-shutdown shape
 /// the ordinary opener would silently checkpoint; a readiness read reports
@@ -23927,6 +23985,11 @@ fn state_db_strict_open_error_message(
     }
     if retryable {
         return base;
+    }
+    if db_file_is_readable_in_unwritable_dir(db_path, err) {
+        return format!(
+            "{base}; the database file is readable, but its directory is read-only so strict SQLite/WAL opening could not proceed without write access. This does not indicate database corruption — `cass search` (or `cass search --no-maintenance`) can serve a matching lexical index, and any indexing or migration must run on a writable copy"
+        );
     }
     if crate::storage::sqlite::conflicting_fts_schema(err) {
         return format!(
@@ -24229,6 +24292,8 @@ fn probe_state_db_strict_worker(
             Ok(conn) => conn,
             Err(err) => {
                 let retryable = crate::storage::sqlite::retryable_franken_anyhow(&err);
+                let read_only_dir =
+                    !retryable && db_file_is_readable_in_unwritable_dir(db_path, &err);
                 if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) {
                     // Neither version marker nor either row count could be
                     // read. Explain the refusal using the existing preflight.
@@ -24245,6 +24310,7 @@ fn probe_state_db_strict_worker(
                     db_path, reason, &err, retryable,
                 ));
                 snapshot.open_retryable = retryable;
+                snapshot.open_blocked_read_only = read_only_dir;
                 return snapshot;
             }
         };
@@ -25530,6 +25596,7 @@ fn state_meta_json_inner(
     let db_opened = db_snapshot.opened;
     let db_open_error = db_snapshot.open_error;
     let db_open_retryable = db_snapshot.open_retryable;
+    let db_open_blocked_read_only = db_snapshot.open_blocked_read_only;
     let counts_skipped = db_snapshot.counts_skipped;
     let open_skipped = db_snapshot.open_skipped;
     // i6upe: distinct corruption signal, separate from staleness. "unknown"
@@ -26248,6 +26315,14 @@ fn state_meta_json_inner(
                 "consecutive_runs": runs,
                 "reason": lexical_repair_deferred_reason,
             }),
+        );
+    }
+    if db_open_blocked_read_only
+        && let Some(database) = state.get_mut("database").and_then(|v| v.as_object_mut())
+    {
+        database.insert(
+            "read_only_directory".to_string(),
+            serde_json::Value::Bool(true),
         );
     }
     if let Some(deferred) = canonical_reconciliation_deferred
@@ -26986,6 +27061,47 @@ fn stale_index_recommended_action(state: &serde_json::Value, pending_sessions: u
 }
 const CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION: &str = "The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing";
 
+/// GH #596: true when the status state indicates the database file itself is
+/// readable, but strict SQLite/WAL opening failed only because the archive
+/// directory is read-only.
+fn state_db_read_only_directory(state: &serde_json::Value) -> bool {
+    state
+        .pointer("/database/read_only_directory")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// GH #596: operator guidance when the archive directory is read-only. Never
+/// misdirects to `cass doctor check` for a healthy unwritable copy; calls out
+/// lexical rebuild on a writable copy at the serving path when the lexical
+/// generation itself is incompatible or missing.
+fn read_only_directory_recommended_action(state: &serde_json::Value) -> String {
+    let index_status = state
+        .pointer("/index/status")
+        .and_then(serde_json::Value::as_str);
+    let schema_matches = state
+        .pointer("/index/checkpoint/schema_matches")
+        .and_then(serde_json::Value::as_bool);
+    let db_matches = state
+        .pointer("/index/checkpoint/db_matches")
+        .and_then(serde_json::Value::as_bool);
+    let engine_incompatible = state
+        .pointer("/index/engine_incompatible")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let needs_lexical_rebuild = engine_incompatible
+        || matches!(index_status, Some("incompatible" | "missing" | "error"))
+        || schema_matches == Some(false)
+        || db_matches == Some(false);
+    if needs_lexical_rebuild {
+        "The archive directory is read-only and the lexical index needs rebuilding for this cass version or serving path. Run 'cass index --full' with this cass binary on a writable copy at the serving path (the database file itself is readable; do not treat this as corruption)."
+            .to_string()
+    } else {
+        "The archive directory is read-only so SQLite WAL/SHM probing could not open without write access; the database file itself is readable and not reported corrupt. Use 'cass search' (or 'cass search --no-maintenance') to query the matching lexical index, and run 'cass index' on a writable copy when refreshing."
+            .to_string()
+    }
+}
+
 fn readiness_recommended_commands(
     data_dir: &Path,
     db_path: &Path,
@@ -27025,6 +27141,7 @@ fn readiness_recommended_commands(
         .and_then(|database| database.get("open_retryable"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(state);
     let rebuild_active = state
         .get("rebuild")
         .and_then(|rebuild| rebuild.get("active"))
@@ -27120,6 +27237,64 @@ fn readiness_recommended_commands(
                 retry_after_ms: None,
             },
         ));
+        return commands;
+    }
+
+    if db_read_only_directory
+        && recommended_action != Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION)
+        && state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            != Some("corrupt")
+    {
+        let index_status = state
+            .pointer("/index/status")
+            .and_then(serde_json::Value::as_str);
+        let schema_matches = state
+            .pointer("/index/checkpoint/schema_matches")
+            .and_then(serde_json::Value::as_bool);
+        let db_matches = state
+            .pointer("/index/checkpoint/db_matches")
+            .and_then(serde_json::Value::as_bool);
+        let needs_lexical_rebuild = index_engine_incompatible
+            || matches!(index_status, Some("incompatible" | "missing" | "error"))
+            || schema_matches == Some(false)
+            || db_matches == Some(false);
+        if needs_lexical_rebuild {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "rebuild-lexical-on-writable-copy",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["index", "--full", "--json", "--no-progress-events"],
+                    ),
+                    purpose: "Run this with the new cass binary against a writable copy at the serving path to rebuild the derived lexical index for this cass version/path (do not run cass doctor for a healthy read-only directory).",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run on a writable copy at the serving path before publishing it read-only.",
+                    success_signal: "success=true and cass search --no-maintenance returns hits",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        } else {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "search-readonly-archive",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["search", "<query>", "--no-maintenance", "--robot"],
+                    ),
+                    purpose: "Query the existing matching lexical index directly on the read-only copy (the database file is readable and not reported corrupt).",
+                    safety: "read-only",
+                    run_when: "Run when serving a read-only archive whose lexical index matches this cass binary.",
+                    success_signal: "hits returned with exit code 0",
+                    parse_fields: &["count", "hits"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
         return commands;
     }
 
@@ -32536,6 +32711,11 @@ fn search_lexical_checkpoint_diagnosis(
                     "canonical database has a structurally suspect WAL/SHM sidecar; using the existing readable lexical index and deferring validation",
                 )));
             }
+            if db_file_is_readable_in_unwritable_dir(db_path, &err) {
+                return Ok(Some(SearchLexicalSelfHealDiagnosis::existing_index(
+                    "canonical database directory is read-only; using the existing readable lexical index and deferring fingerprint validation",
+                )));
+            }
             return Err(CliError {
                     code: 5,
                     kind: CliErrorKind::StorageFingerprint.kind_str(),
@@ -32758,7 +32938,48 @@ pub(crate) fn lexical_rebuild_progress_note(index_path: &Path) -> Option<String>
     ))
 }
 
-fn search_lexical_repair_failed_error(reason: &str, err: anyhow::Error) -> CliError {
+/// GH #596: actionable upgrade/path guidance when lexical assets cannot be
+/// used by this cass binary (version tokenizer/schema mismatch or moved
+/// checkpoint path).
+fn lexical_version_or_path_mismatch_hint(
+    data_dir: &Path,
+    db_path: &Path,
+    reason: &str,
+    read_only_err: bool,
+) -> Option<String> {
+    let rebuild_cmd = cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]);
+    let is_schema_mismatch = reason.contains("lexical artifact schema mismatch")
+        || reason.contains("lexical checkpoint schema no longer matches")
+        || reason.contains("schema mismatch");
+    if is_schema_mismatch {
+        let ro_note = if read_only_err {
+            " Because this data directory is read-only, automatic repair could not write here."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "This lexical index was built by a different cass version (tokenizer/schema format changed), not necessarily a database schema problem.{ro_note} Rebuild the lexical index with the new binary by running `{rebuild_cmd}` on a writable copy at the serving path (keep the previous cass binary serving until the rebuilt copy is ready)."
+        ));
+    }
+    if reason.contains("lexical checkpoint references ") {
+        let ro_note = if read_only_err {
+            " Because this data directory is read-only, automatic repair could not write here."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "The lexical checkpoint records the database's absolute path, so a copy served from a different path needs its lexical index rebuilt at the serving path.{ro_note} Run `{rebuild_cmd}` on a writable copy at the serving path."
+        ));
+    }
+    None
+}
+
+fn search_lexical_repair_failed_error(
+    data_dir: &Path,
+    db_path: &Path,
+    reason: &str,
+    err: anyhow::Error,
+) -> CliError {
     let rendered = format!("{err:#}");
     if lexical_repair_error_is_active_index_run(&rendered) {
         return CliError {
@@ -32774,12 +32995,26 @@ fn search_lexical_repair_failed_error(reason: &str, err: anyhow::Error) -> CliEr
         };
     }
 
+    let read_only_err = error_chain_is_read_only_or_permission_denied(&err);
+    let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, reason, read_only_err)
+        .unwrap_or_else(|| {
+            if read_only_err {
+                format!(
+                    "The data directory is read-only so automatic lexical repair could not write. Rebuild the lexical index with `{}` on a writable copy at the serving path.",
+                    cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+                )
+            } else {
+                "Run 'cass status --json' for the current repair state; retryable derived-index repairs never discard the canonical database."
+                    .to_string()
+            }
+        });
+
     CliError {
         code: 5,
         kind: CliErrorKind::LexicalRebuild.kind_str(),
         message: format!("automatic lexical repair failed after detecting {reason}: {rendered}"),
-        hint: Some("Run 'cass status --json' for the current repair state; retryable derived-index repairs never discard the canonical database.".to_string()),
-        retryable: true,
+        hint: Some(hint),
+        retryable: !read_only_err,
     }
 }
 
@@ -32950,6 +33185,13 @@ fn inspect_lexical_assets_for_search_read_only(
         ));
     }
 
+    let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, &diagnosis.reason, false)
+        .unwrap_or_else(|| {
+            format!(
+                "Run `{}` and compare database.schema with index.reason. Before permitting repairs after an upgrade, stop writers and snapshot the entire archive including sidecars.",
+                cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+            )
+        });
     Err(CliError {
         code: 5,
         kind: "maintenance-required",
@@ -32957,10 +33199,7 @@ fn inspect_lexical_assets_for_search_read_only(
             "search requires lexical maintenance, but --no-maintenance forbids it: {}",
             diagnosis.reason
         ),
-        hint: Some(format!(
-            "Run `{}` and compare database.schema with index.reason. Before permitting repairs after an upgrade, stop writers and snapshot the entire archive including sidecars.",
-            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-        )),
+        hint: Some(hint),
         retryable: true,
     })
 }
@@ -33031,18 +33270,24 @@ fn admit_search_lexical_repair(data_dir: &Path, db_path: &Path, reason: &str) ->
         crate::indexer::incremental_authoritative_lexical_repair_max_db_bytes(),
     )
     .map(|_| ())
-    .map_err(|error| CliError {
-        code: 5,
-        kind: "maintenance-required",
-        message: format!(
-            "Automatic lexical repair was not started after detecting {reason}: {error:#}"
-        ),
-        hint: Some(format!(
-            "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
-            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-            cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
-        )),
-        retryable: true,
+    .map_err(|error| {
+        let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, reason, false)
+            .unwrap_or_else(|| {
+                format!(
+                    "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
+                    cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+                    cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+                )
+            });
+        CliError {
+            code: 5,
+            kind: "maintenance-required",
+            message: format!(
+                "Automatic lexical repair was not started after detecting {reason}: {error:#}"
+            ),
+            hint: Some(hint),
+            retryable: true,
+        }
     })
 }
 
@@ -33340,6 +33585,8 @@ fn ensure_lexical_assets_for_search_admitting(
             let rendered = format!("{err:#}");
             if !lexical_repair_error_is_active_index_run(&rendered) {
                 return Err(search_lexical_repair_failed_error(
+                    data_dir,
+                    db_path,
                     &reason,
                     anyhow::anyhow!(rendered),
                 ));
@@ -33378,13 +33625,16 @@ fn ensure_lexical_assets_for_search_admitting(
             // The database or WAL can grow while the other indexer holds the
             // lock. A prior admission is not a permit for an unbounded retry.
             admit_search_lexical_repair(data_dir, db_path, &reason)?;
-            repair_lexical_index_for_search_with_stall_watchdog(db_path, data_dir)
-                .map_err(|retry_err| search_lexical_repair_failed_error(&reason, retry_err))?
+            repair_lexical_index_for_search_with_stall_watchdog(db_path, data_dir).map_err(
+                |retry_err| {
+                    search_lexical_repair_failed_error(data_dir, db_path, &reason, retry_err)
+                },
+            )?
         }
     };
 
     verify_search_lexical_repair_publication(index_path, db_path, repair.indexed_docs)
-        .map_err(|error| search_lexical_repair_failed_error(&reason, error))?;
+        .map_err(|error| search_lexical_repair_failed_error(data_dir, db_path, &reason, error))?;
 
     Ok((
         SearchLexicalSelfHeal {
@@ -92416,6 +92666,7 @@ fn run_status(
         .and_then(|d| d.get("open_retryable"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let counts_skipped = state
         .get("database")
         .and_then(|d| d.get("counts_skipped"))
@@ -92588,6 +92839,8 @@ fn run_status(
         Some("Run 'cass index --full' to create the database".to_string())
     } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
         Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
+    } else if !db_available && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
@@ -92716,6 +92969,33 @@ fn run_status(
         } else {
             serde_json::Value::String("cass doctor check --json".to_string())
         };
+        let mut database_json = serde_json::json!({
+            "exists": db_exists,
+            "opened": db_opened,
+            "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
+            "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
+            "path": db_path.display().to_string(),
+            "schema": state.pointer("/database/schema"),
+            // WS-B.4a: physical footprint from metadata (see state meta).
+            "db_bytes": state.get("database").and_then(|d| d.get("db_bytes")).cloned().unwrap_or(serde_json::json!(0)),
+            "wal_bytes": state.get("database").and_then(|d| d.get("wal_bytes")).cloned().unwrap_or(serde_json::json!(0)),
+            "shm_present": state.get("database").and_then(|d| d.get("shm_present")).cloned().unwrap_or(serde_json::json!(false)),
+            "open_error": db_open_error,
+            "open_retryable": db_open_retryable,
+            "counts_skipped": counts_skipped,
+            "open_skipped": open_skipped,
+            // i6upe: live bounded real-column probe verdict — the fast,
+            // distinct corruption signal (never conflated with `stale`).
+            "integrity": db_integrity,
+            "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
+            "integrity_hint": db_integrity_hint,
+        });
+        if db_read_only_directory && let Some(map) = database_json.as_object_mut() {
+            map.insert(
+                "read_only_directory".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
         let payload = serde_json::json!({
             "status": status,
             "healthy": healthy,
@@ -92725,27 +93005,7 @@ fn run_status(
             "warnings": warnings,
             "data_dir": data_dir.display().to_string(),
             "index": state.get("index").cloned().unwrap_or(serde_json::Value::Null),
-            "database": serde_json::json!({
-                "exists": db_exists,
-                "opened": db_opened,
-                "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
-                "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
-                "path": db_path.display().to_string(),
-                "schema": state.pointer("/database/schema"),
-                // WS-B.4a: physical footprint from metadata (see state meta).
-                "db_bytes": state.get("database").and_then(|d| d.get("db_bytes")).cloned().unwrap_or(serde_json::json!(0)),
-                "wal_bytes": state.get("database").and_then(|d| d.get("wal_bytes")).cloned().unwrap_or(serde_json::json!(0)),
-                "shm_present": state.get("database").and_then(|d| d.get("shm_present")).cloned().unwrap_or(serde_json::json!(false)),
-                "open_error": db_open_error,
-                "open_retryable": db_open_retryable,
-                "counts_skipped": counts_skipped,
-                "open_skipped": open_skipped,
-                // i6upe: live bounded real-column probe verdict — the fast,
-                // distinct corruption signal (never conflated with `stale`).
-                "integrity": db_integrity,
-                "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
-                "integrity_hint": db_integrity_hint,
-            }),
+            "database": database_json,
             "source_scan": source_scan,
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
@@ -92962,6 +93222,13 @@ fn run_status(
             println!("  Temporarily busy during probe");
             if let Some(err) = &db_open_error {
                 println!("  Probe error: {err}");
+            }
+        } else if db_read_only_directory {
+            println!(
+                "  Readable file in read-only directory (strict WAL/SHM open requires write access; not reported corrupt)"
+            );
+            if let Some(err) = &db_open_error {
+                println!("  Detail: {err}");
             }
         } else {
             println!("  Exists, but could not be opened");
@@ -93385,6 +93652,7 @@ fn run_triage(
         .and_then(|database| database.get("open_retryable"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let pending_sessions = state
         .get("pending")
         .and_then(|pending| pending.get("sessions"))
@@ -93483,6 +93751,8 @@ fn run_triage(
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
+    } else if !db_available && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
@@ -94114,6 +94384,7 @@ fn run_health(
     }
 
     let db_degraded = db_exists && !db_opened;
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let lexical_index_initialized = cass_lexical_index_initialized(&data_dir);
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
@@ -94157,6 +94428,8 @@ fn run_health(
         Some(cass_not_initialized_recommended_action())
     } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
         Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
+    } else if db_degraded && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if db_degraded {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
     } else if ingest_quarantine_critical {

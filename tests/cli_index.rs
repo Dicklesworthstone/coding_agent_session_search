@@ -6820,3 +6820,426 @@ fn background_semantic_backlog_resumes_under_append_budget() {
         assert_eq!(payload["hits"][0]["content"].as_str(), Some(query.as_str()));
     }
 }
+
+#[cfg(unix)]
+struct ReadOnlyTreeGuard {
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ReadOnlyTreeGuard {
+    fn lock_tree(root: &std::path::Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut dirs = Vec::new();
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry.expect("walkdir entry");
+            let path = entry.path().to_path_buf();
+            if entry.file_type().is_dir() {
+                dirs.push(path);
+            } else if entry.file_type().is_file() {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+                    .expect("chmod file 0444");
+            }
+        }
+        // Lock deepest directories first so child chmods succeed.
+        dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+        for dir in dirs {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod dir 0555");
+        }
+        Self {
+            root: root.to_path_buf(),
+        }
+    }
+
+    fn unlock_tree(root: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if !root.exists() {
+            return;
+        }
+        // Unlock shallowest directories first so traversal can descend.
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyTreeGuard {
+    fn drop(&mut self) {
+        Self::unlock_tree(&self.root);
+    }
+}
+
+/// GH #596: On a read-only data dir built by the same cass version, default
+/// `cass search` (without `--no-maintenance`) must fail open to the readable
+/// lexical index instead of exiting 5 with `storage-fingerprint`, and
+/// `cass status --json` must distinguish a readable DB in a read-only dir from
+/// corruption (never recommending `cass doctor check`).
+#[cfg(unix)]
+#[test]
+fn gh596_readonly_dir_default_search_answers_and_status_avoids_doctor_mislead() {
+    use coding_agent_search::search::tantivy::expected_index_dir;
+    use serde_json::Value;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("ro_data");
+    let codex_home = home.join(".codex");
+    make_codex_session(
+        &codex_home,
+        "2026/11/06",
+        "rollout-gh596-ro.jsonl",
+        "gh596_readonly_unique_probe_token",
+    );
+
+    base_cmd(home)
+        .args([
+            "index",
+            "--full",
+            "--json",
+            "--no-progress-events",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .assert()
+        .success();
+
+    // Remove the optional archive fingerprint cache sidecar so default search
+    // must exercise the live fingerprint open path against the read-only dir.
+    let index_path = expected_index_dir(&data_dir);
+    let fp_cache = index_path.join(".archive-fingerprint-cache.json");
+    if fp_cache.exists() {
+        fs::write(&fp_cache, b"{\"schema_version\":0}").unwrap();
+    }
+
+    {
+        let _ro_guard = ReadOnlyTreeGuard::lock_tree(&data_dir);
+
+        // Default `cass search` (no `--no-maintenance`, default mode) and
+        // `--mode lexical` must both succeed and return the indexed hit.
+        for extra in [
+            vec!["--json"],
+            vec!["--mode", "lexical", "--json"],
+            vec!["--mode", "lexical", "--no-maintenance", "--json"],
+        ] {
+            let output = base_cmd(home)
+                .env("CASS_AUTO_REFRESH", "0")
+                .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+                .args(["search", "gh596_readonly_unique_probe_token", "--data-dir"])
+                .arg(&data_dir)
+                .args(&extra)
+                .output()
+                .expect("run cass search on read-only dir");
+            assert!(
+                output.status.success(),
+                "search {extra:?} on read-only dir must succeed: code={:?} stdout={} stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let payload: Value = serde_json::from_slice(&output.stdout).expect("search json");
+            assert!(
+                payload["count"].as_u64().unwrap_or(0) >= 1,
+                "expected at least 1 hit for {extra:?}: {payload}"
+            );
+        }
+
+        // `cass status --json` must not misdirect to `cass doctor` for a
+        // healthy readable database inside a read-only directory.
+        let status_out = base_cmd(home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .args(["status", "--json", "--data-dir"])
+            .arg(&data_dir)
+            .output()
+            .expect("run cass status on read-only dir");
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+        if status_json["database"]["opened"] == Value::Bool(false) {
+            assert_eq!(
+                status_json["database"]["read_only_directory"],
+                Value::Bool(true),
+                "unopened readable DB in read-only dir must set read_only_directory=true: {status_json}"
+            );
+            let open_error = status_json["database"]["open_error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert!(
+                open_error.contains("read-only")
+                    && open_error.contains("not indicate database corruption"),
+                "open_error must explain read-only dir vs corruption: {open_error}"
+            );
+            let action = status_json["recommended_action"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert!(
+                !action.contains("cass doctor"),
+                "recommended_action must not misdirect to cass doctor: {action}"
+            );
+            let commands = status_json["recommended_commands"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for cmd in &commands {
+                let text = cmd["command"].as_str().unwrap_or_default();
+                assert!(
+                    !text.contains(" doctor "),
+                    "recommended_commands must not suggest cass doctor on healthy read-only dir: {commands:?}"
+                );
+            }
+        }
+    }
+
+    // Negative control: an unreadable DB file (chmod 0000) inside a writable
+    // directory must NOT be classified as `read_only_directory=true` and must
+    // still fail closed on default search.
+    let db_path = data_dir.join("agent_search.db");
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced_unreadable = fs::File::open(&db_path).is_err();
+    let status_unreadable = base_cmd(home)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .args(["status", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("run cass status on unreadable db");
+    let search_unreadable = base_cmd(home)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .args([
+            "search",
+            "gh596_readonly_unique_probe_token",
+            "--mode",
+            "lexical",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .output()
+        .expect("run cass search on unreadable db");
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    if enforced_unreadable {
+        let status_json: Value =
+            serde_json::from_slice(&status_unreadable.stdout).expect("unreadable status json");
+        assert_ne!(
+            status_json["database"]["read_only_directory"],
+            Value::Bool(true),
+            "chmod 0000 unreadable DB must not be misclassified as read_only_directory: {status_json}"
+        );
+        assert_eq!(
+            search_unreadable.status.code(),
+            Some(5),
+            "chmod 0000 unreadable DB must still fail closed with exit 5"
+        );
+    }
+}
+
+/// GH #596: Exit-5 lexical refusals caused by a version tokenizer/schema
+/// mismatch (0.11.0 -> 0.12.0) or moved checkpoint path must explain the cause
+/// and name rebuilding with `cass index --full` on a writable copy at the
+/// serving path.
+#[test]
+fn gh596_schema_mismatch_and_moved_path_refusals_give_actionable_upgrade_hints() {
+    use coding_agent_search::search::tantivy::expected_index_dir;
+    use serde_json::Value;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("upgrade_data");
+    let codex_home = home.join(".codex");
+    make_codex_session(
+        &codex_home,
+        "2026/11/06",
+        "rollout-gh596-upgrade.jsonl",
+        "gh596_upgrade_schema_mismatch_probe",
+    );
+
+    base_cmd(home)
+        .args([
+            "index",
+            "--full",
+            "--json",
+            "--no-progress-events",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .env("CASS_AUTO_REFRESH", "0")
+        .assert()
+        .success();
+
+    let index_path = expected_index_dir(&data_dir);
+    let schema_file = index_path.join("schema_hash.json");
+    let original_schema = fs::read_to_string(&schema_file).unwrap();
+
+    // Simulate a 0.11.0 pre-unicode lexical index.
+    fs::write(
+        &schema_file,
+        br#"{"schema_hash":"quill-fslx-schema-v9-hyphen-cjk-bigrams-bounded-content-prefix-preview-stored-content-external"}"#,
+    )
+    .unwrap();
+
+    // 1. `--no-maintenance` refusal must exit 5 with actionable version + rebuild hint.
+    let no_maint = base_cmd(home)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .args([
+            "search",
+            "gh596_upgrade_schema_mismatch_probe",
+            "--mode",
+            "lexical",
+            "--no-maintenance",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .output()
+        .expect("search --no-maintenance on 0.11.0 schema");
+    assert_eq!(
+        no_maint.status.code(),
+        Some(5),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&no_maint.stdout),
+        String::from_utf8_lossy(&no_maint.stderr)
+    );
+    let no_maint_json: Value = serde_json::from_slice(&no_maint.stderr)
+        .or_else(|_| serde_json::from_slice(&no_maint.stdout))
+        .expect("no-maintenance error json");
+    assert_eq!(no_maint_json["error"]["kind"], "maintenance-required");
+    let hint = no_maint_json["error"]["hint"]
+        .as_str()
+        .expect("missing hint");
+    assert!(
+        hint.contains("different cass version")
+            && hint.contains("index --full")
+            && hint.contains("writable copy"),
+        "hint must explain version mismatch and rebuild on writable copy: {hint}"
+    );
+
+    // 2. On a read-only dir without `--no-maintenance`, default search exits 5
+    //    with `lexical-rebuild` and actionable read-only + version hint, and
+    //    `cass status --json` recommends rebuilding on a writable copy (not doctor).
+    #[cfg(unix)]
+    {
+        let _ro_guard = ReadOnlyTreeGuard::lock_tree(&data_dir);
+        let ro_search = base_cmd(home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .args([
+                "search",
+                "gh596_upgrade_schema_mismatch_probe",
+                "--mode",
+                "lexical",
+                "--json",
+                "--data-dir",
+            ])
+            .arg(&data_dir)
+            .output()
+            .expect("default search on read-only 0.11.0 schema");
+        assert_eq!(
+            ro_search.status.code(),
+            Some(5),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&ro_search.stdout),
+            String::from_utf8_lossy(&ro_search.stderr)
+        );
+        let ro_json: Value = serde_json::from_slice(&ro_search.stderr)
+            .or_else(|_| serde_json::from_slice(&ro_search.stdout))
+            .expect("ro search error json");
+        assert_eq!(ro_json["error"]["kind"], "lexical-rebuild");
+        assert_eq!(ro_json["error"]["retryable"], Value::Bool(false));
+        let ro_hint = ro_json["error"]["hint"].as_str().expect("missing ro hint");
+        assert!(
+            ro_hint.contains("different cass version")
+                && ro_hint.contains("read-only")
+                && ro_hint.contains("index --full"),
+            "ro hint must mention version mismatch, read-only dir, and index --full: {ro_hint}"
+        );
+
+        let ro_status = base_cmd(home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .args(["status", "--json", "--data-dir"])
+            .arg(&data_dir)
+            .output()
+            .expect("status on read-only mismatched dir");
+        let ro_status_json: Value =
+            serde_json::from_slice(&ro_status.stdout).expect("ro status json");
+        if ro_status_json["database"]["opened"] == Value::Bool(false) {
+            let action = ro_status_json["recommended_action"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert!(
+                action.contains("index --full") && !action.contains("cass doctor"),
+                "read-only mismatched status must recommend index --full on writable copy, not doctor: {action}"
+            );
+        }
+    }
+
+    // 3. Restore schema hash, then simulate a copy served from a different path
+    //    by rewriting `db_path` inside the lexical checkpoint.
+    fs::write(&schema_file, original_schema).unwrap();
+    let checkpoint_path = index_path.join(".lexical-rebuild-state.json");
+    assert!(
+        checkpoint_path.exists(),
+        "expected lexical rebuild checkpoint at {}",
+        checkpoint_path.display()
+    );
+    let mut checkpoint: Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path).unwrap()).unwrap();
+    if let Some(db) = checkpoint.get_mut("db").and_then(Value::as_object_mut) {
+        db.insert(
+            "db_path".to_string(),
+            Value::String("/other/staging/path/agent_search.db".to_string()),
+        );
+    }
+    fs::write(&checkpoint_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+
+    let moved = base_cmd(home)
+        .env("CASS_AUTO_REFRESH", "0")
+        .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+        .args([
+            "search",
+            "gh596_upgrade_schema_mismatch_probe",
+            "--mode",
+            "lexical",
+            "--no-maintenance",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(&data_dir)
+        .output()
+        .expect("search --no-maintenance on moved checkpoint");
+    assert_eq!(moved.status.code(), Some(5));
+    let moved_json: Value = serde_json::from_slice(&moved.stderr)
+        .or_else(|_| serde_json::from_slice(&moved.stdout))
+        .expect("moved checkpoint error json");
+    let moved_hint = moved_json["error"]["hint"]
+        .as_str()
+        .expect("missing moved hint");
+    assert!(
+        moved_hint.contains("absolute path")
+            && moved_hint.contains("serving path")
+            && moved_hint.contains("index --full"),
+        "moved checkpoint hint must explain absolute path pinning and serving path rebuild: {moved_hint}"
+    );
+}
