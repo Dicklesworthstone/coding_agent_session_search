@@ -3312,9 +3312,46 @@ pub enum AnalyticsCommand {
     Validate {
         #[command(flatten)]
         common: AnalyticsCommon,
-        /// Attempt safe automatic repair of fixable Track A issues and report skipped non-fixable problems
+        /// Attempt safe automatic repair of fixable Track A/B rollup issues and report skipped non-fixable problems
         #[arg(long)]
         fix: bool,
+    },
+    /// Bounded canonical analytics replay into an isolated generation with
+    /// per-source checkpoints, stable deduplication, pre-activation validation,
+    /// and explicit gap visibility (use when rollup-only --fix is insufficient)
+    Replay {
+        #[command(flatten)]
+        common: AnalyticsCommon,
+        /// Maximum canonical conversations scanned per batch
+        #[arg(long, default_value_t = crate::analytics::replay::DEFAULT_CONVERSATION_BATCH_SIZE)]
+        conversation_batch_size: usize,
+        /// Maximum canonical messages scanned per page
+        #[arg(long, default_value_t = crate::analytics::replay::DEFAULT_MESSAGE_BATCH_SIZE)]
+        message_batch_size: usize,
+        /// Maximum estimated UTF-8 payload bytes hydrated per message page
+        #[arg(long, default_value_t = crate::analytics::replay::DEFAULT_MAX_PAGE_BYTES)]
+        max_page_bytes: usize,
+        /// Optional maximum checkpoint batches to execute in this invocation before pausing cleanly
+        #[arg(long)]
+        max_batches: Option<usize>,
+        /// Optional maximum canonical message records to scan in this invocation before pausing cleanly
+        #[arg(long)]
+        max_records: Option<usize>,
+        /// Optional wall-clock budget in milliseconds before pausing cleanly at the last checkpoint
+        #[arg(long)]
+        budget_ms: Option<u64>,
+        /// Canonical source(s) required for a complete replay (source_id, agent_slug, or source_id/agent_slug)
+        #[arg(long = "require-source")]
+        require_source: Vec<String>,
+        /// Canonical source(s) explicitly withheld/unavailable during replay (never invented or carried forward)
+        #[arg(long = "withhold-source")]
+        withhold_source: Vec<String>,
+        /// Refuse activation if any irrecoverable gap exists, preserving the earlier active generation
+        #[arg(long)]
+        fail_on_gaps: bool,
+        /// Discard any uncommitted staging generation and start a fresh isolated generation
+        #[arg(long)]
+        fresh: bool,
     },
 }
 
@@ -20311,6 +20348,7 @@ fn run_analytics(cmd: AnalyticsCommand, db_path: Option<PathBuf>, cli: &Cli) -> 
         AnalyticsCommand::Incidents { common, .. } => ("incidents", common),
         AnalyticsCommand::Rebuild { common, .. } => ("rebuild", common),
         AnalyticsCommand::Validate { common, .. } => ("validate", common),
+        AnalyticsCommand::Replay { common, .. } => ("replay", common),
     };
 
     // Reject malformed or contradictory query bounds before opening storage.
@@ -20346,6 +20384,34 @@ fn run_analytics(cmd: AnalyticsCommand, db_path: Option<PathBuf>, cli: &Cli) -> 
         AnalyticsCommand::Validate { common, fix } => {
             run_analytics_validate(common, *fix, db_path.as_ref())?
         }
+        AnalyticsCommand::Replay {
+            common,
+            conversation_batch_size,
+            message_batch_size,
+            max_page_bytes,
+            max_batches,
+            max_records,
+            budget_ms,
+            require_source,
+            withhold_source,
+            fail_on_gaps,
+            fresh,
+        } => run_analytics_replay(
+            common,
+            analytics::CanonicalReplayConfig {
+                conversation_batch_size: *conversation_batch_size,
+                message_batch_size: *message_batch_size,
+                max_page_bytes: *max_page_bytes,
+                max_batches: *max_batches,
+                max_records: *max_records,
+                budget_ms: *budget_ms,
+                required_sources: require_source.clone(),
+                withheld_sources: withhold_source.clone(),
+                fail_on_gaps: *fail_on_gaps,
+                fresh_generation: *fresh,
+            },
+            db_path.as_ref(),
+        )?,
         AnalyticsCommand::AnalyticsModels { common, group_by } => {
             run_analytics_models(common, *group_by, db_path.as_ref())?
         }
@@ -20392,6 +20458,7 @@ fn run_analytics(cmd: AnalyticsCommand, db_path: Option<PathBuf>, cli: &Cli) -> 
             | AnalyticsCommand::Tools { .. }
             | AnalyticsCommand::Incidents { .. }
             | AnalyticsCommand::Validate { .. }
+            | AnalyticsCommand::Replay { .. }
             | AnalyticsCommand::AnalyticsModels { .. } => format!(
                 "{} analytics {}",
                 "cass".cyan().bold(),
@@ -22238,6 +22305,164 @@ fn run_analytics_validate(
     });
     if let Some(fix_json) = fix_json {
         payload["fix"] = fix_json;
+    }
+    Ok(payload)
+}
+
+// ---------------------------------------------------------------------------
+// analytics replay (GH #606)
+// ---------------------------------------------------------------------------
+
+fn reject_analytics_replay_filters(common: &AnalyticsCommon) -> CliResult<()> {
+    let unsupported = analytics_filter_flag_names(common);
+    if unsupported.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::usage(
+        format!(
+            "analytics replay does not support {}: canonical replay operates on the archive generation; use --require-source / --withhold-source for source policy",
+            unsupported.join(", ")
+        ),
+        Some("Remove query-only filters and rerun 'cass analytics replay --json'.".into()),
+    ))
+}
+
+fn validate_analytics_replay_bounds(config: &analytics::CanonicalReplayConfig) -> CliResult<()> {
+    for (flag, value) in [
+        ("--conversation-batch-size", config.conversation_batch_size),
+        ("--message-batch-size", config.message_batch_size),
+        ("--max-page-bytes", config.max_page_bytes),
+    ] {
+        if value == 0 {
+            return Err(CliError::usage(
+                format!("{flag} must be greater than zero"),
+                Some("Provide a positive integer bound for canonical replay.".into()),
+            ));
+        }
+    }
+    if config.max_batches == Some(0) {
+        return Err(CliError::usage(
+            "--max-batches must be greater than zero",
+            Some("Provide a positive batch limit or omit --max-batches.".into()),
+        ));
+    }
+    if config.max_records == Some(0) {
+        return Err(CliError::usage(
+            "--max-records must be greater than zero",
+            Some("Provide a positive record limit or omit --max-records.".into()),
+        ));
+    }
+    if config.budget_ms == Some(0) {
+        return Err(CliError::usage(
+            "--budget-ms must be greater than zero",
+            Some("Provide a positive millisecond budget or omit --budget-ms.".into()),
+        ));
+    }
+    Ok(())
+}
+
+/// Run `cass analytics replay` — bounded canonical analytics replay into an
+/// isolated generation with per-source checkpoints, stable deduplication,
+/// pre-activation validation, and explicit gap visibility.
+fn run_analytics_replay(
+    common: &AnalyticsCommon,
+    config: analytics::CanonicalReplayConfig,
+    db_path_override: Option<&PathBuf>,
+) -> CliResult<serde_json::Value> {
+    reject_analytics_replay_filters(common)?;
+    validate_analytics_replay_bounds(&config)?;
+
+    let data_dir = resolve_data_dir(&common.data_dir, db_path_override);
+    let db_path = db_path_override
+        .cloned()
+        .unwrap_or_else(|| data_dir.join("agent_search.db"));
+
+    if !db_path.exists() {
+        return Err(CliError {
+            code: 3,
+            kind: CliErrorKind::MissingDb.kind_str(),
+            message: format!(
+                "Database not found at {}. Run 'cass index --full' first.",
+                db_path.display()
+            ),
+            hint: Some("Run 'cass index --full' to create the database.".into()),
+            retryable: false,
+        });
+    }
+
+    let _maintenance_guard = acquire_analytics_maintenance_lock(&data_dir, &db_path)?;
+
+    // Open a direct connection without eager schema-repair mutations so any
+    // failed or interrupted replay leaves the earlier generation untouched.
+    let conn = crate::franken_sync::Connection::open(db_path.to_string_lossy().to_string())
+        .map_err(|e| CliError {
+            code: 9,
+            kind: CliErrorKind::DbError.kind_str(),
+            message: format!("Failed to open database for canonical analytics replay: {e}"),
+            hint: Some("Check database integrity with 'cass doctor check --json'.".into()),
+            retryable: false,
+        })?;
+    let _ = conn.execute("PRAGMA busy_timeout = 5000;");
+
+    let report = analytics::replay::run_canonical_replay(&conn, Some(&db_path), &config)
+        .map_err(|e| CliError {
+            code: 9,
+            kind: CliErrorKind::RebuildError.kind_str(),
+            message: format!("Canonical analytics replay failed: {e:#}"),
+            hint: Some(
+                "The earlier active generation was preserved. Inspect the canonical archive with 'cass doctor check --json' or rerun 'cass analytics replay --json' to resume from committed per-source checkpoints."
+                    .into(),
+            ),
+            retryable: true,
+        })?;
+
+    let wal_checkpoint = match conn.query("PRAGMA wal_checkpoint(TRUNCATE)") {
+        Ok(_) => "completed",
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                db_path = %db_path.display(),
+                "analytics replay: WAL checkpoint did not complete"
+            );
+            "failed"
+        }
+    };
+    if let Err(err) = conn.close() {
+        tracing::warn!(
+            error = %err,
+            db_path = %db_path.display(),
+            "analytics replay: closing database connection reported error"
+        );
+    }
+
+    if report.status == analytics::ReplayRunStatus::Aborted {
+        let reason = report
+            .abort_reason
+            .unwrap_or_else(|| "isolated generation did not activate".into());
+        return Err(CliError {
+            code: 9,
+            kind: CliErrorKind::RebuildError.kind_str(),
+            message: format!(
+                "Canonical analytics replay aborted ({}): {reason}",
+                report.generation_id
+            ),
+            hint: Some(
+                "The earlier active analytics generation remains intact and readable. Inspect gaps/validation and rerun 'cass analytics replay --json'."
+                    .into(),
+            ),
+            retryable: true,
+        });
+    }
+
+    let mut payload = serde_json::to_value(&report).map_err(|e| CliError {
+        code: 9,
+        kind: CliErrorKind::SerializeMessage.kind_str(),
+        message: format!("Failed to serialize canonical replay report: {e}"),
+        hint: None,
+        retryable: false,
+    })?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("wal_checkpoint".into(), serde_json::json!(wal_checkpoint));
     }
     Ok(payload)
 }
@@ -28092,7 +28317,8 @@ fn analytics_requests_structured_output(cmd: &AnalyticsCommand, cli: &Cli) -> bo
         | AnalyticsCommand::AnalyticsModels { common, .. }
         | AnalyticsCommand::Incidents { common, .. }
         | AnalyticsCommand::Rebuild { common, .. }
-        | AnalyticsCommand::Validate { common, .. } => common.json,
+        | AnalyticsCommand::Validate { common, .. }
+        | AnalyticsCommand::Replay { common, .. } => common.json,
     };
 
     resolve_subcommand_structured_format(cli, json).is_some()
@@ -136694,7 +136920,8 @@ mod subcommand_robot_output_tests {
                         | AnalyticsCommand::AnalyticsModels { common, .. }
                         | AnalyticsCommand::Incidents { common, .. }
                         | AnalyticsCommand::Rebuild { common, .. }
-                        | AnalyticsCommand::Validate { common, .. },
+                        | AnalyticsCommand::Validate { common, .. }
+                        | AnalyticsCommand::Replay { common, .. },
                     ) => resolve_subcommand_structured_format(&cli, common.json),
                     Commands::Sources(SourcesCommand::Setup { json, .. }) => {
                         resolve_subcommand_structured_format(&cli, *json)

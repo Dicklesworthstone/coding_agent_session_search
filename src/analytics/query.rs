@@ -1579,6 +1579,23 @@ pub fn query_status(conn: &Connection, filter: &AnalyticsFilter) -> AnalyticsRes
         });
     }
 
+    let replay_generation = super::replay::read_active_replay_generation(conn).unwrap_or(None);
+    if let Some(generation) = &replay_generation
+        && generation.completeness == super::replay::ReplayCompleteness::IncompleteWithGaps
+    {
+        let gap_sources: Vec<&str> = generation.gaps.iter().map(|g| g.source.as_str()).collect();
+        drift_signals.push(DriftSignal {
+            signal: "canonical_replay_incomplete".into(),
+            detail: format!(
+                "Active canonical replay generation '{}' is incomplete ({} irrecoverable gap(s): {})",
+                generation.generation_id,
+                generation.gaps.len(),
+                gap_sources.join(", ")
+            ),
+            severity: "warning".into(),
+        });
+    }
+
     let has_error_drift = drift_signals.iter().any(|s| s.severity == "error");
     let has_warning_drift = drift_signals.iter().any(|s| s.severity == "warning");
 
@@ -1636,6 +1653,7 @@ pub fn query_status(conn: &Connection, filter: &AnalyticsFilter) -> AnalyticsRes
             track_b_fresh: track_b_fresh && !legacy_omp_pending,
         },
         recommended_action: recommended_action.into(),
+        replay_generation,
     })
 }
 

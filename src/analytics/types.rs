@@ -676,6 +676,9 @@ pub struct StatusResult {
     pub coverage: CoverageInfo,
     pub drift: DriftInfo,
     pub recommended_action: String,
+    /// Metadata from the last activated canonical analytics replay generation,
+    /// when present, so incomplete replay gaps remain visible to status readers.
+    pub replay_generation: Option<super::replay::ActiveReplayGeneration>,
 }
 
 impl StatusResult {
@@ -689,7 +692,7 @@ impl StatusResult {
             .map(DriftSignal::to_json)
             .collect();
 
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "tables": tables_json,
             "coverage": {
                 "total_messages": self.coverage.total_messages,
@@ -712,7 +715,13 @@ impl StatusResult {
                 "track_b_fresh": self.drift.track_b_fresh,
             },
             "recommended_action": self.recommended_action,
-        })
+        });
+        if let Some(generation) = &self.replay_generation
+            && let Ok(val) = serde_json::to_value(generation)
+        {
+            obj["replay_generation"] = val;
+        }
+        obj
     }
 }
 
