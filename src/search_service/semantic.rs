@@ -634,6 +634,7 @@ fn search_filters(filters: Filters) -> SearchFilters {
         created_from: filters.created_from,
         created_to: filters.created_to,
         session_paths: Default::default(),
+        root_prompts_only: false,
     }
 }
 

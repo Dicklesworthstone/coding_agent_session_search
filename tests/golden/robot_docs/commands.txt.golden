@@ -22,6 +22,7 @@ commands:
     --aggregate F1,F2 Server-side aggregation by fields (agent,workspace,date,match_type)
                       Returns buckets with counts. Reduces tokens by ~99% for overview queries
     --mode lexical|semantic|hybrid  Search mode (default: hybrid; hybrid fails open to lexical when semantic assets are unavailable)
+    --root-prompts    Filter to root-session human prompts only (exclude synthetic/generated messages, non-user roles, and child/subagent sessions)
     --no-maintenance  Strict read-only search: never joins/spawns index maintenance or a daemon; conflicts with --refresh and --daemon
     --robot-meta     Include readiness, requested/realized mode, semantic refinement, fallback tier/reason, cursor, and timing metadata
   cass pack <query> [--robot] [--max-tokens N] [--limit N]

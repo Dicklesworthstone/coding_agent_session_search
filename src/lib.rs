@@ -639,6 +639,11 @@ pub enum Commands {
         /// Enables chained searches: `cass search "query1" --robot-format sessions | cass search "query2" --sessions-from -`
         #[arg(long)]
         sessions_from: Option<String>,
+        /// Filter to root-session human prompts only (exclude synthetic/generated
+        /// messages, non-user roles, and child/subagent sessions). Default search
+        /// keeps all message kinds searchable.
+        #[arg(long, default_value_t = false)]
+        root_prompts: bool,
         /// Search mode: hybrid-preferred (default), lexical, or semantic
         #[arg(long, value_enum)]
         mode: Option<crate::search::query::SearchMode>,
@@ -5179,6 +5184,8 @@ fn search_like_option_value_count(command: &str, arg: &str) -> Option<usize> {
             | "refresh"
             | "catch-up"
             | "catch_up"
+            | "root-prompts"
+            | "root_prompts"
     ) || matches!(
         (command, name.as_str()),
         (
@@ -5878,6 +5885,7 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         "no-cache",
         "source",
         "sessions-from",
+        "root-prompts",
         "mode",
         "highlight",
         "timeout",
@@ -8561,6 +8569,7 @@ async fn execute_cli(
                     highlight,
                     source,
                     sessions_from,
+                    root_prompts,
                     mode,
                     approximate,
                     model,
@@ -8685,6 +8694,7 @@ async fn execute_cli(
                         highlight,
                         source,
                         sessions_from,
+                        root_prompts,
                         eff_mode,
                         semantic_opts,
                         refresh,
@@ -30719,6 +30729,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "    --aggregate F1,F2 Server-side aggregation by fields (agent,workspace,date,match_type)".to_string(),
             "                      Returns buckets with counts. Reduces tokens by ~99% for overview queries".to_string(),
             "    --mode lexical|semantic|hybrid  Search mode (default: hybrid; hybrid fails open to lexical when semantic assets are unavailable)".to_string(),
+            "    --root-prompts    Filter to root-session human prompts only (exclude synthetic/generated messages, non-user roles, and child/subagent sessions)".to_string(),
             "    --no-maintenance  Strict read-only search: never joins/spawns index maintenance or a daemon; conflicts with --refresh and --daemon".to_string(),
             "    --robot-meta     Include readiness, requested/realized mode, semantic refinement, fallback tier/reason, cursor, and timing metadata".to_string(),
             "  cass pack <query> [--robot] [--max-tokens N] [--limit N]".to_string(),
@@ -36108,6 +36119,7 @@ fn run_cli_search(
     highlight: bool,
     source: Option<String>,
     sessions_from: Option<String>,
+    root_prompts: bool,
     mode: Option<crate::search::query::SearchMode>,
     semantic_opts: SemanticSearchOptions,
     refresh: bool,
@@ -36182,6 +36194,7 @@ fn run_cli_search(
         agents: normalize_agent_filters(agents)?.into_iter().collect(),
         created_from: time_filter.since,
         created_to: time_filter.until,
+        root_prompts_only: root_prompts,
         ..Default::default()
     };
     if !workspaces.is_empty() {
@@ -36355,6 +36368,7 @@ fn run_cli_search(
             }
         }
         for (flag, enabled) in [
+            ("root-prompts", root_prompts),
             ("no-maintenance", no_maintenance),
             ("robot-meta", robot_meta),
             ("explain", explain),
@@ -41216,6 +41230,7 @@ fn search_effective_interpretation(
             "workspaces": workspaces,
             "source": filters.source_filter.to_string(),
             "sessions_from_paths": sessions_from_paths,
+            "root_prompts": filters.root_prompts_only,
         },
         "auto_corrections": interpretation.corrections,
     });
@@ -109057,7 +109072,8 @@ fn response_schema_search_effective() -> serde_json::Value {
                     "agents": { "type": "array", "items": { "type": "string" } },
                     "workspaces": { "type": "array", "items": { "type": "string" } },
                     "source": { "type": "string" },
-                    "sessions_from_paths": { "type": ["integer", "null"] }
+                    "sessions_from_paths": { "type": ["integer", "null"] },
+                    "root_prompts": { "type": "boolean" }
                 }
             },
             "daemon": {
@@ -137339,6 +137355,29 @@ mod subcommand_robot_output_tests {
                     .is_err(),
                 "a read-only search cannot authorize daemon auto-spawn"
             );
+        });
+    }
+
+    #[test]
+    fn gh613_root_prompts_search_flag_defaults_false_and_parses() {
+        run_on_large_stack(|| {
+            let default_cli =
+                Cli::try_parse_from(["cass", "search", "maple", "--json"]).expect("default parse");
+            let Some(Commands::Search { root_prompts, .. }) = default_cli.command else {
+                panic!("expected search command");
+            };
+            assert!(
+                !root_prompts,
+                "default search must keep all message kinds searchable"
+            );
+
+            let filtered_cli =
+                Cli::try_parse_from(["cass", "search", "maple", "--root-prompts", "--json"])
+                    .expect("parse --root-prompts");
+            let Some(Commands::Search { root_prompts, .. }) = filtered_cli.command else {
+                panic!("expected search command");
+            };
+            assert!(root_prompts);
         });
     }
 }

@@ -533,6 +533,10 @@ fn conversation_is_subagent(conversation: &NormalizedConversation) -> bool {
                 .pointer("/shelley/parent_conversation_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|parent| !parent.trim().is_empty()))
+        || (conversation.agent_slug == "opencode"
+            && crate::connectors::opencode::metadata_parent_id_state(&conversation.metadata)
+                .flatten()
+                .is_some())
 }
 
 fn should_skip_subagent(conversation: &NormalizedConversation) -> bool {
@@ -593,6 +597,46 @@ mod subagent_skip_tests {
         conversation.metadata["source"] = serde_json::json!("other");
         assert!(!conversation_is_subagent(&conversation));
         conversation.metadata["source"] = serde_json::json!("shelley");
+        conversation.agent_slug = "codex".into();
+        assert!(!conversation_is_subagent(&conversation));
+    }
+
+    #[test]
+    fn gh613_opencode_subagent_requires_non_empty_parent_id() {
+        let mut conversation = NormalizedConversation {
+            agent_slug: "opencode".into(),
+            external_id: Some("ses_child".into()),
+            title: Some("Child".into()),
+            workspace: Some("/work".into()),
+            source_path: "/home/u/.local/share/opencode/opencode.db/ses_child".into(),
+            started_at: None,
+            ended_at: None,
+            messages: Vec::new(),
+            metadata: serde_json::json!({
+                "session_id": "ses_child",
+                "source": "sqlite",
+                "parent_id": "ses_root"
+            }),
+        };
+        assert!(conversation_is_subagent(&conversation));
+        for parent in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(42),
+        ] {
+            conversation.metadata["parent_id"] = parent;
+            assert!(!conversation_is_subagent(&conversation));
+        }
+        conversation.metadata = serde_json::json!({
+            "session_id": "ses_root",
+            "source": "sqlite"
+        });
+        assert!(!conversation_is_subagent(&conversation));
+        conversation.metadata = serde_json::json!({
+            "session_id": "ses_child",
+            "parent_id": "ses_root"
+        });
         conversation.agent_slug = "codex".into();
         assert!(!conversation_is_subagent(&conversation));
     }

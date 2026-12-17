@@ -1116,6 +1116,17 @@
           "required": false
         },
         {
+          "name": "root-prompts",
+          "description": "Filter to root-session human prompts only (exclude synthetic/generated messages, non-user roles, and child/subagent sessions). Default search keeps all message kinds searchable",
+          "arg_type": "flag",
+          "required": false,
+          "default": "false",
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "mode",
           "description": "Search mode: hybrid-preferred (default), lexical, or semantic",
           "arg_type": "option",
@@ -32713,6 +32724,9 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "root_prompts": {
+                      "type": "boolean"
                     }
                   }
                 },
@@ -33969,6 +33983,9 @@
                         "integer",
                         "null"
                       ]
+                    },
+                    "root_prompts": {
+                      "type": "boolean"
                     }
                   }
                 },

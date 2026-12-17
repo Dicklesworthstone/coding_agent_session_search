@@ -60515,6 +60515,14 @@
                                               }
                                             }
                                           }
+                                        },
+                                        "root_prompts": {
+                                          "type": "object",
+                                          "properties": {
+                                            "type": {
+                                              "type": "string"
+                                            }
+                                          }
                                         }
                                       }
                                     }
@@ -63412,6 +63420,14 @@
                                               "items": {
                                                 "type": "string"
                                               }
+                                            }
+                                          }
+                                        },
+                                        "root_prompts": {
+                                          "type": "object",
+                                          "properties": {
+                                            "type": {
+                                              "type": "string"
                                             }
                                           }
                                         }

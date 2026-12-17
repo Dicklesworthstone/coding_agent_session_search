@@ -1566,6 +1566,25 @@ fn deserialize_msgpack_to_json(bytes: &[u8]) -> serde_json::Value {
     })
 }
 
+/// Decode a JSON/MessagePack column pair (`metadata_json` + `metadata_bin` or
+/// `extra_json` + `extra_bin`), preferring the modern MessagePack binary column
+/// over the legacy JSON text column.
+pub(crate) fn decode_json_or_msgpack(
+    json_text: Option<&str>,
+    bin: Option<&[u8]>,
+) -> Option<serde_json::Value> {
+    if let Some(bytes) = bin
+        && !bytes.is_empty()
+        && let Ok(value) = rmp_serde::from_slice::<serde_json::Value>(bytes)
+    {
+        return Some(value);
+    }
+    json_text
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+}
+
 /// Read metadata from a frankensqlite Row, preferring binary (msgpack) over JSON.
 fn franken_read_metadata_compat(
     row: &FrankenRow,
