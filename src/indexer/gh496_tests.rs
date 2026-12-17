@@ -53,6 +53,10 @@ fn gh496_insert_conversation(
     messages: usize,
     body_bytes: usize,
 ) -> i64 {
+    gh496_store_conversation(storage, &gh496_conversation(sequence, messages, body_bytes))
+}
+
+fn gh496_store_conversation(storage: &FrankenStorage, conversation: &Conversation) -> i64 {
     let agent_id = storage
         .ensure_agent(&Agent {
             id: None,
@@ -66,11 +70,7 @@ fn gh496_insert_conversation(
         .ensure_workspace(Path::new("/workspace/gh496"), None)
         .unwrap();
     storage
-        .insert_conversation_tree(
-            agent_id,
-            Some(workspace_id),
-            &gh496_conversation(sequence, messages, body_bytes),
-        )
+        .insert_conversation_tree(agent_id, Some(workspace_id), conversation)
         .unwrap()
         .conversation_id
 }
@@ -146,13 +146,22 @@ fn gh496_stage_prefix(db_path: &Path, index_path: &Path, conversations: usize) {
 }
 
 fn gh496_fixture() -> Gh496Fixture {
+    gh496_fixture_with_origin(None)
+}
+
+fn gh496_fixture_with_origin(remote_host: Option<&str>) -> Gh496Fixture {
     let tmp = TempDir::new().unwrap();
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
     let db_path = data_dir.join("agent_search.db");
     let storage = FrankenStorage::open(&db_path).unwrap();
     ensure_fts_schema(&storage);
-    let first_conversation_id = gh496_insert_conversation(&storage, 0, 2, 32);
+    let mut first = gh496_conversation(0, 2, 32);
+    if let Some(host) = remote_host {
+        first.source_id = "mirror".into();
+        first.origin_host = Some(host.into());
+    }
+    let first_conversation_id = gh496_store_conversation(&storage, &first);
     gh496_insert_conversation(&storage, 1, 2, 32);
     drop(storage);
     rebuild_tantivy_from_db(&db_path, &data_dir, 2, None).unwrap();
@@ -288,6 +297,67 @@ fn gh496_append_resume_retains_native_work_and_matches_fresh_search() {
             "resumption and a fresh generation disagree for {query}"
         );
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn gh568_retry_retains_an_unclaimed_manifest_and_the_committed_prefix() -> anyhow::Result<()> {
+    let fixture = gh496_fixture();
+    let scratch = staged_lexical_rebuild_scratch_path(&fixture.index_path);
+    let segments = gh496_segments(&scratch);
+    let loaded = frankensearch::quill::load_manifest_pair(&scratch)?;
+    let next = loaded.manifest.generation + 1;
+    let name = format!(".tmp-manifest-{next}");
+    let sidecar = format!("{name}.fec");
+    // Simulate interruption between prepare_manifest_temp and claim. No
+    // committed document, generation claim or publication slot is changed.
+    fs::write(scratch.join(&name), b"interrupted proposal")?;
+    fs::write(scratch.join(&sidecar), b"retained sidecar")?;
+    gh496_append(&fixture);
+    let outcome = rebuild_tantivy_from_db(&fixture.db_path, &fixture.data_dir, 3, None)?;
+    anyhow::ensure!(outcome.observed_conversations == 3 && outcome.indexed_docs == 7);
+    gh496_assert_segments_retained(&fixture.index_path, &segments);
+    gh496_assert_exact(&fixture, 3);
+    let mut retained = 0;
+    for entry in fs::read_dir(scratch.parent().context("missing fixture parent")?)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lexical-rebuild-quarantine-")
+            && entry.path().join(&name).is_file()
+        {
+            anyhow::ensure!(fs::read(entry.path().join(&name))? == b"interrupted proposal");
+            anyhow::ensure!(fs::read(entry.path().join(&sidecar))? == b"retained sidecar");
+            retained += 1;
+        }
+    }
+    anyhow::ensure!(retained == 1);
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn gh568_manifest_recovery_rejects_live_writers_claims_and_nonfiles() -> anyhow::Result<()> {
+    let fixture = gh496_fixture();
+    let live = &fixture.index_path;
+    let writer = TantivyIndex::open_or_create(live)?;
+    anyhow::ensure!(lexical_publish::retain_unclaimed_manifest(live, &writer).is_err());
+    drop(writer);
+    let scratch = staged_lexical_rebuild_scratch_path(live);
+    let writer = TantivyIndex::open_or_create(&scratch)?;
+    let snapshot = writer.committed_snapshot()?;
+    let next = snapshot.loaded_manifest().manifest.generation + 1;
+    let temp = scratch.join(format!(".tmp-manifest-{next}"));
+    fs::write(&temp, b"leave this proposal alone")?;
+    fs::create_dir(scratch.join(format!(".tmp-manifest-{next}.fec")))?;
+    let error = lexical_publish::retain_unclaimed_manifest(live, &writer).unwrap_err();
+    anyhow::ensure!(error.to_string().contains("non-file"));
+    fs::write(scratch.join(format!("gen-{next}.claim")), [])?;
+    let error = lexical_publish::retain_unclaimed_manifest(live, &writer).unwrap_err();
+    anyhow::ensure!(error.to_string().contains("writer claim"));
+    anyhow::ensure!(fs::read(temp)? == b"leave this proposal alone");
+    Ok(())
 }
 
 #[test]
@@ -752,7 +822,34 @@ fn gh496_first_publish_failure_recovers_scratch_only_checkpoint_after_growth() {
 
 #[test]
 #[serial_test::serial]
+fn gh496_local_host_debris_never_changes_the_indexed_origin() -> anyhow::Result<()> {
+    let fixture = gh496_fixture();
+    let segments = gh496_segments(&staged_lexical_rebuild_scratch_path(&fixture.index_path));
+    let storage = FrankenStorage::open(&fixture.db_path)?;
+    anyhow::ensure!(
+        storage
+            .raw()
+            .execute("UPDATE conversations SET origin_host = 'changed-host' WHERE id = 1")?
+            == 1
+    );
+    drop(storage);
+    rebuild_tantivy_from_db(&fixture.db_path, &fixture.data_dir, 2, None)?;
+    gh496_assert_segments_retained(&fixture.index_path, &segments);
+    gh496_assert_exact(&fixture, 2);
+    let documents = gh496_documents(&fixture.db_path);
+    anyhow::ensure!(documents.len() == 4);
+    for doc in documents {
+        anyhow::ensure!(doc.source_id == LOCAL_SOURCE_ID && doc.origin_host.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
 fn gh496_edits_deletions_and_identity_changes_refuse_prefix_reuse() {
+    // Only a remote conversation projects origin_host. Establish that source
+    // before staging so the mutation changes the host alone.
+    const CHANGE_HOST: &str = "UPDATE conversations SET origin_host = 'changed-host' WHERE id = 1";
     for mutation in [
         "UPDATE messages SET content = 'growthproof replacementbody' WHERE conversation_id = 1 AND idx = 0",
         "DELETE FROM messages WHERE conversation_id = 1 AND idx = 0",
@@ -761,11 +858,12 @@ fn gh496_edits_deletions_and_identity_changes_refuse_prefix_reuse() {
         "UPDATE conversations SET title = 'Changed indexed title' WHERE id = 1",
         "UPDATE conversations SET source_path = '/archive/replaced.jsonl' WHERE id = 1",
         "UPDATE conversations SET source_id = 'other-source' WHERE id = 1",
-        "UPDATE conversations SET origin_host = 'changed-host' WHERE id = 1",
+        CHANGE_HOST,
         "UPDATE workspaces SET path = '/workspace/changed' WHERE path = '/workspace/gh496'",
         "UPDATE agents SET slug = 'changed-agent' WHERE slug = 'codex'",
     ] {
-        let fixture = gh496_fixture();
+        let fixture =
+            gh496_fixture_with_origin((mutation == CHANGE_HOST).then_some("initial-host"));
         assert_eq!(fixture.first_conversation_id, 1);
         let live_manifest = fs::read(fixture.index_path.join("MANIFEST")).unwrap();
         let storage = FrankenStorage::open(&fixture.db_path).unwrap();
@@ -1338,28 +1436,41 @@ fn gh496_temporarily_missing_archive_preserves_candidate_for_growth_recovery() {
 
 #[test]
 #[serial_test::serial]
-fn gh496_replaced_archive_at_same_path_is_not_the_checkpoint_archive() {
+fn gh496_replaced_archive_at_same_path_is_not_the_checkpoint_archive() -> anyhow::Result<()> {
     let fixture = gh496_fixture();
-    let state = load_lexical_rebuild_state(&fixture.index_path)
-        .unwrap()
-        .unwrap();
+    let state = load_lexical_rebuild_state(&fixture.index_path)?.context("missing checkpoint")?;
     assert!(lexical_resume::eligible(&state, &fixture.db_path));
     let preserved = fixture._tmp.path().join("old-archive");
-    fs::create_dir_all(&preserved).unwrap();
-    for suffix in ["", "-wal", "-shm"] {
-        let source = PathBuf::from(format!("{}{suffix}", fixture.db_path.display()));
-        if source.exists() {
-            fs::rename(&source, preserved.join(source.file_name().unwrap())).unwrap();
+    fs::create_dir_all(&preserved)?;
+    // Move the closed fixture's namespace records too. With a missing main
+    // file and the old identity still present, the engine refuses creation
+    // before lexical admission can inspect the replacement.
+    for suffix in [
+        "",
+        "-wal",
+        "-shm",
+        "-wal-cert",
+        "-wal-cert-head",
+        "-fsqlite-ns-gate",
+        "-fsqlite-ns-use",
+        ".fsqlite-migration-state",
+    ] {
+        let source = crate::storage::sqlite::database_sidecar_path(&fixture.db_path, suffix);
+        if source.try_exists()? {
+            let name = source.file_name().context("missing fixture file name")?;
+            fs::rename(&source, preserved.join(name))?;
         }
     }
-    let replacement = FrankenStorage::open(&fixture.db_path).unwrap();
+    let replacement = FrankenStorage::open(&fixture.db_path)?;
     ensure_fts_schema(&replacement);
     gh496_insert_conversation(&replacement, 0, 2, 32);
     gh496_insert_conversation(&replacement, 1, 2, 32);
     drop(replacement);
+    anyhow::ensure!(!lexical_resume::checked_eligible(&state, &fixture.db_path)?);
     assert!(!lexical_resume::eligible(&state, &fixture.db_path));
-    rebuild_tantivy_from_db(&fixture.db_path, &fixture.data_dir, 2, None).unwrap();
+    rebuild_tantivy_from_db(&fixture.db_path, &fixture.data_dir, 2, None)?;
     gh496_assert_exact(&fixture, 2);
+    Ok(())
 }
 
 #[test]

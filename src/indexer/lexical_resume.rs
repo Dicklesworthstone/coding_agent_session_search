@@ -1184,6 +1184,7 @@ fn run_inner(
             state.indexed_docs,
         )));
     }
+    super::lexical_publish::retain_unclaimed_manifest(index_path, &index)?;
 
     let epoch = ArchiveEpoch::capture(db_path)?;
     let current_binding = Binding::capture(db_path)?
@@ -1362,7 +1363,9 @@ fn run_inner(
         evidence.document_count == indexed_docs as u64,
         "lexical recovery evidence omits retained documents"
     );
-    let manifest = publication.run("persist_recovered_generation", || {
+    // The same manifest write can fail on initial publication or a retry.
+    // Keep its phase stable in the CLI and the durable failure report.
+    let manifest = publication.run("persist_generation_manifest", || {
         super::persist_lexical_rebuild_generation_artifacts(
             &candidate_path,
             &state.db.storage_fingerprint,
@@ -1372,6 +1375,7 @@ fn run_inner(
             indexed_docs,
             &evidence,
         )
+        .context("certifying the recovered lexical generation")
     })?;
     state.db.total_conversations = total_conversations;
     state.db.total_messages = observed_messages;

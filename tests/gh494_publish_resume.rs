@@ -90,12 +90,26 @@ fn copy_directory(source: &Path, destination: &Path) {
     }
 }
 
-fn stage_published_index(index: &Path) -> PathBuf {
+fn copy_published_index(index: &Path) -> PathBuf {
     let name = index.file_name().unwrap().to_str().unwrap();
     let staged = index.with_file_name(format!(".{name}.rebuild-staging"));
     copy_directory(index, &staged);
     std::fs::write(staged.join("gh494-candidate-marker"), "candidate").unwrap();
     staged
+}
+
+fn stage_published_index(index: &Path) -> anyhow::Result<PathBuf> {
+    let staged = copy_published_index(index);
+    // The completed live checkpoint records a shared writer. Only an
+    // explicitly staged writer can bind its cursor to this scratch sibling.
+    let path = index.join(CHECKPOINT);
+    let mut checkpoint = read_json(&path);
+    let mode = checkpoint
+        .get_mut("execution_mode")
+        .ok_or_else(|| anyhow::anyhow!("checkpoint lacks a writer mode"))?;
+    *mode = Value::String("staged_single_index".into());
+    write_json(&path, &checkpoint);
+    Ok(staged)
 }
 
 fn plant_eof_checkpoint(index: &Path) {
@@ -181,9 +195,9 @@ fn assert_certified_and_searches_are_read_only(home: &Path, data_dir: &Path, ind
 }
 
 #[test]
-fn gh494_staged_eof_checkpoint_finishes_publish_instead_of_returning_early() {
+fn gh494_staged_eof_checkpoint_finishes_publish_instead_of_returning_early() -> anyhow::Result<()> {
     let (tmp, data_dir, index) = fixture();
-    let staged = stage_published_index(&index);
+    let staged = stage_published_index(&index)?;
     plant_eof_checkpoint(&index);
     assert_index_success(&full_index(tmp.path(), &data_dir));
     assert!(
@@ -192,6 +206,42 @@ fn gh494_staged_eof_checkpoint_finishes_publish_instead_of_returning_early() {
     );
     assert!(index.join("gh494-candidate-marker").is_file());
     assert_certified_and_searches_are_read_only(tmp.path(), &data_dir, &index);
+    Ok(())
+}
+
+#[test]
+fn gh494_shared_writer_cursor_cannot_authorize_an_unbound_copy() -> anyhow::Result<()> {
+    let (tmp, data_dir, index) = fixture();
+    let staged = copy_published_index(&index);
+    plant_eof_checkpoint(&index);
+    let checkpoint = read_json(&index.join(CHECKPOINT));
+    anyhow::ensure!(
+        checkpoint.get("execution_mode").and_then(Value::as_str) == Some("shared_writer")
+    );
+    assert_index_success(&full_index(tmp.path(), &data_dir));
+    let marker = "gh494-candidate-marker";
+    anyhow::ensure!(!staged.try_exists()? && !index.join(marker).try_exists()?);
+    let mut retained = 0;
+    let parent = index
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing index parent"))?;
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".lexical-rebuild-quarantine-")
+        {
+            let path = entry.path().join("index").join(marker);
+            if path.try_exists()? {
+                anyhow::ensure!(std::fs::read(path)? == b"candidate");
+                retained += 1;
+            }
+        }
+    }
+    anyhow::ensure!(retained == 1);
+    assert_certified_and_searches_are_read_only(tmp.path(), &data_dir, &index);
+    Ok(())
 }
 
 #[test]
@@ -379,7 +429,8 @@ fn gh494_interrupted_rebuild_keeps_certified_prior_searches_available() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn gh494_killed_after_atomic_swap_remains_searchable_without_inline_rebuild() {
+fn gh494_killed_after_atomic_swap_remains_searchable_without_inline_rebuild() -> anyhow::Result<()>
+{
     use std::fs::File;
     use std::process::{Child, Stdio};
     use std::time::Instant;
@@ -394,7 +445,7 @@ fn gh494_killed_after_atomic_swap_remains_searchable_without_inline_rebuild() {
     }
 
     let (tmp, data_dir, index) = fixture();
-    let staged = stage_published_index(&index);
+    let staged = stage_published_index(&index)?;
     plant_eof_checkpoint(&index);
     let sentinel = tmp.path().join("swap-committed.json");
     let log_path = tmp.path().join("killed-indexer.log");
@@ -450,4 +501,5 @@ fn gh494_killed_after_atomic_swap_remains_searchable_without_inline_rebuild() {
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     assert_certified_and_searches_are_read_only(tmp.path(), &data_dir, &index);
+    Ok(())
 }

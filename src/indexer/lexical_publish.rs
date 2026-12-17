@@ -15,6 +15,73 @@ mod failure_evidence;
 
 const LAST_FAILURE_FILE: &str = ".lexical-rebuild-last-failure.json";
 
+fn reserve_quarantine(parent: &Path) -> Result<PathBuf> {
+    // Keep before the first rename so a later error cannot destroy evidence.
+    Ok(tempfile::Builder::new()
+        .prefix(".lexical-rebuild-quarantine-")
+        .tempdir_in(parent)
+        .context("reserving a lexical rebuild quarantine directory")?
+        .keep())
+}
+
+/// Quill writes the proposed MANIFEST before creating its generation claim.
+/// Writer admission recovers claimed interruptions. A stop between these two
+/// writes leaves an unclaimed temp that can reject every different proposal.
+/// Keep the admitted prefix and retain just that abandoned proposal off-live.
+pub(super) fn retain_unclaimed_manifest(
+    live: &Path,
+    writer: &crate::search::tantivy::TantivyIndex,
+) -> Result<()> {
+    let staged = writer.path();
+    anyhow::ensure!(
+        staged == super::staged_lexical_rebuild_scratch_path(live),
+        "manifest recovery requires the admitted off-live writer"
+    );
+    let snapshot = writer.committed_snapshot()?;
+    let generation = snapshot.loaded_manifest().manifest.generation;
+    let next = generation
+        .checked_add(1)
+        .context("lexical generation exhausted")?;
+    let regular = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "unexpected non-file at {}",
+                    path.display()
+                );
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+        }
+    };
+    let name = format!(".tmp-manifest-{next}");
+    let temp = staged.join(&name);
+    if !regular(&temp)? {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !regular(&staged.join(format!("gen-{next}.claim")))?,
+        "generation {next} still has a Quill writer claim"
+    );
+    let sidecar = staged.join(format!("{name}.fec"));
+    let has_sidecar = regular(&sidecar)?;
+    let quarantine = reserve_quarantine(staged.parent().context("missing lexical parent")?)?;
+    super::sync_parent_directory(&quarantine)?;
+    // Move a sidecar first so an interruption never leaves it attached to a
+    // future proposal with the same generation number.
+    if has_sidecar {
+        std::fs::rename(&sidecar, quarantine.join(format!("{name}.fec")))?;
+    }
+    let retained = quarantine.join(name);
+    std::fs::rename(&temp, &retained)?;
+    super::sync_parent_directory(&retained)?;
+    super::sync_parent_directory(&temp)?;
+    tracing::warn!(path = %retained.display(), "retained unclaimed staged Quill manifest");
+    Ok(())
+}
+
 /// Retain a failed off-live candidate before replaying from zero. The caller
 /// holds the index-run lock and must never pass the currently served directory.
 /// Quarantine names are deliberately outside the orphan-staging GC allowlist.
@@ -33,13 +100,7 @@ pub(super) fn quarantine_incomplete_candidate(candidate: &Path) -> Result<PathBu
     let parent = candidate
         .parent()
         .context("lexical candidate has no parent")?;
-    // Keep BEFORE the rename: unwinding after any subsequent I/O failure must
-    // never let a TempDir destructor delete the only retained failure evidence.
-    let quarantine = tempfile::Builder::new()
-        .prefix(".lexical-rebuild-quarantine-")
-        .tempdir_in(parent)
-        .context("reserving a lexical rebuild quarantine directory")?
-        .keep();
+    let quarantine = reserve_quarantine(parent)?;
     std::fs::rename(candidate, quarantine.join("index")).with_context(|| {
         format!(
             "retaining failed lexical candidate {} in {}",
