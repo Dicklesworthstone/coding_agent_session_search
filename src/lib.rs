@@ -428,6 +428,12 @@ pub enum Commands {
         /// Force lexical index rebuild even if schema matches
         #[arg(long, default_value_t = false, visible_alias = "force")]
         force_rebuild: bool,
+        /// Reconcile deferred sources whose current transcript projection
+        /// differs from archived canonical rows (for example after an archive
+        /// migration, GH #593). Only complete, inactive, non-empty sources are
+        /// reconciled in place; already-matching conversations stay untouched.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["reconcile_conversation", "gc", "watch"])]
+        reconcile_sources: bool,
         /// Targeted, idempotent lexical reconcile for ONE canonical
         /// conversation id (gh#382 partial-prefix recovery): upserts the
         /// conversation's full capped message set under stable document
@@ -8488,6 +8494,7 @@ async fn execute_cli(
                 Commands::Index {
                     full,
                     force_rebuild,
+                    reconcile_sources,
                     reconcile_conversation,
                     gc,
                     watch,
@@ -8523,6 +8530,7 @@ async fn execute_cli(
                         cli.db.clone(),
                         full,
                         force_rebuild,
+                        reconcile_sources,
                         watch,
                         watch_once,
                         watch_interval,
@@ -23617,6 +23625,10 @@ struct StateDbSnapshot {
     /// the last reason. `None` streak when the last run did not defer.
     lexical_repair_deferred_runs: Option<i64>,
     lexical_repair_deferred_reason: Option<String>,
+    /// GH #593: bounded summary of sources deferred pending canonical
+    /// reconciliation on the latest non-watch index run. `None` when none.
+    canonical_reconciliation_deferred:
+        Option<crate::storage::sqlite::DeferredReconciliationSummary>,
     /// GH #538: a durable watch retry can outlive the process that created
     /// it, even when last_indexed_at is recent and the live watcher holds a
     /// healthy lease. This is source-root debt, not a known session count.
@@ -24259,6 +24271,14 @@ fn probe_state_db_strict_worker(
         .filter(|runs| *runs > 0);
     snapshot.lexical_repair_deferred_reason =
         meta_value("lexical_repair_deferred_reason").filter(|detail| !detail.is_empty());
+    snapshot.canonical_reconciliation_deferred =
+        meta_value(crate::storage::sqlite::CANONICAL_RECONCILIATION_DEFERRED_META_KEY)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| {
+                serde_json::from_str::<crate::storage::sqlite::DeferredReconciliationSummary>(&raw)
+                    .ok()
+            })
+            .filter(|summary| summary.total_sources > 0);
 
     // Use the same strict reader and hard deadline as the watermarks. A
     // migration commits before its meta marker is advanced, so report both.
@@ -25529,6 +25549,7 @@ fn state_meta_json_inner(
     let fallback_fts_repair_pending = db_snapshot.fallback_repair_pending.clone();
     let lexical_repair_deferred_runs = db_snapshot.lexical_repair_deferred_runs;
     let lexical_repair_deferred_reason = db_snapshot.lexical_repair_deferred_reason.clone();
+    let canonical_reconciliation_deferred = db_snapshot.canonical_reconciliation_deferred.clone();
 
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
     let lexical_index_initialized = crate::search::tantivy::searchable_index_exists(&index_path);
@@ -26227,6 +26248,15 @@ fn state_meta_json_inner(
                 "consecutive_runs": runs,
                 "reason": lexical_repair_deferred_reason,
             }),
+        );
+    }
+    if let Some(deferred) = canonical_reconciliation_deferred
+        && deferred.total_sources > 0
+        && let Some(index) = state.get_mut("index").and_then(|v| v.as_object_mut())
+    {
+        index.insert(
+            "canonical_reconciliation_deferred".to_string(),
+            serde_json::to_value(deferred).unwrap_or(serde_json::Value::Null),
         );
     }
     state
@@ -30783,6 +30813,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "                    Add --rebuild-profile bounded for a single-core, low-memory lexical rebuild of a wedged or".to_string(),
             "                    memory-starved archive; explicit CASS_TANTIVY_REBUILD_* values still win, and --json".to_string(),
             "                    reports the values used under rebuild_profile.".to_string(),
+            "                    Add --reconcile-sources (with --full or --watch-once <path>) to reconcile deferred sources whose".to_string(),
+            "                    current transcript projection differs from archived canonical rows (only complete, inactive files).".to_string(),
             "                    From another shell: `cass status --json` shows live progress.".to_string(),
             "  cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]"
                 .to_string(),
@@ -92732,9 +92764,13 @@ fn run_status(
             // derived from the cheap ingest-quarantine counts above so health and
             // status agree. `quarantine` (above) is the deep, budget-shed scan.
             "search_completeness": serde_json::to_value(
-                crate::search::quarantine_status::project_search_completeness(
+                crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                     quarantined_conversations,
                     ingest_quarantine_critical,
+                    state
+                        .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
                 ),
             )
             .unwrap_or(serde_json::Value::Null),
@@ -93378,9 +93414,13 @@ fn run_triage(
         triage_uninspected_search_completeness(&recovery_probe)
     } else {
         let mut completeness = serde_json::to_value(
-            crate::search::quarantine_status::project_search_completeness(
+            crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                 quarantined_conversations,
                 ingest_quarantine_critical,
+                state
+                    .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
             ),
         )
         .unwrap_or(serde_json::Value::Null);
@@ -94329,9 +94369,13 @@ fn run_health(
             // so the cheap health surface never contradicts status on whether
             // quarantine makes search incomplete.
             "search_completeness": serde_json::to_value(
-                crate::search::quarantine_status::project_search_completeness(
+                crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                     quarantined_conversations,
                     ingest_quarantine_critical,
+                    state
+                        .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
                 ),
             )
             .unwrap_or(serde_json::Value::Null),
@@ -95158,6 +95202,81 @@ mod cli_read_db_tests {
         assert!(
             cleared.pointer("/index/lexical_repair_deferred").is_none(),
             "clearing the streak must omit the field again"
+        );
+    }
+
+    /// GH #593: deferred canonical source reconciliation debt is persisted in
+    /// `meta`, surfaced additively under `/index/canonical_reconciliation_deferred`,
+    /// and omitted again once cleared after reconciliation succeeds.
+    #[test]
+    fn state_meta_surfaces_deferred_canonical_reconciliation_and_clears() {
+        let (temp, db_path) = seed_cli_db();
+
+        let clean = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert!(
+            clean
+                .pointer("/index/canonical_reconciliation_deferred")
+                .is_none(),
+            "canonical_reconciliation_deferred must be omitted when zero sources are deferred"
+        );
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
+            let mut by_connector = std::collections::BTreeMap::new();
+            by_connector.insert("claude".to_string(), 2usize);
+            by_connector.insert("codex".to_string(), 1usize);
+            let summary = crate::storage::sqlite::DeferredReconciliationSummary {
+                total_sources: 3,
+                by_connector,
+                sample_paths: vec![
+                    "/tmp/claude/a.jsonl".to_string(),
+                    "/tmp/codex/b.jsonl".to_string(),
+                ],
+            };
+            storage
+                .record_canonical_reconciliation_deferred(&summary)
+                .expect("record deferred reconciliation");
+            assert_eq!(
+                storage
+                    .read_canonical_reconciliation_deferred()
+                    .expect("read deferred reconciliation"),
+                Some(summary)
+            );
+            drop(storage);
+        }
+
+        let deferred = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert_eq!(
+            deferred.pointer("/index/canonical_reconciliation_deferred/total_sources"),
+            Some(&serde_json::json!(3)),
+            "deferred source count must surface in state meta: {deferred}"
+        );
+        assert_eq!(
+            deferred.pointer("/index/canonical_reconciliation_deferred/by_connector/claude"),
+            Some(&serde_json::json!(2)),
+            "per-connector breakdown must surface in state meta: {deferred}"
+        );
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
+            storage
+                .clear_canonical_reconciliation_deferred()
+                .expect("clear deferred reconciliation");
+            assert_eq!(
+                storage
+                    .read_canonical_reconciliation_deferred()
+                    .expect("read cleared deferred reconciliation"),
+                None
+            );
+            drop(storage);
+        }
+
+        let cleared = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert!(
+            cleared
+                .pointer("/index/canonical_reconciliation_deferred")
+                .is_none(),
+            "clearing deferred reconciliation debt must omit the field again"
         );
     }
 
@@ -118137,6 +118256,7 @@ fn run_index_with_data(
     db_override: Option<PathBuf>,
     full: bool,
     force_rebuild: bool,
+    reconcile_sources: bool,
     watch: bool,
     watch_once: Option<Vec<PathBuf>>,
     watch_interval: u64,
@@ -118221,6 +118341,9 @@ fn run_index_with_data(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         full.hash(&mut hasher);
         force_rebuild.hash(&mut hasher);
+        if reconcile_sources {
+            true.hash(&mut hasher);
+        }
         watch.hash(&mut hasher);
         semantic.hash(&mut hasher);
         build_hnsw.hash(&mut hasher);
@@ -118432,7 +118555,9 @@ fn run_index_with_data(
     let previous_background_semantic_delta =
         (background && !semantic).then(|| indexer::set_background_semantic_delta_enabled(true));
     let index_handle = index_worker_thread_builder()
-        .spawn(move || indexer::run_cli_index(opts_clone, mirror_source_ids))
+        .spawn(move || {
+            indexer::run_cli_index_with_reconcile(opts_clone, mirror_source_ids, reconcile_sources)
+        })
         .map_err(|error| CliError {
             code: 9,
             kind: CliErrorKind::Index.kind_str(),
@@ -131776,6 +131901,7 @@ fn run_sources_sync(
             Some(db_path.to_path_buf()),  // selected canonical archive
             false,                        // full
             false,                        // force_rebuild
+            false,                        // reconcile_sources
             false,                        // watch
             None,                         // watch_once
             30,                           // watch_interval (default)
@@ -132060,6 +132186,7 @@ fn run_sources_reingest(
         Some(db_path.to_path_buf()),  // selected canonical archive
         full,                         // full rebuild if requested
         false,                        // force_rebuild
+        false,                        // reconcile_sources
         false,                        // watch
         None,                         // watch_once
         30,                           // watch_interval (default)

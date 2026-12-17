@@ -256,10 +256,25 @@ pub(crate) fn project_search_completeness(
     quarantined_conversations: u64,
     circuit_breaker_active: bool,
 ) -> SearchCompleteness {
+    project_search_completeness_with_reconciliation(
+        quarantined_conversations,
+        circuit_breaker_active,
+        0,
+    )
+}
+
+/// Project search completeness including sources deferred pending canonical
+/// reconciliation (GH #593). Output is byte-identical to
+/// [`project_search_completeness`] whenever `deferred_reconciliation_sources == 0`.
+pub(crate) fn project_search_completeness_with_reconciliation(
+    quarantined_conversations: u64,
+    circuit_breaker_active: bool,
+    deferred_reconciliation_sources: u64,
+) -> SearchCompleteness {
     // Coverage is degraded when conversations are excluded OR a recent burst
     // tripped the breaker (the breaker implies recent exclusions in practice).
-    let degraded = quarantined_conversations > 0 || circuit_breaker_active;
-    if !degraded {
+    let quarantine_degraded = quarantined_conversations > 0 || circuit_breaker_active;
+    if !quarantine_degraded && deferred_reconciliation_sources == 0 {
         return SearchCompleteness {
             quarantine_status: SearchCompletenessStatus::Ok,
             quarantined_conversations: 0,
@@ -271,9 +286,27 @@ pub(crate) fn project_search_completeness(
         };
     }
 
+    if !quarantine_degraded {
+        return SearchCompleteness {
+            quarantine_status: SearchCompletenessStatus::Ok,
+            quarantined_conversations: 0,
+            complete: false,
+            can_search: true,
+            coverage_suspect: false,
+            impact: format!(
+                "{deferred_reconciliation_sources} source(s) are deferred pending canonical reconciliation; newer or migrated messages from those sources are not yet reflected in search"
+            ),
+            next_command: "cass index --full --reconcile-sources --json".to_string(),
+        };
+    }
+
     let impact = if circuit_breaker_active {
         format!(
             "{quarantined_conversations} conversation(s) are quarantined and the ingest circuit breaker is active; search coverage is suspect until the watcher/source path is inspected"
+        )
+    } else if deferred_reconciliation_sources > 0 {
+        format!(
+            "{quarantined_conversations} conversation(s) are quarantined and {deferred_reconciliation_sources} source(s) are deferred pending canonical reconciliation; the rest of the archive is searchable"
         )
     } else {
         format!(
@@ -550,5 +583,21 @@ mod tests {
         assert!(json.contains("\"can_search\":true"));
         let parsed: SearchCompleteness = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, c);
+    }
+
+    #[test]
+    fn project_search_completeness_marks_deferred_reconciliation_incomplete() {
+        let deferred = project_search_completeness_with_reconciliation(0, false, 4);
+        assert_eq!(deferred.quarantine_status, SearchCompletenessStatus::Ok);
+        assert_eq!(deferred.quarantined_conversations, 0);
+        assert!(!deferred.complete);
+        assert!(deferred.can_search);
+        assert!(!deferred.coverage_suspect);
+        assert!(deferred.impact.contains("4 source(s)"));
+        assert!(deferred.next_command.contains("--reconcile-sources"));
+
+        let clean = project_search_completeness_with_reconciliation(0, false, 0);
+        assert_eq!(clean, project_search_completeness(0, false));
+        assert!(clean.complete);
     }
 }

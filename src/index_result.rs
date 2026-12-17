@@ -17,6 +17,13 @@ fn incomplete(scan_had_errors: bool, connectors: &[ConnectorStats]) -> bool {
     scan_had_errors || connectors.iter().any(|connector| connector.error.is_some())
 }
 
+fn deferred_reconciliation_total(connectors: &[ConnectorStats]) -> usize {
+    connectors
+        .iter()
+        .map(|connector| connector.deferred_reconciliation)
+        .sum()
+}
+
 pub(crate) fn require_complete_scan(
     scan_had_errors: bool,
     connectors: &[ConnectorStats],
@@ -24,11 +31,20 @@ pub(crate) fn require_complete_scan(
     if !incomplete(scan_had_errors, connectors) {
         return Ok(());
     }
+    let deferred_reconciliation = deferred_reconciliation_total(connectors);
+    let hint = if deferred_reconciliation > 0 {
+        format!(
+            "Inspect indexing_stats.connectors for deferred_reconciliation counts and deferred_reconciliation_sample paths ({deferred_reconciliation} source(s) deferred). If these sources reflect an archive migration or accepted transcript revision, reconcile them in bulk with 'cass index --full --reconcile-sources' (or 'cass index --watch-once <path> --reconcile-sources' for one source)."
+        )
+    } else {
+        "Inspect indexing_stats.connectors for rejected sources and their reasons. Resolve the reported source limitation and rerun indexing; completed source observations remain available for reuse. An oversized rollout is not fixed by retrying unchanged bytes.".into()
+    };
     Err(CliError {
         code: 9,
         kind: ErrorKind::Index.kind_str(),
-        message: "indexing retained completed work, but one or more source scans were incomplete".into(),
-        hint: Some("Inspect indexing_stats.connectors for rejected sources and their reasons. Resolve the reported source limitation and rerun indexing; completed source observations remain available for reuse. An oversized rollout is not fixed by retrying unchanged bytes.".into()),
+        message: "indexing retained completed work, but one or more source scans were incomplete"
+            .into(),
+        hint: Some(hint),
         // The invocation can be retried without rolling back committed work.
         // Individual source errors retain their own remediation requirements.
         retryable: true,
@@ -54,11 +70,18 @@ pub(crate) fn annotate_partial_scan(
         .filter(|connector| connector.error.is_some())
         .map(|connector| connector.name.as_str())
         .collect();
+    let deferred_reconciliation = deferred_reconciliation_total(connectors);
     fields.insert("success".into(), json!(false));
     fields.insert("partial".into(), json!(true));
     fields.insert("coverage_status".into(), json!("incomplete"));
     fields.insert("scan_had_errors".into(), json!(true));
     fields.insert("failed_connectors".into(), json!(failed));
+    if deferred_reconciliation > 0 {
+        fields.insert(
+            "deferred_reconciliation_sources".into(),
+            json!(deferred_reconciliation),
+        );
+    }
     true
 }
 
@@ -177,6 +200,41 @@ mod tests {
         assert!(!annotate_partial_scan(&mut payload, false, &clean));
         assert_eq!(payload["success"], true);
         assert!(payload.get("partial").is_none());
+    }
+
+    #[test]
+    fn deferred_reconciliation_surfaces_bulk_reconcile_hint_and_aggregate_count() {
+        let mut codex = connector(
+            "codex",
+            Some(
+                "canonical source deferred: source prefix differs from canonical message idx 3; reconciliation is required (/tmp/a.jsonl)",
+            ),
+        );
+        codex.deferred_reconciliation = 2;
+        codex.deferred_reconciliation_sample = vec!["/tmp/a.jsonl".into(), "/tmp/b.jsonl".into()];
+        let mut claude = connector(
+            "claude",
+            Some(
+                "canonical source deferred: source prefix is shorter than canonical history; reconciliation is required (/tmp/c.jsonl)",
+            ),
+        );
+        claude.deferred_reconciliation = 3;
+        claude.deferred_reconciliation_sample = vec!["/tmp/c.jsonl".into()];
+        let connectors = [codex, claude];
+
+        let err = require_complete_scan(true, &connectors).unwrap_err();
+        assert_eq!(err.code, 9);
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("--reconcile-sources") && h.contains("5 source(s)")),
+            "hint={:?}",
+            err.hint
+        );
+        let mut payload = crate::cli_error_json_payload(&err, 42);
+        assert!(annotate_partial_scan(&mut payload, true, &connectors));
+        assert_eq!(payload["deferred_reconciliation_sources"], json!(5));
+        assert_eq!(payload["failed_connectors"], json!(["claude", "codex"]));
     }
 
     #[test]

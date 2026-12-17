@@ -393,10 +393,25 @@ impl WatchSourceLedger {
                     saved_observation,
                 )
             {
-                ledger.borrow_mut().unstable_sources = true;
-                active_filter.defer_source(&source.source_path);
-                source_failures.borrow_mut().record(source, error);
-                return false;
+                if crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                    && super::should_reset_stale_prefix_receipt_for_reconciliation(
+                        &source.source_path,
+                        &error,
+                    )
+                {
+                    tracing::info!(
+                        connector = connector_name,
+                        source = %source.source_path.display(),
+                        error = %error,
+                        "re-capturing non-empty regular watch source with stale persisted prefix receipt under --reconcile-sources"
+                    );
+                    crate::connectors::codex::stable_prefix::clear_previous_prefix_receipt();
+                } else {
+                    ledger.borrow_mut().unstable_sources = true;
+                    active_filter.defer_source(&source.source_path);
+                    source_failures.borrow_mut().record(source, error);
+                    return false;
+                }
             }
             if let Some(key) = key {
                 let invalidation = if prefix_provider.is_some() {

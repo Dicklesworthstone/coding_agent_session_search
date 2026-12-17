@@ -285,6 +285,17 @@
           ]
         },
         {
+          "name": "reconcile-sources",
+          "description": "Reconcile deferred sources whose current transcript projection differs from archived canonical rows (for example after an archive migration, GH #593). Only complete, inactive, non-empty sources are reconciled in place; already-matching conversations stay untouched",
+          "arg_type": "flag",
+          "required": false,
+          "default": "false",
+          "enum_values": [
+            "true",
+            "false"
+          ]
+        },
+        {
           "name": "reconcile-conversation",
           "description": "Targeted, idempotent lexical reconcile for ONE canonical conversation id (gh#382 partial-prefix recovery): upserts the conversation's full capped message set under stable document identities and publishes a successor generation. Retry-safe; no corpus-wide replay; the canonical archive is opened read-only",
           "arg_type": "option",
