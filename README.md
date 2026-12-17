@@ -3424,20 +3424,22 @@ cass completions powershell >> $PROFILE
 - **CPU**: any x86_64 or ARM64 processor. Semantic search runs on a pure-Rust inference backend (frankensearch/native) with runtime-dispatched SIMD — NEON on Apple Silicon, AVX2/FMA when present on x86, SSE2/scalar fallback otherwise — so there is no AVX requirement and no `SIGILL` hazard (the historical ONNX Runtime dependency was removed in cass#308).
 - **OS**: Linux, macOS, or Windows
 - **Linux glibc**: Pre-built Linux binaries require **glibc 2.28+**: Debian 10+, Ubuntu 20.04+, RHEL/Rocky/Alma 8+, Amazon Linux 2023. They are cross-built against a pinned 2.28 floor (`cargo zigbuild --target <arch>-unknown-linux-gnu.2.28`). On the v0.10.0 artifacts, `objdump -p cass` shows `GLIBC_2.28` for both amd64 and arm64. Older systems (e.g. Ubuntu 18.04 with glibc 2.27) should build from source with `cargo install --git https://github.com/Dicklesworthstone/coding_agent_session_search`. The install script checks the host's glibc (`ldd --version`) before downloading a Linux prebuilt binary. If it is older than 2.28, the script warns and builds from source instead. `--from-source` forces that route, and `--artifact-url` skips the check for an artifact you choose.
-- **`sqlite3` command-line tool (optional)**: four repairs run the stock `sqlite3` binary:
-  - repair of conflicting `fts_messages` definitions on writable opens of older archives
-  - recovering a historical bundle during salvage;
-  - importing that recovered bundle;
-  - the staged FTS metadata scrub.
+- **`sqlite3` command-line tool (optional)**. CASS uses the stock CLI in four places.
+  - Repairing conflicting `fts_messages` definitions on writable opens of older archives
+  - Reading metadata from a historical bundle when the native probe fails
+  - Extracting historical rows with `.recover` for import into a temporary FrankenSQLite database
+  - Scrubbing FTS metadata from a staged copy
 
   Read-only opens never use `sqlite3` to rewrite the schema. When a catalog
   conflict prevents counting, `cass status --json` and `cass health --json`
   return null counts and recommend a read-only inspection. Back up the complete
   archive, including sidecars, and run `cass doctor --rebuild-canonical-fts --dry-run --json`
   on a copy. The `conflicting_fts_schema` plan requires `sqlite3` on `PATH` for
-  `--yes`. It removes one duplicate definition without a root page before
-  checking FTS parity. The schema change can persist even if a later parity
-  check fails. The other recoveries above also require `sqlite3`.
+  `--yes`. Repair requires exactly two FTS5 definitions. It removes one
+  without a root page and refuses to discard a live root. The schema
+  change can persist even if a later parity check fails.
+  The historical metadata fallback is best effort. Salvage
+  that needs `.recover` requires a CLI build with recovery support.
 - **Disk**: Sufficient space for the search index (varies with session history size)
 
 ---

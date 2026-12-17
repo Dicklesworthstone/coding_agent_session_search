@@ -2309,6 +2309,14 @@ fn sqlite3_cli_launch_error(error: std::io::Error, action: &str) -> anyhow::Erro
     }
 }
 
+fn sqlite3_batch() -> Command {
+    // Never run a user's interactive initialization script on an archive.
+    let empty_init = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = Command::new("sqlite3");
+    command.args(["-batch", "-bail", "-init", empty_init]);
+    command
+}
+
 /// A writable open may repair older duplicate `fts_messages` definitions.
 /// Keep the materialized root if present, or the earliest of two rootless
 /// rows. Never strand a live B-tree by discarding a positive root page.
@@ -2333,12 +2341,8 @@ fn dedupe_conflicting_fts_schema_rows_via_sqlite3(db_path: &Path) -> Result<()> 
          PRAGMA writable_schema = OFF;";
 
     let run_dedupe = |disable_defensive: bool| -> Result<std::process::Output> {
-        let mut command = Command::new("sqlite3");
-        // Never run a user's interactive initialization script on an archive.
-        let empty_init = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        command
-            .args(["-batch", "-bail", "-init", empty_init])
-            .arg(db_path);
+        let mut command = sqlite3_batch();
+        command.arg(std::path::absolute(db_path)?);
         if disable_defensive {
             command.arg(".dbconfig defensive off");
         }
@@ -3205,8 +3209,7 @@ pub(crate) fn discover_historical_database_bundles(
         .map(|root_path| {
             let modified_at_ms = file_mtime_ms(&root_path);
             let total_bytes = bundle_total_bytes(&root_path);
-            let supports_direct_readonly = historical_bundle_supports_direct_readonly(&root_path);
-            let probe = probe_historical_bundle(&root_path);
+            let (supports_direct_readonly, probe) = probe_historical_bundle(&root_path);
             HistoricalDatabaseBundle {
                 modified_at_ms,
                 total_bytes,
@@ -3237,8 +3240,7 @@ pub(crate) fn discover_historical_database_bundles(
 
     fn bundle_health_rank(bundle: &HistoricalDatabaseBundle) -> i32 {
         // Classify FTS health. The probe only sets `fts_queryable = true`
-        // when `fts_schema_rows == Some(1)` (see
-        // `historical_bundle_fts_queryable_via_frankensqlite`), so we have
+        // when `fts_schema_rows == Some(1)` (see `probe_historical_bundle`), so we have
         // two legitimate "clean" shapes for a bundle:
         //
         //   * `fts_schema_rows == Some(1) && fts_queryable` — a pre-V14
@@ -3304,11 +3306,17 @@ pub(crate) fn discover_historical_database_bundles(
     bundles
 }
 
-fn probe_historical_bundle(root_path: &Path) -> HistoricalBundleProbe {
+fn probe_historical_bundle(root_path: &Path) -> (bool, HistoricalBundleProbe) {
     let Ok(conn) = open_historical_bundle_readonly(root_path) else {
-        return probe_historical_bundle_via_sqlite3_metadata(root_path).unwrap_or_default();
+        return (
+            false,
+            probe_historical_bundle_via_sqlite3_metadata(root_path).unwrap_or_default(),
+        );
     };
 
+    // Inspect the same snapshot throughout. A second storage open can run
+    // WAL-index recovery on a bundle we are only ranking for salvage.
+    let supports_direct_readonly = historical_bundle_has_queryable_core_tables(&conn).is_ok();
     let schema_version = read_meta_schema_version(&conn).ok().flatten();
     let fts_schema_rows: Option<i64> = conn
         .query_row_map(
@@ -3318,7 +3326,7 @@ fn probe_historical_bundle(root_path: &Path) -> HistoricalBundleProbe {
         )
         .ok();
     let fts_queryable =
-        historical_bundle_fts_queryable_via_frankensqlite(root_path, fts_schema_rows);
+        fts_schema_rows == Some(1) && conn.query("SELECT COUNT(*) FROM fts_messages").is_ok();
     let max_message_id: i64 = conn
         .query_row_map(
             "SELECT COALESCE(MAX(id), 0) FROM messages",
@@ -3338,18 +3346,29 @@ fn probe_historical_bundle(root_path: &Path) -> HistoricalBundleProbe {
         && probe.fts_schema_rows.is_none()
         && probe.max_message_id == 0
     {
-        return probe_historical_bundle_via_sqlite3_metadata(root_path).unwrap_or(probe);
+        return (
+            supports_direct_readonly,
+            probe_historical_bundle_via_sqlite3_metadata(root_path).unwrap_or(probe),
+        );
     }
 
-    probe
+    (supports_direct_readonly, probe)
+}
+
+fn historical_bundle_uri(root_path: &Path) -> Result<url::Url> {
+    // Literal '?', '#' and '%' in a filename must not change which bundle
+    // the CLI reads or supply SQLite URI parameters.
+    let mut uri = url::Url::from_file_path(std::path::absolute(root_path)?)
+        .map_err(|()| anyhow!("cannot encode historical bundle path as a file URI"))?;
+    uri.set_query(Some("immutable=1"));
+    Ok(uri)
 }
 
 fn probe_historical_bundle_via_sqlite3_metadata(root_path: &Path) -> Option<HistoricalBundleProbe> {
-    let bundle_uri = format!("file:{}?immutable=1", root_path.to_string_lossy());
-    let output = Command::new("sqlite3")
-        .arg("-batch")
-        .arg("-noheader")
-        .arg(&bundle_uri)
+    let bundle_uri = historical_bundle_uri(root_path).ok()?;
+    let output = sqlite3_batch()
+        .args(["-readonly", "-noheader"])
+        .arg(bundle_uri.as_str())
         // `writable_schema=ON` is deliberate: it relaxes schema-integrity
         // enforcement so this probe can still read `schema_version` out of a
         // bundle whose sqlite_master is damaged. Nothing here writes, and the
@@ -3387,27 +3406,6 @@ fn probe_historical_bundle_via_sqlite3_metadata(root_path: &Path) -> Option<Hist
     })
 }
 
-fn historical_bundle_fts_queryable_via_frankensqlite(
-    root_path: &Path,
-    fts_schema_rows: Option<i64>,
-) -> bool {
-    matches!(fts_schema_rows, Some(1))
-        && FrankenStorage::open_readonly(root_path)
-            .map(|storage| {
-                storage
-                    .raw()
-                    .query("SELECT COUNT(*) FROM fts_messages")
-                    .is_ok()
-            })
-            .unwrap_or(false)
-}
-
-fn historical_bundle_supports_direct_readonly(root_path: &Path) -> bool {
-    open_historical_bundle_readonly(root_path)
-        .and_then(|conn| historical_bundle_has_queryable_core_tables(&conn))
-        .is_ok()
-}
-
 /// `PRAGMA table_info` answers from the connection's schema. A `sqlite_master`
 /// query instead materializes a virtual table, and fsqlite 0.4.4's clean-root
 /// probe for it reads every page of the file: the token rollup stage's check
@@ -3443,9 +3441,11 @@ fn historical_bundle_has_queryable_core_tables(conn: &FrankenConnection) -> Resu
 }
 
 fn open_historical_bundle_readonly(root_path: &Path) -> Result<FrankenConnection> {
-    let path_str = root_path.to_string_lossy();
+    let path_str = root_path
+        .to_str()
+        .context("non-UTF-8 historical bundle path")?;
     let flags = FrankenOpenFlags::SQLITE_OPEN_READ_ONLY;
-    let conn = open_franken_with_flags(&path_str, flags)
+    let conn = open_franken_with_flags(path_str, flags)
         .with_context(|| format!("opening historical database {}", root_path.display()))?;
     Ok(conn)
 }
@@ -3468,21 +3468,37 @@ fn is_recoverable_insert_line(line: &str) -> bool {
     })
 }
 
+fn import_recovered_rows(conn: &FrankenConnection, reader: impl BufRead) -> Result<()> {
+    let mut tx = conn.transaction()?;
+    for (offset, line) in reader.lines().enumerate() {
+        let line = line.context("reading sqlite3 .recover output")?;
+        if is_recoverable_insert_line(&line) {
+            // Prepare a single statement. Never run the recovery script as
+            // a batch or include SQL containing session text in errors.
+            conn.prepare(&line)
+                .and_then(|statement| statement.execute())
+                .map_err(|_| anyhow!("could not import recovery record {}", offset + 1))?;
+        }
+    }
+    tx.commit()
+        .context("committing recovery import transaction")
+}
+
 fn recover_historical_bundle_via_sqlite3(
     bundle: &HistoricalDatabaseBundle,
 ) -> Result<HistoricalReadConnection> {
     let tempdir = tempfile::TempDir::new().context("creating temporary salvage directory")?;
     let recovered_db = tempdir.path().join("historical-recovered.db");
-    let temp_conn = FrankenConnection::open(recovered_db.to_string_lossy().as_ref())
-        .with_context(|| format!("creating recovered database {}", recovered_db.display()))?;
+    let temp_conn =
+        FrankenConnection::open(recovered_db.to_str().context("non-UTF-8 recovery path")?)
+            .with_context(|| format!("creating recovered database {}", recovered_db.display()))?;
     temp_conn
         .execute_batch(HISTORICAL_RECOVERY_CORE_SCHEMA)
         .with_context(|| format!("initializing recovered schema {}", recovered_db.display()))?;
-    drop(temp_conn);
-
-    let bundle_uri = format!("file:{}?immutable=1", bundle.root_path.to_string_lossy());
-    let mut recover = Command::new("sqlite3")
-        .arg(&bundle_uri)
+    let bundle_uri = historical_bundle_uri(&bundle.root_path)?;
+    let mut recover = sqlite3_batch()
+        .arg("-readonly")
+        .arg(bundle_uri.as_str())
         .arg(".recover")
         .stdout(Stdio::piped())
         .spawn()
@@ -3500,58 +3516,14 @@ fn recover_historical_bundle_via_sqlite3(
         .take()
         .context("capturing sqlite3 .recover stdout")?;
 
-    let mut importer = Command::new("sqlite3")
-        .arg(&recovered_db)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            sqlite3_cli_launch_error(
-                error,
-                &format!("importing recovered bundle {}", recovered_db.display()),
-            )
-        })?;
-
-    {
-        let importer_stdin = importer
-            .stdin
-            .as_mut()
-            .context("opening sqlite3 importer stdin")?;
-        importer_stdin
-            .write_all(b"BEGIN;\n")
-            .context("starting recovery import transaction")?;
-
-        let reader = BufReader::new(recover_stdout);
-        for line in reader.lines() {
-            let line = line.context("reading sqlite3 .recover output")?;
-            if is_recoverable_insert_line(&line) {
-                importer_stdin
-                    .write_all(line.as_bytes())
-                    .context("writing recovered INSERT")?;
-                importer_stdin
-                    .write_all(b"\n")
-                    .context("writing recovered INSERT newline")?;
-            }
-        }
-
-        importer_stdin
-            .write_all(b"COMMIT;\n")
-            .context("committing recovery import transaction")?;
-    }
-
-    let importer_status = importer
-        .wait()
-        .context("waiting for sqlite3 recovery importer")?;
+    // Drop the pipe before waiting, including on an early import error, so
+    // the producer cannot block on a full pipe or be left unreaped.
+    let imported = import_recovered_rows(&temp_conn, BufReader::new(recover_stdout));
     let recover_status = recover
         .wait()
         .context("waiting for sqlite3 .recover process")?;
-    if !importer_status.success() {
-        anyhow::bail!(
-            "sqlite3 recovery importer exited with status {} for {} after sqlite3 .recover exited with status {}",
-            importer_status,
-            recovered_db.display(),
-            recover_status
-        );
-    }
+    imported?;
+    temp_conn.close().context("closing recovery database")?;
 
     let conn = open_historical_bundle_readonly(&recovered_db)?;
     historical_bundle_has_queryable_core_tables(&conn)?;
@@ -3678,8 +3650,8 @@ fn scrub_staged_derived_fts_metadata_via_sqlite3(staged_db_path: &Path) -> Resul
          PRAGMA writable_schema = OFF;";
 
     let run_scrub = |disable_defensive: bool| -> Result<std::process::Output> {
-        let mut command = Command::new("sqlite3");
-        command.arg("-batch").arg(staged_db_path);
+        let mut command = sqlite3_batch();
+        command.arg(std::path::absolute(staged_db_path)?);
         if disable_defensive {
             command.arg(".dbconfig defensive off");
         }
@@ -5643,17 +5615,16 @@ impl FrankenStorage {
     /// Recheck on this open under the doctor guard, since a prior read can
     /// predate writer admission and describe a different archive.
     fn open_existing_for_write(path: &Path) -> Result<FrankenConnection> {
-        let path_str = path.to_string_lossy();
-        match FrankenConnection::open_existing_schema_only(path_str.as_ref())
-            .map_err(anyhow::Error::new)
-        {
+        // The native writer and the CLI must address exactly the same file.
+        let path_str = path.to_str().context("non-UTF-8 archive path")?;
+        match FrankenConnection::open_existing_schema_only(path_str).map_err(anyhow::Error::new) {
             Err(error) if conflicting_fts_schema(&error) => {
                 tracing::warn!(
                     db = %path.display(),
                     "repairing duplicate fts_messages catalog rows on writable open"
                 );
                 dedupe_conflicting_fts_schema_rows_via_sqlite3(path)?;
-                FrankenConnection::open_existing_schema_only(path_str.as_ref())
+                FrankenConnection::open_existing_schema_only(path_str)
                     .context("reopening archive after duplicate FTS schema-row repair")
             }
             result => result,
@@ -5693,7 +5664,7 @@ impl FrankenStorage {
                 format!("opening existing frankensqlite db at {}", path.display())
             })?
         } else {
-            FrankenConnection::open(path.to_string_lossy())
+            FrankenConnection::open(path.to_str().context("non-UTF-8 archive path")?)
                 .with_context(|| format!("creating frankensqlite db at {}", path.display()))?
         };
         #[cfg(debug_assertions)]
@@ -29429,12 +29400,112 @@ mod tests {
     }
 
     #[test]
-    fn sqlite3_cli_launch_error_names_the_missing_tool() {
+    fn recovered_rows_preserve_payloads_and_ignore_unrelated_tables() -> Result<()> {
+        let conn = FrankenConnection::open(":memory:")?;
+        conn.execute_batch(HISTORICAL_RECOVERY_CORE_SCHEMA)?;
+        import_recovered_rows(
+            &conn,
+            b"BEGIN;\n\
+              INSERT INTO 'other' VALUES(1);\n\
+              INSERT OR IGNORE INTO 'sources'(_rowid_, 'id', 'kind') VALUES(9,'local','local');\n\
+              INSERT OR IGNORE INTO 'messages'('id','content','extra_bin') VALUES(7,'it''s; here',X'0001FF');\n\
+              INSERT OR IGNORE INTO 'messages'('id','content') VALUES(7,'later');\n\
+              INSERT INTO \"snippets\"(\"id\",\"message_id\") VALUES(5,7);\n\
+              COMMIT;\n"
+                .as_slice(),
+        )?;
+        let payload = conn.query_row_map(
+            "SELECT content, extra_bin FROM messages JOIN snippets ON messages.id = snippets.message_id WHERE snippets.id = 5",
+            fparams![],
+            |row| Ok((row.get_typed::<String>(0)?, row.get_typed::<Vec<u8>>(1)?)),
+        )?;
+        anyhow::ensure!(payload.0 == "it's; here" && payload.1 == [0, 1, 255]);
+        let source: String = conn.query_row_map(
+            "SELECT id FROM sources WHERE rowid = 9",
+            fparams![],
+            |row| row.get_typed(0),
+        )?;
+        anyhow::ensure!(source == "local", "source rowid or identity changed");
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_rows_roll_back_on_bad_record_without_exposing_text() -> Result<()> {
+        let conn = FrankenConnection::open(":memory:")?;
+        conn.execute_batch(HISTORICAL_RECOVERY_CORE_SCHEMA)?;
+        let check_rollback = |records: &str| -> Result<()> {
+            let Err(error) = import_recovered_rows(&conn, records.as_bytes()) else {
+                bail!("accepted an invalid recovery record");
+            };
+            anyhow::ensure!(error.chain().count() == 1, "sensitive error chain");
+            anyhow::ensure!(error.to_string() == "could not import recovery record 2");
+            anyhow::ensure!(historical_bundle_counts(&conn)? == (0, 0), "partial import");
+            Ok(())
+        };
+        check_rollback(
+            "INSERT INTO 'conversations'('id') VALUES(1);\n\
+             INSERT INTO 'messages'('unknown') VALUES('private text');\n",
+        )?;
+        check_rollback(
+            "INSERT INTO 'conversations'('id') VALUES(1);\n\
+             INSERT INTO 'messages'('content') VALUES('private text'); COMMIT;\n",
+        )
+    }
+
+    #[test]
+    fn historical_sqlite3_recovery_preserves_demo_messages_and_original_bundle() -> Result<()> {
+        if !sqlite3_cli_available_or_skip("historical_sqlite3_recovery") {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let root_path = dir.path().join("legacy #50%25.db");
+        let original = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/search_demo_data/agent_search.db"),
+        )?;
+        fs::write(&root_path, &original)?;
+        let probe = probe_historical_bundle_via_sqlite3_metadata(&root_path)
+            .context("reading metadata from a URI-sensitive path")?;
+        anyhow::ensure!(probe.fts_schema_rows == Some(2));
+        anyhow::ensure!(probe.max_message_id > 0);
+        let messages = |conn: &FrankenConnection| {
+            conn.query_map_collect(
+                "SELECT id, conversation_id, idx, content FROM messages ORDER BY id",
+                fparams![],
+                |row| {
+                    Ok((
+                        row.get_typed::<i64>(0)?,
+                        row.get_typed::<i64>(1)?,
+                        row.get_typed::<i64>(2)?,
+                        row.get_typed::<String>(3)?,
+                    ))
+                },
+            )
+        };
+        let expected = messages(&open_historical_bundle_readonly(&root_path)?)?;
+        anyhow::ensure!(expected.len() == 6);
+        let bundle = HistoricalDatabaseBundle {
+            root_path,
+            total_bytes: u64::try_from(original.len())?,
+            modified_at_ms: 0,
+            supports_direct_readonly: true,
+            probe,
+        };
+        let recovered = recover_historical_bundle_via_sqlite3(&bundle)?;
+        anyhow::ensure!(historical_bundle_counts(&recovered.conn)? == (2, 6));
+        anyhow::ensure!(messages(&recovered.conn)? == expected, "message drift");
+        anyhow::ensure!(fs::read(&bundle.root_path)? == original, "source changed");
+        anyhow::ensure!(fs::read_dir(dir.path())?.count() == 1, "new sidecar");
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite3_cli_launch_error_names_the_missing_tool() -> Result<()> {
         let missing = sqlite3_cli_launch_error(
             std::io::Error::from(std::io::ErrorKind::NotFound),
             "recovering historical bundle /tmp/x",
         );
-        assert!(missing.is::<MissingSqlite3>());
+        anyhow::ensure!(missing.is::<MissingSqlite3>());
         let message = format!("{missing:#}");
         assert!(
             message.contains("needs the sqlite3 command-line tool")
@@ -29446,13 +29517,14 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             "importing recovered bundle /tmp/y",
         );
-        assert!(!denied.is::<MissingSqlite3>());
+        anyhow::ensure!(!denied.is::<MissingSqlite3>());
         let message = format!("{denied:#}");
         assert!(
             message.contains("launching sqlite3 for importing recovered bundle /tmp/y")
                 && !message.contains("not installed"),
             "{message}"
         );
+        Ok(())
     }
 
     struct EnvGuard {
@@ -51699,11 +51771,11 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
     }
 
     #[test]
-    fn franken_storage_open_repairs_duplicate_fts_messages_schema_rows() {
+    fn franken_storage_open_repairs_duplicate_fts_messages_schema_rows() -> Result<()> {
         if !sqlite3_cli_available_or_skip(
             "franken_storage_open_repairs_duplicate_fts_messages_schema_rows",
         ) {
-            return;
+            return Ok(());
         }
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("test_open_repairs_duplicate_fts_schema.db");
@@ -51775,7 +51847,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         assert_eq!(duplicate_rows, 2);
         drop(conn);
 
-        let before = fs::read(&db_path).expect("read conflicting catalog");
+        let before = fs::read(&db_path)?;
         let budget = Duration::from_secs(5);
         for result in [
             FrankenStorage::open_readonly(&db_path).map(drop),
@@ -51784,17 +51856,19 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             FrankenStorage::open_strict_readonly(&db_path).map(drop),
             open_franken_owner_strict_readonly_connection_with_timeout(&db_path, budget).map(drop),
         ] {
-            let err = result.expect_err("only a writer can repair the conflicting catalog");
-            assert!(conflicting_fts_schema(&err), "{err:#}");
-            assert!(!retryable_franken_anyhow(&err));
-            assert!(fs::read(&db_path).is_ok_and(|after| after == before));
+            let Err(err) = result else {
+                bail!("read-only open accepted a conflicting FTS catalog");
+            };
+            anyhow::ensure!(conflicting_fts_schema(&err), "{err:#}");
+            anyhow::ensure!(!retryable_franken_anyhow(&err), "not a busy archive");
+            anyhow::ensure!(fs::read(&db_path)? == before, "reader changed the archive");
         }
 
-        let reopened = FrankenStorage::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let reopened = FrankenStorage::open(&db_path)?;
+        anyhow::ensure!(reopened.schema_version()? == CURRENT_SCHEMA_VERSION);
         let mut owner_reader =
             open_franken_async_readonly_connection_with_timeout(&db_path, budget)
-                .expect("dedicated-owner read after writable schema repair");
+                .context("dedicated-owner read after writable schema repair")?;
         let message_rows = owner_reader
             .query_sync("SELECT COUNT(*) FROM messages")
             .expect("canonical messages must remain readable after schema-row dedupe");
@@ -51837,6 +51911,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             })
             .unwrap();
         assert_eq!(total_fts_rows, total_messages);
+        Ok(())
     }
 
     #[test]

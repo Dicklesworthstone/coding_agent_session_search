@@ -925,18 +925,20 @@ pub fn run_doctor_rebuild_canonical_fts(
                     Some("Preserve the archive bundle and inspect the conflicting definitions."),
                 ));
             }
+            let precondition = "The repair checks for exactly two fts_messages FTS5 definitions, at least one without a root page. It refuses other catalog shapes.";
             if structured_format.is_some() {
                 print_json(&serde_json::json!({
                     "surface": "doctor_rebuild_canonical_fts_dry_run",
                     "dry_run": true,
                     "status": "conflicting_fts_schema",
+                    "precondition": precondition,
                     "planned_action": "deduplicate_fts_schema_then_check_parity",
                     "requires": ["sqlite3"],
                     "detail": format!("{error:#}"),
                 }))?;
             } else {
                 println!(
-                    "Conflicting fts_messages definitions. With --yes, cass uses sqlite3 to remove the duplicate before checking FTS5 parity. Preserve the archive bundle first."
+                    "Conflicting fts_messages definitions. {precondition} With --yes, cass uses sqlite3 to remove one rootless duplicate before checking FTS5 parity. Preserve the archive bundle first."
                 );
             }
             return Ok(());
