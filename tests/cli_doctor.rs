@@ -1216,7 +1216,8 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
     // Change one byte of the rootless declaration in memory so the two
     // schemas disagree. Keep the record sizes and canonical tables intact.
     let mut bytes = fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search_demo_data/agent_search.db"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/search_demo_data/agent_search.db"),
     )?;
     let needle = b"message_id UNINDEXED,\n    tokenize='porter'";
     let offsets = bytes
@@ -1241,9 +1242,17 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
             cmd.env("PATH", home.path());
         }
         let start = std::time::Instant::now();
-        let out = cmd.args(args).args(["--json", "--data-dir"]).arg(&data).output()?;
-        let ok = !out.stdout.is_empty();
-        let value: Value = serde_json::from_slice(if ok { &out.stdout } else { &out.stderr })?;
+        let out = cmd
+            .args(args)
+            .args(["--json", "--data-dir"])
+            .arg(&data)
+            .output()?;
+        let response = if out.stdout.is_empty() {
+            &out.stderr
+        } else {
+            &out.stdout
+        };
+        let value: Value = serde_json::from_slice(response)?;
         eprintln!(
             "{}",
             json!({"command": args, "exit_code": out.status.code(), "elapsed_ms": start.elapsed().as_millis(),
@@ -1256,24 +1265,51 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
         let (exit, value) = run(&[cmd], true)?;
         anyhow::ensure!(exit == Some(code), "{value}");
         let state = &value[section];
-        anyhow::ensure!(state["opened"] == false && state["open_skipped"] == false, "{state}");
-        anyhow::ensure!(state["counts_skipped"] == true && state["messages"].is_null()
-            && state["conversations"].is_null(), "{state}");
+        anyhow::ensure!(
+            state["opened"] == false && state["open_skipped"] == false,
+            "{state}"
+        );
+        anyhow::ensure!(
+            state["counts_skipped"] == true
+                && state.get("messages") == Some(&Value::Null)
+                && state.get("conversations") == Some(&Value::Null),
+            "{state}"
+        );
         anyhow::ensure!(state["schema"]["status"] == "unverified", "{state}");
         let plan = &value["recommended_commands"][0];
-        anyhow::ensure!(plan["id"] == "inspect-fts-schema" && plan["safety"] == "read-only", "{plan}");
-        anyhow::ensure!(plan["command"].as_str().is_some_and(|text|
-            text.contains("--rebuild-canonical-fts --dry-run") && text.contains("busy-archive")), "{plan}");
+        anyhow::ensure!(
+            plan["id"] == "inspect-fts-schema" && plan["safety"] == "read-only",
+            "{plan}"
+        );
+        anyhow::ensure!(
+            plan["command"]
+                .as_str()
+                .is_some_and(|text| text.contains("--rebuild-canonical-fts --dry-run")
+                    && text.contains("busy-archive")),
+            "{plan}"
+        );
         anyhow::ensure!(fs::read(&db)? == bytes);
     }
-    for args in [&["stats"][..], &["doctor", "--recover-from-archive", "export"]] {
+    for args in [
+        &["stats"][..],
+        &["doctor", "--recover-from-archive", "export"],
+    ] {
         let (exit, error) = run(args, false)?;
-        anyhow::ensure!(exit == Some(13) && test_error_kind(&error) == Some("schema-repair-required"), "{error}");
+        anyhow::ensure!(
+            exit == Some(13) && test_error_kind(&error) == Some("schema-repair-required"),
+            "{error}"
+        );
         anyhow::ensure!(fs::read(&db)? == bytes);
     }
     anyhow::ensure!(!home.path().join("export").try_exists()?);
-    let (exit, plan) = run(&["doctor", "--rebuild-canonical-fts", "--dry-run", "--yes"], true)?;
-    anyhow::ensure!(exit == Some(0) && plan["status"] == "conflicting_fts_schema", "{plan}");
+    let (exit, plan) = run(
+        &["doctor", "--rebuild-canonical-fts", "--dry-run", "--yes"],
+        true,
+    )?;
+    anyhow::ensure!(
+        exit == Some(0) && plan["status"] == "conflicting_fts_schema",
+        "{plan}"
+    );
     anyhow::ensure!(plan["planned_action"] == "deduplicate_fts_schema_then_check_parity");
     anyhow::ensure!(plan["requires"] == json!(["sqlite3"]));
     anyhow::ensure!(fs::read(&db)? == bytes);
@@ -1282,20 +1318,37 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
     #[cfg(unix)]
     {
         let (exit, error) = run(&apply, true)?;
-        anyhow::ensure!(exit == Some(13) && test_error_kind(&error) == Some("missing-dependency"), "{error}");
+        anyhow::ensure!(
+            exit == Some(13) && test_error_kind(&error) == Some("missing-dependency"),
+            "{error}"
+        );
         anyhow::ensure!(fs::read(&db)? == bytes);
     }
-    if !std::process::Command::new("sqlite3").arg("-version").output().is_ok_and(|output| output.status.success()) {
+    if !std::process::Command::new("sqlite3")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
         eprintln!("SKIPPED explicit repair only. sqlite3 is unavailable.");
         return Ok(());
     }
     let (exit, repaired) = run(&apply, false)?;
     anyhow::ensure!(exit == Some(0), "{repaired}");
     let (exit, settled) = run(&["doctor", "--rebuild-canonical-fts", "--dry-run"], true)?;
-    anyhow::ensure!(exit == Some(0) && settled["parity"]["status"] == "healthy", "{settled}");
-    anyhow::ensure!(settled["parity"]["canonical_messages"] == 6 && settled["parity"]["indexed_messages"] == 6);
+    anyhow::ensure!(
+        exit == Some(0) && settled["parity"]["status"] == "healthy",
+        "{settled}"
+    );
+    anyhow::ensure!(
+        settled["parity"]["canonical_messages"] == 6 && settled["parity"]["indexed_messages"] == 6
+    );
     let (exit, status) = run(&["status"], true)?;
-    anyhow::ensure!(exit == Some(0) && status["database"]["conversations"] == 2 && status["database"]["messages"] == 6, "{status}");
+    anyhow::ensure!(
+        exit == Some(0)
+            && status["database"]["conversations"] == 2
+            && status["database"]["messages"] == 6,
+        "{status}"
+    );
     Ok(())
 }
 
