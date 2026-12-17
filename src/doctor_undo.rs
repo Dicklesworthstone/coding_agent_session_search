@@ -1,4 +1,4 @@
-//! `cass doctor undo <run-id>` — restore byte-identically from a per-run
+//! `cass doctor --undo <run-id>` — restore byte-identically from a per-run
 //! backup directory.
 //!
 //! Walks `<run-dir>/actions.jsonl` in reverse. For each `Mutation` record:
@@ -14,9 +14,8 @@
 //!    write-tmp-then-rename) and verify the post-undo Blake3 matches
 //!    `before_blake3`.
 //!
-//! The undo itself is a fresh doctor run with its own `run-id`; its actions
-//! are appended to that run's `actions.jsonl`. So `undo` of `undo` is a
-//! well-defined operation (re-applies the original mutation).
+//! An undo run records its start and outcome. These lifecycle records do
+//! not authorize reapplying a mutation by undoing the undo.
 //!
 //! Pass-2 wires `undo_run()` into `cass doctor --undo <run-id>` in
 //! `src/lib.rs::run_doctor_undo`. The error variants in [`UndoError`] are
@@ -26,7 +25,7 @@
 
 use std::fs;
 use std::io;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,6 +64,8 @@ pub(crate) enum UndoError {
     ActionsParseError(String),
     #[error("cleanup pruning has no restorable preimage")]
     IrreversibleCleanup,
+    #[error("the journal contains no recorded mutations to undo")]
+    NoMutations,
     /// Pass-12 fix: Op::Rename records the stable_kind "rename" but drops the
     /// destination `to` field on serialization. Without `to`, undo cannot
     /// rename the file back to its original location — restoring from backup
@@ -147,6 +148,26 @@ pub(crate) fn undo_run(
         return Err(UndoError::IrreversibleCleanup);
     }
 
+    // Check the complete journal before restoring any sibling or creating
+    // a run. A start record alone does not establish an effect to reverse.
+    let mutations_rev: Vec<_> = records
+        .iter()
+        .rev()
+        .filter(|r| matches!(r, ActionRecord::Mutation { .. }))
+        .collect();
+    if mutations_rev.is_empty() {
+        return Err(UndoError::NoMutations);
+    }
+    for record in &mutations_rev {
+        if let ActionRecord::Mutation { op, path, .. } = record
+            && op == "rename"
+        {
+            return Err(UndoError::OpRenameNotReversible {
+                path: PathBuf::from(path),
+            });
+        }
+    }
+
     // Initialize the undo run dir
     let undo_run_id = RunId::new(target_sha);
     let undo_dir = create_run_dir(data_dir, &undo_run_id)?;
@@ -162,13 +183,6 @@ pub(crate) fn undo_run(
             started_at_ms,
         },
     )?;
-
-    // Collect Mutation records in reverse order
-    let mut mutations_rev: Vec<&ActionRecord> = records
-        .iter()
-        .filter(|r| matches!(r, ActionRecord::Mutation { .. }))
-        .collect();
-    mutations_rev.reverse();
 
     let mut steps = Vec::with_capacity(mutations_rev.len());
     let mut succeeded = 0usize;
@@ -192,7 +206,6 @@ pub(crate) fn undo_run(
             data_dir,
             &original_run_dir,
             &target,
-            op,
             before_blake3.as_deref(),
             after_blake3.as_deref(),
         );
@@ -280,21 +293,9 @@ fn undo_one(
     data_dir: &Path,
     original_run_dir: &Path,
     target: &Path,
-    op_kind: &str,
     before_blake3: Option<&str>,
     after_blake3: Option<&str>,
 ) -> Result<&'static str, UndoError> {
-    // Pass-12 fix: Op::Rename is unsafe to undo because the rename
-    // destination isn't recorded in actions.jsonl. Restoring from backup
-    // would create a duplicate (file at both req.path AND `to`). Refuse
-    // explicitly with a precise error variant so agents know the run
-    // contains an un-reversible mutation — and the operator can manually
-    // inspect / restore via `cass doctor --explain`.
-    if op_kind == "rename" {
-        return Err(UndoError::OpRenameNotReversible {
-            path: target.to_path_buf(),
-        });
-    }
     // Step 1: tamper-check the post-mutation state. The recorded
     // `after_blake3` is what the chokepoint observed RIGHT after the
     // mutation; the current file's hash must match (or both must be None
@@ -352,7 +353,7 @@ fn undo_one(
 
     // Step 2: if before_blake3 is None, the mutation was a CREATE; quarantine instead of unlink.
     // (Per AGENTS.md RULE NUMBER 1: never delete files; quarantine instead.)
-    if before_blake3.is_none() {
+    let Some(expected_before) = before_blake3 else {
         // Genuine no-op when there's nothing on disk to quarantine
         // (e.g., Op::CreateDir on a directory that was already removed
         // out of band).
@@ -377,7 +378,7 @@ fn undo_one(
         }
         fs::rename(target, &dest)?;
         return Ok("quarantined-because-original-was-create");
-    }
+    };
 
     // Step 3: locate and verify backup, then atomically restore.
     let rel = target
@@ -390,20 +391,23 @@ fn undo_one(
                 .unwrap_or_else(|| PathBuf::from("orphan"))
         });
     let backup_path = original_run_dir.join("backups").join(&rel);
-    if !backup_path.exists() {
-        return Err(UndoError::BackupMissing(backup_path));
-    }
-    // Read the backup ONCE into memory and verify its hash, then write those
-    // exact bytes to the target. Reading twice (once to hash, once to copy)
-    // exposes a TOCTOU window where a third party could swap the backup
-    // between the hash check and the read (per Gemini fresh-eyes round-1 P1).
-    let backup_bytes = fs::read(&backup_path)?;
-    let backup_hash = {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&backup_bytes);
-        hasher.finalize().to_hex().to_string()
+    // Get both mode and bytes from the same open file. A path replacement
+    // between the two reads must never determine the restored permissions.
+    let mut backup = match fs::File::open(&backup_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(UndoError::BackupMissing(backup_path));
+        }
+        Err(e) => return Err(e.into()),
     };
-    let expected_before = before_blake3.expect("checked above");
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        backup.metadata()?.permissions().mode() & 0o777
+    };
+    let mut backup_bytes = Vec::new();
+    backup.read_to_end(&mut backup_bytes)?;
+    let backup_hash = blake3::hash(&backup_bytes).to_hex().to_string();
     if backup_hash != expected_before {
         return Err(UndoError::BackupHashMismatch {
             path: backup_path,
@@ -433,6 +437,11 @@ fn undo_one(
     {
         let mut f = create_new_undo_temp_file(&tmp)?;
         f.write_all(&backup_bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         f.sync_all()?;
     }
     fs::rename(&tmp, target)?;
@@ -466,10 +475,13 @@ fn blake3_of_file(path: &Path) -> std::io::Result<String> {
 }
 
 fn create_new_undo_temp_file(path: &Path) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(path)
 }
 
 fn create_private_undo_quarantine_dir(path: &Path) -> io::Result<()> {
@@ -588,6 +600,18 @@ mod tests {
         assert_eq!(receipt.steps_succeeded, 1);
         assert_eq!(receipt.steps_failed, 0);
         assert_eq!(fs::read(&target).unwrap(), before_bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_temp_file_starts_private() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir()?;
+        let file = create_new_undo_temp_file(&home.path().join("restore"))?;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("undo temporary file is not private"));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

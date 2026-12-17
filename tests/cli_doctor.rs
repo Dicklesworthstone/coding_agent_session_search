@@ -1212,6 +1212,8 @@ fn doctor_readonly_fts_preview_and_export_preserve_the_source_bundle() -> anyhow
 
 #[test]
 fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow::Result<()> {
+    use anyhow::Context;
+
     // The demo has a rootless declaration and a materialized FTS table.
     // Change one byte of the rootless declaration in memory so the two
     // schemas disagree. Keep the record sizes and canonical tables intact.
@@ -1227,7 +1229,10 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
         .collect::<Vec<_>>();
     anyhow::ensure!(!offsets.is_empty(), "rootless demo FTS declaration");
     for offset in offsets {
-        bytes[offset + b"message_i".len()] = b'x';
+        let field = bytes
+            .get_mut(offset + b"message_i".len())
+            .context("message_id column in FTS declaration")?;
+        *field = b'x';
     }
     let home = tempfile::tempdir()?;
     // A path containing "busy" used to make the readiness probe mistake
@@ -1264,7 +1269,7 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
     for (cmd, section, code) in [("status", "database", 0), ("health", "db", 1)] {
         let (exit, value) = run(&[cmd], true)?;
         anyhow::ensure!(exit == Some(code), "{value}");
-        let state = &value[section];
+        let state = value.get(section).context("database readiness state")?;
         anyhow::ensure!(
             state["opened"] == false && state["open_skipped"] == false,
             "{state}"
@@ -1276,7 +1281,9 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
             "{state}"
         );
         anyhow::ensure!(state["schema"]["status"] == "unverified", "{state}");
-        let plan = &value["recommended_commands"][0];
+        let plan = value
+            .pointer("/recommended_commands/0")
+            .context("missing inspection command")?;
         anyhow::ensure!(
             plan["id"] == "inspect-fts-schema" && plan["safety"] == "read-only",
             "{plan}"
@@ -1291,7 +1298,7 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
         anyhow::ensure!(fs::read(&db)? == bytes);
     }
     for args in [
-        &["stats"][..],
+        ["stats"].as_slice(),
         &["doctor", "--recover-from-archive", "export"],
     ] {
         let (exit, error) = run(args, false)?;
@@ -1311,6 +1318,11 @@ fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow
         "{plan}"
     );
     anyhow::ensure!(plan["planned_action"] == "deduplicate_fts_schema_then_check_parity");
+    anyhow::ensure!(
+        plan["precondition"].as_str().is_some_and(
+            |text| text.contains("exactly two") && text.contains("without a root page")
+        )
+    );
     anyhow::ensure!(plan["requires"] == json!(["sqlite3"]));
     anyhow::ensure!(fs::read(&db)? == bytes);
 
@@ -7755,6 +7767,102 @@ fn gh607_legacy_prune_refuses_undo_even_if_the_directory_reappears() {
         assert_eq!(invoke("--undo").status.code(), Some(4));
         assert_eq!(before, doctor_no_write_snapshot(&data));
     }
+}
+
+#[test]
+fn gh607_undo_and_diff_refuse_invalid_journals_before_effects() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let data = home.path().join("cass-data");
+    let runs = data.join("doctor/runs");
+    let control = "2026-10-30T00-00-00Z__123abc";
+    let start_only = "2026-10-30T00-00-01Z__123abc";
+    let torn = "2026-10-30T00-00-02Z__123abc";
+    let foreign = "2026-10-30T00-00-03Z__123abc";
+    let mixed = "2026-10-30T00-00-04Z__123abc";
+    let missing = "2026-10-30T00-00-05Z__123abc";
+    fs::create_dir_all(runs.join(missing))?;
+    let target = data.join("new-file");
+    let payload = b"preserve this independent write";
+    fs::write(&target, payload)?;
+    for id in [control, start_only, torn, foreign, mixed] {
+        let dir = runs.join(id);
+        fs::create_dir(&dir)?;
+        let mut file = fs::File::create_new(dir.join("actions.jsonl"))?;
+        let start = json!({"kind":"run-started","run_id":id,"mode":"fix",
+            "schema_version":2,"target_sha":"test","started_at_ms":1});
+        writeln!(file, "{start}")?;
+        if id == torn {
+            file.write_all(b"{\"kind\":")?;
+        } else if id == mixed || id == foreign {
+            // In reverse order the write comes first. A late refusal of
+            // the rename would already have quarantined the new file.
+            let op = |run: &str, op: &str, path: &Path| {
+                json!({"kind":"mutation","run_id":run,"op":op,"fm_id":"test",
+                    "path":path,"before_blake3":null,"after_blake3":blake3::hash(payload).to_hex().as_str(),
+                    "started_at_ms":2,"ended_at_ms":3})
+            };
+            if id == mixed {
+                writeln!(file, "{}", op(id, "rename", &data.join("moved")))?;
+            }
+            let owner = if id == foreign { control } else { id };
+            writeln!(file, "{}", op(owner, "write", &target))?;
+        } else if id == control {
+            let end = json!({"kind":"run-ended","run_id":id,"exit_code":0,
+                "exit_code_kind":"success","ended_at_ms":4});
+            writeln!(file, "{end}")?;
+        }
+        file.sync_all()?;
+    }
+    let before = doctor_no_write_snapshot(&data);
+    let invoke = |opt: &str, arg: &str, code: i32, kind: Option<&str>| -> anyhow::Result<Value> {
+        let started = std::time::Instant::now();
+        let out = cass_cmd(home.path())
+            .args(["doctor", opt, arg, "--json", "--data-dir"])
+            .arg(&data)
+            .output()?;
+        let result = if out.stdout.is_empty() {
+            &out.stderr
+        } else {
+            &out.stdout
+        };
+        let value: Value = serde_json::from_slice(result)?;
+        eprintln!(
+            "{}",
+            json!({"command":opt,"run":arg,"elapsed_ms":started.elapsed().as_millis(),
+                "exit":out.status.code(),"kind":test_error_kind(&value)})
+        );
+        anyhow::ensure!(
+            out.status.code() == Some(code),
+            "wrong exit for {opt} {arg}"
+        );
+        anyhow::ensure!(
+            test_error_kind(&value) == kind,
+            "wrong kind for {opt} {arg}"
+        );
+        anyhow::ensure!(doctor_no_write_snapshot(&data) == before, "changed data");
+        Ok(value)
+    };
+    let valid = format!("{control}..{control}");
+    let diff = invoke("--diff", &valid, 0, Some("diff-run-to-run"))?;
+    anyhow::ensure!(diff["summary"]["added"] == 0);
+    let compare = |id: &str| -> anyhow::Result<()> {
+        let pair = format!("{control}..{id}");
+        invoke("--diff", &pair, 5, Some("data-corruption"))?;
+        invoke("--undo", id, 5, Some("data-corruption"))?;
+        Ok(())
+    };
+    compare(torn)?;
+    compare(foreign)?;
+    compare(missing)?;
+    let single = invoke("--diff", foreign, 0, Some("diff"))?;
+    anyhow::ensure!(single["summary"]["total_mutations"] == 0);
+    anyhow::ensure!(single["summary"]["actions_jsonl_parse_errors"] == 1);
+    anyhow::ensure!(single["target_run"]["status"] == "incomplete");
+    invoke("--undo", start_only, 13, Some("not-found"))?;
+    invoke("--undo", control, 13, Some("not-found"))?;
+    invoke("--undo", mixed, 4, Some("refused-unsafe"))?;
+    anyhow::ensure!(fs::read(target)? == payload);
+    Ok(())
 }
 
 #[test]

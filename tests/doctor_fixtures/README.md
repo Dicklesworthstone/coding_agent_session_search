@@ -1,61 +1,39 @@
-# cass doctor fixture suite — pass-1
+# Doctor recovery fixtures
 
-> Phase 9 deliverable. One fixture per representative failure mode plus the
-> round-trip regression test asserting `corrupt → doctor --fix → undo → byte-identical`.
->
-> Pass-1 ships **a representative slice** of fixtures (5 of the 136 catalogued
-> FMs). Each fixture is self-contained and can be invoked from
-> `tests/doctor_fixtures_round_trip.rs` (added in this pass).
->
-> Pass-2 extends to all P0/P1 FMs (~30 fixtures); pass-3 covers P2/P3.
-
-## Layout
-
-```
-tests/doctor_fixtures/
-├── README.md                                    (this file)
-├── fm-pass1-foundation/
-│   ├── corrupt.rs                              corruption helper (writes a known-bad state)
-│   └── expected_after_fix.txt                  text describing the post-fix state
-├── fm-storage-stale-wal-shm/
-│   ├── corrupt.rs
-│   └── expected_after_fix.txt
-├── fm-tui-state-json-corrupt/
-│   ├── corrupt.rs
-│   └── expected_after_fix.txt
-├── fm-cli_robot-schema-version-missing/
-│   └── README.md                               (regression spec; no on-disk fixture needed)
-└── fm-update_check-clock-rollback/
-    ├── corrupt.rs
-    └── expected_after_fix.txt
-```
+The 27 `fm-*` directories describe failure modes. Each contains a README.
+The layout tests check these descriptions. The executable recovery cases
+live in `tests/doctor_fixtures_round_trip.rs`.
 
 ## Round-trip contract
 
-Every fixture must satisfy this round-trip in the regression test:
+For a reversible repair, reproduce the damage on an isolated copy, inspect
+it without writes, authorize the specific repair, then verify the repaired
+state. Use the recorded run ID with `cass doctor --undo <run-id> --json`
+(`cass doctor undo` in the older specifications). Require a byte-identical
+restoration. Check permissions and sidecars separately. Irreversible
+cleanup must refuse undo.
 
-```
-1. corrupt(data_dir)                        → on-disk state matches expected corruption
-2. cass doctor                              → finding emitted with the FM's stable id
-3. cass doctor --fix                        → mutation applied; report.json::operation_outcome.kind == "fixed"
-4. cass doctor                              → exit 0, no findings
-5. cass doctor undo <run-id>                → byte-identical to step 1's corrupted state
-```
+These cases start with a saved journal and backup. Separate CLI processes
+inspect the run and restore the file. They check a config write, quarantined
+TUI state and a synthetic orphan WAL, including a second undo, a WAL that
+reappeared, and missing and altered backups. The WAL cases use inert bytes
+in a directory without a database. They give no evidence about live WAL
+replay, locks or the safety of automatic WAL cleanup.
 
-Step 5 is the strongest invariant: undo must be a true inverse, not a
-"best-effort restore."
+## Coverage of the named specifications
 
-## Pass-1 scope
+These groups describe the operation exercised by the corresponding unit
+tests in `src/doctor_chokepoint.rs`. Names omit the common `fm-` prefix.
 
-In pass-1 the round-trip is exercised against the new pass-1 modules
-(doctor_runs, doctor_chokepoint, doctor_undo, doctor_robot_docs) directly
-because the dispatch wiring into `run_doctor_impl()` is deferred to pass-2.
-The fixture infrastructure is in place; pass-2 adds `cass doctor` invocation
-in steps 2-5.
+| Operation | Specifications |
+| --- | --- |
+| Quarantine with CLI undo coverage here | `tui-state-json-corrupt`, `storage-stale-wal-shm` |
+| Quarantine in a unit test | `storage-pragma-integrity-fail`, `storage-frankensqlite-openread-cursor`, `indexer-lexical-publish-atomic-swap-failure`, `daemon-stale-pidfile`, `daemon-socket-stale`, `models-missing-files`, `models-checksum-mismatch`, `connectors-malformed-session-json`, `pages-key-management-nonce-type`, `indexer-semantic-vector-partial-build`, `indexer-backup-retention-overflow`, `search-embedder-registry-failure`, `sources-toml-malformed` |
+| File or marker write in a unit test | `bookmarks-stale-source-path`, `update_check-clock-rollback`, `storage-db-bloat`, `search-fsvi-not-found`, `analytics-token-rollup-gap`, `cli_robot-introspect-golden-drift`, `storage-fixable-corruption`, `search-empty-fast-unwrap`, `connectors-aider-external-id-collision`, `analytics-frankensqlite-aggregate-only` |
+| Directory creation in a unit test | `html_export-output-not-writable` |
+| Source text check | `cli_robot-schema-version-missing-doctor-root` |
 
-For pass-1, the fixtures mainly serve to:
-
-1. Document what "corruption" looks like for each FM (so the chokepoint
-   integration knows what state to repair from).
-2. Provide a smoke target for `cargo test --test doctor_fixtures_round_trip`.
-3. Pin the fixture layout for future passes.
+None of these groups establishes end-to-end diagnosis and automatic
+repair for every listed mode. For real CLI refusals, journal interruptions,
+repair fingerprints, locks and candidate rollback, see `tests/cli_doctor.rs`
+and `tests/doctor_e2e_runner.rs`.

@@ -6,9 +6,8 @@
 //! `coding_agent_session_search__doctor_workspace/analysis/repair_specs/_consolidated_specs.md`
 //! decision D2.
 //!
-//! The run-id is content-addressed (`sha256(target_sha + iso8601_seconds)[..6]`)
-//! so it is deterministic to the second; replaying the same input twice produces
-//! the same run-id.
+//! Run IDs have a second-resolution prefix and a suffix derived from the
+//! seed and millisecond timestamp. Journal records belong to that exact ID.
 //!
 //! This module is **purely additive**. It never replaces the existing
 //! `.doctor/locks/`, `.doctor/quarantine/`, `.doctor/events/`, or
@@ -297,6 +296,19 @@ pub(crate) enum ActionRecord {
     },
 }
 
+impl ActionRecord {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::RunStarted { run_id, .. }
+            | Self::BandStarted { run_id, .. }
+            | Self::BandCompleted { run_id, .. }
+            | Self::CleanupIntent { run_id, .. }
+            | Self::Mutation { run_id, .. }
+            | Self::RunEnded { run_id, .. } => run_id,
+        }
+    }
+}
+
 /// World-class-doctor pass-6: append a `BandStarted` event to the run's
 /// `actions.jsonl`. Helpers like this make it easy for repair planners to mark
 /// the boundary between bands without hand-rolling the ActionRecord variant.
@@ -478,7 +490,7 @@ impl CleanupJournal {
 /// Read all records from `<run_dir>/actions.jsonl`. Bad lines are skipped (with
 /// the line index recorded in the returned error vec); good lines are returned
 /// in file order. The caller decides how to handle partial corruption.
-pub(crate) type ParseError = (usize, String);
+pub(crate) type ParseError = (usize, std::borrow::Cow<'static, str>);
 
 pub(crate) fn read_actions(
     run_dir: &Path,
@@ -493,13 +505,14 @@ pub(crate) fn read_actions(
         Err(e) => return Err(e),
     };
     let reader = std::io::BufReader::new(file);
+    let expected_id = run_dir.file_name().and_then(|name| name.to_str());
     let mut records = Vec::new();
     let mut errors = Vec::new();
     for (idx, line_result) in reader.lines().enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(e) => {
-                errors.push((idx, format!("read error: {e}")));
+                errors.push((idx, format!("read error: {e}").into()));
                 continue;
             }
         };
@@ -508,8 +521,13 @@ pub(crate) fn read_actions(
             continue;
         }
         match serde_json::from_str::<ActionRecord>(trimmed) {
+            // A valid record copied from another run cannot certify this
+            // run's completion or authorize restoring any of its targets.
+            Ok(r) if Some(r.run_id()) != expected_id => {
+                errors.push((idx, "record belongs to a different doctor run".into()));
+            }
             Ok(r) => records.push(r),
-            Err(e) => errors.push((idx, format!("parse error: {e}"))),
+            Err(e) => errors.push((idx, format!("parse error: {e}").into())),
         }
     }
     Ok((records, errors))

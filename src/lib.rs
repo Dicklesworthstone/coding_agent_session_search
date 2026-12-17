@@ -63705,6 +63705,16 @@ fn run_doctor_undo(
                 hint: Some("Inspect the run with `cass doctor --explain <run-id> --json` and rebuild any needed derived artifacts.".to_string()),
                 retryable: false,
             },
+            crate::doctor_undo::UndoError::NoMutations => CliError {
+                code: 13,
+                kind: "not-found",
+                message: "This doctor run has no recorded mutations to undo.".to_string(),
+                hint: Some(format!(
+                    "Inspect the run with `cass doctor --explain {} --json`.",
+                    resolved_run_id.as_str()
+                )),
+                retryable: false,
+            },
             crate::doctor_undo::UndoError::ActionsParseError(detail) => CliError {
                 code: 5,
                 kind: "data-corruption",
@@ -64204,13 +64214,23 @@ fn diff_run_to_run(
 
     let load = |run_dir: &str| -> CliResult<std::collections::BTreeMap<String, serde_json::Value>> {
         let path = std::path::Path::new(run_dir);
-        let (records, _errs) = crate::doctor_runs::read_actions(path).map_err(|e| CliError {
+        let (records, errors) = crate::doctor_runs::read_actions(path).map_err(|e| CliError {
             code: 14,
             kind: "io",
             message: format!("failed to read actions.jsonl: {e}"),
             hint: None,
             retryable: true,
         })?;
+        if records.is_empty() || !errors.is_empty() {
+            return Err(CliError {
+                code: 5,
+                kind: "data-corruption",
+                message: "Cannot compare runs with a missing, empty or invalid actions.jsonl."
+                    .to_string(),
+                hint: Some("Use `cass doctor --ls --json` to inspect incomplete runs.".to_string()),
+                retryable: false,
+            });
+        }
         let mut map = std::collections::BTreeMap::new();
         for r in records {
             if let crate::doctor_runs::ActionRecord::Mutation {
