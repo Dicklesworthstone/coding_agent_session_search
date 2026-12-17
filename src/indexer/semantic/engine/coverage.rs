@@ -11,7 +11,7 @@ use super::archive_stability::{
 use super::*;
 use crate::search::semantic_coverage::{
     SemanticParentArtifact, SemanticParentReader, ensure_same_file_metadata,
-    open_semantic_proof_file, semantic_file_sha256, write_semantic_parents_with_base,
+    open_semantic_proof_file, semantic_file_sha256, write_semantic_parents_with_base_and_progress,
 };
 use crate::search::semantic_manifest::SemanticCoverageCertificate;
 use crate::storage::sqlite::SemanticArchiveState;
@@ -235,10 +235,53 @@ impl SemanticBuildSnapshot {
         storage: &FrankenStorage,
         data_dir: &Path,
     ) -> Result<()> {
+        self.prepare_parents_with_sink(storage, data_dir, &SemanticProgressSink::disabled())
+    }
+
+    pub(crate) fn prepare_parents_with_sink(
+        &mut self,
+        storage: &FrankenStorage,
+        data_dir: &Path,
+        sink: &SemanticProgressSink,
+    ) -> Result<()> {
         self.verify(storage)?;
-        let parents =
-            write_semantic_parents_with_base(storage.raw(), data_dir, self.base.as_ref())?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::ParentProofStart,
+                SemanticProgressFields {
+                    rows_total: None,
+                    note: Some("prepare canonical parent provenance proof".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let parents = write_semantic_parents_with_base_and_progress(
+            storage.raw(),
+            data_dir,
+            self.base.as_ref(),
+            |rows| {
+                if sink.is_active() {
+                    sink.emit(
+                        SemanticProgressEvent::ParentProofProgress,
+                        SemanticProgressFields {
+                            rows_processed: Some(rows),
+                            ..Default::default()
+                        },
+                    );
+                }
+            },
+        )?;
         self.verify(storage)?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::ParentProofDone,
+                SemanticProgressFields {
+                    rows_processed: Some(parents.count),
+                    rows_total: Some(parents.count),
+                    ..Default::default()
+                },
+            );
+        }
         self.parents = Some(parents);
         Ok(())
     }

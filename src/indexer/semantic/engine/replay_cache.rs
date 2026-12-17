@@ -28,9 +28,13 @@ mod tests;
 
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
 
+pub(super) struct ReplaySeedKey(ReplayKey);
+
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ReplayKey {
     archive: BackfillFilePair,
+    #[serde(default)]
+    archive_wal_empty: Option<bool>,
     #[serde(default)]
     journal: Option<SemanticArchiveState>,
     embedder_id: String,
@@ -72,6 +76,7 @@ impl ReplayKey {
         );
         Ok(Some(Self {
             archive,
+            archive_wal_empty: wal_frames_before.map(|has_frames| !has_frames),
             journal,
             embedder_id: indexer.embedder_id().into(),
             vector_revision: vector_revision.into(),
@@ -83,11 +88,27 @@ impl ReplayKey {
         }))
     }
 
+    fn same_archive_or_empty_wal(&self, previous: &Self) -> bool {
+        self.archive == previous.archive
+            || (previous.archive_wal_empty == Some(true)
+                && self.archive_wal_empty == Some(true)
+                && main_unchanged_and_wal_empty(&previous.archive, Some(false), &self.archive))
+    }
+
     /// A journal is useful only inside the same physical archive incarnation
     /// and producer contract. Equal sequence with changed stamps is deliberately
     /// a miss: a raw SQL edit must not become an exact-cache hit.
     fn reuse_from(&self, previous: &Self, storage: &FrankenStorage) -> Result<Option<ReplayReuse>> {
-        if self == previous {
+        if self.same_archive_or_empty_wal(previous)
+            && self.journal == previous.journal
+            && self.embedder_id == previous.embedder_id
+            && self.vector_revision == previous.vector_revision
+            && self.model_revision == previous.model_revision
+            && self.db_fingerprint == previous.db_fingerprint
+            && self.schema_version == previous.schema_version
+            && self.chunking_version == previous.chunking_version
+            && self.source_ingest_contract == previous.source_ingest_contract
+        {
             return Ok(Some(ReplayReuse::Exact));
         }
         if self.archive.path != previous.archive.path
@@ -268,6 +289,9 @@ pub(super) struct ReconcileSelection {
     pub(super) last_message_id: Option<i64>,
     selected_messages: usize,
     selected_bytes: u64,
+    #[cfg(test)]
+    pub(super) replayed_conversations: usize,
+    #[cfg(not(test))]
     replayed_conversations: usize,
     loaded_selected_conversations: usize,
 }
@@ -358,6 +382,51 @@ impl ReplayProof {
     }
 }
 
+fn visit_documents_with_indexed(
+    indexer: &SemanticIndexer,
+    storage: &FrankenStorage,
+    envelope: &super::super::replay::Envelope,
+    indexed: &mut bool,
+    mut visit: impl FnMut(DocumentIdentity, EmbeddingInput) -> Result<()>,
+) -> Result<()> {
+    super::super::replay::visit_packet_embedding_inputs_for_envelope(
+        storage,
+        envelope,
+        indexed,
+        |input| {
+            if let Some(id) = semantic_doc_id_for_input(&input) {
+                visit(
+                    DocumentIdentity {
+                        id: id.into_boxed_str(),
+                        message_id: input.message_id,
+                        content_bytes: input.content.len(),
+                    },
+                    input,
+                )?;
+            }
+            Ok(())
+        },
+        || indexer.check_external_cancelled(),
+    )
+}
+
+fn project_envelope(
+    indexer: &SemanticIndexer,
+    storage: &FrankenStorage,
+    envelope: &super::super::replay::Envelope,
+    indexed: &mut bool,
+) -> Result<ConversationIdentity> {
+    let mut documents = Vec::new();
+    visit_documents_with_indexed(indexer, storage, envelope, indexed, |document, _| {
+        documents.push(document);
+        Ok(())
+    })?;
+    Ok(ConversationIdentity {
+        conversation_id: envelope.context.conversation_id,
+        documents: documents.into_boxed_slice(),
+    })
+}
+
 fn visit_documents(
     indexer: &SemanticIndexer,
     storage: &FrankenStorage,
@@ -384,20 +453,21 @@ fn visit_documents(
     )
 }
 
-fn project_conversation(
+fn project_conversation_with_indexed(
     indexer: &SemanticIndexer,
     storage: &FrankenStorage,
     conversation_id: i64,
+    indexed: &mut bool,
 ) -> Result<ConversationIdentity> {
-    let mut documents = Vec::new();
-    visit_documents(indexer, storage, conversation_id, |document, _| {
-        documents.push(document);
-        Ok(())
-    })?;
-    Ok(ConversationIdentity {
-        conversation_id,
-        documents: documents.into_boxed_slice(),
-    })
+    let mut rows = super::super::replay::envelopes(storage, &[conversation_id])?;
+    let envelope = rows
+        .pop()
+        .context("canonical semantic replay parent disappeared")?;
+    ensure!(
+        rows.is_empty(),
+        "single-parent semantic replay returned extra envelopes"
+    );
+    project_envelope(indexer, storage, &envelope, indexed)
 }
 
 impl ReconcileSelection {
@@ -517,6 +587,174 @@ impl ReconcileSelection {
 }
 
 impl CanonicalReplayCache {
+    fn effective_memory_budget(&self, frame_budget: usize) -> usize {
+        if frame_budget == 0 {
+            return 0;
+        }
+        let rss_cap_mb = SemanticPolicy::compiled_defaults()
+            .with_env_overrides()
+            .max_backfill_rss_mb;
+        if rss_cap_mb == 0 {
+            return frame_budget;
+        }
+        let cap_bytes = rss_cap_mb.saturating_mul(1024 * 1024);
+        if let Some(resident_bytes) = responsiveness::process_resident_memory_bytes()
+            && resident_bytes >= cap_bytes / 2
+        {
+            return 0;
+        }
+        let cap_slice = usize::try_from(cap_bytes / 8).unwrap_or(frame_budget);
+        frame_budget.min(cap_slice)
+    }
+
+    pub(super) fn capture_seed_key(
+        &self,
+        indexer: &SemanticIndexer,
+        storage: &FrankenStorage,
+        plan: &SemanticBackfillStoragePlan,
+    ) -> Result<Option<ReplaySeedKey>> {
+        Ok(ReplayKey::capture(indexer, storage, plan)?.map(ReplaySeedKey))
+    }
+
+    /// Seed the disposable on-disk and in-memory replay inventory from an
+    /// already-projected complete single-batch initial build so the very next
+    /// incremental backfill after growth gets a journal hit instead of paying
+    /// a cold full-archive SQLite replay (GH #595).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_from_full_build(
+        &self,
+        indexer: &SemanticIndexer,
+        storage: &FrankenStorage,
+        data_dir: &Path,
+        plan: &SemanticBackfillStoragePlan,
+        seed_key: Option<ReplaySeedKey>,
+        inputs: &[EmbeddingInput],
+        conversation_input_spans: &[(i64, usize, usize)],
+    ) -> Result<()> {
+        let Some(ReplaySeedKey(key)) = seed_key else {
+            return Ok(());
+        };
+        let frame_budget = self
+            .max_bytes
+            .min(responsiveness::effective_inflight_byte_limit(
+                self.max_bytes,
+            ));
+        if frame_budget == 0 {
+            return Ok(());
+        }
+        let memory_budget = self.effective_memory_budget(frame_budget);
+        let cache_path = (env!("CASS_SOURCE_INGEST_REUSE") == "true")
+            .then(|| persistent_path(data_dir, plan.tier));
+        let mut writer = stage_inventory(
+            indexer,
+            data_dir,
+            cache_path.as_deref(),
+            Some(&key),
+            frame_budget,
+        )?;
+        let mut inventory = (memory_budget > 0).then(|| CachedReplay {
+            key: key.clone(),
+            conversations: Vec::new(),
+            retained_bytes: 0,
+        });
+        if writer.is_none() && inventory.is_none() {
+            return Ok(());
+        }
+        let mut span_idx = 0usize;
+        let mut after_id = None;
+        loop {
+            indexer.check_external_cancelled()?;
+            let limit = 1024_i64;
+            let (sql, params) = match after_id {
+                None => (
+                    "SELECT id FROM conversations ORDER BY id LIMIT ?1",
+                    vec![ParamValue::from(limit)],
+                ),
+                Some(id) => (
+                    "SELECT id FROM conversations WHERE id > ?1 ORDER BY id LIMIT ?2",
+                    vec![ParamValue::from(id), ParamValue::from(limit)],
+                ),
+            };
+            let ids: Vec<i64> = storage
+                .raw()
+                .query_map_collect(sql, &params, |row| row.get_typed(0))?;
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                indexer.check_external_cancelled()?;
+                if id <= 0 {
+                    // Initial full builds start at `after_conversation_id = 0`,
+                    // which skips nonpositive rowids. Do not seed an incomplete
+                    // inventory for legacy archives with nonpositive IDs.
+                    return Ok(());
+                }
+                if conversation_input_spans
+                    .get(span_idx)
+                    .is_some_and(|(conv_id, _, _)| *conv_id < id)
+                {
+                    // Archive shifted while seeding; abort seeding silently.
+                    return Ok(());
+                }
+                let documents = if let Some(&(conv_id, start, end)) =
+                    conversation_input_spans.get(span_idx)
+                    && conv_id == id
+                {
+                    span_idx += 1;
+                    let mut docs = Vec::with_capacity(end.saturating_sub(start));
+                    for input in &inputs[start..end] {
+                        if let Some(doc_id) = semantic_doc_id_for_input(input) {
+                            docs.push(DocumentIdentity {
+                                id: doc_id.into_boxed_str(),
+                                message_id: input.message_id,
+                                content_bytes: input.content.len(),
+                            });
+                        }
+                    }
+                    docs.into_boxed_slice()
+                } else {
+                    Box::new([])
+                };
+                let conversation = ConversationIdentity {
+                    conversation_id: id,
+                    documents,
+                };
+                if let Some(staged) = writer.as_mut()
+                    && let Err(error) =
+                        staged.push(&conversation, || indexer.check_external_cancelled())
+                {
+                    tracing::debug!(%error, "seeded semantic replay inventory exceeded bounds");
+                    writer = None;
+                    indexer.check_external_cancelled()?;
+                }
+                retain_conversation(&mut inventory, conversation, memory_budget);
+                after_id = Some(id);
+            }
+        }
+        if span_idx != conversation_input_spans.len() {
+            return Ok(());
+        }
+        if ReplayKey::capture(indexer, storage, plan)?
+            .as_ref()
+            .is_some_and(|current| {
+                current.same_archive_or_empty_wal(&key) && current.journal == key.journal
+            })
+        {
+            if let Some(writer) = writer {
+                if let Err(error) = writer.finish(|| indexer.check_external_cancelled()) {
+                    tracing::debug!(%error, "seeded semantic replay inventory was not persisted");
+                }
+                indexer.check_external_cancelled()?;
+            }
+            if let Some(inventory) = inventory
+                && let Ok(mut slot) = self.slot.lock()
+            {
+                *slot = Some(inventory);
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select(
         &self,
@@ -535,6 +773,7 @@ impl CanonicalReplayCache {
             .min(responsiveness::effective_inflight_byte_limit(
                 self.max_bytes,
             ));
+        let memory_budget = self.effective_memory_budget(budget);
         // Poison only disables the optimization, never canonical reconciliation.
         let cached = self
             .slot
@@ -592,17 +831,20 @@ impl CanonicalReplayCache {
         let mut proof = ReplayProof::from_boundary(boundary);
         let mut selected = ReconcileSelection::default();
         let new_memory_inventory = || {
-            key.clone().filter(|_| budget > 0).map(|key| CachedReplay {
-                key,
-                conversations: Vec::new(),
-                retained_bytes: 0,
-            })
+            key.clone()
+                .filter(|_| memory_budget > 0)
+                .map(|key| CachedReplay {
+                    key,
+                    conversations: Vec::new(),
+                    retained_bytes: 0,
+                })
         };
         let mut inventory = new_memory_inventory();
         let mut cache_hit = false;
         let mut disk_hit = false;
         let mut journal_hit = false;
         let mut writer = None;
+        let mut indexed = super::super::replay::unique_conversation_index(storage);
         let mut doc_hasher = CanonicalDocumentDigestHasher::new();
         let mut conv_hasher = blake3::Hasher::new();
         conv_hasher.update(b"cass-canonical-conversation-ids-v1\0");
@@ -641,7 +883,7 @@ impl CanonicalReplayCache {
                 *writer = None;
                 indexer.check_external_cancelled()?;
             }
-            retain_conversation(inventory, conversation, budget);
+            retain_conversation(inventory, conversation, memory_budget);
             Ok(())
         };
         if let Some((mut source, reuse)) = source {
@@ -687,7 +929,8 @@ impl CanonicalReplayCache {
                         // A dirty parent may exceed caps or already be
                         // covered. Retain text only for the selected batch,
                         // just as on a full canonical replay.
-                        let conversation = project_conversation(indexer, storage, id)?;
+                        let conversation =
+                            project_conversation_with_indexed(indexer, storage, id, &mut indexed)?;
                         selected.replayed_conversations += 1;
                         conversation
                     } else {
@@ -773,13 +1016,16 @@ impl CanonicalReplayCache {
                 if ids.is_empty() {
                     break;
                 }
-                for id in ids {
+                anyhow::ensure!(
+                    ids.windows(2).all(|pair| pair[0] < pair[1])
+                        && after_id.is_none_or(|previous| ids[0] > previous),
+                    "canonical semantic replay cursor did not advance"
+                );
+                let envelopes = super::super::replay::envelopes(storage, &ids)?;
+                for envelope in &envelopes {
                     indexer.check_external_cancelled()?;
-                    anyhow::ensure!(
-                        after_id.is_none_or(|previous| id > previous),
-                        "canonical semantic replay cursor did not advance"
-                    );
-                    let conversation = project_conversation(indexer, storage, id)?;
+                    let id = envelope.context.conversation_id;
+                    let conversation = project_envelope(indexer, storage, envelope, &mut indexed)?;
                     selected.replayed_conversations += 1;
                     visit(
                         &mut selected,
@@ -799,7 +1045,11 @@ impl CanonicalReplayCache {
         indexer.check_external_cancelled()?;
         proof.verify_with_cancel(storage, || indexer.check_external_cancelled())?;
         let retained_bytes = inventory.as_ref().map_or(0, |cache| cache.retained_bytes);
-        if ReplayKey::capture(indexer, storage, plan)? == key {
+        if let (Some(current_key), Some(expected_key)) =
+            (ReplayKey::capture(indexer, storage, plan)?, key.as_ref())
+            && current_key.same_archive_or_empty_wal(expected_key)
+            && current_key.journal == expected_key.journal
+        {
             // A cold or journal pass streamed every frame to private scratch.
             // Install only after source verification; an exact hit writes none.
             if let Some(writer) = writer {

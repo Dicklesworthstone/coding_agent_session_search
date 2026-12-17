@@ -172,6 +172,7 @@ pub(super) fn compute_canonical_document_digest(
     mut check_cancelled: impl FnMut() -> Result<()>,
 ) -> Result<[u8; 32]> {
     let mut hasher = CanonicalDocumentDigestHasher::new();
+    let mut indexed = super::super::replay::unique_conversation_index(storage);
     let mut after_id = None;
     loop {
         check_cancelled()?;
@@ -192,22 +193,25 @@ pub(super) fn compute_canonical_document_digest(
         if ids.is_empty() {
             break;
         }
-        for id in ids {
+        ensure!(
+            ids.windows(2).all(|pair| pair[0] < pair[1])
+                && after_id.is_none_or(|previous| ids[0] > previous),
+            "canonical semantic stability scan cursor did not advance"
+        );
+        let envelopes = super::super::replay::envelopes(storage, &ids)?;
+        for envelope in &envelopes {
             check_cancelled()?;
-            ensure!(
-                after_id.is_none_or(|previous| id > previous),
-                "canonical semantic stability scan cursor did not advance"
-            );
-            super::super::replay::visit_packet_embedding_inputs_for_conversation(
+            super::super::replay::visit_packet_embedding_inputs_for_envelope(
                 storage,
-                id,
+                envelope,
+                &mut indexed,
                 |input| {
                     hasher.update_input(&input);
                     Ok(())
                 },
                 &mut check_cancelled,
             )?;
-            after_id = Some(id);
+            after_id = Some(envelope.context.conversation_id);
         }
     }
     check_cancelled()?;

@@ -1220,3 +1220,231 @@ fn gh587_external_cli_backfill_converges_across_wal_checkpoint_and_bookkeeping()
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn gh594_gh595_cli_noop_cache_and_incremental_progress_events() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    let claude_dir = dir.path().join(".claude/projects/gh595-proj");
+    fs::create_dir_all(&claude_dir)?;
+    let write_session = |ordinal: usize| -> Result<()> {
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": format!("u-{ordinal}-0"),
+                "sessionId": format!("s-{ordinal:04}"),
+                "timestamp": format!("2026-10-01T10:{ordinal:02}:00.000Z"),
+                "cwd": "/tmp/gh595-proj",
+                "message": {"role": "user", "content": format!("GH595 user prompt session {ordinal} diagnostics")}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": format!("u-{ordinal}-1"),
+                "sessionId": format!("s-{ordinal:04}"),
+                "timestamp": format!("2026-10-01T10:{ordinal:02}:10.000Z"),
+                "cwd": "/tmp/gh595-proj",
+                "message": {"role": "assistant", "content": format!("GH595 assistant reply session {ordinal} diagnostics")}
+            }),
+        ];
+        let path = claude_dir.join(format!("session-{ordinal:04}.jsonl"));
+        fs::write(&path, format!("{}\n{}\n", lines[0], lines[1]))?;
+        let past = std::time::SystemTime::now() - Duration::from_secs(7200);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(past)?;
+        Ok(())
+    };
+    for ordinal in 0..4 {
+        write_session(ordinal)?;
+    }
+
+    let server = Server::start(384)?;
+
+    // 1) Initial full index + full backfill.
+    let mut idx1 = process(&server, dir.path(), &db);
+    idx1.args(["index", "--full", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx1)?)?;
+
+    let mut bf1 = process(&server, dir.path(), &db);
+    bf1.args([
+        "models",
+        "backfill",
+        "--tier",
+        "quality",
+        "--embedder",
+        "external",
+        "--batch-conversations",
+        "64",
+        "--max-batches",
+        "1",
+        "--json",
+        "--data-dir",
+    ])
+    .arg(dir.path());
+    let rep1 = success(run(bf1)?)?;
+    assert_eq!(rep1["status"], "published");
+    assert_eq!(rep1["published"], true);
+    assert_eq!(rep1["embedded_docs"], 8);
+
+    // 2) Run a zero-change `cass index`, then verify `cass models backfill`
+    //    hits the O(1) completed cache (`complete` only, zero canonical replay).
+    let mut idx_noop = process(&server, dir.path(), &db);
+    idx_noop
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_noop)?)?;
+
+    server.take_inputs();
+    let noop_prog = dir.path().join("noop-progress.jsonl");
+    let mut bf_noop = process(&server, dir.path(), &db);
+    bf_noop
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .env("CASS_SEMANTIC_PROGRESS_JSONL", &noop_prog);
+    let rep_noop = success(run(bf_noop)?)?;
+    assert_eq!(rep_noop["status"], "unchanged");
+    assert_eq!(rep_noop["unchanged"], true);
+    assert_eq!(rep_noop["embedded_docs"], 0);
+    assert!(corpus(&server).is_empty());
+    let noop_events: Vec<String> = fs::read_to_string(&noop_prog)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        noop_events,
+        vec!["complete".to_owned()],
+        "no-op backfill after zero-change `cass index` must hit O(1) cache without replay; got {noop_events:?}"
+    );
+
+    // 3) Append 1 new session -> `cass index` -> incremental backfill with
+    //    RSS budget enabled + progress JSONL. Verify only 2 delta docs embed,
+    //    RSS measurement is enforced, and post-replay phases are emitted.
+    write_session(4)?;
+    let mut idx_inc = process(&server, dir.path(), &db);
+    idx_inc
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_inc)?)?;
+
+    server.take_inputs();
+    let inc_prog = dir.path().join("inc-progress.jsonl");
+    let mut bf_inc = process(&server, dir.path(), &db);
+    bf_inc
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .env("CASS_SEMANTIC_PROGRESS_JSONL", &inc_prog)
+        .env("CASS_SEMANTIC_MAX_BACKFILL_RSS_MB", "4096");
+    let rep_inc = success(run(bf_inc)?)?;
+    assert_eq!(rep_inc["status"], "published");
+    assert_eq!(rep_inc["unchanged"], false);
+    assert_eq!(rep_inc["embedded_docs"], 2);
+    assert_eq!(rep_inc["memory_budget"]["enforced"], true);
+    assert!(
+        rep_inc["memory_budget"]["resident_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb > 0),
+        "resident_mb must be measured: {}",
+        rep_inc["memory_budget"]
+    );
+    let inc_events: Vec<String> = fs::read_to_string(&inc_prog)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    for expected in [
+        "packet_replay_start",
+        "packet_replay_done",
+        "parent_proof_start",
+        "parent_proof_done",
+        "staging_write_start",
+        "staging_write_done",
+        "publish_start",
+        "publish_done",
+        "complete",
+    ] {
+        assert!(
+            inc_events.iter().any(|ev| ev == expected),
+            "expected `{expected}` in incremental backfill progress JSONL; got {inc_events:?}"
+        );
+    }
+
+    // 4) Negative control: raw SQL edit BEFORE a zero-change `cass index` must
+    //    NOT be masked by the no-op index cache rebind and must trigger repair.
+    {
+        let storage = FrankenStorage::open(&db)?;
+        storage.raw().execute(
+            "UPDATE messages SET content = 'tampered raw sql before noop index' WHERE id = 1",
+        )?;
+        let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        storage.close()?;
+    }
+    let mut idx_after_tamper = process(&server, dir.path(), &db);
+    idx_after_tamper
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_after_tamper)?)?;
+
+    server.take_inputs();
+    let mut bf_repair = process(&server, dir.path(), &db);
+    bf_repair
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep_repair = success(run(bf_repair)?)?;
+    assert_eq!(rep_repair["status"], "published");
+    assert_eq!(rep_repair["unchanged"], false);
+    assert_eq!(rep_repair["embedded_docs"], 1);
+    Ok(())
+}

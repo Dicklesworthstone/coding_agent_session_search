@@ -1842,26 +1842,48 @@ fn semantic_parent_digest(
     native_extra: impl FnOnce() -> Result<serde_json::Value>,
 ) -> Result<(i64, [u8; 32])> {
     use crate::franken_sync::compat::FromSqliteValue;
-    let message_id = i64::from_sqlite_value(numbers[0])?;
+    let message_id = match numbers[0] {
+        SqliteValue::Integer(value) => *value,
+        other => i64::from_sqlite_value(other)?,
+    };
     anyhow::ensure!(message_id > 0, "nonpositive canonical semantic message ID");
     let mut hash = Sha256::new();
     hash.update(b"cass-semantic-parent-v1\0");
     for number in numbers {
-        let value = Option::<i64>::from_sqlite_value(number)?;
+        let value = match number {
+            SqliteValue::Null => None,
+            SqliteValue::Integer(v) => Some(*v),
+            other => Option::<i64>::from_sqlite_value(other)?,
+        };
         hash_semantic_parent_field(
             &mut hash,
             value.map(i64::to_le_bytes).as_ref().map(|v| v.as_slice()),
         );
     }
     for field in text {
-        let value = Option::<String>::from_sqlite_value(field)?;
-        hash_semantic_parent_field(&mut hash, value.as_deref().map(str::as_bytes));
+        match field {
+            SqliteValue::Null => hash_semantic_parent_field(&mut hash, None),
+            SqliteValue::Text(value) => {
+                hash_semantic_parent_field(&mut hash, Some(value.as_bytes()))
+            }
+            other => {
+                let value = Option::<String>::from_sqlite_value(other)?;
+                hash_semantic_parent_field(&mut hash, value.as_deref().map(str::as_bytes));
+            }
+        }
     }
-    let agent_slug = Option::<String>::from_sqlite_value(text[3])?;
-    let native_identity = match agent_slug.as_deref() {
-        Some("codebuff") => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
-        Some("grok_bot") => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
-        _ => None,
+    let native_identity = match text[3] {
+        SqliteValue::Null => None,
+        SqliteValue::Text(slug) => match slug.as_ref() {
+            "codebuff" => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
+            "grok_bot" => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
+            _ => None,
+        },
+        other => match Option::<String>::from_sqlite_value(other)?.as_deref() {
+            Some("codebuff") => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
+            Some("grok_bot") => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
+            _ => None,
+        },
     };
     hash_semantic_parent_field(&mut hash, native_identity.as_deref().map(str::as_bytes));
     Ok((message_id, hash.finalize().into()))

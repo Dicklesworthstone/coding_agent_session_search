@@ -25,6 +25,7 @@ use crate::storage::sqlite::FrankenStorage;
 use anyhow::{Context, Result, ensure};
 use frankensearch::index::{Quantization, VectorIndex, wal_path_for};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -165,15 +166,24 @@ where
     {
         return Ok(None);
     }
-    // Borrow IDs from the retained read-only image instead of duplicating all
-    // strings or retaining canonical message bodies. Visit vectors one at a time.
-    let mut remaining = HashSet::new();
-    remaining.try_reserve(index.record_count())?;
-    for record in 0..index.record_count() {
-        engine.check_external_cancelled()?;
-        if !remaining.insert(index.doc_id_at(record)?) {
+    // Validate sorted unique identities directly against the compact read-only
+    // table (O(1) auxiliary memory instead of an archive-sized HashSet<&str>)
+    // while checking vector finiteness and non-zero norms one row at a time.
+    let candidate_ids = match engine::CandidateIds::new(&index, || {
+        engine.check_external_cancelled()
+    }) {
+        Ok(ids) => ids,
+        Err(error) => {
+            engine.check_external_cancelled()?;
+            tracing::debug!(
+                %error,
+                "unchanged proof candidate identity table rejected; falling back to reconciliation"
+            );
             return Ok(None);
         }
+    };
+    for record in 0..index.record_count() {
+        engine.check_external_cancelled()?;
         let vector = index.vector_at_f32(record)?;
         let norm: f64 = vector.iter().map(|value| f64::from(*value).powi(2)).sum();
         if vector.iter().any(|value| !value.is_finite()) || !norm.is_finite() || norm == 0.0 {
@@ -188,10 +198,13 @@ where
             ..Default::default()
         },
     );
-    let (comparison, coverage) =
-        scan::compare_with_coverage(storage, &mut remaining, sink, artifact.doc_count, || {
-            engine.check_external_cancelled()
-        })?;
+    let (comparison, coverage) = scan::compare_candidates_with_coverage(
+        storage,
+        &candidate_ids,
+        sink,
+        artifact.doc_count,
+        || engine.check_external_cancelled(),
+    )?;
     tracing::debug!(
         visited = comparison.visited,
         matches = comparison.matches,
@@ -248,7 +261,10 @@ where
     engine.check_external_cancelled()?;
     if let Err(error) = cache::refresh(
         data_dir,
-        &archive_before,
+        (
+            &archive_before,
+            wal_frames_before.map(|has_frames| !has_frames),
+        ),
         &path,
         vector_stamp,
         artifact,

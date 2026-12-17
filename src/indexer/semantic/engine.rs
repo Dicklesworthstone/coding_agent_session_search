@@ -54,7 +54,9 @@ mod reuse_ids;
 pub(crate) use archive_stability::CanonicalDocumentDigestHasher;
 pub(in crate::indexer::semantic) use archive_stability::wal_has_valid_frames;
 use coverage::validated_semantic_index_digest;
+pub(in crate::indexer::semantic) use retained_rows::RetainedRows;
 use retained_rows::SnapshotDocuments;
+pub(in crate::indexer::semantic) use reuse_ids::CandidateIds;
 
 pub(crate) use coverage::{
     SemanticBuildSnapshot, semantic_index_document_digest,
@@ -354,6 +356,8 @@ impl BackfillFilePair {
 struct CompletedBackfillCache {
     version: u32,
     archive: BackfillFilePair,
+    #[serde(default)]
+    archive_wal_empty: Option<bool>,
     vectors: BackfillFilePair,
     artifact: ArtifactRecord,
     vector_space_revision: String,
@@ -362,6 +366,151 @@ struct CompletedBackfillCache {
     coverage: Option<crate::search::semantic_manifest::SemanticCoverageCertificate>,
     #[serde(default)]
     coverage_files: Option<(BackfillFileStamp, BackfillFileStamp)>,
+}
+
+fn completed_backfill_archive_matches(
+    cache: &CompletedBackfillCache,
+    current: &BackfillFilePair,
+) -> bool {
+    cache.archive == *current
+        || (cache.archive_wal_empty == Some(true)
+            && archive_stability::main_unchanged_and_wal_empty(
+                &cache.archive,
+                Some(false),
+                current,
+            ))
+}
+
+/// Completed backfill skip caches that already matched the physical archive
+/// BEFORE a `cass index` run wrote non-canonical `meta` timestamps
+/// (`last_scan_ts`, `last_indexed_at`). Rebinding them after a verified
+/// zero-canonical-mutation index run keeps subsequent no-op backfills O(1)
+/// (GH #595) while preserving raw-SQL edit detection (any raw SQL edit before
+/// `cass index` fails pre-capture; any raw SQL edit after `cass index` moves
+/// the archive past the rebound stamp).
+#[derive(Default)]
+pub(crate) struct CompletedBackfillRebindCandidates {
+    initial_state: Option<crate::storage::sqlite::SemanticArchiveState>,
+    initial_max_message_id: i64,
+    initial_main_identity: Option<(u64, u64)>,
+    entries: Vec<(PathBuf, CompletedBackfillCache)>,
+}
+
+impl CompletedBackfillRebindCandidates {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+pub(crate) fn capture_completed_backfill_rebind_candidates(
+    storage: &FrankenStorage,
+    data_dir: &Path,
+) -> CompletedBackfillRebindCandidates {
+    let mut candidates = CompletedBackfillRebindCandidates::default();
+    let Ok(Some(state)) = storage.semantic_archive_state() else {
+        return candidates;
+    };
+    let Ok(max_message_id) = storage.max_message_id().map(|m| m.unwrap_or(0)) else {
+        return candidates;
+    };
+    let Some(archive_before) = BackfillFilePair::archive(storage) else {
+        return candidates;
+    };
+    let vector_dir = data_dir.join(VECTOR_INDEX_DIR);
+    let Ok(read_dir) = fs::read_dir(&vector_dir) else {
+        return candidates;
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(".completed-backfill-") || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(cache) = serde_json::from_reader::<_, CompletedBackfillCache>(std::io::Read::take(
+            file,
+            64 * 1024,
+        )) else {
+            continue;
+        };
+        if cache.version != 2 || !completed_backfill_archive_matches(&cache, &archive_before) {
+            continue;
+        }
+        let coverage_ok = match &cache.coverage {
+            Some(certificate) => {
+                certificate.archive_id == state.archive_id
+                    && certificate.mutation_seq == state.mutation_seq
+                    && certificate.max_message_id == max_message_id
+            }
+            None => false,
+        };
+        if coverage_ok {
+            entries.push((path, cache));
+        }
+    }
+    if !entries.is_empty() {
+        candidates.initial_state = Some(state);
+        candidates.initial_max_message_id = max_message_id;
+        candidates.initial_main_identity = Some(archive_before.main.identity);
+        candidates.entries = entries;
+    }
+    candidates
+}
+
+pub(crate) fn rebind_completed_backfill_caches_after_noop_index(
+    db_path: &Path,
+    data_dir: &Path,
+    candidates: CompletedBackfillRebindCandidates,
+) {
+    if candidates.entries.is_empty() {
+        return;
+    }
+    let (Some(expected_state), Some(expected_identity)) =
+        (candidates.initial_state, candidates.initial_main_identity)
+    else {
+        return;
+    };
+    let Ok(observer) = FrankenStorage::open_readonly_observer(db_path) else {
+        return;
+    };
+    let rebound = (|| -> Result<()> {
+        let Some(archive_after) = BackfillFilePair::archive(&observer) else {
+            return Ok(());
+        };
+        if archive_after.main.identity != expected_identity {
+            return Ok(());
+        }
+        if observer.semantic_archive_state()?.as_ref() != Some(&expected_state)
+            || observer.max_message_id()?.unwrap_or(0) != candidates.initial_max_message_id
+        {
+            return Ok(());
+        }
+        let wal_empty = archive_stability::wal_has_valid_frames(
+            &crate::storage::sqlite::database_sidecar_path(&archive_after.path, "-wal"),
+        )
+        .map(|has_frames| !has_frames);
+        if BackfillFilePair::archive(&observer).as_ref() != Some(&archive_after) {
+            return Ok(());
+        }
+        for (cache_path, mut cache) in candidates.entries {
+            if !cache_path.is_file() {
+                continue;
+            }
+            cache.archive = archive_after.clone();
+            cache.archive_wal_empty = wal_empty;
+            persist_completed_backfill_cache(data_dir, &cache_path, &cache);
+        }
+        Ok(())
+    })();
+    let _ = observer.close_without_checkpoint();
+    if let Err(error) = rebound {
+        tracing::debug!(%error, "could not rebind completed semantic backfill caches after no-op index");
+    }
 }
 
 fn completed_coverage_file_stamps(
@@ -1044,8 +1193,11 @@ struct CanonicalEmbeddingConversationRow {
     origin_host: Option<String>,
 }
 
+type ConversationInputSpan = (i64, usize, usize);
+
 struct CanonicalEmbeddingBatch {
     inputs: Vec<EmbeddingInput>,
+    conversation_input_spans: Vec<ConversationInputSpan>,
     conversations_in_batch: u64,
     last_conversation_id: i64,
     total_conversations: u64,
@@ -1595,59 +1747,126 @@ fn fetch_canonical_embedding_conversations(
     storage: &FrankenStorage,
     conversation_ids: &[i64],
 ) -> Result<Vec<CanonicalEmbeddingConversationRow>> {
-    let mut envelope_sql = String::from(
-        "SELECT c.id,
-                COALESCE(a.slug, 'unknown'),
-                COALESCE(c.agent_id, 0),
-                c.workspace_id,
-                w.path,
-                c.external_id,
-                c.title,
-                c.source_path,
-                c.started_at,
-                c.ended_at,
-                c.source_id,
-                c.origin_host
-         FROM conversations c
-         LEFT JOIN agents a ON a.id = c.agent_id
-         LEFT JOIN workspaces w ON w.id = c.workspace_id
-         WHERE c.id IN (",
-    );
-    let mut params = Vec::with_capacity(conversation_ids.len());
-    for (idx, conversation_id) in conversation_ids.iter().enumerate() {
-        if idx > 0 {
-            envelope_sql.push_str(", ");
-        }
-        envelope_sql.push_str(&format!("?{}", idx + 1));
-        params.push(ParamValue::from(*conversation_id));
+    use crate::franken_sync::compat::OptionalExtension;
+    if conversation_ids.is_empty() {
+        return Ok(Vec::new());
     }
-    envelope_sql.push_str(") ORDER BY c.id ASC");
-
-    storage
-        .raw()
-        .query_map_collect(&envelope_sql, &params, |row| {
-            let workspace_path: Option<String> = row.get_typed(4)?;
-            Ok(CanonicalEmbeddingConversationRow {
-                conversation_id: row.get_typed(0)?,
-                agent_slug: row.get_typed(1)?,
-                agent_id: row.get_typed(2)?,
-                workspace_id: row.get_typed(3)?,
-                workspace: workspace_path.map(PathBuf::from),
-                external_id: row.get_typed(5)?,
-                title: row.get_typed(6)?,
-                source_path: PathBuf::from(row.get_typed::<String>(7)?),
-                started_at: row.get_typed(8)?,
-                ended_at: row.get_typed(9)?,
-                source_id: row.get_typed(10)?,
-                origin_host: row.get_typed(11)?,
-            })
-        })
-        .with_context(|| {
-            format!(
-                "fetching semantic backfill conversation envelopes for {} conversations",
-                conversation_ids.len()
-            )
-        })
+    // FrankenSQLite's generic two-LEFT-JOIN evaluator materializes the entire
+    // conversations table before applying an `IN (...)` predicate. Hydrate
+    // requested rows by primary key inside a single read snapshot with cached
+    // dimension lookups so memory and I/O scale strictly with the batch size.
+    let mut sorted_ids = conversation_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+    let conn = storage.raw();
+    let own_snapshot = !conn.as_async().in_transaction();
+    if own_snapshot {
+        conn.execute("BEGIN DEFERRED")
+            .context("begin semantic backfill conversation envelope snapshot")?;
+    }
+    let result = (|| -> Result<Vec<CanonicalEmbeddingConversationRow>> {
+        let mut agents: HashMap<i64, String> = HashMap::new();
+        let mut workspaces: HashMap<i64, Option<PathBuf>> = HashMap::new();
+        let mut rows = Vec::with_capacity(sorted_ids.len());
+        for conversation_id in sorted_ids {
+            let Some((
+                id,
+                agent_id_opt,
+                workspace_id,
+                external_id,
+                title,
+                source_path,
+                started_at,
+                ended_at,
+                source_id,
+                origin_host,
+            )) = conn
+                .query_row_map(
+                    "SELECT id, agent_id, workspace_id, external_id, title, source_path,
+                            started_at, ended_at, source_id, origin_host
+                     FROM conversations WHERE id = ?1",
+                    &[ParamValue::from(conversation_id)],
+                    |row| {
+                        Ok((
+                            row.get_typed::<i64>(0)?,
+                            row.get_typed::<Option<i64>>(1)?,
+                            row.get_typed::<Option<i64>>(2)?,
+                            row.get_typed::<Option<String>>(3)?,
+                            row.get_typed::<Option<String>>(4)?,
+                            row.get_typed::<String>(5)?,
+                            row.get_typed::<Option<i64>>(6)?,
+                            row.get_typed::<Option<i64>>(7)?,
+                            row.get_typed::<Option<String>>(8)?,
+                            row.get_typed::<Option<String>>(9)?,
+                        ))
+                    },
+                )
+                .optional()
+                .with_context(|| {
+                    format!("fetching semantic backfill conversation envelope {conversation_id}")
+                })?
+            else {
+                continue;
+            };
+            let agent_slug = if let Some(agent_id) = agent_id_opt {
+                if let Some(slug) = agents.get(&agent_id) {
+                    slug.clone()
+                } else {
+                    let slug = conn
+                        .query_row_map(
+                            "SELECT slug FROM agents WHERE id = ?1",
+                            &[ParamValue::from(agent_id)],
+                            |row| row.get_typed::<String>(0),
+                        )
+                        .optional()
+                        .context("fetching semantic backfill agent slug")?
+                        .unwrap_or_else(|| "unknown".to_string());
+                    agents.insert(agent_id, slug.clone());
+                    slug
+                }
+            } else {
+                "unknown".to_string()
+            };
+            let workspace = if let Some(ws_id) = workspace_id {
+                if let Some(cached) = workspaces.get(&ws_id) {
+                    cached.clone()
+                } else {
+                    let path = conn
+                        .query_row_map(
+                            "SELECT path FROM workspaces WHERE id = ?1",
+                            &[ParamValue::from(ws_id)],
+                            |row| row.get_typed::<String>(0),
+                        )
+                        .optional()
+                        .context("fetching semantic backfill workspace path")?
+                        .map(PathBuf::from);
+                    workspaces.insert(ws_id, path.clone());
+                    path
+                }
+            } else {
+                None
+            };
+            rows.push(CanonicalEmbeddingConversationRow {
+                conversation_id: id,
+                agent_slug,
+                agent_id: agent_id_opt.unwrap_or(0),
+                workspace_id,
+                workspace,
+                external_id,
+                title,
+                source_path: PathBuf::from(source_path),
+                started_at,
+                ended_at,
+                source_id,
+                origin_host,
+            });
+        }
+        Ok(rows)
+    })();
+    if own_snapshot {
+        let _ = conn.execute("ROLLBACK");
+    }
+    result
 }
 
 /// Per-packet semantic context that supplies the database-internal
@@ -1845,6 +2064,7 @@ fn fetch_canonical_embedding_batch_inner_with_caps_and_total(
     if conversation_ids.is_empty() {
         return Ok(CanonicalEmbeddingBatch {
             inputs: Vec::new(),
+            conversation_input_spans: Vec::new(),
             conversations_in_batch: 0,
             last_conversation_id: after_conversation_id,
             total_conversations,
@@ -1872,11 +2092,12 @@ fn fetch_canonical_embedding_batch_inner_with_caps_and_total(
         last_conversation_id,
         stopped_before_candidate,
     } = selection;
-    let (inputs, _) = packet_embedding_inputs_from_materialized_canonical_messages(
-        &conversations,
-        &mut grouped_messages,
-        |_| true,
-    );
+    let (inputs, conversation_input_spans, _) =
+        packet_embedding_inputs_with_spans_from_materialized_canonical_messages(
+            &conversations,
+            &mut grouped_messages,
+            |_| true,
+        );
 
     let conversations_in_batch = u64::try_from(conversations.len()).unwrap_or(u64::MAX);
     let cursor_exhausted = !has_more_from_candidate_limit && !stopped_before_candidate;
@@ -1893,6 +2114,7 @@ fn fetch_canonical_embedding_batch_inner_with_caps_and_total(
 
     Ok(CanonicalEmbeddingBatch {
         inputs,
+        conversation_input_spans,
         conversations_in_batch,
         last_conversation_id: last_conversation_id.unwrap_or(after_conversation_id),
         total_conversations,
@@ -2145,12 +2367,30 @@ where
 fn packet_embedding_inputs_from_materialized_canonical_messages<F>(
     conversations: &[CanonicalEmbeddingConversationRow],
     grouped_messages: &mut HashMap<i64, Vec<Message>>,
-    mut include_message: F,
+    include_message: F,
 ) -> (Vec<EmbeddingInput>, Option<i64>)
 where
     F: FnMut(&Message) -> bool,
 {
+    let (inputs, _, raw_max_message_id) =
+        packet_embedding_inputs_with_spans_from_materialized_canonical_messages(
+            conversations,
+            grouped_messages,
+            include_message,
+        );
+    (inputs, raw_max_message_id)
+}
+
+fn packet_embedding_inputs_with_spans_from_materialized_canonical_messages<F>(
+    conversations: &[CanonicalEmbeddingConversationRow],
+    grouped_messages: &mut HashMap<i64, Vec<Message>>,
+    mut include_message: F,
+) -> (Vec<EmbeddingInput>, Vec<ConversationInputSpan>, Option<i64>)
+where
+    F: FnMut(&Message) -> bool,
+{
     let mut inputs = Vec::new();
+    let mut spans = Vec::with_capacity(conversations.len());
     let mut raw_max_message_id: Option<i64> = None;
 
     for conversation in conversations {
@@ -2169,6 +2409,7 @@ where
             continue;
         }
 
+        let start = inputs.len();
         let provenance = canonical_embedding_packet_provenance(conversation);
         let canonical = canonical_embedding_conversation(conversation, &provenance, messages);
         let packet = ConversationPacket::from_canonical_replay(&canonical, provenance);
@@ -2176,9 +2417,13 @@ where
             conversation,
             &packet,
         ));
+        let end = inputs.len();
+        if end > start {
+            spans.push((conversation.conversation_id, start, end));
+        }
     }
 
-    (inputs, raw_max_message_id)
+    (inputs, spans, raw_max_message_id)
 }
 
 // Keep discovery in message primary-key order. FrankenSQLite's DISTINCT +
@@ -4144,6 +4389,7 @@ impl SemanticIndexer {
     ) -> Result<SemanticBackfillBatchOutcome> {
         self.check_external_cancelled()?;
         let (candidate_path, caps) = candidate;
+        let mut certified_immutable_stamp = None;
         if let Some(certificate) = manifest.coverage.get(self.embedder_id())
             && candidate_path == data_dir.join(&certificate.artifact_path)
         {
@@ -4157,19 +4403,55 @@ impl SemanticIndexer {
                 return self
                     .build_backfill_from_storage(storage, data_dir, manifest, plan, caps, sink);
             }
+            if !fsvi_wal_path_for(candidate_path).exists() {
+                certified_immutable_stamp = backfill_file_stamp(candidate_path).flatten();
+            }
         }
-        let snapshot_dir = tempfile::Builder::new()
-            .prefix(".backfill-reuse-")
-            .tempdir_in(data_dir.join(VECTOR_INDEX_DIR))?;
-        let snapshot_path = snapshot_dir.path().join("candidate.fsvi");
-        fs::copy(candidate_path, &snapshot_path).context("snapshot semantic backfill candidate")?;
-        let candidate_wal = fsvi_wal_path_for(candidate_path);
-        if candidate_wal.is_file() {
-            fs::copy(candidate_wal, fsvi_wal_path_for(&snapshot_path))
-                .context("snapshot semantic backfill candidate WAL")?;
-        }
-        let mut snapshot = FsVectorIndex::open_writer(&snapshot_path)
-            .map_err(|err| anyhow::anyhow!("open semantic backfill candidate: {err}"))?;
+        // Immutable certified serving files (`vector_index/served/<sha256>.fsvi`)
+        // have no live WAL and are never mutated in place. Inspect them read-only
+        // during selection and defer the multi-GB copy into a private staging
+        // directory until embedding succeeds (GH #595). Mutable checkpoints and
+        // legacy live files still copy and compact up front.
+        let (mut pre_copied_dir, mut snapshot) = if certified_immutable_stamp.is_some() {
+            let readonly = FsVectorIndex::open_read_only(candidate_path).map_err(|err| {
+                anyhow::anyhow!("open certified semantic backfill candidate: {err}")
+            })?;
+            if readonly.wal_record_count() == 0 {
+                (None, readonly)
+            } else {
+                drop(readonly);
+                certified_immutable_stamp = None;
+                let snapshot_dir = tempfile::Builder::new()
+                    .prefix(".backfill-reuse-")
+                    .tempdir_in(data_dir.join(VECTOR_INDEX_DIR))?;
+                let snapshot_path = snapshot_dir.path().join("candidate.fsvi");
+                fs::copy(candidate_path, &snapshot_path)
+                    .context("snapshot semantic backfill candidate")?;
+                let candidate_wal = fsvi_wal_path_for(candidate_path);
+                if candidate_wal.is_file() {
+                    fs::copy(candidate_wal, fsvi_wal_path_for(&snapshot_path))
+                        .context("snapshot semantic backfill candidate WAL")?;
+                }
+                let writer = FsVectorIndex::open_writer(&snapshot_path)
+                    .map_err(|err| anyhow::anyhow!("open semantic backfill candidate: {err}"))?;
+                (Some(snapshot_dir), writer)
+            }
+        } else {
+            let snapshot_dir = tempfile::Builder::new()
+                .prefix(".backfill-reuse-")
+                .tempdir_in(data_dir.join(VECTOR_INDEX_DIR))?;
+            let snapshot_path = snapshot_dir.path().join("candidate.fsvi");
+            fs::copy(candidate_path, &snapshot_path)
+                .context("snapshot semantic backfill candidate")?;
+            let candidate_wal = fsvi_wal_path_for(candidate_path);
+            if candidate_wal.is_file() {
+                fs::copy(candidate_wal, fsvi_wal_path_for(&snapshot_path))
+                    .context("snapshot semantic backfill candidate WAL")?;
+            }
+            let writer = FsVectorIndex::open_writer(&snapshot_path)
+                .map_err(|err| anyhow::anyhow!("open semantic backfill candidate: {err}"))?;
+            (Some(snapshot_dir), writer)
+        };
         // Historical hash indexes used the generic "1.0" revision. Those
         // vectors cannot be appended to or served as the current space, but
         // an explicit canonical backfill is the supported way to replace
@@ -4181,10 +4463,6 @@ impl SemanticIndexer {
             && snapshot.embedder_revision() == "1.0"
         {
             drop(snapshot);
-            tracing::info!(
-                reason = "legacy_hash_vector_space",
-                "rebuilding semantic coverage from the canonical archive"
-            );
             return self.build_backfill_from_storage(storage, data_dir, manifest, plan, caps, sink);
         }
         if snapshot.embedder_id() != self.embedder_id()
@@ -4213,6 +4491,15 @@ impl SemanticIndexer {
             },
         );
         let mut coverage = SemanticBuildSnapshot::capture(storage, self.embedder_id())?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::PacketReplayStart,
+                SemanticProgressFields {
+                    rows_total: Some(total_conversations),
+                    ..Default::default()
+                },
+            );
+        }
         let (selection, replay_proof) =
             self.replay_cache
                 .select(self, storage, data_dir, &plan, &existing_ids, caps, sink)?;
@@ -4233,12 +4520,24 @@ impl SemanticIndexer {
         } = selection;
         let canonical_count = retained_rows.count + missing_count;
         let complete = missing_count == selected_ids.len();
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::PacketReplayDone,
+                SemanticProgressFields {
+                    rows_processed: Some(saturating_u64_from_usize(canonical_count)),
+                    rows_total: Some(saturating_u64_from_usize(canonical_count)),
+                    last_conversation_id: Some(last_covered_conversation),
+                    conversations_in_batch: Some(saturating_u64_from_usize(selected_conversations)),
+                    ..Default::default()
+                },
+            );
+        }
         let documents = retained_rows.documents(&existing_ids, selected_ids, || {
             self.check_external_cancelled()
         })?;
         drop(snapshot);
         if complete && let Some(snapshot) = &mut coverage {
-            snapshot.prepare_parents(storage, data_dir)?;
+            snapshot.prepare_parents_with_sink(storage, data_dir, sink)?;
         }
         sink.emit(
             SemanticProgressEvent::SelectionDone,
@@ -4263,14 +4562,60 @@ impl SemanticIndexer {
             &plan.db_fingerprint,
         );
         self.check_external_cancelled()?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::StagingWriteStart,
+                SemanticProgressFields {
+                    batch_rows: Some(embedded_docs),
+                    rows_total: Some(saturating_u64_from_usize(canonical_count)),
+                    note: Some(staging_path.display().to_string()),
+                    ..Default::default()
+                },
+            );
+        }
         let staged_index = self.reconcile_in_private_directory(
             embeddings,
             &staging_path,
             documents,
-            // Move the actual TempDir owner, not a reusable path flag. The
-            // existing snapshot and its compacted vectors become the candidate.
-            || Ok(snapshot_dir),
+            // Move the already-copied snapshot directory when present; for an
+            // immutable certified serving owner, copy lazily only after
+            // embedding succeeded and verify its file stamp stayed unchanged.
+            || {
+                if let Some(dir) = pre_copied_dir.take() {
+                    return Ok(dir);
+                }
+                ensure!(
+                    certified_immutable_stamp.is_some()
+                        && backfill_file_stamp(candidate_path).flatten()
+                            == certified_immutable_stamp
+                        && !fsvi_wal_path_for(candidate_path).exists(),
+                    "certified semantic backfill candidate changed during embedding; retry backfill"
+                );
+                let snapshot_dir = tempfile::Builder::new()
+                    .prefix(".backfill-reuse-")
+                    .tempdir_in(data_dir.join(VECTOR_INDEX_DIR))?;
+                let snapshot_path = snapshot_dir.path().join("candidate.fsvi");
+                fs::copy(candidate_path, &snapshot_path)
+                    .context("snapshot certified semantic backfill candidate")?;
+                ensure!(
+                    backfill_file_stamp(candidate_path).flatten() == certified_immutable_stamp,
+                    "certified semantic backfill candidate changed while snapshotting; retry backfill"
+                );
+                Ok(snapshot_dir)
+            },
         )?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::StagingWriteDone,
+                SemanticProgressFields {
+                    batch_rows: Some(embedded_docs),
+                    rows_processed: Some(saturating_u64_from_usize(staged_index.record_count())),
+                    rows_total: Some(saturating_u64_from_usize(canonical_count)),
+                    note: Some(staging_path.display().to_string()),
+                    ..Default::default()
+                },
+            );
+        }
         let outcome = self.finish_backfill_batch(
             staged_index,
             data_dir,
@@ -4386,7 +4731,7 @@ impl SemanticIndexer {
                 std::io::Read::take(file, 64 * 1024),
             )
             && cache.version == 2
-            && cache.archive == *archive
+            && completed_backfill_archive_matches(&cache, archive)
             && cache.artifact == *artifact
             && cache.coverage.as_ref() == manifest.coverage.get(self.embedder_id())
             && match &cache.coverage {
@@ -4401,7 +4746,9 @@ impl SemanticIndexer {
             && cache.vector_space_revision == self.vector_space_revision()?
             && BackfillFilePair::capture(&path, &fsvi_wal_path_for(&path)).as_ref()
                 == Some(&cache.vectors)
-            && BackfillFilePair::archive(storage).as_ref() == Some(archive)
+            && BackfillFilePair::archive(storage)
+                .as_ref()
+                .is_some_and(|current| completed_backfill_archive_matches(&cache, current))
         {
             return Ok(Some((path, cache)));
         }
@@ -4441,16 +4788,25 @@ impl SemanticIndexer {
             // cache hit without one is a tier published before per-embedder
             // watermarks. Record it once and rebind the cache to the archive
             // as the write left it, so the next unchanged run still skips.
-            if self.certify_embed_watermark(storage, watermark_boundary.as_ref())
-                && let Some(archive) = BackfillFilePair::archive(storage)
-                && match &cache.coverage {
-                    Some(certificate) => completed_coverage_boundary_matches(storage, certificate)?,
-                    None => true,
+            if self.certify_embed_watermark(storage, watermark_boundary.as_ref()) {
+                let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);");
+                if let Some(archive) = BackfillFilePair::archive(storage)
+                    && match &cache.coverage {
+                        Some(certificate) => {
+                            completed_coverage_boundary_matches(storage, certificate)?
+                        }
+                        None => true,
+                    }
+                    && BackfillFilePair::archive(storage).as_ref() == Some(&archive)
+                {
+                    let wal_empty = archive_stability::wal_has_valid_frames(
+                        &crate::storage::sqlite::database_sidecar_path(&archive.path, "-wal"),
+                    )
+                    .map(|has_frames| !has_frames);
+                    cache.archive = archive;
+                    cache.archive_wal_empty = wal_empty;
+                    persist_completed_backfill_cache(data_dir, &cache_path, &cache);
                 }
-                && BackfillFilePair::archive(storage).as_ref() == Some(&archive)
-            {
-                cache.archive = archive;
-                persist_completed_backfill_cache(data_dir, &cache_path, &cache);
             }
             let artifact = cache.artifact;
             sink.emit(
@@ -4513,10 +4869,14 @@ impl SemanticIndexer {
         };
         // Certify the published generation's watermark before the cache
         // captures the archive: a later write would move the WAL and cost the
-        // next unchanged run its cache. An archive seen to move during the
-        // scan proves no coverage.
-        if outcome.published && (archive_stable || archive_before.is_none()) {
-            self.certify_embed_watermark(storage, watermark_boundary.as_ref());
+        // next unchanged run its cache. Checkpoint the watermark WAL frame
+        // before capturing the archive stamp so closing `storage` at process
+        // exit does not immediately invalidate the fresh cache (GH #595).
+        if outcome.published
+            && (archive_stable || archive_before.is_none())
+            && self.certify_embed_watermark(storage, watermark_boundary.as_ref())
+        {
+            let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);");
         }
         if outcome.published
             && archive_stable
@@ -4534,9 +4894,14 @@ impl SemanticIndexer {
             && let Some(vectors) =
                 BackfillFilePair::capture(&published_path, &fsvi_wal_path_for(&published_path))
         {
+            let archive_wal_empty = archive_stability::wal_has_valid_frames(
+                &crate::storage::sqlite::database_sidecar_path(&archive.path, "-wal"),
+            )
+            .map(|has_frames| !has_frames);
             let cache = CompletedBackfillCache {
                 version: 2,
                 archive,
+                archive_wal_empty,
                 vectors,
                 artifact: artifact.clone(),
                 vector_space_revision: self.vector_space_revision()?.into(),
@@ -4639,6 +5004,14 @@ impl SemanticIndexer {
         let after_conversation_id = prior_checkpoint.map_or(0, |checkpoint| checkpoint.last_offset);
         let prior_last_message_id =
             prior_checkpoint.and_then(|checkpoint| checkpoint.last_message_id);
+        let replay_seed_key = if after_conversation_id == 0 && prior_last_message_id.is_none() {
+            self.replay_cache
+                .capture_seed_key(self, storage, &plan)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let cached_total_conversations = cached_semantic_total_conversations(
             manifest,
             plan.tier,
@@ -4826,7 +5199,24 @@ impl SemanticIndexer {
                     snapshot.bind_canonical_document_digest(doc_hasher.finish());
                 }
             }
-            snapshot.prepare_parents(storage, data_dir)?;
+            snapshot.prepare_parents_with_sink(storage, data_dir, sink)?;
+        }
+        if batch.cursor_exhausted
+            && after_conversation_id == 0
+            && prior_last_message_id.is_none()
+            && replay_seed_key.is_some()
+            && let Err(error) = self.replay_cache.seed_from_full_build(
+                self,
+                storage,
+                data_dir,
+                &plan,
+                replay_seed_key,
+                &batch.inputs,
+                &batch.conversation_input_spans,
+            )
+        {
+            self.check_external_cancelled()?;
+            tracing::debug!(%error, "could not seed canonical semantic replay cache after full build");
         }
         let outcome = self.run_backfill_batch_with_coverage(
             &batch.inputs,

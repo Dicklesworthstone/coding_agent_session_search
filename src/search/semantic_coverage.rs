@@ -375,22 +375,47 @@ pub fn write_semantic_parents_with_base(
     data_dir: &Path,
     base: Option<&SemanticCoverageCertificate>,
 ) -> Result<SemanticParentArtifact> {
+    write_semantic_parents_with_base_and_progress(connection, data_dir, base, |_| {})
+}
+
+/// Variant of [`write_semantic_parents_with_base`] that reports cumulative
+/// parent rows written so long-running backfill progress streams distinguish
+/// post-replay parent-proof preparation from generation publication.
+pub fn write_semantic_parents_with_base_and_progress(
+    connection: &FrankenConnection,
+    data_dir: &Path,
+    base: Option<&SemanticCoverageCertificate>,
+    mut on_progress: impl FnMut(u64),
+) -> Result<SemanticParentArtifact> {
     ensure!(
         !connection.as_async().in_transaction(),
         "semantic parent publication requires a committed archive snapshot"
     );
     let mut transaction = connection.transaction()?;
-    let artifact = write_parent_inventory(data_dir, base, |emit| {
-        visit_semantic_parent_identities(connection, emit)
-    })?;
+    let artifact = write_parent_inventory_with_progress(
+        data_dir,
+        base,
+        |emit| visit_semantic_parent_identities(connection, emit),
+        &mut on_progress,
+    )?;
     transaction.rollback()?;
     Ok(artifact)
 }
 
+#[cfg(test)]
 fn write_parent_inventory(
     data_dir: &Path,
     base: Option<&SemanticCoverageCertificate>,
     stream: impl FnOnce(&mut dyn FnMut(i64, [u8; 32]) -> Result<()>) -> Result<()>,
+) -> Result<SemanticParentArtifact> {
+    write_parent_inventory_with_progress(data_dir, base, stream, &mut |_| {})
+}
+
+fn write_parent_inventory_with_progress(
+    data_dir: &Path,
+    base: Option<&SemanticCoverageCertificate>,
+    stream: impl FnOnce(&mut dyn FnMut(i64, [u8; 32]) -> Result<()>) -> Result<()>,
+    on_progress: &mut dyn FnMut(u64),
 ) -> Result<SemanticParentArtifact> {
     let directory = data_dir.join("vector_index/served");
     std::fs::create_dir_all(&directory)?;
@@ -424,6 +449,9 @@ fn write_parent_inventory(
                 .checked_add(1)
                 .context("semantic parent count overflow")?;
             maximum = id;
+            if count.is_multiple_of(4096) {
+                on_progress(count);
+            }
             Ok(())
         })?;
         output.flush()?;

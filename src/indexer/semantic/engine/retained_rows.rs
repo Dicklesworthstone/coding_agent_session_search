@@ -6,13 +6,13 @@
 use super::*;
 
 #[derive(Default)]
-pub(super) struct RetainedRows {
+pub(in crate::indexer::semantic) struct RetainedRows {
     words: Vec<u64>,
-    pub(super) count: usize,
+    pub(in crate::indexer::semantic) count: usize,
 }
 
 impl RetainedRows {
-    pub(super) fn insert(&mut self, row: usize) -> bool {
+    pub(in crate::indexer::semantic) fn insert(&mut self, row: usize) -> bool {
         let word = row / 64;
         if word >= self.words.len() {
             self.words.resize(word + 1, 0);
@@ -26,7 +26,7 @@ impl RetainedRows {
         true
     }
 
-    pub(super) fn contains(&self, row: usize) -> bool {
+    pub(in crate::indexer::semantic) fn contains(&self, row: usize) -> bool {
         self.words
             .get(row / 64)
             .is_some_and(|word| word & (1 << (row % 64)) != 0)

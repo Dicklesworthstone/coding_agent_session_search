@@ -1924,14 +1924,18 @@ fn clamp_memory_total(host: u64, budget: Option<CgroupMemoryBudget>) -> MemoryTo
     }
 }
 
-/// Process memory used by the indexing responsiveness controller.
+/// Process memory used by the indexing responsiveness controller and
+/// `CASS_SEMANTIC_MAX_BACKFILL_RSS_MB` enforcement.
 ///
 /// Linux exposes RSS cheaply through `/proc`. On macOS RSS is not the memory
 /// pressure number operators see: compressed/private VM ownership is charged
-/// to `phys_footprint`, which can be many times larger. Use the OS `footprint`
-/// utility there and cache the result so a hot progress loop cannot spawn it
-/// repeatedly. `ps` RSS remains a compatibility fallback when `footprint` is
-/// unavailable.
+/// to `phys_footprint`, which can be many times larger. Query the kernel
+/// directly via `proc_pid_rusage(RUSAGE_INFO_V2)` (`ri_phys_footprint`, with
+/// `ri_resident_size` fallback) so measurement works in-process without
+/// spawning `/usr/bin/footprint` or `ps` (which can fail or time out under
+/// memory pressure, restricted PATH, or unprivileged macOS environments). If
+/// the kernel call ever returns an error, fall back to the cached `footprint`
+/// / `ps` subprocess probes.
 pub(crate) fn process_resident_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -1940,6 +1944,10 @@ pub(crate) fn process_resident_memory_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
+        if let Some(bytes) = read_macos_process_rusage_memory_bytes() {
+            return Some(bytes);
+        }
+
         let now = Instant::now();
         {
             let sample = MACOS_PROCESS_MEMORY_SAMPLE
@@ -1966,6 +1974,42 @@ pub(crate) fn process_resident_memory_bytes() -> Option<u64> {
     {
         None
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_rusage_memory_bytes_from_fields(phys_footprint: u64, resident_size: u64) -> Option<u64> {
+    if phys_footprint > 0 {
+        Some(phys_footprint)
+    } else if resident_size > 0 {
+        Some(resident_size)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn read_macos_process_rusage_memory_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: `proc_pid_rusage` writes at most `size_of::<rusage_info_v2>()`
+    // bytes for the `RUSAGE_INFO_V2` flavour into a caller-provided buffer of
+    // exactly that type; the buffer outlives the call and is only read after
+    // the kernel reports success (return value 0). The libc binding spells
+    // the C `rusage_info_t buffer` (a `void *`) as `*mut rusage_info_t`, so
+    // the pointer to our struct is cast to that (ABI-identical) pointer type.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the kernel filled the v2 layout on success (checked above).
+    let info = unsafe { info.assume_init() }; // ubs:ignore[rust.unsafe-memory.assume-init] — Zeroed integer-only rusage_info_v2 is read only after proc_pid_rusage reports success.
+    macos_rusage_memory_bytes_from_fields(info.ri_phys_footprint, info.ri_resident_size)
 }
 
 #[cfg(target_os = "macos")]
@@ -2528,6 +2572,33 @@ Auxiliary data:\n\
         assert_eq!(
             macos_phys_footprint_bytes_from_output("phys_footprint: unknown\n"),
             None
+        );
+    }
+
+    #[test]
+    fn macos_rusage_memory_selection_prefers_phys_footprint_over_rss() {
+        assert_eq!(
+            macos_rusage_memory_bytes_from_fields(12_000_000, 8_000_000),
+            Some(12_000_000)
+        );
+        assert_eq!(
+            macos_rusage_memory_bytes_from_fields(0, 8_000_000),
+            Some(8_000_000)
+        );
+        assert_eq!(macos_rusage_memory_bytes_from_fields(0, 0), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_process_resident_memory_bytes_succeeds_in_process() {
+        let measured = read_macos_process_rusage_memory_bytes();
+        assert!(
+            measured.is_some_and(|bytes| bytes > 0),
+            "in-process proc_pid_rusage memory probe must succeed on macOS; got {measured:?}"
+        );
+        assert!(
+            process_resident_memory_bytes().is_some_and(|bytes| bytes > 0),
+            "process_resident_memory_bytes must succeed on macOS"
         );
     }
 

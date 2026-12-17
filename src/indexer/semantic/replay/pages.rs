@@ -106,7 +106,7 @@ fn query(cursor: Option<Cursor>, indexed: bool, projection: &str) -> String {
 /// table without the constraint the indexed shape's `idx > ?2` cursor would
 /// skip rows that share an idx. A failed lookup takes the legacy shape, which
 /// is correct on any schema.
-fn unique_conversation_index(connection: &Connection) -> bool {
+pub(super) fn unique_conversation_index(connection: &Connection) -> bool {
     let mut columns: Vec<String> = Vec::new();
     connection
         .query_with_params_for_each(
@@ -272,23 +272,50 @@ pub(super) fn messages(
     conversation_id: i64,
     consume: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    messages_with_limits(connection, conversation_id, Limits::default(), consume)
+    let mut indexed = unique_conversation_index(connection);
+    messages_with_indexed(connection, conversation_id, &mut indexed, consume)
 }
 
+pub(super) fn messages_with_indexed(
+    connection: &Connection,
+    conversation_id: i64,
+    indexed: &mut bool,
+    consume: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    messages_with_limits_and_indexed(
+        connection,
+        conversation_id,
+        Limits::default(),
+        indexed,
+        consume,
+    )
+}
+
+#[cfg(test)]
 fn messages_with_limits(
     connection: &Connection,
     conversation_id: i64,
     limits: Limits,
     consume: &mut dyn FnMut(Message) -> Result<()>,
 ) -> Result<()> {
-    let mut cursor = None;
     let mut indexed = unique_conversation_index(connection);
+    messages_with_limits_and_indexed(connection, conversation_id, limits, &mut indexed, consume)
+}
+
+fn messages_with_limits_and_indexed(
+    connection: &Connection,
+    conversation_id: i64,
+    limits: Limits,
+    indexed: &mut bool,
+    consume: &mut dyn FnMut(Message) -> Result<()>,
+) -> Result<()> {
+    let mut cursor = None;
     loop {
         let Page {
             messages,
             last,
             exhausted,
-        } = read_page(connection, conversation_id, cursor, &mut indexed, limits)?;
+        } = read_page(connection, conversation_id, cursor, indexed, limits)?;
         // Both SELECTs have finished. Consumer code can query the same storage
         // handle, and typed consumer failures are never SQL/fallback signals.
         for message in messages {

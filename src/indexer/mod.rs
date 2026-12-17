@@ -19821,6 +19821,17 @@ fn run_index_with_storage_ownership(
         );
     }
     complete_preflight_phase!();
+    // GH #595: capture any already-valid completed semantic backfill skip
+    // caches before `cass index` writes non-canonical `meta` timestamps
+    // (`last_scan_ts`, `last_indexed_at`). If this index run makes zero
+    // canonical mutations, rebinding those pre-validated caches after the
+    // final WAL checkpoint preserves O(1) no-op `cass models backfill` calls
+    // without weakening raw-SQL mutation detection.
+    let semantic_backfill_rebind_candidates = if !canonical_storage_rebuilt && !opts.force_rebuild {
+        semantic::capture_completed_backfill_rebind_candidates(&storage, &opts.data_dir)
+    } else {
+        Default::default()
+    };
 
     preflight_phase!("watch_startup:fts_shadow_viability");
     // GH #413 follow-up (iify0): decide BEFORE the first write on this
@@ -22874,6 +22885,17 @@ fn run_index_with_storage_ownership(
     // settled-archive audit, just as the final canonical writes/checkpoint do.
     drop(t_index);
     close_storage_after_index(storage, &opts.db_path, "index run")?;
+    if !canonical_storage_rebuilt
+        && !opts.force_rebuild
+        && !scan_canonical_mutations.changed()
+        && !semantic_backfill_rebind_candidates.is_empty()
+    {
+        semantic::rebind_completed_backfill_caches_after_noop_index(
+            &opts.db_path,
+            &opts.data_dir,
+            semantic_backfill_rebind_candidates,
+        );
+    }
     work_phase!("lexical:certify");
     let allow_final_content_audit = should_defer_incremental_authoritative_lexical_repair(
         &opts,
