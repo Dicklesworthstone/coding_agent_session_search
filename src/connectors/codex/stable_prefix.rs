@@ -344,21 +344,33 @@ impl StablePrefixReceipt {
         self.validate_opened(&file, None)
     }
 
-    /// A mount's device number can change between runs (GH #597), unlike the
-    /// identity of a descriptor retained during one scan. Rebind only durable
-    /// evidence, never a live snapshot: the inode and entire retained prefix
-    /// must still match, and strict validation checks the current object
-    /// at the pathname before and after hashing. Reuse remains ineligible until
-    /// a successful reparse publishes its ordinary source-completion receipt.
+    /// A mount's device number can change between runs (GH #597), and a rollout
+    /// can be copied or restored onto a new inode between runs while preserving
+    /// every previously committed byte and only appending after them (GH #614).
+    /// Rebind only durable persisted evidence, never a live snapshot or
+    /// retained descriptor: the current pathname must still name an unlocked
+    /// regular file (no symlink) whose length is at least `admitted_bytes` and
+    /// within the provider's read budget, whose entire committed prefix matches
+    /// `self.blake3` with an intact record boundary, and whose opened/named
+    /// identity stays stable before and after hashing. Reuse remains ineligible
+    /// until a successful reparse verifies the message projection and publishes
+    /// a fresh source-completion receipt for the new `(device, inode)`.
     fn revalidate_persisted_source(mut self) -> Result<Self> {
         self.validate_shape()?;
         let file = open_source(self.provider, &self.source_path)?;
-        let (device, inode) = identity(&file.metadata()?)?;
-        if device != self.device {
-            if inode != self.inode {
-                return Err(changed("Codex prefix source was truncated or replaced"));
-            }
+        let opened = file.metadata()?;
+        let limit = self.provider.read_budget(&self.source_path)?;
+        if opened.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "Codex prefix source exceeds its admitted byte budget",
+            )
+            .into());
+        }
+        let (device, inode) = identity(&opened)?;
+        if (device, inode) != (self.device, self.inode) {
             self.device = device;
+            self.inode = inode;
         }
         self.validate_opened(&file, None)?;
         Ok(self)

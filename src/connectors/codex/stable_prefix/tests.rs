@@ -205,7 +205,14 @@ fn gh597_persisted_device_change_rebinds_only_after_verifying_the_retained_prefi
 #[test]
 fn gh597_device_change_cannot_rebind_a_rewritten_truncated_or_replaced_source() -> Result<()> {
     for provider in StablePrefixProvider::ALL {
-        for mutation in ["inode", "rewrite", "truncate", "replace", "symlink", "lock"] {
+        for mutation in [
+            "rewrite",
+            "truncate",
+            "replace-modified",
+            "replace-truncated",
+            "symlink",
+            "lock",
+        ] {
             let bytes = b"{\"original\":true}\n";
             let (_directory, path) = fixture(bytes)?;
             let captured = StablePrefixSnapshot::capture_for(provider, &path, 1024, None, None)?
@@ -214,14 +221,15 @@ fn gh597_device_change_cannot_rebind_a_rewritten_truncated_or_replaced_source() 
             saved.device ^= 1;
             let mut held_lock = None;
             match mutation {
-                "inode" => saved.inode ^= 1,
                 "rewrite" => fs::write(&path, b"{\"modified\":true}\n")?,
                 "truncate" => OpenOptions::new().write(true).open(&path)?.set_len(1)?,
-                "replace" | "symlink" => {
+                "replace-modified" | "replace-truncated" | "symlink" => {
                     let retained = path.with_extension("retained");
                     fs::rename(&path, &retained)?;
-                    if mutation == "replace" {
-                        fs::write(&path, bytes)?;
+                    if mutation == "replace-modified" {
+                        fs::write(&path, b"{\"modified\":true}\n{\"appended\":true}\n")?;
+                    } else if mutation == "replace-truncated" {
+                        fs::write(&path, b"{\"orig")?;
                     } else {
                         std::os::unix::fs::symlink(retained, &path)?;
                     }
@@ -243,6 +251,73 @@ fn gh597_device_change_cannot_rebind_a_rewritten_truncated_or_replaced_source() 
             if let Some(file) = held_lock {
                 file.unlock()?;
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh614_persisted_inode_replacement_rebinds_only_with_matching_prefix_and_monotonic_length()
+-> Result<()> {
+    for provider in StablePrefixProvider::ALL {
+        for append_more in [false, true] {
+            let original = b"{\"original\":true}\n";
+            let (_directory, path) = fixture(original)?;
+            let original_mtime = fs::metadata(&path)?.modified()?;
+            let captured = StablePrefixSnapshot::capture_for(provider, &path, 1024, None, None)?
+                .context("complete prefix")?;
+            let mut parsed = conversation(&path, &["original"]);
+            parsed.agent_slug = provider.slug().to_owned();
+            let prior = captured.receipt_for(Some(&parsed), None)?;
+
+            // Replace the file via rename + fresh write (new inode), optionally
+            // growing it and preserving the original mtime as in a batch copy.
+            let retained = path.with_extension("retained");
+            fs::rename(&path, &retained)?;
+            let mut replacement = original.to_vec();
+            if append_more {
+                replacement.extend_from_slice(b"{\"appended\":true}\n");
+            }
+            fs::write(&path, &replacement)?;
+            File::open(&path)?.set_modified(original_mtime)?;
+            let (new_device, new_inode) = identity(&fs::metadata(&path)?)?;
+            assert_ne!(
+                new_inode, prior.inode,
+                "replacement must occupy a new inode"
+            );
+
+            // Strict validation of the stale receipt must still reject the new inode.
+            assert!(prior.validate_source().is_err());
+
+            // Persisted receipt revalidation verifies the full committed prefix
+            // and rebinds to the replacement's (device, inode).
+            let observation = serde_json::json!({provider.observation_key(): prior});
+            set_previous_prefix_receipt_for(provider, &path, Some(&observation.to_string()))?;
+            let rebound = take_previous_prefix_receipt_for(provider, &path)?
+                .context("persisted receipt was admitted after prefix-verified replacement")?;
+            assert_eq!(rebound.device, new_device);
+            assert_eq!(rebound.inode, new_inode);
+            assert_eq!(rebound.committed_bytes, prior.committed_bytes);
+            assert_eq!(rebound.admitted_bytes, prior.admitted_bytes);
+            assert_eq!(rebound.blake3, prior.blake3);
+
+            // Subsequent capture + receipt uses the rebound identity and indexes
+            // any appended tail cleanly.
+            let next =
+                StablePrefixSnapshot::capture_for(provider, &path, 1024, Some(&rebound), None)?
+                    .context("rebound replacement snapshot")?;
+            let mut updated = if append_more {
+                conversation(&path, &["original", "appended"])
+            } else {
+                conversation(&path, &["original"])
+            };
+            updated.agent_slug = provider.slug().to_owned();
+            let receipt = next.receipt_for(Some(&updated), Some(&rebound))?;
+            assert_eq!(receipt.device, new_device);
+            assert_eq!(receipt.inode, new_inode);
+            assert_eq!(receipt.committed_bytes, replacement.len() as u64);
+            assert_eq!(receipt.message_count, if append_more { 2 } else { 1 });
+            receipt.validate_source()?;
         }
     }
     Ok(())
