@@ -736,3 +736,199 @@ fn gh593_watch_once_reconcile_and_negative_controls_fail_closed() {
     );
     assert_eq!(search_hits(home, "gh593_active_partial_turn0"), 0);
 }
+
+/// Claude Code writes non-message entries (`last-prompt`, `mode`,
+/// `permission-mode`, `session-owner`) at the head of a session file.
+fn claude_with_header(session_id: &str, header: &[(&str, Value)], messages: &[&str]) -> String {
+    let mut out = String::new();
+    for (kind, extra) in header {
+        let mut rec = json!({"type": kind, "sessionId": session_id});
+        if let (Some(rec), Some(extra)) = (rec.as_object_mut(), extra.as_object()) {
+            rec.extend(extra.clone());
+        }
+        out.push_str(&rec.to_string());
+        out.push('\n');
+    }
+    for (idx, text) in messages.iter().enumerate() {
+        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+        let rec = json!({
+            "type": role,
+            "sessionId": session_id,
+            "uuid": format!("{session_id}-{idx}"),
+            "timestamp": format!("2026-08-01T10:00:{:02}Z", idx + 1),
+            "cwd": "/work/resumed-claude",
+            "message": {"role": role, "content": text},
+        });
+        out.push_str(&rec.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// GH #616: resuming a session makes Claude Code rewrite the header block at
+/// the start of an already indexed file. Ordinary `cass index` keeps refusing
+/// the rewritten prefix (exit 9), so its advice must name the recovery, and
+/// `cass index --full --reconcile-sources` must leave an archive where the
+/// next ordinary run exits 0 with the conversation stored once, resume after
+/// resume.
+#[test]
+fn gh616_claude_header_rewrite_reconciles_to_a_clean_index() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path();
+    fs::create_dir_all(home.join("data")).unwrap();
+    let path = home.join(".claude/projects/resumed/session-616.jsonl");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let source = path.display().to_string();
+    let sid = "claude-resumed-616";
+    let messages = ["quokkaheadermarmalade", "zephyrplinthsextant"];
+    let write_header = |hours: u64, header: &[(&str, Value)]| {
+        fs::write(&path, claude_with_header(sid, header, &messages)).unwrap();
+        age_hours(&path, hours);
+    };
+    write_header(
+        3,
+        &[("permission-mode", json!({"permissionMode": "default"}))],
+    );
+
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "initial index: {report}");
+    assert_eq!(claude_rows(home, &path), (1, 2));
+    let hits = || {
+        (
+            search_hits(home, "quokkaheadermarmalade"),
+            search_hits(home, "zephyrplinthsextant"),
+        )
+    };
+    let hits_before = hits();
+    assert!(hits_before.0 >= 1 && hits_before.1 >= 1, "{hits_before:?}");
+
+    let recovery = ["--full", "--reconcile-sources"];
+    let rewrites: [&[(&str, Value)]; 2] = [
+        &[
+            ("last-prompt", json!({"lastPrompt": "continue"})),
+            ("permission-mode", json!({"permissionMode": "plan"})),
+            ("session-owner", json!({"owner": "first-resume"})),
+        ],
+        &[
+            ("last-prompt", json!({"lastPrompt": "again"})),
+            ("mode", json!({"mode": "default"})),
+            ("permission-mode", json!({"permissionMode": "default"})),
+            ("session-owner", json!({"owner": "second-resume"})),
+        ],
+    ];
+    for (round, header) in rewrites.into_iter().enumerate() {
+        write_header(2, header);
+
+        let (code, report) = index_json(home, &[]);
+        assert_eq!(
+            code,
+            Some(9),
+            "round {round}: a rewritten prefix stays refused: {report}"
+        );
+        let advice: Vec<&str> = report["indexing_stats"]["connector_diagnostics"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["source_path"] == source.as_str())
+            .filter_map(|entry| entry["safe_next_action"].as_str())
+            .collect();
+        assert!(
+            !advice.is_empty() && advice.iter().all(|a| a.contains("--reconcile-sources")),
+            "round {round}: the refusal must name the recovery: {advice:?} in {report}"
+        );
+        assert_eq!(claude_rows(home, &path), (1, 2), "round {round}");
+
+        let (code, report) = index_json(home, &recovery);
+        assert_eq!(code, Some(0), "round {round} reconcile: {report}");
+        let (code, report) = index_json(home, &[]);
+        assert_eq!(code, Some(0), "round {round} after reconcile: {report}");
+        assert_eq!(claude_rows(home, &path), (1, 2), "round {round}");
+        assert_eq!(hits(), hits_before, "round {round}");
+    }
+}
+
+/// GH #616, Codex side: the same refusal advice covers a Codex rollout whose
+/// already indexed `session_meta` line was rewritten in place, so the named
+/// recovery must clear that too.
+#[test]
+fn gh616_codex_head_rewrite_reconciles_to_a_clean_index() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path();
+    fs::create_dir_all(home.join("data")).unwrap();
+    let path = home.join(".codex/sessions/2026/08/01/rollout-head-616.jsonl");
+    let source = path.display().to_string();
+    write_codex(&path, "codex-head-616", &["ocelotbramblequasar"]);
+
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "initial index: {report}");
+    let hits_before = search_hits(home, "ocelotbramblequasar");
+    assert!(hits_before >= 1);
+
+    let original = fs::read_to_string(&path).unwrap();
+    let rewritten = original.replacen(
+        "\"cwd\":\"/work/migrated-codex\"",
+        "\"cli_version\":\"resumed\",\"cwd\":\"/work/migrated-codex\"",
+        1,
+    );
+    assert_ne!(rewritten, original);
+    fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, rewritten.as_bytes()))
+        .unwrap();
+    age_hours(&path, 2);
+
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(9), "a rewritten prefix stays refused: {report}");
+    let advice: Vec<&str> = report["indexing_stats"]["connector_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["source_path"] == source.as_str())
+        .filter_map(|entry| entry["safe_next_action"].as_str())
+        .collect();
+    assert!(
+        !advice.is_empty() && advice.iter().all(|a| a.contains("--reconcile-sources")),
+        "the refusal must name the recovery: {advice:?} in {report}"
+    );
+
+    let (code, report) = index_json(home, &["--full", "--reconcile-sources"]);
+    assert_eq!(code, Some(0), "reconcile: {report}");
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "after reconcile: {report}");
+    assert_eq!(search_hits(home, "ocelotbramblequasar"), hits_before);
+}
+
+/// Exit code and JSON report of `cass index` with extra arguments.
+fn index_json(home: &Path, extra: &[&str]) -> (Option<i32>, Value) {
+    let output = cass(home)
+        .arg("index")
+        .args(extra)
+        .args(["--json", "--no-progress-events"])
+        .output()
+        .expect("cass index");
+    let report = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+        json!({
+            "stdout": String::from_utf8_lossy(&output.stdout),
+            "stderr": String::from_utf8_lossy(&output.stderr),
+        })
+    });
+    (output.status.code(), report)
+}
+
+/// (conversations, messages) stored for one source file.
+fn claude_rows(home: &Path, path: &Path) -> (i64, i64) {
+    let storage = SqliteStorage::open(&home.join("data/agent_search.db")).expect("open db");
+    let path = path.display().to_string();
+    storage
+        .raw()
+        .query_row_map(
+            "SELECT COUNT(DISTINCT c.id), COUNT(m.id)
+             FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
+             WHERE c.source_path = ?1",
+            &[ParamValue::from(path.as_str())],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )
+        .expect("count rows")
+}
