@@ -9,10 +9,11 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
-use coding_agent_search::connectors::transcript::{
-    TailPolicy, TranscriptFormat, TranscriptLimits, TranscriptSource, decode_jsonl,
-};
 use coding_agent_search::model::conversation_packet::ConversationPacketProvenance;
+use coding_agent_search::transcript::{
+    TailPolicy, TranscriptDecoder, TranscriptFormat, TranscriptFormatVersion, TranscriptLimits,
+    TranscriptSource, decode_jsonl_with_version,
+};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Format {
@@ -67,9 +68,15 @@ struct Args {
     /// Caller provider label; defaults to the selected format's provider name.
     #[arg(long)]
     provider: Option<String>,
+    /// Explicit provider-native format version (for example, 1..=3 for Pi/OMP).
+    #[arg(long)]
+    provider_version: Option<u32>,
     /// Keep an unterminated final record pending even if it is valid JSON.
     #[arg(long)]
     stable_prefix: bool,
+    /// When nonzero, stream stdin through TranscriptDecoder in chunks of this many bytes.
+    #[arg(long, default_value_t = 0)]
+    chunk_size: usize,
     #[arg(long, default_value_t = 16 * 1024 * 1024)]
     max_input_bytes: usize,
     #[arg(long, default_value_t = 1024 * 1024)]
@@ -88,16 +95,6 @@ fn normalize(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             io::ErrorKind::InvalidInput,
             "input byte limit is too large",
         ))?;
-    let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .take(read_limit)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > args.max_input_bytes {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidInput, "input byte limit exceeded").into(),
-        );
-    }
     let source = TranscriptSource {
         provider: args
             .provider
@@ -111,21 +108,72 @@ fn normalize(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             origin_host: args.origin_host,
         },
     };
-    let decoded = decode_jsonl(
-        source,
-        args.format.transcript_format(),
-        &bytes,
-        TranscriptLimits {
-            max_input_bytes: args.max_input_bytes,
-            max_record_bytes: args.max_record_bytes,
-            max_records: args.max_records,
-        },
-        if args.stable_prefix {
-            TailPolicy::StablePrefix
-        } else {
-            TailPolicy::CompleteSnapshot
-        },
-    )?;
+    let limits = TranscriptLimits {
+        max_input_bytes: args.max_input_bytes,
+        max_record_bytes: args.max_record_bytes,
+        max_records: args.max_records,
+    };
+    let tail_policy = if args.stable_prefix {
+        TailPolicy::StablePrefix
+    } else {
+        TailPolicy::CompleteSnapshot
+    };
+    let version = match args.provider_version {
+        Some(provider_version) => TranscriptFormatVersion::with_provider_version(provider_version),
+        None => TranscriptFormatVersion::v1(),
+    };
+
+    let decoded = if args.chunk_size > 0 {
+        let mut decoder = TranscriptDecoder::new_with_version(
+            source,
+            args.format.transcript_format(),
+            version,
+            limits,
+            tail_policy,
+        )?;
+        let mut reader = io::stdin().lock().take(read_limit);
+        let buf_len = args
+            .chunk_size
+            .min(args.max_input_bytes.max(1))
+            .min(64 * 1024);
+        let mut chunk = vec![0_u8; buf_len];
+        let mut total = 0_usize;
+        loop {
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n);
+            if total > args.max_input_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "input byte limit exceeded",
+                )
+                .into());
+            }
+            decoder.feed(&chunk[..n]);
+        }
+        decoder.finish()
+    } else {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(read_limit)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > args.max_input_bytes {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "input byte limit exceeded").into(),
+            );
+        }
+        decode_jsonl_with_version(
+            source,
+            args.format.transcript_format(),
+            version,
+            &bytes,
+            limits,
+            tail_policy,
+        )?
+    };
     let mut output = io::BufWriter::new(io::stdout().lock());
     if args.packet {
         serde_json::to_writer(&mut output, &decoded.conversation_packet())?;

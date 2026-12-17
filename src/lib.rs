@@ -11,6 +11,9 @@ pub mod bakeoff;
 pub mod bookmarks;
 pub mod connector_ingest_diagnostics;
 pub mod connectors;
+/// Standalone caller-supplied transcript decoding and normalization boundary
+/// without filesystem discovery, live archive access, indexing, or daemon startup.
+pub use connectors::transcript;
 pub mod context_pack;
 pub mod crash_replay;
 #[cfg(unix)]
