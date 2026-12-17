@@ -413,17 +413,31 @@ pub fn run_doctor_recover_from_archive(
         ));
     }
 
-    // Read-only open: recovery must never widen the corruption or take a write
-    // lock on a fragile archive.
-    let storage = FrankenStorage::open_readonly(&db_path).map_err(|e| {
+    // The recovery source may be the only copy. Ordinary readonly admission
+    // can repair the catalog or checkpoint a WAL before returning a reader.
+    let storage = FrankenStorage::open_strict_readonly(&db_path).map_err(|e| {
+        if is_fts_shadow_schema_level_open_failure(&e) {
+            return CliError {
+                code: 13,
+                kind: "schema-repair-required",
+                message: format!(
+                    "The derived FTS5 catalog prevented a read-only export of {} ({e:#})",
+                    db_path.display()
+                ),
+                hint: Some(
+                    "Preserve the complete archive bundle. Inspect a copy with 'cass doctor --rebuild-canonical-fts --dry-run --json' before attempting repair.".into(),
+                ),
+                retryable: false,
+            };
+        }
         storage_error(
             format!(
                 "could not open canonical archive {} read-only for recovery: {e:#}",
                 db_path.display()
             ),
             Some(
-                "If even read-only open fails, the page store itself is unreadable; restore from a \
-                 backup ('cass doctor backups list') or a remote mirror.",
+                "Preserve the archive and its sidecars. Check for an active writer or pending \
+                 recovery with 'cass doctor check --json' before retrying the export.",
             ),
         )
     })?;
@@ -868,7 +882,9 @@ pub fn run_doctor_rebuild_canonical_fts(
     };
 
     let storage_open = if dry_run {
-        FrankenStorage::open_readonly(&db_path)
+        // A preview must observe even a broken catalog as-is. The ordinary
+        // reader can deduplicate exactly the rows we are trying to inspect.
+        FrankenStorage::open_strict_readonly(&db_path)
     } else {
         FrankenStorage::open_existing_schema_only_for_fts_repair(&db_path)
     };
@@ -3424,11 +3440,12 @@ mod tests {
     }
 
     #[test]
-    fn recover_from_archive_quarantines_mistyped_rows_and_exports_coerced_ones() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+    fn recover_from_archive_quarantines_mistyped_rows_and_exports_coerced_ones()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
         let db_path = tmp.path().join("agent_search.db");
         let target = tmp.path().join("recovered");
-        {
+        let (healthy, coerced, aliased) = {
             let storage = FrankenStorage::open(&db_path).expect("open db");
             let agent_id = seed_agent(&storage);
             let healthy = seed_conversation(&storage, agent_id, "sess-ok", "/orig/ok.jsonl");
@@ -3444,7 +3461,8 @@ mod tests {
             }
             plant_blob(&storage, coerced, "title");
             plant_blob(&storage, aliased, "source_path");
-        }
+            (healthy, coerced, aliased)
+        };
 
         run_doctor_recover_from_archive(
             Some(tmp.path().to_path_buf()),
@@ -3454,26 +3472,31 @@ mod tests {
         )
         .expect("recover");
 
-        let mut written: Vec<String> = std::fs::read_dir(&target)
-            .expect("read recovered dir")
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.ends_with(".jsonl"))
-            .collect();
-        written.sort();
-        assert_eq!(written.len(), 2, "{written:?}");
-        assert!(
-            written.iter().any(|n| n.starts_with("sess-ok")),
-            "{written:?}"
+        // The canonical ID distinguishes sessions even when their hints
+        // collide. Check each file's owner and bytes independently.
+        let written = std::fs::read_dir(&target)?
+            .map(|entry| {
+                let path = entry?.path();
+                let body = std::fs::read_to_string(&path)?;
+                Ok((path, body))
+            })
+            .collect::<std::io::Result<std::collections::BTreeMap<_, _>>>()?;
+        let body = |id| format!("{{\"type\":\"user\",\"uuid\":\"u{id}\",\"text\":\"hi\"}}\n");
+        let expected = std::collections::BTreeMap::from([
+            (
+                target.join(format!("conversation-{healthy}__sess-ok__ok.jsonl")),
+                body(healthy),
+            ),
+            (
+                target.join(format!("conversation-{coerced}__sess-title__title.jsonl")),
+                body(coerced),
+            ),
+        ]);
+        anyhow::ensure!(
+            written == expected,
+            "expected {expected:?}, excluding quarantined row {aliased}, got {written:?}"
         );
-        assert!(
-            written.iter().any(|n| n.starts_with("sess-title")),
-            "a row with only a coerced title still exports: {written:?}"
-        );
-        assert!(
-            !written.iter().any(|n| n.starts_with("sess-alias")),
-            "a quarantined row must not be exported: {written:?}"
-        );
+        Ok(())
     }
 
     fn rows(values: &[&str]) -> Vec<String> {

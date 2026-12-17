@@ -1144,6 +1144,72 @@ fn doctor_repair_leaked_pages_refuses_a_doubled_reference() {
     tracker.complete();
 }
 
+#[test]
+fn doctor_readonly_fts_preview_and_export_preserve_the_source_bundle() -> anyhow::Result<()> {
+    for (fixture, readable) in [
+        ("search_demo_data/agent_search.db", true),
+        ("gh503/legacy_fts_config_shadow.db", false),
+    ] {
+        let probes: [&[&str]; 3] = [
+            &["--rebuild-canonical-fts", "--dry-run"],
+            &["--rebuild-canonical-fts", "--dry-run", "--yes"],
+            &["--recover-from-archive", "exported"],
+        ];
+        for args in probes {
+            // Give each invocation a fresh copy. A prior opener must not
+            // prepare its namespace, repair the catalog or create a lock.
+            let temp = tempfile::tempdir()?;
+            let data = temp.path().join("data");
+            fs::create_dir(&data)?;
+            let db = data.join("agent_search.db");
+            let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(fixture);
+            fs::copy(&source, &db)?;
+            let expected = test_file_blake3(&source);
+            let result = cass_cmd(temp.path())
+                .arg("doctor")
+                .args(args)
+                .args(["--json", "--data-dir"])
+                .arg(&data)
+                .output()?;
+            anyhow::ensure!(test_file_blake3(&db) == expected, "{fixture} {args:?}");
+            let contents = fs::read_dir(&data)?
+                .map(|entry| entry.map(|item| item.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                contents == [std::ffi::OsString::from("agent_search.db")],
+                "unexpected files after {fixture} {args:?}: {contents:?}"
+            );
+            let export = args.contains(&"--recover-from-archive");
+            if export && !readable {
+                anyhow::ensure!(result.status.code() == Some(13) && result.stdout.is_empty());
+                let error: Value = serde_json::from_slice(&result.stderr)?;
+                anyhow::ensure!(test_error_kind(&error) == Some("schema-repair-required"));
+                anyhow::ensure!(!temp.path().join("exported").try_exists()?);
+                continue;
+            }
+            anyhow::ensure!(result.status.success(), "{fixture} {args:?}: {result:?}");
+            let plan: Value = serde_json::from_slice(&result.stdout)?;
+            if export {
+                anyhow::ensure!(plan.get("conversations_total").and_then(Value::as_u64) == Some(2));
+            } else if readable {
+                anyhow::ensure!(plan.get("dry_run").and_then(Value::as_bool) == Some(true));
+                anyhow::ensure!(
+                    plan.pointer("/parity/canonical_messages")
+                        .and_then(Value::as_u64)
+                        == Some(6)
+                );
+            } else {
+                anyhow::ensure!(
+                    plan.get("status").and_then(Value::as_str) == Some("shadow_structure_corrupt")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// GH #503: an archive whose `fts_messages_config` shadow carries the catalog
 /// cass wrote before the #434 fix (a declared primary key with no
 /// sqlite_master autoindex row). The fixture is a synthetic two-message
