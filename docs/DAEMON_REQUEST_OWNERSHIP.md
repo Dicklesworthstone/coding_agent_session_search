@@ -19,8 +19,13 @@ producer drift, deadline, shutdown, or later-chunk failure cannot produce a sign
 successful prefix. The signing key, challenge, wire schema and protocol revision
 are unchanged. This does not add a separate reranker identity protocol.
 
-The socket client pins one connection identity and its local authority when
-`attestation_channel` succeeds. A reconnect must prove that same identity,
+The socket client pins one candidate identity and its local authority while
+`attestation_channel` still owns the connection. Discovery alone does not
+authenticate the socket. If the verified embedder has not already obtained a
+signed proof on this socket, the client sends a fresh random challenge before
+any attested inference text. This covers both reranking as the first call and
+reconnecting after a transport error. The proof and inference share one
+deadline and socket lock. A replacement must prove the pinned identity,
 including its generation. Start a new client to select another producer.
 Before sending an attested call, the client checks the operation, input count
 and ordered input digest against the challenge. A singleton batch remains
@@ -30,7 +35,8 @@ closes that connection, and the verified fallback checks the proof again.
 
 Unsigned results are confined to transient clients with no selected profile,
 data directory or attestation channel. A pinned client rejects unsigned calls
-before sending them. These checks cover daemon inference. They do not bind a
+before sending them, including calls already waiting for the socket when the
+pin took effect. These checks cover daemon inference. They do not bind a
 search index's corpus or individual shards to the daemon generation.
 
 The existing input limits, chunk sizes, one-foreground-request admission,
@@ -52,16 +58,12 @@ shutdown and owner release. Reranking also exercises the existing document-ID
 score-order restoration.
 
 The dispatcher fixtures use real hash-control vectors and synthetic reranker
-scores with test-only registered routing labels. They are not native MiniLM
-accuracy, loading, performance, or real-socket integration tests. No production
-model-injection API is exposed. These new tests have not been compiled or run in
-the authoring environment; source and blob checks are not native qualification.
+scores with test-only registered routing labels. The client exchange tests
+use Unix sockets and a signed fixture peer to exercise queued calls, the
+first rerank, reconnects, producer drift and forged proofs. Native MiniLM
+inference needs separate qualification with the pinned model assets.
 
-Run the shipping dependency graph and standard repository gates, including:
-
-```sh
-cargo test --locked --lib daemon::models::
-cargo test --locked --lib daemon::core::inference::
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-```
+Run the repository gate through DSR with remote compilation. Include
+`daemon::client::`, `daemon::models::`, `daemon::core::inference::` and
+`search::daemon_client::` in the library filters and run both
+`daemon_client_integration` and `daemon_inference_wire`.
