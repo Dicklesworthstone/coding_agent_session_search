@@ -124,9 +124,57 @@ pub(crate) fn source_can_recover_incomplete_tail(path: &Path) -> bool {
     // Capture the process census only for a stale incomplete tail, not for
     // every parsed line or source. It also detects a writer holding an old
     // source open without recently appending to it.
-    SourceWriterProbe::capture(is_session_log_source_candidate)
+    recent_tail_writer_census()
         .active_writer_reason(path, active_session_recent_write_window(true))
         .is_none()
+}
+
+/// How long one process census keeps answering incomplete-tail questions.
+///
+/// A census walks every process's descriptors (`/proc/*/fd`, or `lsof` on
+/// macOS). The first index after an upgrade asks about thousands of stale
+/// sources, several times each, and a census per question kept the scan busy
+/// for hours (GH #600). Reusing one for a few seconds is still fresher than
+/// the active-source filter, which trusts a single census for a whole run;
+/// a writer that appends in the meantime is caught by the recent-write window.
+/// Unit tests open a writer immediately before asking, so they never reuse one.
+const TAIL_WRITER_CENSUS_REUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(5)
+};
+
+fn recent_tail_writer_census() -> std::sync::Arc<SourceWriterProbe> {
+    static CENSUS: std::sync::Mutex<
+        Option<(std::time::Instant, std::sync::Arc<SourceWriterProbe>)>,
+    > = std::sync::Mutex::new(None);
+    reuse_or_capture(&CENSUS, TAIL_WRITER_CENSUS_REUSE, || {
+        SourceWriterProbe::capture(is_session_log_source_candidate)
+    })
+}
+
+/// Return the value in `slot` while it is younger than `max_age`, otherwise
+/// capture and store a new one. The lock is held during the capture, so
+/// threads that ask at the same moment share one capture instead of each
+/// walking every process.
+fn reuse_or_capture<T>(
+    slot: &std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<T>)>>,
+    max_age: Duration,
+    capture: impl FnOnce() -> T,
+) -> std::sync::Arc<T> {
+    let mut slot = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match slot.as_ref() {
+        Some((captured_at, value)) if captured_at.elapsed() < max_age => {
+            std::sync::Arc::clone(value)
+        }
+        _ => {
+            let value = std::sync::Arc::new(capture());
+            *slot = Some((std::time::Instant::now(), std::sync::Arc::clone(&value)));
+            value
+        }
+    }
 }
 
 pub(super) fn active_session_recent_write_window(

@@ -1422,3 +1422,42 @@ fn macos_lsof_identity_matches_metadata_for_a_live_session_writer() -> std::io::
     );
     Ok(())
 }
+
+#[test]
+fn gh600_tail_census_is_reused_only_while_young() {
+    let slot = std::sync::Mutex::new(None);
+    let captures = std::cell::Cell::new(0_u32);
+    let capture = || {
+        captures.set(captures.get() + 1);
+        captures.get()
+    };
+    let hour = Duration::from_secs(3_600);
+
+    let first = reuse_or_capture(&slot, hour, capture);
+    assert_eq!((*first, captures.get()), (1, 1));
+    let again = reuse_or_capture(&slot, hour, capture);
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &again),
+        "a young census is shared"
+    );
+    assert_eq!(
+        captures.get(),
+        1,
+        "no second census while the first is young"
+    );
+
+    let expired = reuse_or_capture(&slot, Duration::ZERO, capture);
+    assert_eq!(
+        (*expired, captures.get()),
+        (2, 2),
+        "an old census is replaced"
+    );
+    let after = reuse_or_capture(&slot, hour, capture);
+    assert!(
+        std::sync::Arc::ptr_eq(&expired, &after),
+        "the replacement is kept"
+    );
+
+    // Unit tests must see a writer opened just before they ask.
+    assert_eq!(TAIL_WRITER_CENSUS_REUSE, Duration::ZERO);
+}
