@@ -1210,6 +1210,95 @@ fn doctor_readonly_fts_preview_and_export_preserve_the_source_bundle() -> anyhow
     Ok(())
 }
 
+#[test]
+fn doctor_readonly_conflicting_fts_catalog_requires_writer_admission() -> anyhow::Result<()> {
+    // The demo has a rootless declaration and a materialized FTS table.
+    // Change one byte of the rootless declaration in memory so the two
+    // schemas disagree. Keep the record sizes and canonical tables intact.
+    let mut bytes = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search_demo_data/agent_search.db"),
+    )?;
+    let needle = b"message_id UNINDEXED,\n    tokenize='porter'";
+    let offsets = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(offset, field)| (field == needle).then_some(offset))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(!offsets.is_empty(), "rootless demo FTS declaration");
+    for offset in offsets {
+        bytes[offset + b"message_i".len()] = b'x';
+    }
+    let home = tempfile::tempdir()?;
+    // A path containing "busy" used to make the readiness probe mistake
+    // this hard failure for a transient lock and claim the database opened.
+    let data = home.path().join("busy-archive");
+    fs::create_dir(&data)?;
+    let db = data.join("agent_search.db");
+    fs::write(&db, &bytes)?;
+    let run = |args: &[&str], hide_sqlite: bool| -> anyhow::Result<_> {
+        let mut cmd = cass_cmd(home.path());
+        if hide_sqlite {
+            cmd.env("PATH", home.path());
+        }
+        let start = std::time::Instant::now();
+        let out = cmd.args(args).args(["--json", "--data-dir"]).arg(&data).output()?;
+        let ok = !out.stdout.is_empty();
+        let value: Value = serde_json::from_slice(if ok { &out.stdout } else { &out.stderr })?;
+        eprintln!(
+            "{}",
+            json!({"command": args, "exit_code": out.status.code(), "elapsed_ms": start.elapsed().as_millis(),
+                "status": value.get("status"), "kind": test_error_kind(&value),
+                "planned_action": value.get("planned_action"), "sqlite_hidden": hide_sqlite})
+        );
+        Ok((out.status.code(), value))
+    };
+    for (cmd, section, code) in [("status", "database", 0), ("health", "db", 1)] {
+        let (exit, value) = run(&[cmd], true)?;
+        anyhow::ensure!(exit == Some(code), "{value}");
+        let state = &value[section];
+        anyhow::ensure!(state["opened"] == false && state["open_skipped"] == false, "{state}");
+        anyhow::ensure!(state["counts_skipped"] == true && state["messages"].is_null()
+            && state["conversations"].is_null(), "{state}");
+        anyhow::ensure!(state["schema"]["status"] == "unverified", "{state}");
+        let plan = &value["recommended_commands"][0];
+        anyhow::ensure!(plan["id"] == "inspect-fts-schema" && plan["safety"] == "read-only", "{plan}");
+        anyhow::ensure!(plan["command"].as_str().is_some_and(|text|
+            text.contains("--rebuild-canonical-fts --dry-run") && text.contains("busy-archive")), "{plan}");
+        anyhow::ensure!(fs::read(&db)? == bytes);
+    }
+    for args in [&["stats"][..], &["doctor", "--recover-from-archive", "export"]] {
+        let (exit, error) = run(args, false)?;
+        anyhow::ensure!(exit == Some(13) && test_error_kind(&error) == Some("schema-repair-required"), "{error}");
+        anyhow::ensure!(fs::read(&db)? == bytes);
+    }
+    anyhow::ensure!(!home.path().join("export").try_exists()?);
+    let (exit, plan) = run(&["doctor", "--rebuild-canonical-fts", "--dry-run", "--yes"], true)?;
+    anyhow::ensure!(exit == Some(0) && plan["status"] == "conflicting_fts_schema", "{plan}");
+    anyhow::ensure!(plan["planned_action"] == "deduplicate_fts_schema_then_check_parity");
+    anyhow::ensure!(plan["requires"] == json!(["sqlite3"]));
+    anyhow::ensure!(fs::read(&db)? == bytes);
+
+    let apply = ["doctor", "--rebuild-canonical-fts", "--yes"];
+    #[cfg(unix)]
+    {
+        let (exit, error) = run(&apply, true)?;
+        anyhow::ensure!(exit == Some(13) && test_error_kind(&error) == Some("missing-dependency"), "{error}");
+        anyhow::ensure!(fs::read(&db)? == bytes);
+    }
+    if !std::process::Command::new("sqlite3").arg("-version").output().is_ok_and(|output| output.status.success()) {
+        eprintln!("SKIPPED explicit repair only. sqlite3 is unavailable.");
+        return Ok(());
+    }
+    let (exit, repaired) = run(&apply, false)?;
+    anyhow::ensure!(exit == Some(0), "{repaired}");
+    let (exit, settled) = run(&["doctor", "--rebuild-canonical-fts", "--dry-run"], true)?;
+    anyhow::ensure!(exit == Some(0) && settled["parity"]["status"] == "healthy", "{settled}");
+    anyhow::ensure!(settled["parity"]["canonical_messages"] == 6 && settled["parity"]["indexed_messages"] == 6);
+    let (exit, status) = run(&["status"], true)?;
+    anyhow::ensure!(exit == Some(0) && status["database"]["conversations"] == 2 && status["database"]["messages"] == 6, "{status}");
+    Ok(())
+}
+
 /// GH #503: an archive whose `fts_messages_config` shadow carries the catalog
 /// cass wrote before the #434 fix (a declared primary key with no
 /// sqlite_master autoindex row). The fixture is a synthetic two-message
