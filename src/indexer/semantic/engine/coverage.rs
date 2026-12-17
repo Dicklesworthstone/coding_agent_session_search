@@ -4,10 +4,14 @@
 //! owns separately sealed files; a checkpoint or watermark is never sufficient
 //! evidence that an older vector can be returned against a newer archive.
 
+use super::archive_stability::{
+    CanonicalArchiveBoundary, compute_canonical_document_digest,
+    verify_parent_artifact_matches_canonical,
+};
 use super::*;
 use crate::search::semantic_coverage::{
     SemanticParentArtifact, SemanticParentReader, ensure_same_file_metadata,
-    open_semantic_proof_file, semantic_file_sha256, write_semantic_parents_with_base,
+    open_semantic_proof_file, semantic_file_sha256, write_semantic_parents_with_base_and_progress,
 };
 use crate::search::semantic_manifest::SemanticCoverageCertificate;
 use crate::storage::sqlite::SemanticArchiveState;
@@ -16,13 +20,14 @@ use sha2::{Digest, Sha256};
 
 #[derive(Debug)]
 pub(crate) struct SemanticBuildSnapshot {
-    archive: BackfillFilePair,
+    boundary: CanonicalArchiveBoundary,
     pub(crate) state: SemanticArchiveState,
     pub(crate) max_message_id: i64,
     pub(crate) db_fingerprint: String,
     pub(crate) conversation_count: u64,
     parents: Option<SemanticParentArtifact>,
     base: Option<SemanticCoverageCertificate>,
+    canonical_document_digest: Option<[u8; 32]>,
 }
 
 impl SemanticBuildSnapshot {
@@ -37,42 +42,104 @@ impl SemanticBuildSnapshot {
         if expected_vector_space_revision(embedder_id).is_none() {
             return Ok(None);
         }
-        let Some(archive) = BackfillFilePair::archive(storage) else {
+        let Some(boundary) = CanonicalArchiveBoundary::capture(storage, true)? else {
             return Ok(None);
         };
-        let Some(state) = storage.semantic_archive_state()? else {
+        let Some(state) = boundary.state.clone() else {
             return Ok(None);
         };
         let count = crate::indexer::count_total_conversations_exact(storage)?;
         let snapshot = Self {
-            archive,
+            max_message_id: boundary.max_message_id,
+            boundary,
             state,
-            max_message_id: storage.max_message_id()?.unwrap_or(0),
             db_fingerprint: crate::indexer::lexical_rebuild_content_fingerprint(storage, count)?,
             conversation_count: u64::try_from(count).context("negative conversation count")?,
             parents: None,
             base: None,
+            canonical_document_digest: None,
         };
         snapshot.verify(storage)?;
         Ok(Some(snapshot))
     }
 
+    /// Bind the 256-bit digest of all canonical semantic documents observed at
+    /// selection time so verification after long embedding runs can distinguish
+    /// benign WAL checkpoints and non-canonical bookkeeping writes from raw SQL
+    /// canonical mutations.
+    pub(crate) fn bind_canonical_document_digest(&mut self, digest: [u8; 32]) {
+        self.canonical_document_digest = Some(digest);
+    }
+
     pub(crate) fn verify(&self, storage: &FrankenStorage) -> Result<()> {
-        ensure!(
-            BackfillFilePair::archive(storage).as_ref() == Some(&self.archive),
-            "canonical archive changed during semantic build; retry maintenance"
-        );
-        // An independent read-only observer also detects callers retaining an
-        // old database snapshot. Never certify their uncommitted transaction.
-        let observer = FrankenStorage::open_readonly(&self.archive.path)?;
-        ensure!(
-            observer.semantic_archive_state()?.as_ref() == Some(&self.state)
-                && observer.max_message_id()?.unwrap_or(0) == self.max_message_id
-                && BackfillFilePair::archive(&observer).as_ref() == Some(&self.archive)
-                && BackfillFilePair::archive(storage).as_ref() == Some(&self.archive),
-            "canonical semantic build boundary changed"
-        );
-        Ok(())
+        let Some(current) = self.boundary.same_descriptor(storage) else {
+            bail!("canonical archive changed during semantic build; retry maintenance");
+        };
+        // An independent non-mutating read-only observer detects callers
+        // retaining an old database snapshot without triggering dirty-WAL RW
+        // checkpoints that would mutate the archive being observed.
+        let observer = FrankenStorage::open_readonly_observer(&self.boundary.archive.path)?;
+        let result = (|| -> Result<()> {
+            let Some(obs_current) = self.boundary.same_descriptor(&observer) else {
+                bail!("canonical semantic build boundary changed");
+            };
+            ensure!(
+                observer.semantic_archive_state()?.as_ref() == Some(&self.state)
+                    && observer.max_message_id()?.unwrap_or(0) == self.max_message_id,
+                "canonical semantic build boundary changed"
+            );
+            if self.boundary.physical_or_empty_wal_matches(&current)
+                && self.boundary.physical_or_empty_wal_matches(&obs_current)
+            {
+                return Ok(());
+            }
+            // Physical files changed (e.g., WAL checkpoint or a database write).
+            // Fail closed immediately on any O(1) canonical metadata mismatch.
+            ensure!(
+                self.boundary.canonical_metadata_matches(storage, true)?,
+                "canonical archive changed during semantic build; retry maintenance"
+            );
+            ensure!(
+                self.boundary.canonical_metadata_matches(&observer, true)?,
+                "canonical semantic build boundary changed"
+            );
+            let observed_conversations =
+                u64::try_from(crate::indexer::count_total_conversations_exact(&observer)?)
+                    .context("negative conversation count")?;
+            ensure!(
+                observed_conversations == self.conversation_count,
+                "canonical semantic build boundary changed"
+            );
+            // Without an authoritative canonical document digest we cannot
+            // distinguish a non-canonical write from a raw SQL content edit;
+            // fail closed.
+            let Some(expected_doc_digest) = self.canonical_document_digest else {
+                bail!("canonical archive changed during semantic build; retry maintenance");
+            };
+            let actual_doc_digest = compute_canonical_document_digest(&observer, || Ok(()))?;
+            ensure!(
+                actual_doc_digest == expected_doc_digest,
+                "canonical archive changed during semantic build; retry maintenance"
+            );
+            if let Some(parents) = &self.parents {
+                ensure!(
+                    verify_parent_artifact_matches_canonical(&observer, parents)?,
+                    "canonical semantic build boundary changed"
+                );
+            }
+            // Re-verify descriptor and O(1) metadata after the scan so a
+            // concurrent canonical write cannot straddle verification.
+            ensure!(
+                self.boundary.same_descriptor(storage).is_some()
+                    && self.boundary.same_descriptor(&observer).is_some()
+                    && self.boundary.canonical_metadata_matches(storage, true)?
+                    && self.boundary.canonical_metadata_matches(&observer, true)?,
+                "canonical semantic build boundary changed"
+            );
+            Ok(())
+        })();
+        let _ = observer.close_without_checkpoint();
+        result
     }
 
     /// Admit a tail only from a certified, compact, byte-identical base. An
@@ -168,10 +235,53 @@ impl SemanticBuildSnapshot {
         storage: &FrankenStorage,
         data_dir: &Path,
     ) -> Result<()> {
+        self.prepare_parents_with_sink(storage, data_dir, &SemanticProgressSink::disabled())
+    }
+
+    pub(crate) fn prepare_parents_with_sink(
+        &mut self,
+        storage: &FrankenStorage,
+        data_dir: &Path,
+        sink: &SemanticProgressSink,
+    ) -> Result<()> {
         self.verify(storage)?;
-        let parents =
-            write_semantic_parents_with_base(storage.raw(), data_dir, self.base.as_ref())?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::ParentProofStart,
+                SemanticProgressFields {
+                    rows_total: None,
+                    note: Some("prepare canonical parent provenance proof".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let parents = write_semantic_parents_with_base_and_progress(
+            storage.raw(),
+            data_dir,
+            self.base.as_ref(),
+            |rows| {
+                if sink.is_active() {
+                    sink.emit(
+                        SemanticProgressEvent::ParentProofProgress,
+                        SemanticProgressFields {
+                            rows_processed: Some(rows),
+                            ..Default::default()
+                        },
+                    );
+                }
+            },
+        )?;
         self.verify(storage)?;
+        if sink.is_active() {
+            sink.emit(
+                SemanticProgressEvent::ParentProofDone,
+                SemanticProgressFields {
+                    rows_processed: Some(parents.count),
+                    rows_total: Some(parents.count),
+                    ..Default::default()
+                },
+            );
+        }
         self.parents = Some(parents);
         Ok(())
     }

@@ -34,7 +34,7 @@ pub const ENV_PROGRESS_JSONL: &str = "CASS_SEMANTIC_PROGRESS_JSONL";
 /// breaking change to event names or fields.
 pub const PROGRESS_JSONL_SCHEMA: &str = "cass.semantic.progress.v1";
 
-/// The 20 named transition events. Strings deliberately mirror the
+/// The named transition events. Strings deliberately mirror the
 /// `phase` + `sub_phase` columns in each emitted record so a `jq` user
 /// can filter on event name OR phase as they prefer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,6 +62,13 @@ pub enum SemanticProgressEvent {
     PacketReplayProgress,
     /// Packet replay finished — `EmbeddingInput`s are ready.
     PacketReplayDone,
+    /// Canonical parent-proof inventory generation is about to begin.
+    ParentProofStart,
+    /// Periodic tick during parent-proof inventory generation so post-replay
+    /// work is visibly distinct from generation publication.
+    ParentProofProgress,
+    /// Canonical parent-proof inventory generation finished.
+    ParentProofDone,
     /// About to call `embedder.embed_batch_sync` for a single batch.
     EmbedBatchStart,
     /// `embedder.embed_batch_sync` returned for this batch.
@@ -103,6 +110,9 @@ impl SemanticProgressEvent {
             Self::PacketReplayStart => "packet_replay_start",
             Self::PacketReplayProgress => "packet_replay_progress",
             Self::PacketReplayDone => "packet_replay_done",
+            Self::ParentProofStart => "parent_proof_start",
+            Self::ParentProofProgress => "parent_proof_progress",
+            Self::ParentProofDone => "parent_proof_done",
             Self::EmbedBatchStart => "embed_batch_start",
             Self::EmbedBatchDone => "embed_batch_done",
             Self::StagingWriteStart => "staging_write_start",
@@ -131,6 +141,9 @@ impl SemanticProgressEvent {
             Self::PacketReplayStart | Self::PacketReplayProgress | Self::PacketReplayDone => {
                 "packet_replay"
             }
+            Self::ParentProofStart | Self::ParentProofProgress | Self::ParentProofDone => {
+                "parent_proof"
+            }
             Self::EmbedBatchStart | Self::EmbedBatchDone => "embed",
             Self::StagingWriteStart | Self::StagingWriteDone => "staging",
             Self::CheckpointSaveStart | Self::CheckpointSaveDone => "checkpoint",
@@ -148,6 +161,7 @@ impl SemanticProgressEvent {
             | Self::SelectionCountStart
             | Self::SelectionCandidatesStart
             | Self::PacketReplayStart
+            | Self::ParentProofStart
             | Self::EmbedBatchStart
             | Self::StagingWriteStart
             | Self::CheckpointSaveStart
@@ -156,11 +170,12 @@ impl SemanticProgressEvent {
             | Self::SelectionCountDone
             | Self::SelectionCandidatesDone
             | Self::PacketReplayDone
+            | Self::ParentProofDone
             | Self::EmbedBatchDone
             | Self::StagingWriteDone
             | Self::CheckpointSaveDone
             | Self::PublishDone => "done",
-            Self::PacketReplayProgress => "progress",
+            Self::PacketReplayProgress | Self::ParentProofProgress => "progress",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
             Self::Complete => "complete",
@@ -245,22 +260,13 @@ fn now_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Cheap RSS estimate from /proc/self/status (Linux). Returns None on
-/// other platforms or any parse failure. Reading /proc/self/status is
-/// a cheap pseudo-file read — safe to call inside the embed batch loop.
+/// Cheap RSS / physical-footprint estimate in MiB. Uses `/proc/self/status`
+/// on Linux and in-process `proc_pid_rusage(RUSAGE_INFO_V2)` on macOS so
+/// progress JSONL events report real process memory on both platforms without
+/// spawning subprocesses inside hot backfill loops.
 fn read_rss_mib() -> Option<u64> {
-    let bytes = std::fs::read("/proc/self/status").ok()?;
-    let text = std::str::from_utf8(&bytes).ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            // Expected format: `VmRSS:    12345 kB`
-            let mut parts = rest.split_whitespace();
-            let kb_str = parts.next()?;
-            let kb: u64 = kb_str.parse().ok()?;
-            return Some(kb / 1024);
-        }
-    }
-    None
+    crate::indexer::responsiveness::process_resident_memory_bytes()
+        .map(|bytes| bytes / (1024 * 1024))
 }
 
 /// Resolve the sink's destination path from the env var.
@@ -299,7 +305,15 @@ impl SemanticProgressSink {
     /// when the env var is unset, so callers can always emit events
     /// unconditionally without branching.
     pub fn open(tier: &str, embedder_id: &str) -> Self {
-        let path = resolve_path();
+        Self::open_optional_path(resolve_path(), tier, embedder_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_at_path(path: &Path, tier: &str, embedder_id: &str) -> Self {
+        Self::open_optional_path(Some(path.to_path_buf()), tier, embedder_id)
+    }
+
+    fn open_optional_path(path: Option<PathBuf>, tier: &str, embedder_id: &str) -> Self {
         let inner = match path {
             Some(p) => match Self::open_file(&p) {
                 Ok(file) => Some(Mutex::new(SinkInner {
@@ -563,6 +577,9 @@ mod tests {
             PacketReplayStart,
             PacketReplayProgress,
             PacketReplayDone,
+            ParentProofStart,
+            ParentProofProgress,
+            ParentProofDone,
             EmbedBatchStart,
             EmbedBatchDone,
             StagingWriteStart,
@@ -575,7 +592,7 @@ mod tests {
             Cancelled,
             Complete,
         ];
-        assert_eq!(all.len(), 20);
+        assert_eq!(all.len(), 23);
         for event in all {
             assert!(!event.as_str().is_empty(), "{:?}", event);
             assert!(!event.phase().is_empty(), "{:?}", event);

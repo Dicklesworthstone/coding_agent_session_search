@@ -1577,3 +1577,195 @@ fn replay_cache_fresh_backfill_instances_converge_to_exact_published_coverage() 
     assert_eq!(expected.len(), 4);
     Ok(())
 }
+
+#[test]
+#[cfg(unix)]
+fn gh587_replay_proof_survives_wal_checkpoint_empty_wal_and_non_canonical_writes() -> Result<()> {
+    // Exercise both a cold scan and a cached replay inventory hit.
+    for cached in [false, true] {
+        let (dir, storage) = fixture(&["alpha message", "beta message", "gamma message"])?;
+        let indexer = SemanticIndexer::new("hash", None)?;
+        let replay_cache = cache(MAX_RETAINED_BYTES);
+        let backfill_plan = plan(1);
+        if cached {
+            select(
+                &replay_cache,
+                &indexer,
+                &storage,
+                &HashSet::new(),
+                &backfill_plan,
+                SemanticCheckpointCaps::unlimited(),
+            )?;
+        }
+        let (selection, proof) = select(
+            &replay_cache,
+            &indexer,
+            &storage,
+            &HashSet::new(),
+            &backfill_plan,
+            SemanticCheckpointCaps::unlimited(),
+        )?;
+        assert_eq!(selection.replayed_conversations, if cached { 0 } else { 3 });
+        proof.verify(&storage)?;
+
+        // Benign 1: WAL checkpoint + WAL truncation/disappearance on a frozen archive.
+        let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        proof.verify(&storage)?;
+
+        // Benign 2: an empty WAL sidecar appearing and disappearing while main is unchanged.
+        let wal_path =
+            crate::storage::sqlite::database_sidecar_path(&storage.database_path()?, "-wal");
+        if !wal_path.exists() {
+            fs::write(&wal_path, b"")?;
+            proof.verify(&storage)?;
+        }
+
+        // Benign 3: non-canonical bookkeeping writes (embed watermark in `meta`
+        // + unrelated table DDL/DML) followed by another WAL checkpoint.
+        storage.set_last_embedded_message_id("other-embedder-v1", 99)?;
+        storage.raw().execute(
+            "CREATE TABLE IF NOT EXISTS gh587_bookkeeping (id INTEGER PRIMARY KEY, note TEXT)",
+        )?;
+        storage.raw().execute(
+            "INSERT OR REPLACE INTO gh587_bookkeeping(id, note) VALUES (1, 'non-canonical')",
+        )?;
+        proof.verify(&storage)?;
+        let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        proof.verify(&storage)?;
+
+        // Negative control 1: raw SQL canonical content mutation STILL fails closed.
+        storage.raw().execute(
+            "UPDATE messages SET content = 'mutated during embedding' WHERE conversation_id = 2",
+        )?;
+        assert!(
+            proof
+                .verify(&storage)
+                .unwrap_err()
+                .to_string()
+                .contains("canonical archive changed during semantic replay"),
+            "raw SQL message content edit must still fail closed (cached={cached})"
+        );
+        drop(dir);
+    }
+
+    // Negative control 2: raw SQL role mutation, dimension edit, canonical meta
+    // tampering, supported canonical append, and DB swap ALL still fail closed.
+    for mutation in [
+        "role",
+        "dimension",
+        "meta_authority",
+        "supported_append",
+        "swap",
+    ] {
+        let (dir, storage) = fixture(&["one", "two"])?;
+        let indexer = SemanticIndexer::new("hash", None)?;
+        let (_, proof) = select(
+            &cache(MAX_RETAINED_BYTES),
+            &indexer,
+            &storage,
+            &HashSet::new(),
+            &plan(1),
+            SemanticCheckpointCaps::unlimited(),
+        )?;
+        proof.verify(&storage)?;
+        match mutation {
+            "role" => {
+                storage
+                    .raw()
+                    .execute("UPDATE messages SET role = 'assistant' WHERE conversation_id = 2")?;
+            }
+            "dimension" => {
+                storage
+                    .raw()
+                    .execute("UPDATE agents SET slug = 'mutated-agent' WHERE slug = 'codex'")?;
+            }
+            "meta_authority" => {
+                storage
+                    .raw()
+                    .execute("DELETE FROM meta WHERE key = 'semantic_archive_state_v1'")?;
+            }
+            "supported_append" => {
+                append_fixture_message(&storage, 1, "genuine canonical append")?;
+            }
+            "swap" => {
+                let db_path = storage.database_path()?;
+                let replacement = dir.path().join("replacement.db");
+                drop(FrankenStorage::open(&replacement)?);
+                fs::rename(&db_path, dir.path().join("original-retained.db"))?;
+                fs::rename(&replacement, &db_path)?;
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            proof
+                .verify(&storage)
+                .unwrap_err()
+                .to_string()
+                .contains("canonical archive changed during semantic replay"),
+            "negative control '{mutation}' must fail closed"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn gh587_wal_has_valid_frames_classifies_empty_header_reset_and_active_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wal_path = dir.path().join("test.db-wal");
+
+    // Absent WAL -> Some(false)
+    assert_eq!(wal_has_valid_frames(&wal_path), Some(false));
+
+    // 0-byte WAL -> Some(false)
+    fs::write(&wal_path, b"")?;
+    assert_eq!(wal_has_valid_frames(&wal_path), Some(false));
+
+    // Corrupt 32-byte header -> None (conservative fallback)
+    fs::write(&wal_path, [0xff_u8; 32])?;
+    assert_eq!(wal_has_valid_frames(&wal_path), None);
+
+    // Valid header-only 32-byte WAL -> Some(false)
+    let make_header = |salt1: u32, salt2: u32| -> [u8; 32] {
+        let mut hdr = [0_u8; 32];
+        hdr[0..4].copy_from_slice(&0x377f_0682_u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&3_007_000_u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&4096_u32.to_be_bytes());
+        hdr[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        hdr[16..20].copy_from_slice(&salt1.to_be_bytes());
+        hdr[20..24].copy_from_slice(&salt2.to_be_bytes());
+        let mut s1 = 0_u32;
+        let mut s2 = 0_u32;
+        for chunk in hdr[0..24].as_chunks::<8>().0 {
+            let w0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            s1 = s1.wrapping_add(w0).wrapping_add(s2);
+            s2 = s2.wrapping_add(w1).wrapping_add(s1);
+        }
+        hdr[24..28].copy_from_slice(&s1.to_be_bytes());
+        hdr[28..32].copy_from_slice(&s2.to_be_bytes());
+        hdr
+    };
+    let hdr = make_header(0x1122_3344, 0x5566_7788);
+    fs::write(&wal_path, hdr)?;
+    assert_eq!(wal_has_valid_frames(&wal_path), Some(false));
+
+    // Reset WAL (frame 0 salts differ from header salts) -> Some(false)
+    let mut reset = Vec::with_capacity(32 + 24 + 4096);
+    reset.extend_from_slice(&hdr);
+    let mut frame_hdr = [0_u8; 24];
+    frame_hdr[0..4].copy_from_slice(&1_u32.to_be_bytes());
+    frame_hdr[8..12].copy_from_slice(&0xdead_beef_u32.to_be_bytes());
+    frame_hdr[12..16].copy_from_slice(&0xcafe_babe_u32.to_be_bytes());
+    reset.extend_from_slice(&frame_hdr);
+    reset.resize(32 + 24 + 4096, 0);
+    fs::write(&wal_path, &reset)?;
+    assert_eq!(wal_has_valid_frames(&wal_path), Some(false));
+
+    // Active WAL (frame 0 salts match header salts) -> Some(true)
+    reset[32 + 8..32 + 12].copy_from_slice(&0x1122_3344_u32.to_be_bytes());
+    reset[32 + 12..32 + 16].copy_from_slice(&0x5566_7788_u32.to_be_bytes());
+    fs::write(&wal_path, &reset)?;
+    assert_eq!(wal_has_valid_frames(&wal_path), Some(true));
+    Ok(())
+}

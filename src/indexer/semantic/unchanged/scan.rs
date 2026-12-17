@@ -9,6 +9,7 @@ use crate::indexer::semantic_progress::{
 };
 use crate::storage::sqlite::FrankenStorage;
 use anyhow::{Context, Result};
+#[cfg(test)]
 use std::collections::HashSet;
 
 #[cfg(test)]
@@ -52,6 +53,64 @@ pub(super) fn compare(
         .map(|(comparison, _)| comparison)
 }
 
+/// Compact bitset-backed identity comparison for read-only cache-miss proofs.
+/// Uses 1 bit per candidate vector instead of an archive-sized `HashSet<&str>`
+/// while enforcing exact 1:1 membership and refusing duplicate canonical IDs.
+pub(super) fn compare_candidates_with_coverage(
+    storage: &FrankenStorage,
+    candidate_ids: &engine::CandidateIds<'_>,
+    sink: &SemanticProgressSink,
+    rows_total: u64,
+    mut check_cancelled: impl FnMut() -> Result<()>,
+) -> Result<(Comparison, Option<Coverage>)> {
+    check_cancelled()?;
+    let mut seen = engine::RetainedRows::default();
+    let mut visited = 0u64;
+    let replay = replay::visit(
+        storage,
+        |input| {
+            if let Some(id) = engine::semantic_doc_id_for_input(&input) {
+                visited = visited
+                    .checked_add(1)
+                    .context("semantic replay count overflow")?;
+                let Some(row) = candidate_ids.row(id.as_str())? else {
+                    return Err(CanonicalDelta.into());
+                };
+                if !seen.insert(row) {
+                    return Err(CanonicalDelta.into());
+                }
+                if visited.is_multiple_of(1024) {
+                    sink.emit(
+                        SemanticProgressEvent::PacketReplayProgress,
+                        SemanticProgressFields {
+                            rows_processed: Some(visited),
+                            rows_total: Some(rows_total),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            Ok(())
+        },
+        &mut check_cancelled,
+    );
+    let coverage = match replay {
+        Ok(coverage) if seen.count == candidate_ids.len() => Some(coverage),
+        Ok(_) => None,
+        Err(error) if error.is::<CanonicalDelta>() => None,
+        Err(error) => return Err(error),
+    };
+    check_cancelled()?;
+    Ok((
+        Comparison {
+            matches: coverage.is_some(),
+            visited,
+        },
+        coverage,
+    ))
+}
+
+#[cfg(test)]
 pub(super) fn compare_with_coverage(
     storage: &FrankenStorage,
     remaining: &mut HashSet<&str>,

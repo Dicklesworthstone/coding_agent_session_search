@@ -178,13 +178,46 @@ pub(super) fn envelopes(storage: &FrankenStorage, ids: &[i64]) -> Result<Vec<Env
     Ok(rows)
 }
 
+pub(super) fn unique_conversation_index(storage: &FrankenStorage) -> bool {
+    pages::unique_conversation_index(storage.raw())
+}
+
+pub(super) fn visit_packet_embedding_inputs_for_envelope<F, C>(
+    storage: &FrankenStorage,
+    envelope: &Envelope,
+    indexed: &mut bool,
+    mut consume: F,
+    mut check_cancelled: C,
+) -> Result<()>
+where
+    F: FnMut(engine::EmbeddingInput) -> Result<()>,
+    C: FnMut() -> Result<()>,
+{
+    check_cancelled()?;
+    pages::messages_with_indexed(
+        storage.raw(),
+        envelope.context.conversation_id,
+        indexed,
+        &mut |message: Message| {
+            check_cancelled()?;
+            for input in envelope.project(message)? {
+                check_cancelled()?;
+                consume(input)?;
+                check_cancelled()?;
+            }
+            check_cancelled()
+        },
+    )?;
+    check_cancelled()
+}
+
 /// Stream one canonical conversation through the same bounded body pager used
 /// by full replay. No conversation-sized body vector is retained here, and a
 /// cancellation check runs before/after every decoded message and emitted input.
 pub(crate) fn visit_packet_embedding_inputs_for_conversation<F, C>(
     storage: &FrankenStorage,
     conversation_id: i64,
-    mut consume: F,
+    consume: F,
     mut check_cancelled: C,
 ) -> Result<()>
 where
@@ -200,16 +233,14 @@ where
         rows.is_empty(),
         "single-parent semantic replay returned extra envelopes"
     );
-    pages::messages(storage.raw(), conversation_id, &mut |message: Message| {
-        check_cancelled()?;
-        for input in envelope.project(message)? {
-            check_cancelled()?;
-            consume(input)?;
-            check_cancelled()?;
-        }
-        check_cancelled()
-    })?;
-    check_cancelled()
+    let mut indexed = pages::unique_conversation_index(storage.raw());
+    visit_packet_embedding_inputs_for_envelope(
+        storage,
+        &envelope,
+        &mut indexed,
+        consume,
+        check_cancelled,
+    )
 }
 
 /// Existing reconciliation entry point. Explicit facade re-export replaces the
@@ -238,6 +269,7 @@ fn visit(
     mut check_cancelled: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let mut cursor = None;
+    let mut indexed = pages::unique_conversation_index(storage.raw());
     loop {
         check_cancelled()?;
         let (sql, params) = match cursor {
@@ -272,19 +304,12 @@ fn visit(
         check_cancelled()?;
         for envelope in envelopes(storage, &ids)? {
             check_cancelled()?;
-            pages::messages(
-                storage.raw(),
-                envelope.context.conversation_id,
-                &mut |message: Message| {
-                    check_cancelled()?;
-                    let inputs = envelope.project(message)?;
-                    for input in inputs {
-                        check_cancelled()?;
-                        consume(input)?;
-                        check_cancelled()?;
-                    }
-                    check_cancelled()
-                },
+            visit_packet_embedding_inputs_for_envelope(
+                storage,
+                &envelope,
+                &mut indexed,
+                &mut consume,
+                &mut check_cancelled,
             )?;
             check_cancelled()?;
         }

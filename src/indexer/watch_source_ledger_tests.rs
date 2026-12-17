@@ -1665,6 +1665,7 @@ fn pi_family_uncacheable_index_child(state: &Path) -> Result<()> {
         active_source_filter: Arc::new(
             ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
         ),
+        reconcile_sources: false,
     };
     let ctx = ScanContext::with_roots(data_dir.clone(), vec![root], None);
     let (tx, rx) = crossbeam_channel::bounded(STREAMING_CHANNEL_SIZE);

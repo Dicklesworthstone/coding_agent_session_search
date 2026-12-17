@@ -7,6 +7,8 @@
 use super::*;
 
 const PAGE_SIZE: usize = 1024;
+const MAX_CACHED_PARENTS: usize = 4096;
+const MAX_CACHED_DIMENSIONS: usize = 4096;
 const FIRST_PAGE: &str =
     "SELECT id, conversation_id, idx, created_at, role FROM messages ORDER BY id LIMIT ?1";
 const NEXT_PAGE: &str = "SELECT id, conversation_id, idx, created_at, role FROM messages WHERE id > ?1 ORDER BY id LIMIT ?2";
@@ -15,6 +17,70 @@ const AGENT: &str = "SELECT slug FROM agents WHERE id = ?1";
 const WORKSPACE: &str = "SELECT path FROM workspaces WHERE id = ?1";
 const SOURCE: &str = "SELECT kind, host_label, machine_id FROM sources WHERE id = ?1";
 const EXTRAS: &str = "SELECT extra_json, extra_bin FROM messages WHERE id = ?1";
+
+#[derive(Default)]
+struct DimensionCache {
+    agents: HashMap<i64, Option<FrankenRow>>,
+    workspaces: HashMap<i64, Option<FrankenRow>>,
+    sources: HashMap<String, Option<FrankenRow>>,
+}
+
+impl DimensionCache {
+    fn read_int_dimension(
+        connection: &FrankenConnection,
+        sql: &str,
+        key: &SqliteValue,
+        cache: &mut HashMap<i64, Option<FrankenRow>>,
+    ) -> Result<Option<FrankenRow>> {
+        if key.is_null() {
+            return Ok(None);
+        }
+        if let SqliteValue::Integer(id) = key {
+            if let Some(hit) = cache.get(id) {
+                return Ok(hit.clone());
+            }
+            let row = connection
+                .query_row_with_params(sql, std::slice::from_ref(key))
+                .optional()?;
+            if cache.len() >= MAX_CACHED_DIMENSIONS {
+                cache.clear();
+            }
+            cache.insert(*id, row.clone());
+            return Ok(row);
+        }
+        Ok(connection
+            .query_row_with_params(sql, std::slice::from_ref(key))
+            .optional()?)
+    }
+
+    fn read_text_dimension(
+        connection: &FrankenConnection,
+        sql: &str,
+        key: &SqliteValue,
+        cache: &mut HashMap<String, Option<FrankenRow>>,
+    ) -> Result<Option<FrankenRow>> {
+        if key.is_null() {
+            return Ok(None);
+        }
+        if let SqliteValue::Text(id) = key {
+            let id_str: &str = id.as_ref();
+            if let Some(hit) = cache.get(id_str) {
+                return Ok(hit.clone());
+            }
+            let row = connection
+                .query_row_with_params(sql, std::slice::from_ref(key))
+                .optional()?;
+            if cache.len() >= MAX_CACHED_DIMENSIONS {
+                cache.clear();
+            }
+            cache.insert(id_str.to_owned(), row.clone());
+            return Ok(row);
+        }
+        Ok(connection
+            .query_row_with_params(sql, std::slice::from_ref(key))
+            .optional()?)
+    }
+}
 
 struct Parent {
     conversation: FrankenRow,
@@ -28,7 +94,11 @@ fn nullable(row: Option<&FrankenRow>, column: usize) -> &SqliteValue {
 }
 
 impl Parent {
-    fn read(connection: &FrankenConnection, id: i64) -> Result<Option<Self>> {
+    fn read(
+        connection: &FrankenConnection,
+        id: i64,
+        dimensions: &mut DimensionCache,
+    ) -> Result<Option<Self>> {
         let Some(conversation) = connection
             .query_row_with_params(CONVERSATION, &[id.into()])
             .optional()?
@@ -36,19 +106,35 @@ impl Parent {
             // The reader's inner join excludes messages without a parent.
             return Ok(None);
         };
-        let dimension = |sql: &str, column| -> Result<Option<FrankenRow>> {
-            let key = conversation.get(column).context("missing dimension key")?;
-            if key.is_null() {
-                return Ok(None);
-            }
-            Ok(connection
-                .query_row_with_params(sql, std::slice::from_ref(key))
-                .optional()?)
-        };
+        let agent_key = conversation.get(4).context("missing agent dimension key")?;
+        let workspace_key = conversation
+            .get(5)
+            .context("missing workspace dimension key")?;
+        let source_key = conversation
+            .get(6)
+            .context("missing source dimension key")?;
+        let agent = DimensionCache::read_int_dimension(
+            connection,
+            AGENT,
+            agent_key,
+            &mut dimensions.agents,
+        )?;
+        let workspace = DimensionCache::read_int_dimension(
+            connection,
+            WORKSPACE,
+            workspace_key,
+            &mut dimensions.workspaces,
+        )?;
+        let source = DimensionCache::read_text_dimension(
+            connection,
+            SOURCE,
+            source_key,
+            &mut dimensions.sources,
+        )?;
         Ok(Some(Self {
-            agent: dimension(AGENT, 4)?,
-            workspace: dimension(WORKSPACE, 5)?,
-            source: dimension(SOURCE, 6)?,
+            agent,
+            workspace,
+            source,
             conversation,
         }))
     }
@@ -107,6 +193,8 @@ pub fn visit_semantic_parent_identities(
     mut visit: impl FnMut(i64, [u8; 32]) -> Result<()>,
 ) -> Result<()> {
     let mut after = None;
+    let mut dimensions = DimensionCache::default();
+    let mut parents: HashMap<i64, Option<Parent>> = HashMap::new();
     loop {
         let rows = match after {
             None => connection.query_with_params(FIRST_PAGE, &[(PAGE_SIZE as i64).into()])?,
@@ -116,7 +204,6 @@ pub fn visit_semantic_parent_identities(
             )?,
         };
         let exhausted = rows.len() < PAGE_SIZE;
-        let mut parents = HashMap::new();
         for message in rows {
             let id: i64 = message.get_typed(0)?;
             anyhow::ensure!(
@@ -127,13 +214,14 @@ pub fn visit_semantic_parent_identities(
             let Some(parent_id) = message.get_typed::<Option<i64>>(1)? else {
                 continue;
             };
-            let parent = match parents.entry(parent_id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(Parent::read(connection, parent_id)?)
+            if !parents.contains_key(&parent_id) {
+                if parents.len() >= MAX_CACHED_PARENTS {
+                    parents.clear();
                 }
-            };
-            if let Some(parent) = parent {
+                let loaded = Parent::read(connection, parent_id, &mut dimensions)?;
+                parents.insert(parent_id, loaded);
+            }
+            if let Some(Some(parent)) = parents.get(&parent_id) {
                 let (message_id, proof) = parent.digest(connection, &message)?;
                 visit(message_id, proof)?;
             }

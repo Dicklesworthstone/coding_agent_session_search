@@ -42,6 +42,8 @@ struct FilePairV1<'a> {
 struct CompletedBackfillCacheV2<'a> {
     version: u32,
     archive: FilePairV1<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_wal_empty: Option<bool>,
     vectors: FilePairV1<'a>,
     artifact: &'a ArtifactRecord,
     vector_space_revision: &'static str,
@@ -52,7 +54,7 @@ struct CompletedBackfillCacheV2<'a> {
 
 pub(super) fn refresh(
     data_dir: &Path,
-    archive: &ArchiveStamp,
+    (archive, archive_wal_empty): (&ArchiveStamp, Option<bool>),
     vector_path: &Path,
     vectors: &FileStamp,
     artifact: &ArtifactRecord,
@@ -71,6 +73,7 @@ pub(super) fn refresh(
                 .map(FileStampV1::from_observation)
                 .transpose()?,
         },
+        archive_wal_empty,
         vectors: FilePairV1 {
             path: &vector_path,
             main: FileStampV1::from_observation(vectors)?,

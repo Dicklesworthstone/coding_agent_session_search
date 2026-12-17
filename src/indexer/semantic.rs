@@ -22,6 +22,9 @@ pub(crate) use delegate::{
     CanonicalReconciliationPlan, SemanticStorageBuildPhase, semantic_delta_selection_limits,
 };
 pub use engine::*;
+pub(crate) use engine::{
+    capture_completed_backfill_rebind_candidates, rebind_completed_backfill_caches_after_noop_index,
+};
 pub use titles::{
     TITLE_MAX_BATCH_CONVERSATIONS, TitleMaintenanceOutcome, maintain_title_index,
     prepare_title_scope_index, title_maintenance_needed, title_scope_index_ready,

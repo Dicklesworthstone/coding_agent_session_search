@@ -6,12 +6,12 @@ use super::{FsVectorIndex, Result};
 use anyhow::ensure;
 use frankensearch::core::fnv1a_hash;
 
-pub(super) struct CandidateIds<'a> {
+pub(in crate::indexer::semantic) struct CandidateIds<'a> {
     index: &'a FsVectorIndex,
 }
 
 impl<'a> CandidateIds<'a> {
-    pub(super) fn new(
+    pub(in crate::indexer::semantic) fn new(
         index: &'a FsVectorIndex,
         mut check_cancelled: impl FnMut() -> Result<()>,
     ) -> Result<Self> {
@@ -45,15 +45,15 @@ impl<'a> CandidateIds<'a> {
         Ok(Self { index })
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::indexer::semantic) fn len(&self) -> usize {
         self.index.record_count()
     }
 
-    pub(super) fn id(&self, row: usize) -> Result<&str> {
+    pub(in crate::indexer::semantic) fn id(&self, row: usize) -> Result<&str> {
         Ok(self.index.doc_id_at(row)?)
     }
 
-    pub(super) fn row(&self, id: &str) -> Result<Option<usize>> {
+    pub(in crate::indexer::semantic) fn row(&self, id: &str) -> Result<Option<usize>> {
         let hash = fnv1a_hash(id.as_bytes());
         let Some(first) = self.index.find_index_by_doc_hash(hash) else {
             return Ok(None);

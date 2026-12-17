@@ -448,3 +448,409 @@ fn same_count_mutation_cannot_inherit_a_completed_cache_boundary() -> Result<()>
     assert!(manifest.coverage[indexer.embedder_id()].mutation_seq < newer.mutation_seq);
     Ok(())
 }
+
+#[test]
+fn gh587_backfill_converges_across_wal_checkpoint_and_non_canonical_writes_during_embedding()
+-> Result<()> {
+    // Exercise both the fresh-build path (no prior artifact) and the reconcile
+    // path (existing candidate artifact with new appended conversation) under:
+    //   1) WAL checkpoint (TRUNCATE) mid-embedding, and
+    //   2) non-canonical bookkeeping writes (meta watermark + unrelated table)
+    //      mid-embedding.
+    for reconcile_path in [false, true] {
+        for benign_event in ["wal_checkpoint", "non_canonical_write"] {
+            let mut fixture = Fixture::new()?;
+            let baseline = SemanticIndexer::new("hash", None)?;
+            if reconcile_path {
+                assert!(fixture.publish(&baseline)?.published);
+                fixture.append()?;
+            }
+            let database = fixture.storage.database_path()?;
+            let mut indexer = SemanticIndexer::new("hash", None)?;
+            indexer.embedder = Box::new(MutatingHash {
+                inner: HashEmbedder::default(),
+                once: Mutex::new(Some(Box::new(move || {
+                    let handle = FrankenStorage::open(&database)?;
+                    match benign_event {
+                        "wal_checkpoint" => {
+                            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                        }
+                        "non_canonical_write" => {
+                            handle.set_last_embedded_message_id("other-tier-watermark", 77)?;
+                            handle.raw().execute(
+                                "CREATE TABLE IF NOT EXISTS gh587_non_canonical (id INTEGER PRIMARY KEY, val TEXT)",
+                            )?;
+                            handle.raw().execute(
+                                "INSERT OR REPLACE INTO gh587_non_canonical VALUES (1, 'bookkeeping')",
+                            )?;
+                            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    let _ = handle.close_without_checkpoint();
+                    Ok(())
+                }))),
+            });
+            let outcome = fixture.publish(&indexer)?;
+            assert!(
+                outcome.published,
+                "frozen archive must converge across {benign_event} (reconcile={reconcile_path})"
+            );
+            let manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+            let certificate = &manifest.coverage[indexer.embedder_id()];
+            let expected_docs = if reconcile_path { 2 } else { 1 };
+            assert_eq!(certificate.doc_count, expected_docs);
+            assert_eq!(
+                fixture
+                    .storage
+                    .get_last_embedded_message_id(indexer.embedder_id())?,
+                Some(certificate.max_message_id)
+            );
+        }
+    }
+
+    // Negative controls: raw SQL content mutation AND raw SQL conversation
+    // title/provenance mutation during embedding MUST still fail closed and
+    // preserve the earlier certified generation intact.
+    for raw_sql in [
+        "UPDATE messages SET content = 'raw sql content tamper during embedding' WHERE id = 1",
+        "UPDATE conversations SET title = 'raw sql title tamper during embedding' WHERE id = 1",
+    ] {
+        let mut fixture = Fixture::new()?;
+        let baseline = SemanticIndexer::new("hash", None)?;
+        assert!(fixture.publish(&baseline)?.published);
+        let original = SemanticManifest::load_or_default(fixture.root.path())?;
+        fixture.append()?;
+        let database = fixture.storage.database_path()?;
+        let sql = raw_sql.to_owned();
+        let mut racing = SemanticIndexer::new("hash", None)?;
+        racing.embedder = Box::new(MutatingHash {
+            inner: HashEmbedder::default(),
+            once: Mutex::new(Some(Box::new(move || {
+                let handle = FrankenStorage::open(&database)?;
+                handle.raw().execute(&sql)?;
+                let _ = handle.close_without_checkpoint();
+                Ok(())
+            }))),
+        });
+        let err = fixture.publish(&racing).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("canonical archive changed")
+                || rendered.contains("canonical semantic build boundary changed"),
+            "raw SQL mutation `{raw_sql}` must fail closed; got: {rendered}"
+        );
+        let after = SemanticManifest::load_or_default(fixture.root.path())?;
+        assert_eq!(after.coverage, original.coverage);
+        assert_eq!(after.fast_tier, original.fast_tier);
+    }
+    Ok(())
+}
+
+#[test]
+fn gh595_completed_cache_survives_empty_wal_and_noop_index_but_catches_raw_sql_and_real_append()
+-> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let indexer = SemanticIndexer::new("hash", None)?;
+    let first = fixture.publish(&indexer)?;
+    assert!(first.published && !first.unchanged);
+    let manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+    let fingerprint = manifest.fast_tier.as_ref().unwrap().db_fingerprint.clone();
+
+    // 1) Immediately after publishing (including hash watermark certification +
+    //    checkpoint), the completed cache hits in O(1).
+    assert_eq!(
+        indexer.completed_backfill_fingerprint(
+            &fixture.storage,
+            fixture.root.path(),
+            &manifest,
+            TierKind::Fast,
+            "hash",
+        )?,
+        Some(fingerprint.clone())
+    );
+
+    // 2) Benign empty-WAL churn (e.g. a passive checkpoint/reopen updating
+    //    empty `-wal` mtime/ctime while `main` is untouched and WAL has zero
+    //    valid frames) must NOT invalidate the O(1) skip cache.
+    let db_path = fixture.storage.database_path()?;
+    let wal_path = crate::storage::sqlite::database_sidecar_path(&db_path, "-wal");
+    if wal_path.exists() {
+        let wal_file = fs::OpenOptions::new().write(true).open(&wal_path)?;
+        wal_file.set_modified(SystemTime::now() + std::time::Duration::from_secs(2))?;
+    }
+    assert_eq!(
+        indexer.completed_backfill_fingerprint(
+            &fixture.storage,
+            fixture.root.path(),
+            &manifest,
+            TierKind::Fast,
+            "hash",
+        )?,
+        Some(fingerprint.clone())
+    );
+    let noop_after_wal = fixture.publish(&indexer)?;
+    assert!(noop_after_wal.unchanged && noop_after_wal.published);
+    assert_eq!(noop_after_wal.embedded_docs, 0);
+
+    // 3) Simulate a zero-change `cass index` run that writes only non-canonical
+    //    `meta` timestamps (`last_scan_ts`, `last_indexed_at`) and checkpoints.
+    let candidates =
+        capture_completed_backfill_rebind_candidates(&fixture.storage, fixture.root.path());
+    assert!(
+        !candidates.is_empty(),
+        "pre-validated completed cache must be captured before no-op index bookkeeping"
+    );
+    fixture.storage.set_last_scan_ts(1_797_500_000_000)?;
+    fixture.storage.set_last_indexed_at(1_797_500_000_000)?;
+    let _ = fixture
+        .storage
+        .raw()
+        .query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    rebind_completed_backfill_caches_after_noop_index(&db_path, fixture.root.path(), candidates);
+    assert_eq!(
+        indexer.completed_backfill_fingerprint(
+            &fixture.storage,
+            fixture.root.path(),
+            &manifest,
+            TierKind::Fast,
+            "hash",
+        )?,
+        Some(fingerprint.clone()),
+        "completed backfill cache must stay hot after zero-change index metadata writes"
+    );
+    let noop_after_index = fixture.publish(&indexer)?;
+    assert!(noop_after_index.unchanged && noop_after_index.published);
+    assert_eq!(noop_after_index.embedded_docs, 0);
+
+    // 4) Negative control A: a real canonical append MUST NOT be rebound into a
+    //    stale skip cache and MUST trigger real incremental embedding.
+    let candidates_before_append =
+        capture_completed_backfill_rebind_candidates(&fixture.storage, fixture.root.path());
+    assert!(!candidates_before_append.is_empty());
+    fixture.append()?;
+    let _ = fixture
+        .storage
+        .raw()
+        .query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    rebind_completed_backfill_caches_after_noop_index(
+        &db_path,
+        fixture.root.path(),
+        candidates_before_append,
+    );
+    assert_eq!(
+        indexer.completed_backfill_fingerprint(
+            &fixture.storage,
+            fixture.root.path(),
+            &manifest,
+            TierKind::Fast,
+            "hash",
+        )?,
+        None,
+        "rebind must refuse when canonical archive state or max_message_id advanced"
+    );
+    let inc = fixture.publish(&indexer)?;
+    assert!(!inc.unchanged && inc.published);
+    assert_eq!(inc.embedded_docs, 1);
+
+    // 5) Negative control B: a raw SQL mutation BEFORE a no-op index MUST fail
+    //    pre-capture (empty candidates) and MUST invalidate the skip cache.
+    let manifest_after_inc = SemanticManifest::load_or_default(fixture.root.path())?;
+    fixture
+        .storage
+        .raw()
+        .execute("UPDATE messages SET content = 'raw sql tamper before noop index' WHERE id = 1")?;
+    let candidates_after_tamper =
+        capture_completed_backfill_rebind_candidates(&fixture.storage, fixture.root.path());
+    assert!(
+        candidates_after_tamper.is_empty(),
+        "raw SQL mutation must prevent pre-capture of completed skip caches"
+    );
+    assert_eq!(
+        indexer.completed_backfill_fingerprint(
+            &fixture.storage,
+            fixture.root.path(),
+            &manifest_after_inc,
+            TierKind::Fast,
+            "hash",
+        )?,
+        None
+    );
+    let repaired = fixture.publish(&indexer)?;
+    assert!(!repaired.unchanged && repaired.published);
+    assert_eq!(repaired.embedded_docs, 1);
+    Ok(())
+}
+
+#[test]
+fn gh595_full_build_seeds_replay_cache_for_delta_journal_hit_and_emits_parent_proof_events()
+-> Result<()> {
+    let fixture = Fixture::new()?;
+    for idx in 1..20_i64 {
+        let mut conv = fixture.conversation.clone();
+        conv.external_id = Some(format!("seed-conv-{idx}"));
+        conv.title = Some(format!("Seeded conversation {idx}"));
+        conv.source_path = fixture.root.path().join(format!("seed-{idx}.jsonl"));
+        conv.messages = vec![message(0), message(1)];
+        fixture
+            .storage
+            .insert_conversation_tree(fixture.agent, None, &conv)?;
+    }
+
+    let indexer = SemanticIndexer::new("hash", None)?;
+    let initial = fixture.publish(&indexer)?;
+    assert!(initial.published && !initial.unchanged);
+
+    // Initial single-batch full build must have seeded the replay cache on disk
+    // (or in memory when CASS_SOURCE_INGEST_REUSE is false).
+    let mut appended = fixture.conversation.clone();
+    appended.external_id = Some("delta-conv-21".into());
+    appended.title = Some("Delta conversation 21".into());
+    appended.source_path = fixture.root.path().join("delta-21.jsonl");
+    appended.messages = vec![message(0)];
+    fixture
+        .storage
+        .insert_conversation_tree(fixture.agent, None, &appended)?;
+
+    let manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+    let artifact = manifest.fast_tier.as_ref().context("published fast tier")?;
+    let served_path = fixture.root.path().join(&artifact.index_path);
+    let readonly = FsVectorIndex::open_read_only(&served_path)?;
+    let existing_ids = reuse_ids::CandidateIds::new(&readonly, || Ok(()))?;
+    let count = crate::indexer::count_total_conversations_exact(&fixture.storage)?;
+    let plan = SemanticBackfillStoragePlan {
+        tier: TierKind::Fast,
+        db_fingerprint: crate::indexer::lexical_rebuild_content_fingerprint(
+            &fixture.storage,
+            count,
+        )?,
+        model_revision: "hash".into(),
+        max_conversations: 64,
+    };
+    let (selection, _proof) = indexer.replay_cache.select(
+        &indexer,
+        &fixture.storage,
+        fixture.root.path(),
+        &plan,
+        &existing_ids,
+        SemanticCheckpointCaps::unlimited(),
+        &SemanticProgressSink::disabled(),
+    )?;
+    assert_eq!(
+        selection.replayed_conversations, 1,
+        "first incremental backfill after full build must hit the seeded replay journal and replay ONLY the 1 newly added conversation, not all 21"
+    );
+    assert_eq!(selection.inputs.len(), 1);
+    drop(readonly);
+
+    // Verify full incremental reconcile publishes cleanly and emits explicit
+    // post-replay progress phases (`packet_replay_done`, `parent_proof_*`,
+    // `staging_write_*`, `publish_*`) so operators can distinguish parent-proof
+    // and compaction work from generation publication (GH #594).
+    let mut manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+    let progress_path = fixture.root.path().join("reconcile-progress.jsonl");
+    let sink = SemanticProgressSink::open_at_path(&progress_path, "fast", indexer.embedder_id());
+    let inc = indexer.run_backfill_from_storage_with_sink(
+        &fixture.storage,
+        fixture.root.path(),
+        &mut manifest,
+        plan,
+        &sink,
+    )?;
+    drop(sink);
+    assert!(inc.published && !inc.unchanged);
+    assert_eq!(inc.embedded_docs, 1);
+
+    let events: Vec<String> = fs::read_to_string(&progress_path)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .unwrap()
+                .get("event")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    for expected in [
+        "selection_start",
+        "packet_replay_start",
+        "packet_replay_done",
+        "parent_proof_start",
+        "parent_proof_done",
+        "selection_done",
+        "embed_batch_start",
+        "embed_batch_done",
+        "staging_write_start",
+        "staging_write_done",
+        "publish_start",
+        "publish_done",
+        "complete",
+    ] {
+        assert!(
+            events.iter().any(|ev| ev == expected),
+            "expected `{expected}` event in reconcile progress stream; got {events:?}"
+        );
+    }
+    let replay_done = events
+        .iter()
+        .position(|e| e == "packet_replay_done")
+        .unwrap();
+    let parent_start = events
+        .iter()
+        .position(|e| e == "parent_proof_start")
+        .unwrap();
+    let parent_done = events
+        .iter()
+        .position(|e| e == "parent_proof_done")
+        .unwrap();
+    let staging_start = events
+        .iter()
+        .position(|e| e == "staging_write_start")
+        .unwrap();
+    let publish_start = events.iter().position(|e| e == "publish_start").unwrap();
+    assert!(
+        replay_done < parent_start
+            && parent_start < parent_done
+            && parent_done < staging_start
+            && staging_start < publish_start,
+        "post-replay parent-proof and staging phases must be visibly ordered before publish; got {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn gh594_deferred_certified_candidate_copy_falls_back_on_corruption() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let indexer = SemanticIndexer::new("hash", None)?;
+    assert!(fixture.publish(&indexer)?.published);
+
+    // Corrupt the certified served FSVI on disk after publication.
+    let manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+    let certificate = &manifest.coverage[indexer.embedder_id()];
+    let served_path = fixture.root.path().join(&certificate.artifact_path);
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(&served_path)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(b"CORRUPT!")?;
+        file.sync_all()?;
+    }
+
+    // Append a message and backfill: SHA-256 verification must detect the
+    // corruption and cleanly rebuild all canonical vectors from scratch.
+    fixture.append()?;
+    let recovered = fixture.publish(&indexer)?;
+    assert!(recovered.published && !recovered.unchanged);
+    assert_eq!(
+        recovered.embedded_docs, 2,
+        "corrupted certified candidate must trigger full canonical rebuild instead of reusing bad bytes"
+    );
+    let repaired_manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+    let repaired_cert = &repaired_manifest.coverage[indexer.embedder_id()];
+    assert_eq!(repaired_cert.doc_count, 2);
+    assert_ne!(repaired_cert.artifact_sha256, certificate.artifact_sha256);
+    Ok(())
+}

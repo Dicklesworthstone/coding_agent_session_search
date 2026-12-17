@@ -428,6 +428,12 @@ pub enum Commands {
         /// Force lexical index rebuild even if schema matches
         #[arg(long, default_value_t = false, visible_alias = "force")]
         force_rebuild: bool,
+        /// Reconcile deferred sources whose current transcript projection
+        /// differs from archived canonical rows (for example after an archive
+        /// migration, GH #593). Only complete, inactive, non-empty sources are
+        /// reconciled in place; already-matching conversations stay untouched.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["reconcile_conversation", "gc", "watch"])]
+        reconcile_sources: bool,
         /// Targeted, idempotent lexical reconcile for ONE canonical
         /// conversation id (gh#382 partial-prefix recovery): upserts the
         /// conversation's full capped message set under stable document
@@ -639,6 +645,11 @@ pub enum Commands {
         /// Enables chained searches: `cass search "query1" --robot-format sessions | cass search "query2" --sessions-from -`
         #[arg(long)]
         sessions_from: Option<String>,
+        /// Filter to root-session human prompts only (exclude synthetic/generated
+        /// messages, non-user roles, and child/subagent sessions). Default search
+        /// keeps all message kinds searchable.
+        #[arg(long, default_value_t = false)]
+        root_prompts: bool,
         /// Search mode: hybrid-preferred (default), lexical, or semantic
         #[arg(long, value_enum)]
         mode: Option<crate::search::query::SearchMode>,
@@ -2969,6 +2980,9 @@ pub enum ModelsCommand {
         /// Override cass DB path
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Estimate expected passage counts, index size, and first-batch selection without embedding or mutating state
+        #[arg(long)]
+        dry_run: bool,
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
@@ -5179,6 +5193,8 @@ fn search_like_option_value_count(command: &str, arg: &str) -> Option<usize> {
             | "refresh"
             | "catch-up"
             | "catch_up"
+            | "root-prompts"
+            | "root_prompts"
     ) || matches!(
         (command, name.as_str()),
         (
@@ -5878,6 +5894,7 @@ fn normalize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
         "no-cache",
         "source",
         "sessions-from",
+        "root-prompts",
         "mode",
         "highlight",
         "timeout",
@@ -8480,6 +8497,7 @@ async fn execute_cli(
                 Commands::Index {
                     full,
                     force_rebuild,
+                    reconcile_sources,
                     reconcile_conversation,
                     gc,
                     watch,
@@ -8515,6 +8533,7 @@ async fn execute_cli(
                         cli.db.clone(),
                         full,
                         force_rebuild,
+                        reconcile_sources,
                         watch,
                         watch_once,
                         watch_interval,
@@ -8561,6 +8580,7 @@ async fn execute_cli(
                     highlight,
                     source,
                     sessions_from,
+                    root_prompts,
                     mode,
                     approximate,
                     model,
@@ -8685,6 +8705,7 @@ async fn execute_cli(
                         highlight,
                         source,
                         sessions_from,
+                        root_prompts,
                         eff_mode,
                         semantic_opts,
                         refresh,
@@ -23592,6 +23613,10 @@ struct StateDbSnapshot {
     opened: bool,
     open_error: Option<String>,
     open_retryable: bool,
+    /// GH #596: true when the database file itself is readable with a valid
+    /// SQLite header, but its parent directory is read-only/unwritable so
+    /// strict SQLite/WAL opening could not proceed without write access.
+    open_blocked_read_only: bool,
     counts_skipped: bool,
     /// `coding_agent_session_search-gi4oy`: true when state_meta_json
     /// elided the FrankenStorage open. `opened` is set to true based on
@@ -23607,6 +23632,10 @@ struct StateDbSnapshot {
     /// the last reason. `None` streak when the last run did not defer.
     lexical_repair_deferred_runs: Option<i64>,
     lexical_repair_deferred_reason: Option<String>,
+    /// GH #593: bounded summary of sources deferred pending canonical
+    /// reconciliation on the latest non-watch index run. `None` when none.
+    canonical_reconciliation_deferred:
+        Option<crate::storage::sqlite::DeferredReconciliationSummary>,
     /// GH #538: a durable watch retry can outlive the process that created
     /// it, even when last_indexed_at is recent and the live watcher holds a
     /// healthy lease. This is source-root debt, not a known session count.
@@ -23879,6 +23908,60 @@ fn unpublished_wal_sidecar_bytes(db_path: &Path) -> Option<u64> {
     (meta.file_type().is_file() && meta.len() > 32).then_some(meta.len())
 }
 
+/// GH #596: true when `err` (or any cause in its chain) represents a read-only
+/// filesystem or permission-denied error (such as opening a WAL-mode SQLite
+/// database inside a read-only directory or mount).
+fn error_chain_is_read_only_or_permission_denied(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && (matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) || matches!(io.raw_os_error(), Some(13 | 30)))
+        {
+            return true;
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("permission denied")
+            || lower.contains("read-only file system")
+            || lower.contains("readonly database")
+            || lower.contains("attempt to write a readonly database")
+            || lower.contains("os error 13")
+            || lower.contains("os error 30")
+            || lower.contains("access is denied")
+    })
+}
+
+/// GH #596: true iff `db_path` itself can be opened read-only and either is
+/// empty or carries the 16-byte SQLite header magic. Distinguishes a healthy
+/// database residing in an unwritable directory from an unreadable (`000`) or
+/// corrupt database file.
+fn db_file_has_readable_sqlite_header(db_path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(db_path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        match file.read(&mut header[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    read_total == 0 || (read_total == 16 && &header == b"SQLite format 3\0")
+}
+
+/// GH #596: true when strict readonly opening failed solely because the
+/// archive directory/mount is read-only while the database file itself is
+/// readable with a valid SQLite header.
+fn db_file_is_readable_in_unwritable_dir(db_path: &Path, err: &anyhow::Error) -> bool {
+    error_chain_is_read_only_or_permission_denied(err)
+        && db_file_has_readable_sqlite_header(db_path)
+}
+
 /// Message for a strict readonly open failure on the status lane. A hard
 /// failure next to an unpublished WAL sidecar is the unclean-shutdown shape
 /// the ordinary opener would silently checkpoint; a readiness read reports
@@ -23905,6 +23988,11 @@ fn state_db_strict_open_error_message(
     }
     if retryable {
         return base;
+    }
+    if db_file_is_readable_in_unwritable_dir(db_path, err) {
+        return format!(
+            "{base}; the database file is readable, but its directory is read-only so strict SQLite/WAL opening could not proceed without write access. This does not indicate database corruption — `cass search` (or `cass search --no-maintenance`) can serve a matching lexical index, and any indexing or migration must run on a writable copy"
+        );
     }
     if crate::storage::sqlite::conflicting_fts_schema(err) {
         return format!(
@@ -24207,6 +24295,8 @@ fn probe_state_db_strict_worker(
             Ok(conn) => conn,
             Err(err) => {
                 let retryable = crate::storage::sqlite::retryable_franken_anyhow(&err);
+                let read_only_dir =
+                    !retryable && db_file_is_readable_in_unwritable_dir(db_path, &err);
                 if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) {
                     // Neither version marker nor either row count could be
                     // read. Explain the refusal using the existing preflight.
@@ -24223,6 +24313,7 @@ fn probe_state_db_strict_worker(
                     db_path, reason, &err, retryable,
                 ));
                 snapshot.open_retryable = retryable;
+                snapshot.open_blocked_read_only = read_only_dir;
                 return snapshot;
             }
         };
@@ -24249,6 +24340,14 @@ fn probe_state_db_strict_worker(
         .filter(|runs| *runs > 0);
     snapshot.lexical_repair_deferred_reason =
         meta_value("lexical_repair_deferred_reason").filter(|detail| !detail.is_empty());
+    snapshot.canonical_reconciliation_deferred =
+        meta_value(crate::storage::sqlite::CANONICAL_RECONCILIATION_DEFERRED_META_KEY)
+            .filter(|raw| !raw.is_empty())
+            .and_then(|raw| {
+                serde_json::from_str::<crate::storage::sqlite::DeferredReconciliationSummary>(&raw)
+                    .ok()
+            })
+            .filter(|summary| summary.total_sources > 0);
 
     // Use the same strict reader and hard deadline as the watermarks. A
     // migration commits before its meta marker is advanced, so report both.
@@ -25500,6 +25599,7 @@ fn state_meta_json_inner(
     let db_opened = db_snapshot.opened;
     let db_open_error = db_snapshot.open_error;
     let db_open_retryable = db_snapshot.open_retryable;
+    let db_open_blocked_read_only = db_snapshot.open_blocked_read_only;
     let counts_skipped = db_snapshot.counts_skipped;
     let open_skipped = db_snapshot.open_skipped;
     // i6upe: distinct corruption signal, separate from staleness. "unknown"
@@ -25519,6 +25619,7 @@ fn state_meta_json_inner(
     let fallback_fts_repair_pending = db_snapshot.fallback_repair_pending.clone();
     let lexical_repair_deferred_runs = db_snapshot.lexical_repair_deferred_runs;
     let lexical_repair_deferred_reason = db_snapshot.lexical_repair_deferred_reason.clone();
+    let canonical_reconciliation_deferred = db_snapshot.canonical_reconciliation_deferred.clone();
 
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
     let lexical_index_initialized = crate::search::tantivy::searchable_index_exists(&index_path);
@@ -26217,6 +26318,23 @@ fn state_meta_json_inner(
                 "consecutive_runs": runs,
                 "reason": lexical_repair_deferred_reason,
             }),
+        );
+    }
+    if db_open_blocked_read_only
+        && let Some(database) = state.get_mut("database").and_then(|v| v.as_object_mut())
+    {
+        database.insert(
+            "read_only_directory".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if let Some(deferred) = canonical_reconciliation_deferred
+        && deferred.total_sources > 0
+        && let Some(index) = state.get_mut("index").and_then(|v| v.as_object_mut())
+    {
+        index.insert(
+            "canonical_reconciliation_deferred".to_string(),
+            serde_json::to_value(deferred).unwrap_or(serde_json::Value::Null),
         );
     }
     state
@@ -26946,6 +27064,47 @@ fn stale_index_recommended_action(state: &serde_json::Value, pending_sessions: u
 }
 const CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION: &str = "The canonical archive is malformed; do NOT run 'cass index'. Run 'cass doctor check --json', then recover the database (sqlite3 agent_search.db '.recover') before reindexing";
 
+/// GH #596: true when the status state indicates the database file itself is
+/// readable, but strict SQLite/WAL opening failed only because the archive
+/// directory is read-only.
+fn state_db_read_only_directory(state: &serde_json::Value) -> bool {
+    state
+        .pointer("/database/read_only_directory")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// GH #596: operator guidance when the archive directory is read-only. Never
+/// misdirects to `cass doctor check` for a healthy unwritable copy; calls out
+/// lexical rebuild on a writable copy at the serving path when the lexical
+/// generation itself is incompatible or missing.
+fn read_only_directory_recommended_action(state: &serde_json::Value) -> String {
+    let index_status = state
+        .pointer("/index/status")
+        .and_then(serde_json::Value::as_str);
+    let schema_matches = state
+        .pointer("/index/checkpoint/schema_matches")
+        .and_then(serde_json::Value::as_bool);
+    let db_matches = state
+        .pointer("/index/checkpoint/db_matches")
+        .and_then(serde_json::Value::as_bool);
+    let engine_incompatible = state
+        .pointer("/index/engine_incompatible")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let needs_lexical_rebuild = engine_incompatible
+        || matches!(index_status, Some("incompatible" | "missing" | "error"))
+        || schema_matches == Some(false)
+        || db_matches == Some(false);
+    if needs_lexical_rebuild {
+        "The archive directory is read-only and the lexical index needs rebuilding for this cass version or serving path. Run 'cass index --full' with this cass binary on a writable copy at the serving path (the database file itself is readable; do not treat this as corruption)."
+            .to_string()
+    } else {
+        "The archive directory is read-only so SQLite WAL/SHM probing could not open without write access; the database file itself is readable and not reported corrupt. Use 'cass search' (or 'cass search --no-maintenance') to query the matching lexical index, and run 'cass index' on a writable copy when refreshing."
+            .to_string()
+    }
+}
+
 fn readiness_recommended_commands(
     data_dir: &Path,
     db_path: &Path,
@@ -26985,6 +27144,7 @@ fn readiness_recommended_commands(
         .and_then(|database| database.get("open_retryable"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(state);
     let rebuild_active = state
         .get("rebuild")
         .and_then(|rebuild| rebuild.get("active"))
@@ -27080,6 +27240,64 @@ fn readiness_recommended_commands(
                 retry_after_ms: None,
             },
         ));
+        return commands;
+    }
+
+    if db_read_only_directory
+        && recommended_action != Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION)
+        && state
+            .pointer("/database/integrity")
+            .and_then(serde_json::Value::as_str)
+            != Some("corrupt")
+    {
+        let index_status = state
+            .pointer("/index/status")
+            .and_then(serde_json::Value::as_str);
+        let schema_matches = state
+            .pointer("/index/checkpoint/schema_matches")
+            .and_then(serde_json::Value::as_bool);
+        let db_matches = state
+            .pointer("/index/checkpoint/db_matches")
+            .and_then(serde_json::Value::as_bool);
+        let needs_lexical_rebuild = index_engine_incompatible
+            || matches!(index_status, Some("incompatible" | "missing" | "error"))
+            || schema_matches == Some(false)
+            || db_matches == Some(false);
+        if needs_lexical_rebuild {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "rebuild-lexical-on-writable-copy",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["index", "--full", "--json", "--no-progress-events"],
+                    ),
+                    purpose: "Run this with the new cass binary against a writable copy at the serving path to rebuild the derived lexical index for this cass version/path (do not run cass doctor for a healthy read-only directory).",
+                    safety: "writes-cass-archive-and-derived-index",
+                    run_when: "Run on a writable copy at the serving path before publishing it read-only.",
+                    success_signal: "success=true and cass search --no-maintenance returns hits",
+                    parse_fields: &["success", "conversations", "messages", "error"],
+                    retry_after_ms: None,
+                },
+            ));
+        } else {
+            commands.push(readiness_command_recommendation(
+                ReadinessCommandRecommendation {
+                    id: "search-readonly-archive",
+                    command: cass_dataset_command(
+                        data_dir,
+                        db_path,
+                        &["search", "<query>", "--no-maintenance", "--robot"],
+                    ),
+                    purpose: "Query the existing matching lexical index directly on the read-only copy (the database file is readable and not reported corrupt).",
+                    safety: "read-only",
+                    run_when: "Run when serving a read-only archive whose lexical index matches this cass binary.",
+                    success_signal: "hits returned with exit code 0",
+                    parse_fields: &["count", "hits"],
+                    retry_after_ms: None,
+                },
+            ));
+        }
         return commands;
     }
 
@@ -30719,6 +30937,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "    --aggregate F1,F2 Server-side aggregation by fields (agent,workspace,date,match_type)".to_string(),
             "                      Returns buckets with counts. Reduces tokens by ~99% for overview queries".to_string(),
             "    --mode lexical|semantic|hybrid  Search mode (default: hybrid; hybrid fails open to lexical when semantic assets are unavailable)".to_string(),
+            "    --root-prompts    Filter to root-session human prompts only (exclude synthetic/generated messages, non-user roles, and child/subagent sessions)".to_string(),
             "    --no-maintenance  Strict read-only search: never joins/spawns index maintenance or a daemon; conflicts with --refresh and --daemon".to_string(),
             "    --robot-meta     Include readiness, requested/realized mode, semantic refinement, fallback tier/reason, cursor, and timing metadata".to_string(),
             "  cass pack <query> [--robot] [--max-tokens N] [--limit N]".to_string(),
@@ -30772,6 +30991,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "                    Add --rebuild-profile bounded for a single-core, low-memory lexical rebuild of a wedged or".to_string(),
             "                    memory-starved archive; explicit CASS_TANTIVY_REBUILD_* values still win, and --json".to_string(),
             "                    reports the values used under rebuild_profile.".to_string(),
+            "                    Add --reconcile-sources (with --full or --watch-once <path>) to reconcile deferred sources whose".to_string(),
+            "                    current transcript projection differs from archived canonical rows (only complete, inactive files).".to_string(),
             "                    From another shell: `cass status --json` shows live progress.".to_string(),
             "  cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]"
                 .to_string(),
@@ -30953,6 +31174,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  CASS_FTS_INLINE_BUDGET_SECS=<N>          wall-clock budget in seconds per index run for inline fts_messages shadow writes (default 300; 0 disables)".to_string(),
             "  CASS_FTS_REPAIR_PAGE_BUDGET_SECS=<N>     per-page budget in seconds for paged fts_messages shadow repair/rebuild (default 120; 0 disables)".to_string(),
             "  CASS_FTS_SHADOW_MAX_MESSAGES=<N>         max indexable message count for retaining the fts_messages SQL-fallback shadow (default 100000; 0 disables)".to_string(),
+            "  CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1  make plain `cass index` run the authoritative lexical repair and content audit whatever the archive size".to_string(),
             "  CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES=<N>  max archive bytes for inline authoritative lexical repair during search/index (default 1073741824 = 1 GiB)".to_string(),
             "  CASS_INDEX_FINALIZE_ABORT_SECS=<N>       abort grace in seconds during finalize WAL-checkpoint / rebuild-tail windows (default 1800; 0 report-only)".to_string(),
             "  CASS_INDEX_FINAL_WAL_CHECKPOINT_TIMEOUT_SECS=<N>  wall-clock budget in seconds for final wal_checkpoint(TRUNCATE) during index (default 900; 0 keeps default)".to_string(),
@@ -32493,6 +32715,11 @@ fn search_lexical_checkpoint_diagnosis(
                     "canonical database has a structurally suspect WAL/SHM sidecar; using the existing readable lexical index and deferring validation",
                 )));
             }
+            if db_file_is_readable_in_unwritable_dir(db_path, &err) {
+                return Ok(Some(SearchLexicalSelfHealDiagnosis::existing_index(
+                    "canonical database directory is read-only; using the existing readable lexical index and deferring fingerprint validation",
+                )));
+            }
             return Err(CliError {
                     code: 5,
                     kind: CliErrorKind::StorageFingerprint.kind_str(),
@@ -32715,7 +32942,48 @@ pub(crate) fn lexical_rebuild_progress_note(index_path: &Path) -> Option<String>
     ))
 }
 
-fn search_lexical_repair_failed_error(reason: &str, err: anyhow::Error) -> CliError {
+/// GH #596: actionable upgrade/path guidance when lexical assets cannot be
+/// used by this cass binary (version tokenizer/schema mismatch or moved
+/// checkpoint path).
+fn lexical_version_or_path_mismatch_hint(
+    data_dir: &Path,
+    db_path: &Path,
+    reason: &str,
+    read_only_err: bool,
+) -> Option<String> {
+    let rebuild_cmd = cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]);
+    let is_schema_mismatch = reason.contains("lexical artifact schema mismatch")
+        || reason.contains("lexical checkpoint schema no longer matches")
+        || reason.contains("schema mismatch");
+    if is_schema_mismatch {
+        let ro_note = if read_only_err {
+            " Because this data directory is read-only, automatic repair could not write here."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "This lexical index was built by a different cass version (tokenizer/schema format changed), not necessarily a database schema problem.{ro_note} Rebuild the lexical index with the new binary by running `{rebuild_cmd}` on a writable copy at the serving path (keep the previous cass binary serving until the rebuilt copy is ready)."
+        ));
+    }
+    if reason.contains("lexical checkpoint references ") {
+        let ro_note = if read_only_err {
+            " Because this data directory is read-only, automatic repair could not write here."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "The lexical checkpoint records the database's absolute path, so a copy served from a different path needs its lexical index rebuilt at the serving path.{ro_note} Run `{rebuild_cmd}` on a writable copy at the serving path."
+        ));
+    }
+    None
+}
+
+fn search_lexical_repair_failed_error(
+    data_dir: &Path,
+    db_path: &Path,
+    reason: &str,
+    err: anyhow::Error,
+) -> CliError {
     let rendered = format!("{err:#}");
     if lexical_repair_error_is_active_index_run(&rendered) {
         return CliError {
@@ -32731,12 +32999,26 @@ fn search_lexical_repair_failed_error(reason: &str, err: anyhow::Error) -> CliEr
         };
     }
 
+    let read_only_err = error_chain_is_read_only_or_permission_denied(&err);
+    let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, reason, read_only_err)
+        .unwrap_or_else(|| {
+            if read_only_err {
+                format!(
+                    "The data directory is read-only so automatic lexical repair could not write. Rebuild the lexical index with `{}` on a writable copy at the serving path.",
+                    cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+                )
+            } else {
+                "Run 'cass status --json' for the current repair state; retryable derived-index repairs never discard the canonical database."
+                    .to_string()
+            }
+        });
+
     CliError {
         code: 5,
         kind: CliErrorKind::LexicalRebuild.kind_str(),
         message: format!("automatic lexical repair failed after detecting {reason}: {rendered}"),
-        hint: Some("Run 'cass status --json' for the current repair state; retryable derived-index repairs never discard the canonical database.".to_string()),
-        retryable: true,
+        hint: Some(hint),
+        retryable: !read_only_err,
     }
 }
 
@@ -32907,6 +33189,13 @@ fn inspect_lexical_assets_for_search_read_only(
         ));
     }
 
+    let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, &diagnosis.reason, false)
+        .unwrap_or_else(|| {
+            format!(
+                "Run `{}` and compare database.schema with index.reason. Before permitting repairs after an upgrade, stop writers and snapshot the entire archive including sidecars.",
+                cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+            )
+        });
     Err(CliError {
         code: 5,
         kind: "maintenance-required",
@@ -32914,10 +33203,7 @@ fn inspect_lexical_assets_for_search_read_only(
             "search requires lexical maintenance, but --no-maintenance forbids it: {}",
             diagnosis.reason
         ),
-        hint: Some(format!(
-            "Run `{}` and compare database.schema with index.reason. Before permitting repairs after an upgrade, stop writers and snapshot the entire archive including sidecars.",
-            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-        )),
+        hint: Some(hint),
         retryable: true,
     })
 }
@@ -32988,18 +33274,24 @@ fn admit_search_lexical_repair(data_dir: &Path, db_path: &Path, reason: &str) ->
         crate::indexer::incremental_authoritative_lexical_repair_max_db_bytes(),
     )
     .map(|_| ())
-    .map_err(|error| CliError {
-        code: 5,
-        kind: "maintenance-required",
-        message: format!(
-            "Automatic lexical repair was not started after detecting {reason}: {error:#}"
-        ),
-        hint: Some(format!(
-            "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
-            cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-            cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
-        )),
-        retryable: true,
+    .map_err(|error| {
+        let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, reason, false)
+            .unwrap_or_else(|| {
+                format!(
+                    "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
+                    cass_dataset_command(data_dir, db_path, &["status", "--json"]),
+                    cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+                )
+            });
+        CliError {
+            code: 5,
+            kind: "maintenance-required",
+            message: format!(
+                "Automatic lexical repair was not started after detecting {reason}: {error:#}"
+            ),
+            hint: Some(hint),
+            retryable: true,
+        }
     })
 }
 
@@ -33297,6 +33589,8 @@ fn ensure_lexical_assets_for_search_admitting(
             let rendered = format!("{err:#}");
             if !lexical_repair_error_is_active_index_run(&rendered) {
                 return Err(search_lexical_repair_failed_error(
+                    data_dir,
+                    db_path,
                     &reason,
                     anyhow::anyhow!(rendered),
                 ));
@@ -33335,13 +33629,16 @@ fn ensure_lexical_assets_for_search_admitting(
             // The database or WAL can grow while the other indexer holds the
             // lock. A prior admission is not a permit for an unbounded retry.
             admit_search_lexical_repair(data_dir, db_path, &reason)?;
-            repair_lexical_index_for_search_with_stall_watchdog(db_path, data_dir)
-                .map_err(|retry_err| search_lexical_repair_failed_error(&reason, retry_err))?
+            repair_lexical_index_for_search_with_stall_watchdog(db_path, data_dir).map_err(
+                |retry_err| {
+                    search_lexical_repair_failed_error(data_dir, db_path, &reason, retry_err)
+                },
+            )?
         }
     };
 
     verify_search_lexical_repair_publication(index_path, db_path, repair.indexed_docs)
-        .map_err(|error| search_lexical_repair_failed_error(&reason, error))?;
+        .map_err(|error| search_lexical_repair_failed_error(data_dir, db_path, &reason, error))?;
 
     Ok((
         SearchLexicalSelfHeal {
@@ -36108,6 +36405,7 @@ fn run_cli_search(
     highlight: bool,
     source: Option<String>,
     sessions_from: Option<String>,
+    root_prompts: bool,
     mode: Option<crate::search::query::SearchMode>,
     semantic_opts: SemanticSearchOptions,
     refresh: bool,
@@ -36182,6 +36480,7 @@ fn run_cli_search(
         agents: normalize_agent_filters(agents)?.into_iter().collect(),
         created_from: time_filter.since,
         created_to: time_filter.until,
+        root_prompts_only: root_prompts,
         ..Default::default()
     };
     if !workspaces.is_empty() {
@@ -36355,6 +36654,7 @@ fn run_cli_search(
             }
         }
         for (flag, enabled) in [
+            ("root-prompts", root_prompts),
             ("no-maintenance", no_maintenance),
             ("robot-meta", robot_meta),
             ("explain", explain),
@@ -41216,6 +41516,7 @@ fn search_effective_interpretation(
             "workspaces": workspaces,
             "source": filters.source_filter.to_string(),
             "sessions_from_paths": sessions_from_paths,
+            "root_prompts": filters.root_prompts_only,
         },
         "auto_corrections": interpretation.corrections,
     });
@@ -92394,6 +92695,7 @@ fn run_status(
         .and_then(|d| d.get("open_retryable"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let counts_skipped = state
         .get("database")
         .and_then(|d| d.get("counts_skipped"))
@@ -92566,6 +92868,8 @@ fn run_status(
         Some("Run 'cass index --full' to create the database".to_string())
     } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
         Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
+    } else if !db_available && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
@@ -92694,6 +92998,33 @@ fn run_status(
         } else {
             serde_json::Value::String("cass doctor check --json".to_string())
         };
+        let mut database_json = serde_json::json!({
+            "exists": db_exists,
+            "opened": db_opened,
+            "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
+            "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
+            "path": db_path.display().to_string(),
+            "schema": state.pointer("/database/schema"),
+            // WS-B.4a: physical footprint from metadata (see state meta).
+            "db_bytes": state.get("database").and_then(|d| d.get("db_bytes")).cloned().unwrap_or(serde_json::json!(0)),
+            "wal_bytes": state.get("database").and_then(|d| d.get("wal_bytes")).cloned().unwrap_or(serde_json::json!(0)),
+            "shm_present": state.get("database").and_then(|d| d.get("shm_present")).cloned().unwrap_or(serde_json::json!(false)),
+            "open_error": db_open_error,
+            "open_retryable": db_open_retryable,
+            "counts_skipped": counts_skipped,
+            "open_skipped": open_skipped,
+            // i6upe: live bounded real-column probe verdict — the fast,
+            // distinct corruption signal (never conflated with `stale`).
+            "integrity": db_integrity,
+            "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
+            "integrity_hint": db_integrity_hint,
+        });
+        if db_read_only_directory && let Some(map) = database_json.as_object_mut() {
+            map.insert(
+                "read_only_directory".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
         let payload = serde_json::json!({
             "status": status,
             "healthy": healthy,
@@ -92703,27 +93034,7 @@ fn run_status(
             "warnings": warnings,
             "data_dir": data_dir.display().to_string(),
             "index": state.get("index").cloned().unwrap_or(serde_json::Value::Null),
-            "database": serde_json::json!({
-                "exists": db_exists,
-                "opened": db_opened,
-                "conversations": state.get("database").and_then(|d| d.get("conversations")).cloned().unwrap_or(serde_json::Value::Null),
-                "messages": state.get("database").and_then(|d| d.get("messages")).cloned().unwrap_or(serde_json::Value::Null),
-                "path": db_path.display().to_string(),
-                "schema": state.pointer("/database/schema"),
-                // WS-B.4a: physical footprint from metadata (see state meta).
-                "db_bytes": state.get("database").and_then(|d| d.get("db_bytes")).cloned().unwrap_or(serde_json::json!(0)),
-                "wal_bytes": state.get("database").and_then(|d| d.get("wal_bytes")).cloned().unwrap_or(serde_json::json!(0)),
-                "shm_present": state.get("database").and_then(|d| d.get("shm_present")).cloned().unwrap_or(serde_json::json!(false)),
-                "open_error": db_open_error,
-                "open_retryable": db_open_retryable,
-                "counts_skipped": counts_skipped,
-                "open_skipped": open_skipped,
-                // i6upe: live bounded real-column probe verdict — the fast,
-                // distinct corruption signal (never conflated with `stale`).
-                "integrity": db_integrity,
-                "integrity_detail": state.get("database").and_then(|d| d.get("integrity_detail")).cloned().unwrap_or(serde_json::Value::Null),
-                "integrity_hint": db_integrity_hint,
-            }),
+            "database": database_json,
             "source_scan": source_scan,
             "pending": state.get("pending").cloned().unwrap_or(serde_json::Value::Null),
             "rebuild": state.get("rebuild").cloned().unwrap_or(serde_json::Value::Null),
@@ -92742,9 +93053,13 @@ fn run_status(
             // derived from the cheap ingest-quarantine counts above so health and
             // status agree. `quarantine` (above) is the deep, budget-shed scan.
             "search_completeness": serde_json::to_value(
-                crate::search::quarantine_status::project_search_completeness(
+                crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                     quarantined_conversations,
                     ingest_quarantine_critical,
+                    state
+                        .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
                 ),
             )
             .unwrap_or(serde_json::Value::Null),
@@ -92936,6 +93251,13 @@ fn run_status(
             println!("  Temporarily busy during probe");
             if let Some(err) = &db_open_error {
                 println!("  Probe error: {err}");
+            }
+        } else if db_read_only_directory {
+            println!(
+                "  Readable file in read-only directory (strict WAL/SHM open requires write access; not reported corrupt)"
+            );
+            if let Some(err) = &db_open_error {
+                println!("  Detail: {err}");
             }
         } else {
             println!("  Exists, but could not be opened");
@@ -93359,6 +93681,7 @@ fn run_triage(
         .and_then(|database| database.get("open_retryable"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let pending_sessions = state
         .get("pending")
         .and_then(|pending| pending.get("sessions"))
@@ -93388,9 +93711,13 @@ fn run_triage(
         triage_uninspected_search_completeness(&recovery_probe)
     } else {
         let mut completeness = serde_json::to_value(
-            crate::search::quarantine_status::project_search_completeness(
+            crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                 quarantined_conversations,
                 ingest_quarantine_critical,
+                state
+                    .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
             ),
         )
         .unwrap_or(serde_json::Value::Null);
@@ -93453,6 +93780,8 @@ fn run_triage(
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
+    } else if !db_available && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
@@ -94084,6 +94413,7 @@ fn run_health(
     }
 
     let db_degraded = db_exists && !db_opened;
+    let db_read_only_directory = state_db_read_only_directory(&state);
     let lexical_index_initialized = cass_lexical_index_initialized(&data_dir);
     let not_initialized =
         cass_not_initialized(db_exists, lexical_index_initialized, rebuild_active);
@@ -94127,6 +94457,8 @@ fn run_health(
         Some(cass_not_initialized_recommended_action())
     } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
         Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
+    } else if db_degraded && db_read_only_directory {
+        Some(read_only_directory_recommended_action(&state))
     } else if db_degraded {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
     } else if ingest_quarantine_critical {
@@ -94339,9 +94671,13 @@ fn run_health(
             // so the cheap health surface never contradicts status on whether
             // quarantine makes search incomplete.
             "search_completeness": serde_json::to_value(
-                crate::search::quarantine_status::project_search_completeness(
+                crate::search::quarantine_status::project_search_completeness_with_reconciliation(
                     quarantined_conversations,
                     ingest_quarantine_critical,
+                    state
+                        .pointer("/index/canonical_reconciliation_deferred/total_sources")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
                 ),
             )
             .unwrap_or(serde_json::Value::Null),
@@ -95168,6 +95504,81 @@ mod cli_read_db_tests {
         assert!(
             cleared.pointer("/index/lexical_repair_deferred").is_none(),
             "clearing the streak must omit the field again"
+        );
+    }
+
+    /// GH #593: deferred canonical source reconciliation debt is persisted in
+    /// `meta`, surfaced additively under `/index/canonical_reconciliation_deferred`,
+    /// and omitted again once cleared after reconciliation succeeds.
+    #[test]
+    fn state_meta_surfaces_deferred_canonical_reconciliation_and_clears() {
+        let (temp, db_path) = seed_cli_db();
+
+        let clean = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert!(
+            clean
+                .pointer("/index/canonical_reconciliation_deferred")
+                .is_none(),
+            "canonical_reconciliation_deferred must be omitted when zero sources are deferred"
+        );
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
+            let mut by_connector = std::collections::BTreeMap::new();
+            by_connector.insert("claude".to_string(), 2usize);
+            by_connector.insert("codex".to_string(), 1usize);
+            let summary = crate::storage::sqlite::DeferredReconciliationSummary {
+                total_sources: 3,
+                by_connector,
+                sample_paths: vec![
+                    "/tmp/claude/a.jsonl".to_string(),
+                    "/tmp/codex/b.jsonl".to_string(),
+                ],
+            };
+            storage
+                .record_canonical_reconciliation_deferred(&summary)
+                .expect("record deferred reconciliation");
+            assert_eq!(
+                storage
+                    .read_canonical_reconciliation_deferred()
+                    .expect("read deferred reconciliation"),
+                Some(summary)
+            );
+            drop(storage);
+        }
+
+        let deferred = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert_eq!(
+            deferred.pointer("/index/canonical_reconciliation_deferred/total_sources"),
+            Some(&serde_json::json!(3)),
+            "deferred source count must surface in state meta: {deferred}"
+        );
+        assert_eq!(
+            deferred.pointer("/index/canonical_reconciliation_deferred/by_connector/claude"),
+            Some(&serde_json::json!(2)),
+            "per-connector breakdown must surface in state meta: {deferred}"
+        );
+
+        {
+            let storage = FrankenStorage::open(&db_path).expect("reopen cass db");
+            storage
+                .clear_canonical_reconciliation_deferred()
+                .expect("clear deferred reconciliation");
+            assert_eq!(
+                storage
+                    .read_canonical_reconciliation_deferred()
+                    .expect("read cleared deferred reconciliation"),
+                None
+            );
+            drop(storage);
+        }
+
+        let cleared = state_meta_json(temp.path(), &db_path, 3600, true);
+        assert!(
+            cleared
+                .pointer("/index/canonical_reconciliation_deferred")
+                .is_none(),
+            "clearing deferred reconciliation debt must omit the field again"
         );
     }
 
@@ -109082,7 +109493,8 @@ fn response_schema_search_effective() -> serde_json::Value {
                     "agents": { "type": "array", "items": { "type": "string" } },
                     "workspaces": { "type": "array", "items": { "type": "string" } },
                     "source": { "type": "string" },
-                    "sessions_from_paths": { "type": ["integer", "null"] }
+                    "sessions_from_paths": { "type": ["integer", "null"] },
+                    "root_prompts": { "type": "boolean" }
                 }
             },
             "daemon": {
@@ -118146,6 +118558,7 @@ fn run_index_with_data(
     db_override: Option<PathBuf>,
     full: bool,
     force_rebuild: bool,
+    reconcile_sources: bool,
     watch: bool,
     watch_once: Option<Vec<PathBuf>>,
     watch_interval: u64,
@@ -118230,6 +118643,9 @@ fn run_index_with_data(
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         full.hash(&mut hasher);
         force_rebuild.hash(&mut hasher);
+        if reconcile_sources {
+            true.hash(&mut hasher);
+        }
         watch.hash(&mut hasher);
         semantic.hash(&mut hasher);
         build_hnsw.hash(&mut hasher);
@@ -118441,7 +118857,9 @@ fn run_index_with_data(
     let previous_background_semantic_delta =
         (background && !semantic).then(|| indexer::set_background_semantic_delta_enabled(true));
     let index_handle = index_worker_thread_builder()
-        .spawn(move || indexer::run_cli_index(opts_clone, mirror_source_ids))
+        .spawn(move || {
+            indexer::run_cli_index_with_reconcile(opts_clone, mirror_source_ids, reconcile_sources)
+        })
         .map_err(|error| CliError {
             code: 9,
             kind: CliErrorKind::Index.kind_str(),
@@ -118828,12 +119246,17 @@ fn run_index_with_data(
                     retryable: true,
                 };
             }
-            if e.downcast_ref::<indexer::ConnectorScanFailure>().is_some()
-                && let Err(error) = index_result::require_complete_scan(true, &[])
-            {
-                // The source error and its path remain in connector stats.
-                // A project named "busy" is not canonical-storage contention.
-                return error;
+            if e.downcast_ref::<indexer::ConnectorScanFailure>().is_some() {
+                let connectors = index_progress
+                    .stats
+                    .lock()
+                    .map(|stats| stats.connectors.clone())
+                    .unwrap_or_default();
+                if let Err(error) = index_result::require_complete_scan(true, &connectors) {
+                    // The source error and its path remain in connector stats.
+                    // A project named "busy" is not canonical-storage contention.
+                    return error;
+                }
             }
             let chain = e
                 .chain()
@@ -119091,9 +119514,30 @@ fn run_index_with_data(
                 })
             })
             .unwrap_or(false);
+        // GH #603: any archive write (a run that found nothing new still
+        // writes its scan watermarks) leaves lexical status `unverified` when
+        // the archive is too large for plain indexing's content audit. Say
+        // so here rather than leaving it for the next status check.
+        let certification_skipped = index_progress
+            .stats
+            .lock()
+            .map(|stats| {
+                stats
+                    .lexical_certification
+                    .as_ref()
+                    .is_some_and(|certification| {
+                        certification.content_audit == "skipped_size_limit"
+                    })
+            })
+            .unwrap_or(false);
         if lexical_deferred {
             eprintln!(
                 "index completed WITHOUT refreshing lexical search: this archive exceeds the automatic-repair size threshold, so the authoritative lexical rebuild was deferred. Run `cass index --full` to make new sessions searchable."
+            );
+        } else if certification_skipped {
+            eprintln!(
+                "index completed; lexical status is now unverified: this run wrote to the archive, and on an archive over the automatic content-audit size limit `cass index` skips the audit that would re-certify it. The published index stays searchable. To re-certify it, {}.",
+                crate::indexer::LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION
             );
         } else {
             eprintln!("index completed");
@@ -131785,6 +132229,7 @@ fn run_sources_sync(
             Some(db_path.to_path_buf()),  // selected canonical archive
             false,                        // full
             false,                        // force_rebuild
+            false,                        // reconcile_sources
             false,                        // watch
             None,                         // watch_once
             30,                           // watch_interval (default)
@@ -132069,6 +132514,7 @@ fn run_sources_reingest(
         Some(db_path.to_path_buf()),  // selected canonical archive
         full,                         // full rebuild if requested
         false,                        // force_rebuild
+        false,                        // reconcile_sources
         false,                        // watch
         None,                         // watch_once
         30,                           // watch_interval (default)
@@ -132461,6 +132907,7 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             scheduled,
             data_dir,
             db,
+            dry_run,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
@@ -132471,6 +132918,7 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
                 ModelsBackfillRunOptions {
                     scheduled,
                     max_batches,
+                    dry_run,
                 },
                 data_dir,
                 db.or_else(|| cli.db.clone()),
@@ -134507,6 +134955,363 @@ fn semantic_identity_backfill_fingerprint(
 struct ModelsBackfillRunOptions {
     scheduled: bool,
     max_batches: u32,
+    dry_run: bool,
+}
+
+struct BackfillDryRunRequest<'a> {
+    tier_raw: &'a str,
+    embedder_override: Option<&'a str>,
+    batch_conversations: usize,
+    scheduled: bool,
+    data_dir_override: Option<PathBuf>,
+    db_override: Option<PathBuf>,
+    cancelled: crate::search::external_embedder::CancelCheck,
+    structured_format: Option<RobotFormat>,
+}
+
+fn run_models_backfill_dry_run(request: BackfillDryRunRequest<'_>) -> CliResult<()> {
+    let BackfillDryRunRequest {
+        tier_raw,
+        embedder_override,
+        batch_conversations,
+        scheduled,
+        data_dir_override,
+        db_override,
+        cancelled,
+        structured_format,
+    } = request;
+    use crate::indexer::semantic::{
+        SemanticBackfillSchedulerSignals, semantic_backfill_scheduler_decision,
+    };
+    use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
+    use crate::search::semantic_manifest::{SemanticManifest, TierKind};
+    use crate::storage::sqlite::{FrankenStorage, SemanticIdentityTier};
+
+    if batch_conversations == 0 {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "--batch-conversations must be greater than 0".into(),
+            hint: Some("Use a small positive batch such as --batch-conversations 64".into()),
+            retryable: false,
+        });
+    }
+
+    let tier = parse_models_backfill_tier(tier_raw)?;
+    let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
+    if !db_path.is_file() {
+        return Err(CliError {
+            code: 3,
+            kind: CliErrorKind::MissingIndex.kind_str(),
+            message: format!("cass database not found: {}", db_path.display()),
+            hint: Some("Run 'cass index --full' before semantic backfill".into()),
+            retryable: true,
+        });
+    }
+
+    let embedder_type = embedder_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match tier {
+            TierKind::Fast => "hash".to_string(),
+            TierKind::Quality => resolve_semantic_index_embedder(None),
+        });
+    let external = crate::search::embedder_registry::selects_external(Some(&embedder_type));
+    let title_config = title_search_config_from_env()?;
+    if title_config.enabled && external {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "Title indexing requires the same native or hash embedder as body search"
+                .into(),
+            hint: Some("Use a local embedder or disable CASS_SEMANTIC_TITLES".into()),
+            retryable: false,
+        });
+    }
+    if external && tier != TierKind::Quality {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "External embeddings require --tier quality; the fast tier remains local"
+                .into(),
+            hint: Some("Use --tier quality --embedder external".into()),
+            retryable: false,
+        });
+    }
+    let canonical_local =
+        crate::search::fastembed_embedder::FastEmbedder::canonical_name(&embedder_type);
+    let embedder_valid = external || embedder_type == "hash" || canonical_local.is_some();
+    if !embedder_valid {
+        return Err(CliError {
+            code: 20,
+            kind: CliErrorKind::Model.kind_str(),
+            message: format!("Unknown embedder '{embedder_type}'."),
+            hint: Some(
+                "Use --embedder hash, --embedder minilm (alias fastembed), --embedder multilingual-minilm, or --tier quality --embedder external"
+                    .into(),
+            ),
+            retryable: false,
+        });
+    }
+
+    let effective_batch_conversations = if scheduled {
+        let policy = SemanticPolicy::resolve(&CliSemanticOverrides::default());
+        let signals = SemanticBackfillSchedulerSignals::from_env();
+        semantic_backfill_scheduler_decision(&policy, batch_conversations, &signals)
+            .scheduled_batch_conversations
+    } else {
+        batch_conversations
+    };
+
+    // Read-only manifest inspection (no locks, no writes, no external probes).
+    let manifest = SemanticManifest::load(&data_dir).map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::SemanticManifest.kind_str(),
+        message: format!("Failed to load semantic manifest: {e}"),
+        hint: Some("Check permissions under the cass data directory".into()),
+        retryable: true,
+    })?;
+    let existing_artifact = manifest.as_ref().and_then(|m| match tier {
+        TierKind::Fast => m.fast_tier.as_ref(),
+        TierKind::Quality => m.quality_tier.as_ref(),
+    });
+
+    let (
+        resolved_embedder_id,
+        dimension,
+        external_consent_enabled,
+        external_batch_size,
+        external_max_request_bytes,
+    ) = if external {
+        match crate::search::external_embedder::ExternalEmbeddingConfig::from_env() {
+            Ok(Some(cfg)) => (
+                cfg.identity(),
+                Some(cfg.dimension()),
+                Some(true),
+                Some(cfg.batch_size()),
+                Some(cfg.max_request_bytes()),
+            ),
+            _ => {
+                let env_dim = dotenvy::var("CASS_EXTERNAL_EMBEDDING_DIMENSION")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&d| (1..=16_384).contains(&d))
+                    .or_else(|| {
+                        existing_artifact
+                            .filter(|a| {
+                                crate::search::external_embedder::is_external_identity(
+                                    &a.embedder_id,
+                                )
+                            })
+                            .map(|a| a.dimension)
+                    });
+                let env_batch = dotenvy::var("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| (1..=128).contains(&n))
+                    .unwrap_or(64);
+                let env_req_bytes = dotenvy::var("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| (1024..=4 * 1024 * 1024).contains(&n))
+                    .unwrap_or(262_144);
+                (
+                    "external".to_string(),
+                    env_dim,
+                    Some(false),
+                    Some(env_batch),
+                    Some(env_req_bytes),
+                )
+            }
+        }
+    } else if embedder_type == "hash" {
+        ("fnv1a-384".to_string(), Some(384), None, None, None)
+    } else {
+        let canonical = canonical_local.unwrap_or("minilm");
+        let id = match canonical {
+            "multilingual-minilm" => "multilingual-minilm-384",
+            _ => "minilm-384",
+        };
+        (id.to_string(), Some(384), None, None, None)
+    };
+
+    let storage = FrankenStorage::open_readonly_observer(&db_path).map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::Storage.kind_str(),
+        message: format!(
+            "Failed to open cass database read-only at {}: {e}",
+            db_path.display()
+        ),
+        hint: Some("Run 'cass health --json' to inspect the archive database".into()),
+        retryable: true,
+    })?;
+
+    let identity_tier = if resolved_embedder_id == "fnv1a-384" {
+        SemanticIdentityTier::Fast
+    } else {
+        SemanticIdentityTier::Quality
+    };
+    let identity_rebuild_required = storage
+        .semantic_identity_rebuild_generation(identity_tier)
+        .ok()
+        .flatten()
+        .is_some();
+
+    let active_checkpoint = manifest
+        .as_ref()
+        .and_then(|m| m.checkpoint.as_ref())
+        .filter(|cp| {
+            cp.tier == tier
+                && cp.embedder_id == resolved_embedder_id
+                && cp.schema_version == crate::search::policy::SEMANTIC_SCHEMA_VERSION
+                && cp.chunking_version == crate::search::policy::CHUNKING_STRATEGY_VERSION
+        });
+    let after_conversation_id = active_checkpoint.map_or(0, |cp| cp.last_offset);
+    let after_message_id = active_checkpoint.and_then(|cp| cp.last_message_id);
+
+    let plan = crate::indexer::semantic::plan_backfill_from_storage(
+        &storage,
+        crate::indexer::semantic::SemanticBackfillDryRunOptions {
+            batch_conversations: effective_batch_conversations,
+            after_conversation_id,
+            after_message_id,
+            dimension,
+            cancelled: Some(cancelled),
+        },
+    )
+    .map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::SemanticBackfill.kind_str(),
+        message: format!("Semantic backfill dry-run failed: {e}"),
+        hint: Some("Run 'cass health --json' to inspect the archive database".into()),
+        retryable: true,
+    })?;
+
+    let embed_batch_char_budget =
+        crate::indexer::semantic::effective_semantic_embed_batch_char_budget_for_mode(external);
+
+    let mut report = serde_json::json!({
+        "status": "dry_run",
+        "dry_run": true,
+        "tier": tier.as_str(),
+        "embedder_id": resolved_embedder_id,
+        "data_dir": data_dir.display().to_string(),
+        "db_path": db_path.display().to_string(),
+        "batch_conversations_limit": effective_batch_conversations,
+        "requested_batch_conversations_limit": batch_conversations,
+        "chunking_version": plan.chunking_version,
+        "max_embed_chars": plan.max_embed_chars,
+        "embedding_passage_chars": plan.embedding_passage_chars,
+        "max_embedding_passages": plan.max_embedding_passages,
+        "total_conversations": plan.total_conversations,
+        "total_messages": plan.total_messages,
+        "total_content_bytes": plan.total_content_bytes,
+        "multi_passage_messages": plan.multi_passage_messages,
+        "skipped_passages": plan.skipped_passages,
+        "estimated_docs": plan.estimated_docs,
+        "avg_docs_per_conversation": plan.avg_docs_per_conversation,
+        "max_docs_in_conversation": plan.max_docs_in_conversation,
+        "max_docs_conversation_id": plan.max_docs_conversation_id,
+        "dimension": plan.dimension,
+        "estimated_vector_payload_bytes": plan.estimated_vector_payload_bytes,
+        "estimated_index_bytes": plan.estimated_index_bytes,
+        "checkpoint_caps": plan.checkpoint_caps,
+        "embed_batch_char_budget": embed_batch_char_budget,
+        "first_batch": plan.first_batch,
+        "identity_rebuild_required": identity_rebuild_required,
+        "resuming_checkpoint": active_checkpoint.is_some(),
+        "existing_tier": existing_artifact.map(|artifact| serde_json::json!({
+            "embedder_id": artifact.embedder_id,
+            "doc_count": artifact.doc_count,
+            "conversation_count": artifact.conversation_count,
+            "chunking_version": artifact.chunking_version,
+            "dimension": artifact.dimension,
+            "size_bytes": artifact.size_bytes,
+            "ready": artifact.ready,
+        })),
+    });
+    if external {
+        report["external_consent_enabled"] = serde_json::json!(external_consent_enabled);
+        report["external_batch_size"] = serde_json::json!(external_batch_size);
+        report["external_max_request_bytes"] = serde_json::json!(external_max_request_bytes);
+    }
+
+    if let Some(fmt) = structured_format {
+        output_structured_value(report, fmt)?;
+    } else {
+        use colored::Colorize;
+        println!("{}", "Semantic backfill (dry-run)".bold());
+        println!("  Tier: {}", tier.as_str());
+        println!("  Embedder: {resolved_embedder_id}");
+        println!(
+            "  Chunking: v{} (<={} chars: 1 doc; >{} chars: up to {} x {}-char passages)",
+            plan.chunking_version,
+            plan.max_embed_chars,
+            plan.max_embed_chars,
+            plan.max_embedding_passages,
+            plan.embedding_passage_chars
+        );
+        println!("  Conversations: {}", plan.total_conversations);
+        println!(
+            "  Messages: {} (multi-passage: {}, skipped empty/low-signal passages: {})",
+            plan.total_messages, plan.multi_passage_messages, plan.skipped_passages
+        );
+        println!(
+            "  Estimated docs: {} (avg {:.1}/conversation, max {}{})",
+            plan.estimated_docs,
+            plan.avg_docs_per_conversation,
+            plan.max_docs_in_conversation,
+            plan.max_docs_conversation_id
+                .map(|id| format!(" in conversation #{id}"))
+                .unwrap_or_default()
+        );
+        if let (Some(dim), Some(payload_bytes), Some(index_bytes)) = (
+            plan.dimension,
+            plan.estimated_vector_payload_bytes,
+            plan.estimated_index_bytes,
+        ) {
+            println!(
+                "  Estimated FSVI size: {:.1} MiB (F16 vector payload: {:.1} MiB @ {}d)",
+                index_bytes as f64 / (1024.0 * 1024.0),
+                payload_bytes as f64 / (1024.0 * 1024.0),
+                dim
+            );
+        }
+        println!(
+            "  First batch (limit {}): {} conversations, {} messages, {} docs (stopped by: {})",
+            effective_batch_conversations,
+            plan.first_batch.conversations,
+            plan.first_batch.messages,
+            plan.first_batch.estimated_docs,
+            plan.first_batch.stopped_by
+        );
+        println!(
+            "  Checkpoint caps: {} messages / {} bytes (0 = unlimited)",
+            plan.checkpoint_caps.max_messages_per_checkpoint,
+            plan.checkpoint_caps.max_bytes_per_checkpoint
+        );
+        if external {
+            println!(
+                "  External HTTP batching: batch_size={}, max_request_bytes={}, embed_char_budget={}",
+                external_batch_size.unwrap_or(64),
+                external_max_request_bytes.unwrap_or(262_144),
+                embed_batch_char_budget
+            );
+        }
+        if let Some(artifact) = existing_artifact {
+            println!(
+                "  Existing {} index: {} docs across {} conversations (chunking v{}, ready={})",
+                tier.as_str(),
+                artifact.doc_count,
+                artifact.conversation_count,
+                artifact.chunking_version,
+                artifact.ready
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_models_backfill(
@@ -134548,6 +135353,18 @@ fn run_models_backfill(
                 .map_or(true, |mut signals| signals.poll_exit_code().is_some())
         })
     };
+    if options.dry_run {
+        return run_models_backfill_dry_run(BackfillDryRunRequest {
+            tier_raw,
+            embedder_override,
+            batch_conversations,
+            scheduled: options.scheduled,
+            data_dir_override,
+            db_override,
+            cancelled,
+            structured_format,
+        });
+    }
     let mut retained = RetainedBackfillModel {
         cancelled: Some(cancelled),
         ..RetainedBackfillModel::default()
@@ -137364,6 +138181,29 @@ mod subcommand_robot_output_tests {
                     .is_err(),
                 "a read-only search cannot authorize daemon auto-spawn"
             );
+        });
+    }
+
+    #[test]
+    fn gh613_root_prompts_search_flag_defaults_false_and_parses() {
+        run_on_large_stack(|| {
+            let default_cli =
+                Cli::try_parse_from(["cass", "search", "maple", "--json"]).expect("default parse");
+            let Some(Commands::Search { root_prompts, .. }) = default_cli.command else {
+                panic!("expected search command");
+            };
+            assert!(
+                !root_prompts,
+                "default search must keep all message kinds searchable"
+            );
+
+            let filtered_cli =
+                Cli::try_parse_from(["cass", "search", "maple", "--root-prompts", "--json"])
+                    .expect("parse --root-prompts");
+            let Some(Commands::Search { root_prompts, .. }) = filtered_cli.command else {
+                panic!("expected search command");
+            };
+            assert!(root_prompts);
         });
     }
 }

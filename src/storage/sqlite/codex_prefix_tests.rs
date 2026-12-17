@@ -1192,6 +1192,184 @@ fn codex_prefix_regular_to_explicit_symlink_cannot_downgrade_canonical_admission
     Ok(())
 }
 
+#[test]
+fn gh593_explicit_source_prefix_reconciliation_replaces_drifted_legacy_and_guards_safety()
+-> Result<()> {
+    // 1. All 4 StablePrefixProviders reconcile both ProjectionMismatch and
+    //    HistoryBeyondPrefix when explicitly authorized, while refusing when
+    //    unauthorized, partial, or pointing at a distinct live sibling path.
+    for provider in StablePrefixProvider::ALL {
+        for mode in ["projection_mismatch", "history_beyond_prefix"] {
+            let fixture = Fixture::for_provider(3, false, true, provider)?;
+            // Mark the source inactive so the receipt has partial == false.
+            let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+            fs::File::open(&fixture.conversation.source_path)?.set_modified(old_time)?;
+            let mut incoming = fixture.conversation.clone();
+            incoming.metadata_json["cass"][provider.metadata_key()]["partial"] =
+                serde_json::json!(false);
+
+            let mut legacy = fixture.legacy(3);
+            if mode == "projection_mismatch" {
+                legacy.messages[0].content = format!("legacy pre-0.12 projection {provider:?}");
+            } else {
+                // Extra legacy message at idx 3 -> HistoryBeyondPrefix.
+                let mut extra = legacy.messages[2].clone();
+                extra.idx = 3;
+                extra.content = "legacy extra trailing turn".to_owned();
+                legacy.messages.push(extra);
+            }
+            let id = fixture.seed(&legacy)?;
+            let legacy_rows = fixture.rows(id)?;
+
+            // Negative control: unauthorized ingest MUST still refuse!
+            assert!(
+                !fixture
+                    .storage
+                    .source_prefix_reconciliation_needed(&incoming)?
+            );
+            assert!(fixture.ingest(&incoming, true).is_err());
+            assert_eq!(fixture.rows(id)?, legacy_rows);
+
+            // Negative control: authorized but partial receipt MUST refuse!
+            let mut partial = incoming.clone();
+            partial.metadata_json["cass"][provider.metadata_key()]["partial"] =
+                serde_json::json!(true);
+            with_source_prefix_reconciliation_authorized(true, || {
+                assert!(
+                    !fixture
+                        .storage
+                        .source_prefix_reconciliation_needed(&partial)?
+                );
+                assert!(fixture.ingest(&partial, true).is_err());
+                Ok::<(), anyhow::Error>(())
+            })?;
+            assert_eq!(fixture.rows(id)?, legacy_rows);
+
+            // Authorized complete inactive source reconciles in place,
+            // preserving conversation ID and setting prefix requirement.
+            let outcome = with_source_prefix_reconciliation_authorized(true, || {
+                assert!(
+                    fixture
+                        .storage
+                        .source_prefix_reconciliation_needed(&incoming)?
+                );
+                fixture.ingest(&incoming, true)
+            })?;
+            assert_eq!(outcome.conversation_id, id);
+            assert!(!outcome.conversation_inserted);
+            assert!(outcome.source_prefix_reconciled);
+            assert_eq!(outcome.updated_indices, [0, 1, 2]);
+            let reconciled_msgs = fixture.storage.fetch_messages(id)?;
+            assert_eq!(reconciled_msgs.len(), 3);
+            assert_eq!(reconciled_msgs[0].content, incoming.messages[0].content);
+
+            // Repeat authorized ingest on an already-matching conversation MUST
+            // NOT re-segment (preserves exact message IDs).
+            let ids_before: Vec<Option<i64>> = reconciled_msgs.iter().map(|m| m.id).collect();
+            let repeat = with_source_prefix_reconciliation_authorized(true, || {
+                assert!(
+                    !fixture
+                        .storage
+                        .source_prefix_reconciliation_needed(&incoming)?
+                );
+                fixture.ingest(&incoming, true)
+            })?;
+            assert!(!repeat.source_prefix_reconciled);
+            assert!(repeat.updated_indices.is_empty());
+            let ids_after: Vec<Option<i64>> = fixture
+                .storage
+                .fetch_messages(id)?
+                .iter()
+                .map(|m| m.id)
+                .collect();
+            assert_eq!(ids_after, ids_before);
+        }
+    }
+
+    // 2. Late-slice divergence (`idx >= slice_len`): Slice 0 matches canonical
+    //    rows while Slice 1 diverges; with late-slice conflict proof, Slice 0
+    //    reconciles atomically and Slice 1 appends cleanly.
+    let fixture = Fixture::new(4, false, true)?;
+    let mut incoming = fixture.conversation.clone();
+    incoming.metadata_json["cass"][StablePrefixProvider::Codex.metadata_key()]["partial"] =
+        serde_json::json!(false);
+    let mut legacy = fixture.legacy(4);
+    legacy.messages[3].content = "legacy late-slice drifted turn 3".to_owned();
+    let id = fixture.seed(&legacy)?;
+
+    let mut slice0 = incoming.clone();
+    slice0.messages = incoming.messages[..2].to_vec();
+    let mut slice1 = incoming.clone();
+    slice1.messages = incoming.messages[2..].to_vec();
+
+    with_source_prefix_reconciliation_authorized(true, || {
+        assert!(
+            !fixture
+                .storage
+                .source_prefix_has_reconcilable_conflict(&slice0)?
+        );
+        assert!(
+            fixture
+                .storage
+                .source_prefix_has_reconcilable_conflict(&slice1)?
+        );
+        let first_outcome = with_source_prefix_late_slice_conflict_proven(true, || {
+            fixture
+                .storage
+                .insert_conversations_batched_with_completion(
+                    &[(fixture.agent, None, &slice0)],
+                    false,
+                    None,
+                )
+        })?
+        .pop()
+        .context("slice 0 outcome")?;
+        assert!(first_outcome.source_prefix_reconciled);
+        assert_eq!(first_outcome.conversation_id, id);
+
+        let second_outcome = fixture
+            .storage
+            .insert_conversations_batched_with_completion(
+                &[(fixture.agent, None, &slice1)],
+                false,
+                Some(&fixture.completion()),
+            )?
+            .pop()
+            .context("slice 1 outcome")?;
+        assert!(!second_outcome.source_prefix_reconciled);
+        assert_eq!(second_outcome.inserted_indices, [2, 3]);
+        Ok::<(), anyhow::Error>(())
+    })?;
+    let final_msgs = fixture.storage.fetch_messages(id)?;
+    assert_eq!(final_msgs.len(), 4);
+    assert_eq!(final_msgs[3].content, incoming.messages[3].content);
+
+    // 3. Negative control: a distinct live sibling path MUST NOT reconcile over
+    //    another live canonical file even when explicitly authorized.
+    let fixture = Fixture::new(2, false, true)?;
+    let mut incoming = fixture.conversation.clone();
+    incoming.metadata_json["cass"][StablePrefixProvider::Codex.metadata_key()]["partial"] =
+        serde_json::json!(false);
+    let other_live = fixture._directory.path().join("rollout-other-live.jsonl");
+    fs::write(&other_live, "live sibling file\n")?;
+    let mut legacy = fixture.legacy(2);
+    legacy.source_path = other_live;
+    legacy.messages[0].content = "distinct live sibling content".to_owned();
+    let id = fixture.seed(&legacy)?;
+    let before = fixture.rows(id)?;
+    with_source_prefix_reconciliation_authorized(true, || {
+        assert!(
+            !fixture
+                .storage
+                .source_prefix_reconciliation_needed(&incoming)?
+        );
+        assert!(fixture.ingest(&incoming, true).is_err());
+        Ok::<(), anyhow::Error>(())
+    })?;
+    assert_eq!(fixture.rows(id)?, before);
+    Ok(())
+}
+
 #[path = "codex_prefix_tests/preflight_tests.rs"]
 mod preflight_tests;
 

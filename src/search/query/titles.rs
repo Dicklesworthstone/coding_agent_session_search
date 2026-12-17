@@ -105,6 +105,7 @@ struct CanonicalTitle {
     workspace: String,
     source_kind: Option<String>,
     origin_host: Option<String>,
+    metadata: Option<serde_json::Value>,
 }
 
 impl CanonicalTitle {
@@ -123,7 +124,11 @@ impl CanonicalTitle {
             ) == identity.identity_hash
     }
 
-    fn matches_filters(&self, filters: &SearchFilters) -> bool {
+    fn matches_filters(
+        &self,
+        filters: &SearchFilters,
+        opencode_parents: &mut crate::connectors::opencode::OpenCodeParentCache,
+    ) -> bool {
         if (!filters.agents.is_empty() && !filters.agents.contains(&self.agent))
             || (!filters.workspaces.is_empty() && !filters.workspaces.contains(&self.workspace))
             || (!filters.session_paths.is_empty()
@@ -137,14 +142,30 @@ impl CanonicalTitle {
             self.origin_host.as_deref(),
         );
         let kind = normalized_search_hit_origin_kind(&source, self.source_kind.as_deref());
-        match &filters.source_filter {
+        let source_matches = match &filters.source_filter {
             SourceFilter::All => true,
             SourceFilter::Local => kind == crate::sources::provenance::LOCAL_SOURCE_ID,
             SourceFilter::Remote => kind != crate::sources::provenance::LOCAL_SOURCE_ID,
             SourceFilter::SourceId(wanted) => {
                 source == normalize_search_source_filter_value(wanted)
             }
+        };
+        if !source_matches {
+            return false;
         }
+        if filters.root_prompts_only
+            && !conversation_is_root_session(
+                &self.agent,
+                &self.source_path,
+                &kind,
+                self.external_id.as_deref(),
+                self.metadata.as_ref(),
+                opencode_parents,
+            )
+        {
+            return false;
+        }
+        true
     }
 }
 
@@ -207,14 +228,27 @@ fn scoped_message(
     conversation: &CanonicalTitle,
     filters: &SearchFilters,
     roles: Option<&HashSet<u8>>,
+    root_cols: Option<RootPromptSchemaCols>,
 ) -> Result<Option<u64>> {
-    for role in ["user", "assistant", "agent", "system", "tool"] {
+    let candidate_roles: &[&str] = if filters.root_prompts_only {
+        &["user"]
+    } else {
+        &["user", "assistant", "agent", "system", "tool"]
+    };
+    let (extra_json_expr, extra_bin_expr) = match root_cols {
+        Some(cols) => (
+            cols.msg_extra_json_expr(false),
+            cols.msg_extra_bin_expr(false),
+        ),
+        None => ("NULL", "NULL"),
+    };
+    for &role in candidate_roles {
         if !role_matches(role, roles) {
             continue;
         }
-        let mut sql = String::from(
-            "SELECT id FROM messages INDEXED BY idx_messages_title_scope \
-             WHERE conversation_id = ? AND role = ?",
+        let mut sql = format!(
+            "SELECT id, {extra_json_expr}, {extra_bin_expr} FROM messages INDEXED BY idx_messages_title_scope \
+             WHERE conversation_id = ? AND role = ?"
         );
         let mut parameters = vec![
             ParamValue::from(conversation.conversation_id),
@@ -228,26 +262,53 @@ fn scoped_message(
             sql.push_str(" AND created_at <= ?");
             parameters.push(ParamValue::from(to));
         }
-        sql.push_str(" ORDER BY created_at, id LIMIT 1");
-        let rows: Vec<i64> =
-            transaction.query_map_collect(&sql, &parameters, |row| row.get_typed(0))?;
-        if let Some(id) = rows.first() {
-            return Ok(Some(semantic_message_id_from_db(*id)?));
+        if filters.root_prompts_only {
+            sql.push_str(" ORDER BY created_at, id LIMIT 64");
+        } else {
+            sql.push_str(" ORDER BY created_at, id LIMIT 1");
+        }
+        let rows: Vec<(i64, Option<String>, Option<Vec<u8>>)> =
+            transaction.query_map_collect(&sql, &parameters, |row| {
+                Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
+            })?;
+        if let Some((id, _, _)) = rows.into_iter().find(|(_, extra_json, extra_bin)| {
+            if !filters.root_prompts_only {
+                return true;
+            }
+            let extra = crate::storage::sqlite::decode_json_or_msgpack(
+                extra_json.as_deref(),
+                extra_bin.as_deref(),
+            );
+            message_is_human_prompt(&conversation.agent, role, extra.as_ref())
+        }) {
+            return Ok(Some(semantic_message_id_from_db(id)?));
         }
         // NULL timestamps use the conversation's starting instant everywhere
         // else in CASS. Keep that behavior without a non-indexable COALESCE scan.
         if (filters.created_from.is_some() || filters.created_to.is_some())
             && time_matches(conversation.started_at, filters)
         {
-            let rows: Vec<i64> = transaction.query_map_collect(
-                "SELECT id FROM messages INDEXED BY idx_messages_title_scope \
+            let limit = if filters.root_prompts_only { 64 } else { 1 };
+            let null_ts_sql = format!(
+                "SELECT id, {extra_json_expr}, {extra_bin_expr} FROM messages INDEXED BY idx_messages_title_scope \
                  WHERE conversation_id = ? AND role = ? AND created_at IS NULL \
-                 ORDER BY id LIMIT 1",
-                &parameters[..2],
-                |row| row.get_typed(0),
-            )?;
-            if let Some(id) = rows.first() {
-                return Ok(Some(semantic_message_id_from_db(*id)?));
+                 ORDER BY id LIMIT {limit}"
+            );
+            let rows: Vec<(i64, Option<String>, Option<Vec<u8>>)> =
+                transaction.query_map_collect(&null_ts_sql, &parameters[..2], |row| {
+                    Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?))
+                })?;
+            if let Some((id, _, _)) = rows.into_iter().find(|(_, extra_json, extra_bin)| {
+                if !filters.root_prompts_only {
+                    return true;
+                }
+                let extra = crate::storage::sqlite::decode_json_or_msgpack(
+                    extra_json.as_deref(),
+                    extra_bin.as_deref(),
+                );
+                message_is_human_prompt(&conversation.agent, role, extra.as_ref())
+            }) {
+                return Ok(Some(semantic_message_id_from_db(id)?));
             }
         }
     }
@@ -290,6 +351,19 @@ fn admit_titles(
         "title semantic search unavailable: run explicit semantic indexing to prepare the title scope index"
     );
 
+    let mut opencode_parents = crate::connectors::opencode::OpenCodeParentCache::default();
+    let root_cols = filters
+        .root_prompts_only
+        .then(|| RootPromptSchemaCols::detect_tx(transaction));
+    let (meta_json_expr, meta_bin_expr, extra_json_expr, extra_bin_expr) = match root_cols {
+        Some(cols) => (
+            cols.conv_metadata_json_expr(),
+            cols.conv_metadata_bin_expr(),
+            cols.msg_extra_json_expr(false),
+            cols.msg_extra_bin_expr(false),
+        ),
+        None => ("NULL", "NULL", "NULL", "NULL"),
+    };
     for artifact in index.artifacts() {
         for start in (0..artifact.record_count()).step_by(256) {
             let end = start.saturating_add(256).min(artifact.record_count());
@@ -308,7 +382,8 @@ fn admit_titles(
                 "SELECT c.id, COALESCE(c.agent_id, 0), c.workspace_id, \
                         COALESCE(c.source_id, 'local'), c.external_id, c.source_path, \
                         c.started_at, substr(c.title, 1, 512), COALESCE(j.invalidation_seq, 0), \
-                        COALESCE(a.slug, 'unknown'), COALESCE(w.path, ''), s.kind, c.origin_host \
+                        COALESCE(a.slug, 'unknown'), COALESCE(w.path, ''), s.kind, c.origin_host, \
+                        {meta_json_expr}, {meta_bin_expr} \
                  FROM conversations c \
                  LEFT JOIN semantic_conversation_changes j ON j.conversation_id = c.id \
                  LEFT JOIN agents a ON a.id = c.agent_id \
@@ -318,6 +393,12 @@ fn admit_titles(
                 sql_rowid_literal_list(&ids),
             );
             let rows = transaction.query_map_collect(&sql, &[], |row| {
+                let metadata_json: Option<String> = row.get_typed(13)?;
+                let metadata_bin: Option<Vec<u8>> = row.get_typed(14)?;
+                let metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                    metadata_json.as_deref(),
+                    metadata_bin.as_deref(),
+                );
                 Ok(CanonicalTitle {
                     conversation_id: row.get_typed(0)?,
                     agent_id: row.get_typed(1)?,
@@ -332,6 +413,7 @@ fn admit_titles(
                     workspace: row.get_typed(10)?,
                     source_kind: row.get_typed(11)?,
                     origin_host: row.get_typed(12)?,
+                    metadata,
                 })
             })?;
             let current_rows = rows
@@ -343,17 +425,24 @@ fn admit_titles(
                 .map(|identity| identity.representative_message_id)
                 .collect::<Vec<_>>();
             let sql = format!(
-                "SELECT id, conversation_id, role, created_at FROM messages WHERE id IN ({})",
+                "SELECT id, conversation_id, role, created_at, {extra_json_expr}, {extra_bin_expr} FROM messages WHERE id IN ({})",
                 sql_rowid_literal_list(&representative_ids),
             );
             let representatives = transaction
                 .query_map_collect(&sql, &[], |row| {
+                    let extra_json: Option<String> = row.get_typed(4)?;
+                    let extra_bin: Option<Vec<u8>> = row.get_typed(5)?;
+                    let extra = crate::storage::sqlite::decode_json_or_msgpack(
+                        extra_json.as_deref(),
+                        extra_bin.as_deref(),
+                    );
                     Ok((
                         row.get_typed::<i64>(0)?,
                         (
                             row.get_typed::<i64>(1)?,
                             row.get_typed::<String>(2)?,
                             row.get_typed::<Option<i64>>(3)?,
+                            extra,
                         ),
                     ))
                 })?
@@ -369,25 +458,27 @@ fn admit_titles(
                 };
                 // The original canonical citation must still belong to this
                 // conversation, even when a different message meets the filter.
-                let Some((parent, role, created_at)) = representatives
+                let Some((parent, role, created_at, extra)) = representatives
                     .get(&identity.representative_message_id)
-                    .filter(|(parent, _, _)| *parent == row.conversation_id)
+                    .filter(|(parent, _, _, _)| *parent == row.conversation_id)
                 else {
                     admitted.stale += 1;
                     continue;
                 };
                 let _ = parent;
-                if !row.matches_filters(filters) {
+                if !row.matches_filters(filters, &mut opencode_parents) {
                     continue;
                 }
-                let message_id = if role_matches(role, roles)
+                let representative_matches = role_matches(role, roles)
                     && time_matches(created_at.or(row.started_at), filters)
-                {
+                    && (!filters.root_prompts_only
+                        || message_is_human_prompt(&row.agent, role, extra.as_ref()));
+                let message_id = if representative_matches {
                     Some(semantic_message_id_from_db(
                         identity.representative_message_id,
                     )?)
                 } else {
-                    scoped_message(transaction, row, filters, roles)?
+                    scoped_message(transaction, row, filters, roles, root_cols)?
                 };
                 if let Some(message_id) = message_id {
                     admitted.by_conversation.insert(

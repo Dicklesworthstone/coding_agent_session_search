@@ -240,8 +240,12 @@ fn external_cli_canonical_resume_rejects_partial_batches_and_preserves_durable_v
         assert!(!error.status.success());
         assert_eq!(
             corpus(&server).len(),
-            3 + if fault == SERVER_FAILURE { retries } else { 0 },
-            "only the one-input transient failure may be retried"
+            3 + if matches!(fault, SERVER_FAILURE | PARTIAL) {
+                retries
+            } else {
+                0
+            },
+            "only transient HTTP and partial-response failures may be retried"
         );
         assert_eq!(fs::read(&staging)?, before);
         let retained = SemanticManifest::load(dir.path())?
@@ -1002,5 +1006,848 @@ fn external_cli_protected_worker_refuses_ledger_and_consent_before_storage_or_ht
     let sent = corpus(&server);
     assert_eq!(sent.len(), 4);
     assert!(sent.iter().all(|text| !text.contains("conversation 1")));
+    Ok(())
+}
+
+#[test]
+fn gh587_external_cli_transient_null_vector_retries_and_persistent_fails_closed() -> Result<()> {
+    // 1) Transient HTTP 200 null-vector fault with MAX_RETRIES=5 retries only
+    // the malformed sub-batch and converges to the exact same published vectors
+    // as a clean independent run.
+    let dir = tempfile::tempdir()?;
+    let db = seed(dir.path())?;
+    let server = Server::start(384)?;
+    // Four preflight requests (two rounds x two sub-batches of 2+1 probes),
+    // then two good corpus requests; corrupt only the third corpus request once.
+    server
+        .state
+        .good_requests_before_fault
+        .store(6, Ordering::SeqCst);
+    server.state.one_shot_fault.store(true, Ordering::SeqCst);
+    server.state.fault.store(NULL_VECTOR, Ordering::SeqCst);
+    let mut retrying = backfill(&server, dir.path(), &db, 10);
+    retrying
+        .args(["--embedder", "external"])
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "5");
+    let report = success(run(retrying)?)?;
+    assert_eq!(report["published"], true);
+    let sent = corpus(&server);
+    assert_eq!(
+        sent.len(),
+        6,
+        "only the single failed one-input sub-batch should be resent (5 corpus inputs + 1 retry)"
+    );
+    let clean_dir = tempfile::tempdir()?;
+    let clean_db = seed(clean_dir.path())?;
+    let mut clean = backfill(&server, clean_dir.path(), &clean_db, 10);
+    clean.args(["--embedder", "external"]);
+    let clean_report = success(run(clean)?)?;
+    assert_eq!(
+        signature(Path::new(report["index_path"].as_str().unwrap()))?,
+        signature(Path::new(clean_report["index_path"].as_str().unwrap()))?,
+        "retried null-vector backfill must match a clean independent build bit-for-bit"
+    );
+
+    // 2) Negative control: persistent HTTP 200 null-vector fault exhausts
+    // retries, never publishes or poisons vectors, and retains the prior
+    // checkpoint untouched.
+    let neg_dir = tempfile::tempdir()?;
+    let neg_db = seed(neg_dir.path())?;
+    server.take_inputs();
+    let mut first = backfill(&server, neg_dir.path(), &neg_db, 1);
+    first.args(["--embedder", "external"]);
+    let first_report = success(run(first)?)?;
+    let staging = PathBuf::from(first_report["index_path"].as_str().unwrap());
+    let staging_before = fs::read(&staging)?;
+    let checkpoint_before = SemanticManifest::load(neg_dir.path())?
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    server.take_inputs();
+    server
+        .state
+        .good_requests_before_fault
+        .store(5, Ordering::SeqCst);
+    server.state.one_shot_fault.store(false, Ordering::SeqCst);
+    server.state.fault.store(NULL_VECTOR, Ordering::SeqCst);
+    let mut persistent = backfill(&server, neg_dir.path(), &neg_db, 10);
+    persistent
+        .args(["--embedder", "external"])
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2");
+    let failed = run(persistent)?;
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("external_response_json"),
+        "expected external_response_json error, got: {stderr}"
+    );
+    assert_eq!(
+        corpus(&server).len(),
+        5,
+        "2 good inputs + 1 failed input + 2 bounded retries = 5, with no later batches sent"
+    );
+    assert_eq!(fs::read(&staging)?, staging_before);
+    assert_eq!(
+        SemanticManifest::load(neg_dir.path())?.unwrap().checkpoint,
+        Some(checkpoint_before)
+    );
+    assert!(
+        SemanticManifest::load(neg_dir.path())?
+            .unwrap()
+            .quality_tier
+            .is_none()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gh587_external_cli_backfill_converges_across_wal_checkpoint_and_bookkeeping() -> Result<()> {
+    // End-to-end CLI regression for GH #587 Part 1:
+    // 1) A frozen archive undergoing WAL checkpointing + non-canonical
+    //    bookkeeping writes mid-embedding MUST converge and publish cleanly.
+    // 2) Negative control: a real canonical content edit mid-embedding MUST
+    //    still fail closed with "canonical archive changed".
+    for mutate_canonical in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let db = seed(dir.path())?;
+        let server = Server::start(384)?;
+        // First batch creates a staging checkpoint so the second invocation
+        // exercises `reconcile_backfill_from_storage` (both ReplayProof and
+        // SemanticBuildSnapshot active across embedding).
+        let mut first = backfill(&server, dir.path(), &db, 1);
+        first.args(["--embedder", "external"]);
+        let first_report = success(run(first)?)?;
+        assert_eq!(first_report["checkpoint_saved"], true);
+        assert_eq!(first_report["published"], false);
+
+        server.state.corpus_waiting.store(false, Ordering::SeqCst);
+        server.state.hold_corpus_reply.store(true, Ordering::SeqCst);
+        let mut command = process(&server, dir.path(), &db);
+        command
+            .args([
+                "models",
+                "backfill",
+                "--tier",
+                "quality",
+                "--embedder",
+                "external",
+                "--batch-conversations",
+                "10",
+                "--max-batches",
+                "1",
+                "--json",
+                "--data-dir",
+            ])
+            .arg(dir.path())
+            .env("CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS", "10000")
+            .env("CASS_SEMANTIC_STREAM_REPLAY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !server.state.corpus_waiting.load(Ordering::SeqCst) {
+            if let Some(status) = child.try_wait()? {
+                let output = child.wait_with_output()?;
+                anyhow::bail!(
+                    "CLI exited before corpus wait ({status}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for CLI backfill to enter embedding phase"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Perform concurrent archive activity while `cass models backfill` is
+        // actively blocked inside `embed_messages_with_sink`.
+        let handle = FrankenStorage::open(&db)?;
+        if mutate_canonical {
+            handle
+                .raw()
+                .execute("UPDATE messages SET content = 'mutated mid-cli-backfill' WHERE id = 1")?;
+        } else {
+            handle.set_last_embedded_message_id("other-cli-watermark", 42)?;
+            handle.raw().execute(
+                "CREATE TABLE IF NOT EXISTS gh587_cli_bookkeeping (id INTEGER PRIMARY KEY)",
+            )?;
+            handle
+                .raw()
+                .execute("INSERT OR REPLACE INTO gh587_cli_bookkeeping VALUES (1)")?;
+            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        let _ = handle.close_without_checkpoint();
+        server
+            .state
+            .hold_corpus_reply
+            .store(false, Ordering::SeqCst);
+
+        let output = child.wait_with_output()?;
+        if mutate_canonical {
+            assert!(
+                !output.status.success(),
+                "canonical mutation mid-embedding must fail closed"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("canonical archive changed"),
+                "expected canonical archive changed error, got: {stderr}"
+            );
+            assert!(
+                SemanticManifest::load(dir.path())?
+                    .unwrap()
+                    .quality_tier
+                    .is_none(),
+                "failed canonical verification must not publish"
+            );
+        } else {
+            let report = success(output)?;
+            assert_eq!(report["published"], true);
+            let clean_dir = tempfile::tempdir()?;
+            let clean_db = seed(clean_dir.path())?;
+            let mut clean = backfill(&server, clean_dir.path(), &clean_db, 10);
+            clean.args(["--embedder", "external"]);
+            let clean_report = success(run(clean)?)?;
+            assert_eq!(
+                signature(Path::new(report["index_path"].as_str().unwrap()))?,
+                signature(Path::new(clean_report["index_path"].as_str().unwrap()))?,
+                "backfill across WAL checkpoint + bookkeeping must match clean build bit-for-bit"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gh594_gh595_cli_noop_cache_and_incremental_progress_events() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    let claude_dir = dir.path().join(".claude/projects/gh595-proj");
+    fs::create_dir_all(&claude_dir)?;
+    let write_session = |ordinal: usize| -> Result<()> {
+        let lines = [
+            json!({
+                "type": "user",
+                "uuid": format!("u-{ordinal}-0"),
+                "sessionId": format!("s-{ordinal:04}"),
+                "timestamp": format!("2026-10-01T10:{ordinal:02}:00.000Z"),
+                "cwd": "/tmp/gh595-proj",
+                "message": {"role": "user", "content": format!("GH595 user prompt session {ordinal} diagnostics")}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": format!("u-{ordinal}-1"),
+                "sessionId": format!("s-{ordinal:04}"),
+                "timestamp": format!("2026-10-01T10:{ordinal:02}:10.000Z"),
+                "cwd": "/tmp/gh595-proj",
+                "message": {"role": "assistant", "content": format!("GH595 assistant reply session {ordinal} diagnostics")}
+            }),
+        ];
+        let path = claude_dir.join(format!("session-{ordinal:04}.jsonl"));
+        fs::write(&path, format!("{}\n{}\n", lines[0], lines[1]))?;
+        let past = std::time::SystemTime::now() - Duration::from_secs(7200);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(past)?;
+        Ok(())
+    };
+    for ordinal in 0..4 {
+        write_session(ordinal)?;
+    }
+
+    let server = Server::start(384)?;
+
+    // 1) Initial full index + full backfill.
+    let mut idx1 = process(&server, dir.path(), &db);
+    idx1.args(["index", "--full", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx1)?)?;
+
+    let mut bf1 = process(&server, dir.path(), &db);
+    bf1.args([
+        "models",
+        "backfill",
+        "--tier",
+        "quality",
+        "--embedder",
+        "external",
+        "--batch-conversations",
+        "64",
+        "--max-batches",
+        "1",
+        "--json",
+        "--data-dir",
+    ])
+    .arg(dir.path());
+    let rep1 = success(run(bf1)?)?;
+    assert_eq!(rep1["status"], "published");
+    assert_eq!(rep1["published"], true);
+    assert_eq!(rep1["embedded_docs"], 8);
+
+    // 2) Run a zero-change `cass index`, then verify `cass models backfill`
+    //    hits the O(1) completed cache (`complete` only, zero canonical replay).
+    let mut idx_noop = process(&server, dir.path(), &db);
+    idx_noop
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_noop)?)?;
+
+    server.take_inputs();
+    let noop_prog = dir.path().join("noop-progress.jsonl");
+    let mut bf_noop = process(&server, dir.path(), &db);
+    bf_noop
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .env("CASS_SEMANTIC_PROGRESS_JSONL", &noop_prog);
+    let rep_noop = success(run(bf_noop)?)?;
+    assert_eq!(rep_noop["status"], "unchanged");
+    assert_eq!(rep_noop["unchanged"], true);
+    assert_eq!(rep_noop["embedded_docs"], 0);
+    assert!(corpus(&server).is_empty());
+    let noop_events: Vec<String> = fs::read_to_string(&noop_prog)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        noop_events,
+        vec!["complete".to_owned()],
+        "no-op backfill after zero-change `cass index` must hit O(1) cache without replay; got {noop_events:?}"
+    );
+
+    // 3) Append 1 new session -> `cass index` -> incremental backfill with
+    //    RSS budget enabled + progress JSONL. Verify only 2 delta docs embed,
+    //    RSS measurement is enforced, and post-replay phases are emitted.
+    write_session(4)?;
+    let mut idx_inc = process(&server, dir.path(), &db);
+    idx_inc
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_inc)?)?;
+
+    server.take_inputs();
+    let inc_prog = dir.path().join("inc-progress.jsonl");
+    let mut bf_inc = process(&server, dir.path(), &db);
+    bf_inc
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .env("CASS_SEMANTIC_PROGRESS_JSONL", &inc_prog)
+        .env("CASS_SEMANTIC_MAX_BACKFILL_RSS_MB", "4096");
+    let rep_inc = success(run(bf_inc)?)?;
+    assert_eq!(rep_inc["status"], "published");
+    assert_eq!(rep_inc["unchanged"], false);
+    assert_eq!(rep_inc["embedded_docs"], 2);
+    assert_eq!(rep_inc["memory_budget"]["enforced"], true);
+    assert!(
+        rep_inc["memory_budget"]["resident_mb"]
+            .as_u64()
+            .is_some_and(|mb| mb > 0),
+        "resident_mb must be measured: {}",
+        rep_inc["memory_budget"]
+    );
+    let inc_events: Vec<String> = fs::read_to_string(&inc_prog)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["event"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    for expected in [
+        "packet_replay_start",
+        "packet_replay_done",
+        "parent_proof_start",
+        "parent_proof_done",
+        "staging_write_start",
+        "staging_write_done",
+        "publish_start",
+        "publish_done",
+        "complete",
+    ] {
+        assert!(
+            inc_events.iter().any(|ev| ev == expected),
+            "expected `{expected}` in incremental backfill progress JSONL; got {inc_events:?}"
+        );
+    }
+
+    // 4) Negative control: raw SQL edit BEFORE a zero-change `cass index` must
+    //    NOT be masked by the no-op index cache rebind and must trigger repair.
+    {
+        let storage = FrankenStorage::open(&db)?;
+        storage.raw().execute(
+            "UPDATE messages SET content = 'tampered raw sql before noop index' WHERE id = 1",
+        )?;
+        let _ = storage.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        storage.close()?;
+    }
+    let mut idx_after_tamper = process(&server, dir.path(), &db);
+    idx_after_tamper
+        .args(["index", "--json", "--data-dir"])
+        .arg(dir.path());
+    let _ = success(run(idx_after_tamper)?)?;
+
+    server.take_inputs();
+    let mut bf_repair = process(&server, dir.path(), &db);
+    bf_repair
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep_repair = success(run(bf_repair)?)?;
+    assert_eq!(rep_repair["status"], "published");
+    assert_eq!(rep_repair["unchanged"], false);
+    assert_eq!(rep_repair["embedded_docs"], 1);
+    Ok(())
+}
+
+#[test]
+fn gh599_external_backfill_packs_full_configured_http_batches_on_mixed_lengths() -> Result<()> {
+    let seed_mixed_db = |db_path: &Path| -> Result<()> {
+        let storage = FrankenStorage::open(db_path)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let mut messages = Vec::new();
+        for idx in 0..24 {
+            // Mix 4 long unsplit messages (~1,900 chars) with 20 short (~160 char)
+            // messages. Under the local-ONNX 16 KiB char budget, 16384 / 1900 = 8
+            // would slice this 24-item batch into >=3 tiny HTTP calls even with
+            // CASS_EXTERNAL_EMBEDDING_BATCH_SIZE=24.
+            let content = if idx % 6 == 0 {
+                format!(
+                    "private corpus long message {idx} {}",
+                    "diagnostics-payload ".repeat(90)
+                )
+            } else {
+                format!(
+                    "private corpus short message {idx} compiler token sequence verification {}",
+                    "word ".repeat(16)
+                )
+            };
+            messages.push(Message {
+                id: None,
+                idx,
+                role: MessageRole::User,
+                author: None,
+                created_at: Some(1_700_000_000_500 + idx),
+                content,
+                extra_json: json!({}),
+                snippets: Vec::new(),
+            });
+        }
+        let conversation = Conversation {
+            id: None,
+            agent_slug: "codex".into(),
+            workspace: None,
+            external_id: Some("gh599-mixed".into()),
+            title: Some("gh599 mixed lengths".into()),
+            source_path: PathBuf::from("/fixture/gh599-mixed.jsonl"),
+            started_at: Some(1_700_000_000_000),
+            ended_at: Some(1_700_000_001_000),
+            approx_tokens: None,
+            metadata_json: json!({}),
+            messages,
+            source_id: "local".into(),
+            origin_host: None,
+        };
+        storage.insert_conversation_tree(agent, None, &conversation)?;
+        Ok(())
+    };
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    seed_mixed_db(&db)?;
+
+    let server = Server::start_with_max_batch(384, 24)?;
+    let mut bf = process(&server, dir.path(), &db);
+    bf.env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "24")
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES", "262144")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let report = success(run(bf)?)?;
+    assert_eq!(report["status"], "published");
+    assert_eq!(report["embedded_docs"], 24);
+
+    let corpus_requests: Vec<Vec<String>> = server
+        .take_inputs()
+        .into_iter()
+        .filter(|req| req.iter().any(|text| text.starts_with("private corpus")))
+        .collect();
+    assert_eq!(
+        corpus_requests.len(),
+        1,
+        "mixed-length external backfill must pack all 24 items into one configured HTTP batch instead of slicing by the 16 KiB local-ONNX cap; got sizes {:?}",
+        corpus_requests.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert_eq!(corpus_requests[0].len(), 24);
+
+    // Explicit CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET override must still apply
+    // when an operator intentionally requests a smaller per-request char cap.
+    let dir_override = tempfile::tempdir()?;
+    let db_override = dir_override.path().join("agent_search.db");
+    seed_mixed_db(&db_override)?;
+    let mut bf_override = process(&server, dir_override.path(), &db_override);
+    bf_override
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "24")
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES", "262144")
+        .env("CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET", "4096")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir_override.path());
+    let rep_override = success(run(bf_override)?)?;
+    assert_eq!(rep_override["status"], "published");
+    assert_eq!(rep_override["embedded_docs"], 24);
+
+    let override_requests: Vec<Vec<String>> = server
+        .take_inputs()
+        .into_iter()
+        .filter(|req| req.iter().any(|text| text.starts_with("private corpus")))
+        .collect();
+    assert!(
+        override_requests.len() > 1,
+        "explicit CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET=4096 must split requests; got {:?}",
+        override_requests.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn gh599_models_backfill_dry_run_predicts_exact_doc_counts_without_mutating_or_calling_server()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    {
+        let storage = FrankenStorage::open(&db)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        // 4 conversations with deliberately skewed lengths:
+        // Conv 1: 3 long messages (>4,500 chars) -> 3 * 8 = 24 passages
+        // Conv 2: 2 medium messages (2,600 chars) -> 2 * 6 = 12 passages + 1 low-signal "ok" (0 docs)
+        // Conv 3: 5 short messages (1 doc each) -> 5 docs
+        // Conv 4: 4 short messages (1 doc each) -> 4 docs
+        // Total: 4 convs, 15 messages, 5 multi-passage msgs, 1 skipped passage, 45 docs.
+        let long_msg = format!("private corpus long {}", "alpha-beta-gamma ".repeat(300));
+        let med_msg = format!("private corpus medium {}", "delta-epsilon ".repeat(185));
+        assert!(long_msg.chars().count() > 4_500);
+        assert!(med_msg.chars().count() > 2_550 && med_msg.chars().count() < 3_060);
+
+        let conv_specs: Vec<(i64, Vec<String>)> = vec![
+            (1, vec![long_msg.clone(), long_msg.clone(), long_msg]),
+            (2, vec![med_msg.clone(), med_msg, "ok".into()]),
+            (
+                3,
+                (0..5)
+                    .map(|i| format!("private corpus short c3 message {i} unique payload"))
+                    .collect(),
+            ),
+            (
+                4,
+                (0..4)
+                    .map(|i| format!("private corpus short c4 message {i} unique payload"))
+                    .collect(),
+            ),
+        ];
+        for (ordinal, contents) in conv_specs {
+            let messages: Vec<Message> = contents
+                .into_iter()
+                .enumerate()
+                .map(|(idx, content)| Message {
+                    id: None,
+                    idx: idx as i64,
+                    role: MessageRole::User,
+                    author: None,
+                    created_at: Some(1_700_000_000_500 + ordinal * 100 + idx as i64),
+                    content,
+                    extra_json: json!({}),
+                    snippets: Vec::new(),
+                })
+                .collect();
+            let conversation = Conversation {
+                id: None,
+                agent_slug: "codex".into(),
+                workspace: None,
+                external_id: Some(format!("gh599-dryrun-{ordinal}")),
+                title: Some(format!("gh599 dryrun {ordinal}")),
+                source_path: PathBuf::from(format!("/fixture/gh599-dryrun-{ordinal}.jsonl")),
+                started_at: Some(1_700_000_000_000),
+                ended_at: Some(1_700_000_001_000),
+                approx_tokens: None,
+                metadata_json: json!({}),
+                messages,
+                source_id: "local".into(),
+                origin_host: None,
+            };
+            storage.insert_conversation_tree(agent, None, &conversation)?;
+        }
+    }
+
+    let server = Server::start_with_max_batch(384, 64)?;
+
+    // 1) --dry-run --json with consent configured: exact counts, zero HTTP calls, zero disk writes.
+    let mut dry = process(&server, dir.path(), &db);
+    dry.env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let plan = success(run(dry)?)?;
+    assert_eq!(plan["status"], "dry_run");
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["chunking_version"], 2);
+    assert_eq!(plan["max_embed_chars"], 2000);
+    assert_eq!(plan["embedding_passage_chars"], 510);
+    assert_eq!(plan["max_embedding_passages"], 8);
+    assert_eq!(plan["total_conversations"], 4);
+    assert_eq!(plan["total_messages"], 15);
+    assert_eq!(plan["multi_passage_messages"], 5);
+    assert_eq!(plan["skipped_passages"], 1);
+    assert_eq!(plan["estimated_docs"], 45);
+    assert_eq!(plan["max_docs_in_conversation"], 24);
+    assert_eq!(plan["dimension"], 384);
+    assert_eq!(plan["estimated_vector_payload_bytes"], 45 * 384 * 2);
+    assert_eq!(plan["embed_batch_char_budget"], 0);
+    assert_eq!(plan["external_consent_enabled"], true);
+    assert_eq!(plan["external_batch_size"], 64);
+    assert_eq!(plan["first_batch"]["conversations"], 2);
+    assert_eq!(plan["first_batch"]["estimated_docs"], 36);
+    assert_eq!(plan["first_batch"]["stopped_by"], "batch_conversations");
+    assert!(
+        server.take_inputs().is_empty(),
+        "--dry-run must never send preflight probes or archive text to external endpoints"
+    );
+    assert!(
+        !dir.path().join("vector_index").exists(),
+        "--dry-run must not create vector_index or manifest files"
+    );
+
+    // 2) --dry-run accurately reflects CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT caps.
+    let mut dry_capped = process(&server, dir.path(), &db);
+    dry_capped
+        .env("CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT", "4")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "4",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let capped_plan = success(run(dry_capped)?)?;
+    assert_eq!(capped_plan["first_batch"]["conversations"], 1);
+    assert_eq!(capped_plan["first_batch"]["estimated_docs"], 24);
+    assert_eq!(
+        capped_plan["first_batch"]["stopped_by"],
+        "max_messages_per_checkpoint"
+    );
+
+    // 3) --dry-run works for --embedder external even before CASS_EXTERNAL_EMBEDDINGS=1 consent.
+    let mut dry_no_consent = process(&server, dir.path(), &db);
+    dry_no_consent
+        .env("CASS_EXTERNAL_EMBEDDINGS", "0")
+        .env("CASS_EXTERNAL_EMBEDDING_DIMENSION", "1024")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let no_consent_plan = success(run(dry_no_consent)?)?;
+    assert_eq!(no_consent_plan["status"], "dry_run");
+    assert_eq!(no_consent_plan["external_consent_enabled"], false);
+    assert_eq!(no_consent_plan["dimension"], 1024);
+    assert_eq!(
+        no_consent_plan["estimated_vector_payload_bytes"],
+        45 * 1024 * 2
+    );
+    assert!(server.take_inputs().is_empty());
+
+    // 4) Human-readable --dry-run prints the key planning summary cleanly.
+    let mut dry_human = process(&server, dir.path(), &db);
+    dry_human
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let human_out = run(dry_human)?;
+    assert!(
+        human_out.status.success(),
+        "human --dry-run failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("Semantic backfill (dry-run)"));
+    assert!(human_stdout.contains("Estimated docs: 45"));
+    assert!(human_stdout.contains("First batch (limit 2): 2 conversations, 6 messages, 36 docs"));
+    assert!(server.take_inputs().is_empty());
+
+    // 5) Real backfill matches the dry-run prediction bit-for-bit on Batch 1 and total published docs.
+    let mut batch1 = process(&server, dir.path(), &db);
+    batch1
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep1 = success(run(batch1)?)?;
+    assert_eq!(rep1["status"], "checkpointed");
+    assert_eq!(
+        rep1["conversations_processed"],
+        plan["first_batch"]["conversations"]
+    );
+    assert_eq!(rep1["embedded_docs"], plan["first_batch"]["estimated_docs"]);
+
+    let mut finish = process(&server, dir.path(), &db);
+    finish
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--max-batches",
+            "10",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep_done = success(run(finish)?)?;
+    assert_eq!(rep_done["status"], "published");
+    let manifest_raw = fs::read_to_string(dir.path().join("vector_index/semantic_manifest.json"))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    assert_eq!(
+        manifest["quality_tier"]["doc_count"], plan["estimated_docs"],
+        "real published doc_count must match --dry-run estimated_docs exactly"
+    );
     Ok(())
 }

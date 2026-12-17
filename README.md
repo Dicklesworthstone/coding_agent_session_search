@@ -1934,6 +1934,17 @@ behavior. A confirmed archive-identity or projection-contract mismatch
 requires repair. The archive-fingerprint cache cannot renew an older
 checkpoint's authority under a newer database identity.
 
+Plain `cass index` runs that content audit itself, after its own writes, on an
+archive up to `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`. On
+a larger archive it skips the audit to keep routine runs bounded, so even a
+run that found nothing new (it still writes its scan watermarks) leaves status
+`unverified`. The run reports this in `indexing_stats.lexical_certification`
+(`status: "unverified"`, `content_audit: "skipped_size_limit"`, with the
+database size and the limit), its plain output says so, and the status reason
+names the limit. `cass index --full`, or one `cass index` with
+`CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1`, re-audits the archive and
+re-certifies the index.
+
 Newly indexed batches are committed and checkpointed durably. A further
 interruption preserves those batches too. Readers keep the prior published
 generation until the candidate, its manifest, and its completed receipt are
@@ -3186,11 +3197,31 @@ The current SQLite schema is version 24. The `_schema_migrations` table records 
 
 #### Upgrading from v0.11.0 to v0.12.0
 
-The database moves from schema 23 to 24 on a supported writer open. The
-Unicode lexical index has its own version. Search with `--no-maintenance`
-can exit 5 with `error.kind=maintenance-required` because the old lexical
-index needs rebuilding, even when the database is readable. Ordinary search
-can repair derived assets while leaving the database at 23.
+The database moves from schema 23 to 24 on a supported writer open, but **the
+database schema is not what stops search**: v0.12.0 can search a schema-23
+database without migrating it. What v0.12.0 cannot reuse is a lexical index
+built by v0.11.0 because v0.12.0 changed the lexical tokenizer format
+(`…-hyphen-…` -> `…-unicode-hyphen-…`).
+
+- On a **writable** data directory, ordinary `cass search` rebuilds the lexical
+  index automatically (leaving the DB at schema 23), which can take substantial
+  time on large archives.
+- On a **read-only** data directory or with `--no-maintenance`, `cass search`
+  exits `5` (`lexical-rebuild` or `maintenance-required`) until the lexical
+  index is rebuilt with the new binary (`cass index --full` on a writable copy).
+- **Absolute path pinning:** The lexical checkpoint records the database's
+  absolute path. A copy published at a different path from where it was indexed
+  needs a lexical rebuild even when both sides run the same `cass` version —
+  run the migrating `cass index` at the path the copy will be served from.
+- **Zero-downtime rollout for read-only copies:** Install v0.12.0 on a side
+  path, keep v0.11.0 serving, migrate and test a writable copy at the serving
+  path with v0.12.0, and swap the binary last.
+- **Rollback behavior:** v0.11.0 can read (search) a schema-24 database after
+  rebuilding the lexical index into its own format on a writable directory
+  (alternating v0.11.0 and v0.12.0 on one writable directory rebuilds on every
+  switch), but v0.11.0 `cass index` refuses schema-24 (`schema_version 24 is
+  newer than supported version 23`), so rolling back for indexing requires a
+  pre-migration snapshot.
 
 1. Keep the original executable. Stop watchers, background indexing and other
    writers. Run the following read-only check with the new binary. Set
@@ -4238,6 +4269,7 @@ Forgetting is always an explicit operation. CASS does not automatically delete o
 | `CASS_SEARCH_EXACT_TOTAL_COUNT_MAX_DOCS` | 5000000 (50000 in v0.9.0 and earlier) | Largest index (in documents) for which a full result page still reports an exact `total_matches`; above it the count is `limit + 1`, a lower bound (`_meta.cursor_manifest.count_precision` says which). `0` disables exact counting. See *Match Counts: Exact or Lower Bound* |
 | `CASS_SEARCH_BUDGET_MS` | 120000 | Default robot-mode search budget when `--timeout` is not given. A search that runs out of it exits 0 with `budget.timed_out: true`, which means "no complete answer", not "no matches" |
 | `CASS_SEARCH_ACTIVE_REBUILD_WAIT_MS` | 30000 | How long a human-mode search, or a robot search whose index is still readable, waits for an active lexical rebuild before returning exit 7 `index-busy`. With `--timeout`, the wait also stops at nine tenths of the time remaining. A robot search with no searchable generation does not wait |
+| `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR` | unset | Set to `1` to make a plain `cass index` run the authoritative lexical repair and the content audit whatever the archive size. One such run re-certifies an index that status reports `unverified` after ordinary runs on a large archive |
 | `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` | 1073741824 (1 GiB) | Largest archive (database plus WAL) that a search may repair inline; plain `cass index` compares the database file alone against the same value to decide whether to defer the authoritative lexical repair to `--full`. Over it, search refuses with `maintenance-required` and starts a detached `cass index --full --background` (see *When the Index Is Missing*) |
 | **Semantic Search** | | |
 | `CASS_SEMANTIC_EMBEDDER` | auto | Select `hash`, `minilm`, `multilingual-minilm`, or explicit `external` (also requires endpoint consent) |

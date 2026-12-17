@@ -295,20 +295,32 @@ type TantivyHydratedContentMaps = (
     HashMap<TantivyContentExactKey, String>,
     HashMap<TantivyContentFallbackKey, String>,
 );
-type SqliteFtsMessageRow = (
-    i64,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+struct SqliteFtsMessageRow {
+    message_id: i64,
+    title: String,
+    content: String,
+    agent: String,
+    workspace: String,
+    source_path: String,
+    created_at: Option<i64>,
+    idx: Option<i64>,
+    conversation_id: Option<i64>,
+    raw_source_id: Option<String>,
+    origin_host: Option<String>,
+    raw_origin_kind: Option<String>,
+    role: String,
+    msg_extra_json: Option<String>,
+    msg_extra_bin: Option<Vec<u8>>,
+    conv_metadata_json: Option<String>,
+    conv_metadata_bin: Option<Vec<u8>>,
+    external_id: Option<String>,
+}
+
+struct SqliteMessageScanCandidate {
+    message_id: i64,
+    hit: SearchHit,
+    root_check: Option<(Option<String>, Option<serde_json::Value>)>,
+}
 /// 1t79z: how one scan term part matches a normalized haystack token. The
 /// primary lexical index supports suffix/substring/complex wildcards through
 /// regex expansion, so the SQLite-only scan lane must honour the same
@@ -1143,6 +1155,10 @@ pub struct SearchFilters {
     /// Filter to specific session source paths (for chained searches)
     #[serde(skip_serializing_if = "HashSet::is_empty")]
     pub session_paths: HashSet<String>,
+    /// Restrict results to root-session human prompts (exclude synthetic/generated
+    /// messages, non-user roles, and child/subagent sessions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root_prompts_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
@@ -1974,6 +1990,9 @@ impl QueryExplanation {
         }
         if has_time_filter {
             parts.push("time range".to_string());
+        }
+        if filters.root_prompts_only {
+            parts.push("root human prompts only".to_string());
         }
 
         let description = if parts.is_empty() {
@@ -4772,6 +4791,228 @@ fn remote_source_filter_is_post_applied(filter: &SourceFilter) -> bool {
     matches!(filter, SourceFilter::Remote)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RootPromptSchemaCols {
+    conv_external_id: bool,
+    conv_metadata_json: bool,
+    conv_metadata_bin: bool,
+    msg_role: bool,
+    msg_extra_json: bool,
+    msg_extra_bin: bool,
+}
+
+impl RootPromptSchemaCols {
+    #[cfg(test)]
+    const fn full() -> Self {
+        Self {
+            conv_external_id: true,
+            conv_metadata_json: true,
+            conv_metadata_bin: true,
+            msg_role: true,
+            msg_extra_json: true,
+            msg_extra_bin: true,
+        }
+    }
+
+    fn from_table_columns(conv_cols: &[String], msg_cols: &[String]) -> Self {
+        let has =
+            |cols: &[String], target: &str| cols.iter().any(|col| col.eq_ignore_ascii_case(target));
+        Self {
+            conv_external_id: has(conv_cols, "external_id"),
+            conv_metadata_json: has(conv_cols, "metadata_json"),
+            conv_metadata_bin: has(conv_cols, "metadata_bin"),
+            msg_role: has(msg_cols, "role"),
+            msg_extra_json: has(msg_cols, "extra_json"),
+            msg_extra_bin: has(msg_cols, "extra_bin"),
+        }
+    }
+
+    fn detect_conn(conn: &SearchSqliteConnection) -> Self {
+        let conv_cols: Vec<String> = franken_query_map_collect_retry(
+            conn,
+            "PRAGMA table_info(\"conversations\")",
+            &[],
+            |row| row.get_typed(1),
+        )
+        .unwrap_or_default();
+        let msg_cols: Vec<String> =
+            franken_query_map_collect_retry(conn, "PRAGMA table_info(\"messages\")", &[], |row| {
+                row.get_typed(1)
+            })
+            .unwrap_or_default();
+        Self::from_table_columns(&conv_cols, &msg_cols)
+    }
+
+    fn detect_tx(tx: &SearchReadTransaction<'_>) -> Self {
+        let conv_cols: Vec<String> = tx
+            .query_map_collect("PRAGMA table_info(\"conversations\")", &[], |row| {
+                row.get_typed(1)
+            })
+            .unwrap_or_default();
+        let msg_cols: Vec<String> = tx
+            .query_map_collect("PRAGMA table_info(\"messages\")", &[], |row| {
+                row.get_typed(1)
+            })
+            .unwrap_or_default();
+        Self::from_table_columns(&conv_cols, &msg_cols)
+    }
+
+    const fn conv_external_id_expr(self) -> &'static str {
+        if self.conv_external_id {
+            "c.external_id"
+        } else {
+            "NULL"
+        }
+    }
+
+    const fn conv_metadata_json_expr(self) -> &'static str {
+        if self.conv_metadata_json {
+            "c.metadata_json"
+        } else {
+            "NULL"
+        }
+    }
+
+    const fn conv_metadata_bin_expr(self) -> &'static str {
+        if self.conv_metadata_bin {
+            "c.metadata_bin"
+        } else {
+            "NULL"
+        }
+    }
+
+    const fn msg_role_expr(self, aliased: bool) -> &'static str {
+        if !self.msg_role {
+            "''"
+        } else if aliased {
+            "COALESCE(m.role, '')"
+        } else {
+            "COALESCE(role, '')"
+        }
+    }
+
+    const fn msg_extra_json_expr(self, aliased: bool) -> &'static str {
+        if !self.msg_extra_json {
+            "NULL"
+        } else if aliased {
+            "m.extra_json"
+        } else {
+            "extra_json"
+        }
+    }
+
+    const fn msg_extra_bin_expr(self, aliased: bool) -> &'static str {
+        if !self.msg_extra_bin {
+            "NULL"
+        } else if aliased {
+            "m.extra_bin"
+        } else {
+            "extra_bin"
+        }
+    }
+}
+
+pub(crate) struct RootPromptMessageRecord<'a> {
+    pub agent: &'a str,
+    pub role: &'a str,
+    pub source_path: &'a str,
+    pub origin_kind: &'a str,
+    pub external_id: Option<&'a str>,
+    pub conv_metadata: Option<&'a serde_json::Value>,
+    pub msg_extra: Option<&'a serde_json::Value>,
+}
+
+pub(crate) fn conversation_is_root_session(
+    agent: &str,
+    source_path: &str,
+    origin_kind: &str,
+    external_id: Option<&str>,
+    conv_metadata: Option<&serde_json::Value>,
+    parent_cache: &mut crate::connectors::opencode::OpenCodeParentCache,
+) -> bool {
+    if Path::new(source_path)
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "subagents")
+    {
+        return false;
+    }
+
+    if agent == "shelley"
+        && let Some(meta) = conv_metadata
+        && meta["source"] == "shelley"
+        && meta
+            .pointer("/shelley/parent_conversation_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|parent| !parent.trim().is_empty())
+    {
+        return false;
+    }
+
+    if agent == "opencode" {
+        if let Some(meta) = conv_metadata
+            && let Some(parent_state) = crate::connectors::opencode::metadata_parent_id_state(meta)
+        {
+            return parent_state.is_none();
+        }
+        if origin_kind == crate::sources::provenance::LOCAL_SOURCE_ID
+            && let Some(parent_id) =
+                parent_cache.lookup_for_source(Path::new(source_path), external_id, conv_metadata)
+        {
+            return parent_id.is_none();
+        }
+    }
+
+    true
+}
+
+pub(crate) fn message_is_human_prompt(
+    agent: &str,
+    role: &str,
+    msg_extra: Option<&serde_json::Value>,
+) -> bool {
+    if crate::model::conversation_packet::normalize_role(role) != "user" {
+        return false;
+    }
+
+    if let Some(extra) = msg_extra {
+        if extra.get("synthetic").and_then(serde_json::Value::as_bool) == Some(true)
+            || extra
+                .get("isSynthetic")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        {
+            return false;
+        }
+        if agent == "opencode"
+            && let Some(message_type) = extra
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|ty| !ty.is_empty())
+        {
+            return message_type.eq_ignore_ascii_case("user");
+        }
+    }
+
+    true
+}
+
+pub(crate) fn is_root_human_prompt_record(
+    record: &RootPromptMessageRecord<'_>,
+    parent_cache: &mut crate::connectors::opencode::OpenCodeParentCache,
+) -> bool {
+    message_is_human_prompt(record.agent, record.role, record.msg_extra)
+        && conversation_is_root_session(
+            record.agent,
+            record.source_path,
+            record.origin_kind,
+            record.external_id,
+            record.conv_metadata,
+            parent_cache,
+        )
+}
+
 /// Production CASS result reducer shared by lexical, semantic, progressive,
 /// and feature-gated conformance callers.
 fn postprocess_hits_page_core(
@@ -5171,7 +5412,8 @@ impl SearchClient {
         // Filters applied after hydration (not in the engine clause) can
         // discard most of a page, so their retry fetch must reach deep.
         let session_path_filter_active = !filters.session_paths.is_empty()
-            || remote_source_filter_is_post_applied(&filters.source_filter);
+            || remote_source_filter_is_post_applied(&filters.source_filter)
+            || filters.root_prompts_only;
         let fallback_fetch_limit = if session_path_filter_active {
             self.total_docs()
                 .min(no_limit_result_cap())
@@ -5224,7 +5466,7 @@ impl SearchClient {
                     )
                 };
 
-                let (mut deduped_len, mut paged_hits) = page_hits(hits);
+                let (mut deduped_len, mut paged_hits) = page_hits(hits)?;
 
                 let needs_retry = deduped_len < target_hits
                     && initial_window_saturated
@@ -5261,7 +5503,7 @@ impl SearchClient {
                                 *tc = retry_total_count;
                             }
                             if !retry_hits.is_empty() {
-                                (deduped_len, paged_hits) = page_hits(retry_hits);
+                                (deduped_len, paged_hits) = page_hits(retry_hits)?;
                             }
                         }
                         None => retry_budget_exhausted = true,
@@ -5324,7 +5566,7 @@ impl SearchClient {
                     )
                 };
 
-                let (mut deduped_len, mut paged_hits) = page_hits(hits);
+                let (mut deduped_len, mut paged_hits) = page_hits(hits)?;
                 let needs_retry = deduped_len < target_hits
                     && initial_window_saturated
                     && initial_fetch_limit < fallback_fetch_limit;
@@ -5359,7 +5601,7 @@ impl SearchClient {
                                 *tc = retry_total_count;
                             }
                             if !retry_hits.is_empty() {
-                                (deduped_len, paged_hits) = page_hits(retry_hits);
+                                (deduped_len, paged_hits) = page_hits(retry_hits)?;
                             }
                         }
                         None => retry_budget_exhausted = true,
@@ -5429,7 +5671,7 @@ impl SearchClient {
                 limit,
                 offset,
                 field_mask,
-            );
+            )?;
 
             if can_use_cache && offset == 0 {
                 self.put_cache(query, &filters, field_mask, cache_epoch, &paged_hits);
@@ -6210,7 +6452,27 @@ impl SearchClient {
     )> {
         let mut semantic_filter =
             SemanticFilter::from_search_filters(filters, &context.filter_maps)?;
-        if let Some(roles) = context.roles.clone() {
+        let effective_roles = if filters.root_prompts_only {
+            match context.roles.as_ref() {
+                Some(roles) => {
+                    if !roles.contains(&ROLE_USER) {
+                        return Ok((
+                            Vec::new(),
+                            SemanticCandidateRetryState {
+                                has_more_candidates: false,
+                                exact_window_may_omit_competitor: false,
+                            },
+                            None,
+                        ));
+                    }
+                    Some(HashSet::from([ROLE_USER]))
+                }
+                None => Some(HashSet::from([ROLE_USER])),
+            }
+        } else {
+            context.roles.clone()
+        };
+        if let Some(roles) = effective_roles {
             semantic_filter = semantic_filter.with_roles(Some(roles));
         }
 
@@ -7173,6 +7435,9 @@ impl SearchClient {
         if remote_source_filter_is_post_applied(&ctx.filters.source_filter) {
             hits.retain(|hit| hit.origin_kind != crate::sources::provenance::LOCAL_SOURCE_ID);
         }
+        if ctx.filters.root_prompts_only {
+            self.filter_hits_to_root_prompts(&mut hits)?;
+        }
         (_, hits) = postprocess_hits_page_core(
             hits,
             None,
@@ -7690,14 +7955,19 @@ impl SearchClient {
                 let in_memory_two_tier_index = if tier_mode.wants_two_tier()
                     && !approximate
                     && filters.session_paths.is_empty()
+                    && !filters.root_prompts_only
                 {
                     self.in_memory_two_tier_index(tier_mode)?
                 } else {
                     None
                 };
-                // Session-scoped selection uses exact filtered vectors. Do not
-                // load the global ANN graph for a query that cannot use it.
-                let ann_index = if approximate && filters.session_paths.is_empty() {
+                // Session-scoped and root-prompt selection use exact filtered
+                // vectors. Do not load the global ANN graph for a query that
+                // cannot use it.
+                let ann_index = if approximate
+                    && filters.session_paths.is_empty()
+                    && !filters.root_prompts_only
+                {
                     self.ann_index()?
                 } else {
                     None
@@ -7747,7 +8017,11 @@ impl SearchClient {
                 bail!("certified semantic serving requires one retained generation");
             }
             let retained = candidate_context.artifacts.first();
-            let maximum_fetch = if certified {
+            let maximum_fetch = if filters.root_prompts_only {
+                physical_limit
+                    .min(no_limit_result_cap())
+                    .max(target_hits.saturating_mul(3))
+            } else if certified {
                 target_hits.saturating_mul(3).max(4096)
             } else {
                 target_hits.saturating_mul(3)
@@ -7784,7 +8058,7 @@ impl SearchClient {
                     limit,
                     offset,
                     field_mask,
-                );
+                )?;
                 let needs_more = (available_hits < target_hits && retry_state.has_more_candidates)
                     || retry_state.exact_window_may_omit_competitor;
                 if needs_more && fetch_limit < maximum_fetch {
@@ -8108,6 +8382,303 @@ impl SearchClient {
         })
     }
 
+    fn filter_hits_to_root_prompts(&self, hits: &mut Vec<SearchHit>) -> Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+
+        let sqlite_guard = self.sqlite_guard()?;
+        let conn = sqlite_guard
+            .as_ref()
+            .ok_or_else(|| anyhow!("--root-prompts requires canonical SQLite archive access"))?;
+
+        struct ConvRootMeta {
+            agent: String,
+            source_path: String,
+            external_id: Option<String>,
+            metadata: Option<serde_json::Value>,
+            origin_kind: String,
+        }
+
+        struct ConvRootRow {
+            conversation_id: i64,
+            agent: String,
+            source_path: String,
+            external_id: Option<String>,
+            metadata_json: Option<String>,
+            metadata_bin: Option<Vec<u8>>,
+            raw_source_id: String,
+            origin_host: Option<String>,
+            raw_origin_kind: Option<String>,
+        }
+
+        struct MsgRootRow {
+            conversation_id: i64,
+            idx: i64,
+            role: String,
+            extra_json: Option<String>,
+            extra_bin: Option<Vec<u8>>,
+        }
+
+        const CHUNK_SIZE: usize = 300;
+        const IDX_CHUNK_SIZE: usize = 500;
+        let schema_cols = RootPromptSchemaCols::detect_conn(conn);
+
+        let mut exact_keys: Vec<(i64, i64)> = Vec::new();
+        let mut fallback_keys: Vec<(String, String, i64)> = Vec::new();
+        for hit in hits.iter() {
+            let Some(line_idx) = hit
+                .line_number
+                .and_then(|line| line.checked_sub(1))
+                .and_then(|line| i64::try_from(line).ok())
+            else {
+                continue;
+            };
+            if let Some(conversation_id) = hit.conversation_id {
+                exact_keys.push((conversation_id, line_idx));
+            } else {
+                fallback_keys.push((hit.source_id.clone(), hit.source_path.clone(), line_idx));
+            }
+        }
+
+        let mut fallback_conv_ids: HashMap<(String, String), Vec<i64>> = HashMap::new();
+        if !fallback_keys.is_empty() {
+            let mut unique_paths = Vec::new();
+            let mut seen_paths = HashSet::new();
+            for (_, source_path, _) in &fallback_keys {
+                if seen_paths.insert(source_path.clone()) {
+                    unique_paths.push(source_path.clone());
+                }
+            }
+            for chunk in unique_paths.chunks(CHUNK_SIZE) {
+                let placeholders = sql_placeholders(chunk.len());
+                let sql = format!(
+                    "SELECT c.id,
+                            c.source_path,
+                            COALESCE(c.source_id, ''),
+                            COALESCE(c.origin_host, ''),
+                            COALESCE(s.kind, '')
+                     FROM conversations c
+                     LEFT JOIN sources s ON c.source_id = s.id
+                     WHERE c.source_path IN ({placeholders})
+                     ORDER BY c.id"
+                );
+                let params = chunk
+                    .iter()
+                    .map(|path| ParamValue::from(path.clone()))
+                    .collect::<Vec<_>>();
+                let rows: Vec<(i64, String, String, String, String)> =
+                    franken_query_map_collect_retry(conn, &sql, &params, |row| {
+                        Ok((
+                            row.get_typed(0)?,
+                            row.get_typed(1)?,
+                            row.get_typed(2)?,
+                            row.get_typed(3)?,
+                            row.get_typed(4)?,
+                        ))
+                    })?;
+                for (conversation_id, source_path, raw_source_id, origin_host, origin_kind) in rows
+                {
+                    let normalized_source_id = normalized_search_hit_source_id_parts(
+                        &raw_source_id,
+                        &origin_kind,
+                        (!origin_host.trim().is_empty()).then_some(origin_host.as_str()),
+                    );
+                    fallback_conv_ids
+                        .entry((normalized_source_id, source_path))
+                        .or_default()
+                        .push(conversation_id);
+                }
+            }
+        }
+
+        let mut wanted_by_conv: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for &(conversation_id, line_idx) in &exact_keys {
+            wanted_by_conv
+                .entry(conversation_id)
+                .or_default()
+                .insert(line_idx);
+        }
+        for (source_id, source_path, line_idx) in &fallback_keys {
+            if let Some(conv_ids) = fallback_conv_ids.get(&(source_id.clone(), source_path.clone()))
+            {
+                for &conversation_id in conv_ids {
+                    wanted_by_conv
+                        .entry(conversation_id)
+                        .or_default()
+                        .insert(*line_idx);
+                }
+            }
+        }
+
+        let mut conv_ids: Vec<i64> = wanted_by_conv.keys().copied().collect();
+        conv_ids.sort_unstable();
+
+        let mut conv_meta_by_id: HashMap<i64, ConvRootMeta> =
+            HashMap::with_capacity(conv_ids.len());
+        let ext_id_expr = schema_cols.conv_external_id_expr();
+        let meta_json_expr = schema_cols.conv_metadata_json_expr();
+        let meta_bin_expr = schema_cols.conv_metadata_bin_expr();
+        for chunk in conv_ids.chunks(CHUNK_SIZE) {
+            let rowids = sql_rowid_literal_list(chunk);
+            let sql = format!(
+                "SELECT c.id,
+                        COALESCE(a.slug, ''),
+                        COALESCE(c.source_path, ''),
+                        {ext_id_expr},
+                        {meta_json_expr},
+                        {meta_bin_expr},
+                        COALESCE(c.source_id, ''),
+                        c.origin_host,
+                        s.kind
+                 FROM conversations c
+                 LEFT JOIN agents a ON c.agent_id = a.id
+                 LEFT JOIN sources s ON c.source_id = s.id
+                 WHERE c.id IN ({rowids})"
+            );
+            let rows: Vec<ConvRootRow> = franken_query_map_collect_retry(conn, &sql, &[], |row| {
+                Ok(ConvRootRow {
+                    conversation_id: row.get_typed(0)?,
+                    agent: row.get_typed(1)?,
+                    source_path: row.get_typed(2)?,
+                    external_id: row.get_typed(3)?,
+                    metadata_json: row.get_typed(4)?,
+                    metadata_bin: row.get_typed(5)?,
+                    raw_source_id: row.get_typed(6)?,
+                    origin_host: row.get_typed(7)?,
+                    raw_origin_kind: row.get_typed(8)?,
+                })
+            })?;
+            for ConvRootRow {
+                conversation_id,
+                agent,
+                source_path,
+                external_id,
+                metadata_json,
+                metadata_bin,
+                raw_source_id,
+                origin_host,
+                raw_origin_kind,
+            } in rows
+            {
+                let source_id = normalized_search_hit_source_id_parts(
+                    &raw_source_id,
+                    raw_origin_kind.as_deref().unwrap_or_default(),
+                    origin_host.as_deref(),
+                );
+                let origin_kind =
+                    normalized_search_hit_origin_kind(&source_id, raw_origin_kind.as_deref())
+                        .to_string();
+                let metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                    metadata_json.as_deref(),
+                    metadata_bin.as_deref(),
+                );
+                conv_meta_by_id.insert(
+                    conversation_id,
+                    ConvRootMeta {
+                        agent,
+                        source_path,
+                        external_id,
+                        metadata,
+                        origin_kind,
+                    },
+                );
+            }
+        }
+
+        let mut msg_meta_by_key: HashMap<(i64, i64), (String, Option<serde_json::Value>)> =
+            HashMap::new();
+        let role_expr = schema_cols.msg_role_expr(true);
+        let extra_json_expr = schema_cols.msg_extra_json_expr(true);
+        let extra_bin_expr = schema_cols.msg_extra_bin_expr(true);
+        for conversation_id in &conv_ids {
+            let Some(indices) = wanted_by_conv.get(conversation_id) else {
+                continue;
+            };
+            let mut sorted_indices: Vec<i64> = indices.iter().copied().collect();
+            sorted_indices.sort_unstable();
+            for idx_chunk in sorted_indices.chunks(IDX_CHUNK_SIZE) {
+                let placeholders = sql_placeholders(idx_chunk.len());
+                let sql = format!(
+                    "SELECT m.conversation_id, m.idx, {role_expr}, {extra_json_expr}, {extra_bin_expr}
+                     FROM messages m
+                     WHERE m.conversation_id = ? AND m.idx IN ({placeholders})"
+                );
+                let mut params = Vec::with_capacity(idx_chunk.len() + 1);
+                params.push(ParamValue::from(*conversation_id));
+                params.extend(idx_chunk.iter().copied().map(ParamValue::from));
+                let rows: Vec<MsgRootRow> =
+                    franken_query_map_collect_retry(conn, &sql, &params, |row| {
+                        Ok(MsgRootRow {
+                            conversation_id: row.get_typed(0)?,
+                            idx: row.get_typed(1)?,
+                            role: row.get_typed(2)?,
+                            extra_json: row.get_typed(3)?,
+                            extra_bin: row.get_typed(4)?,
+                        })
+                    })?;
+                for MsgRootRow {
+                    conversation_id: cid,
+                    idx,
+                    role,
+                    extra_json,
+                    extra_bin,
+                } in rows
+                {
+                    let extra = crate::storage::sqlite::decode_json_or_msgpack(
+                        extra_json.as_deref(),
+                        extra_bin.as_deref(),
+                    );
+                    msg_meta_by_key.insert((cid, idx), (role, extra));
+                }
+            }
+        }
+
+        let mut opencode_parents = crate::connectors::opencode::OpenCodeParentCache::default();
+        let mut matches_root_prompt = |conversation_id: i64, line_idx: i64| -> bool {
+            let Some(conv) = conv_meta_by_id.get(&conversation_id) else {
+                return false;
+            };
+            let Some((role, extra)) = msg_meta_by_key.get(&(conversation_id, line_idx)) else {
+                return false;
+            };
+            is_root_human_prompt_record(
+                &RootPromptMessageRecord {
+                    agent: &conv.agent,
+                    role,
+                    source_path: &conv.source_path,
+                    origin_kind: &conv.origin_kind,
+                    external_id: conv.external_id.as_deref(),
+                    conv_metadata: conv.metadata.as_ref(),
+                    msg_extra: extra.as_ref(),
+                },
+                &mut opencode_parents,
+            )
+        };
+
+        hits.retain(|hit| {
+            let Some(line_idx) = hit
+                .line_number
+                .and_then(|line| line.checked_sub(1))
+                .and_then(|line| i64::try_from(line).ok())
+            else {
+                return false;
+            };
+            if let Some(conversation_id) = hit.conversation_id {
+                return matches_root_prompt(conversation_id, line_idx);
+            }
+            fallback_conv_ids
+                .get(&(hit.source_id.clone(), hit.source_path.clone()))
+                .is_some_and(|conv_ids| {
+                    conv_ids
+                        .iter()
+                        .any(|&conversation_id| matches_root_prompt(conversation_id, line_idx))
+                })
+        });
+
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn postprocess_hits_page(
         &self,
@@ -8117,18 +8688,21 @@ impl SearchClient {
         limit: usize,
         offset: usize,
         field_mask: FieldMask,
-    ) -> (usize, Vec<SearchHit>) {
+    ) -> Result<(usize, Vec<SearchHit>)> {
         if remote_source_filter_is_post_applied(&filters.source_filter) {
             hits.retain(|hit| hit.origin_kind != crate::sources::provenance::LOCAL_SOURCE_ID);
         }
-        postprocess_hits_page_core(
+        if filters.root_prompts_only {
+            self.filter_hits_to_root_prompts(&mut hits)?;
+        }
+        Ok(postprocess_hits_page_core(
             hits,
             noise_query,
             &filters.session_paths,
             limit,
             offset,
             field_mask,
-        )
+        ))
     }
 
     /// Search with automatic wildcard fallback for sparse results.
@@ -9061,9 +9635,9 @@ impl SearchClient {
 
         let prefix_only = is_prefix_only(sanitized_query);
         let top_docs = execute_query_with_bounded_exact_count(reader, &q, limit, offset)?;
-        // With the remote selection applied after hydration the engine count
-        // covers every origin, so it is no longer an exact total for the page.
-        let tantivy_total_count = if remote_post_filter {
+        // With post-hydration selection applied, the engine count covers
+        // unfiltered rows, so it is no longer an exact total for the page.
+        let tantivy_total_count = if remote_post_filter || filters.root_prompts_only {
             None
         } else {
             top_docs.total_count
@@ -9527,7 +10101,11 @@ impl SearchClient {
         (sql, params)
     }
 
-    fn sqlite_fts5_message_hydrate_query(message_ids: &[i64], field_mask: FieldMask) -> String {
+    fn sqlite_fts5_message_hydrate_query(
+        message_ids: &[i64],
+        field_mask: FieldMask,
+        root_cols: Option<RootPromptSchemaCols>,
+    ) -> String {
         let title_expr = if field_mask.wants_title() {
             "COALESCE(c.title, '')"
         } else {
@@ -9536,6 +10114,18 @@ impl SearchClient {
         let content_expr = "COALESCE(m.content, '')";
         let normalized_source_sql =
             normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
+        let (role_expr, extra_json_expr, extra_bin_expr, meta_json_expr, meta_bin_expr, ext_expr) =
+            match root_cols {
+                Some(cols) => (
+                    cols.msg_role_expr(true),
+                    cols.msg_extra_json_expr(true),
+                    cols.msg_extra_bin_expr(true),
+                    cols.conv_metadata_json_expr(),
+                    cols.conv_metadata_bin_expr(),
+                    cols.conv_external_id_expr(),
+                ),
+                None => ("''", "NULL", "NULL", "NULL", "NULL", "NULL"),
+            };
         // Literal rowid list: avoids the parameterized IN scan used by
         // FrankenSQLite through 0.3.17 (see `sql_rowid_literal_list`).
         let rowids = sql_rowid_literal_list(message_ids);
@@ -9552,7 +10142,13 @@ impl SearchClient {
                     c.id,
                     {normalized_source_sql},
                     c.origin_host,
-                    s.kind
+                    s.kind,
+                    {role_expr},
+                    {extra_json_expr},
+                    {extra_bin_expr},
+                    {meta_json_expr},
+                    {meta_bin_expr},
+                    {ext_expr}
              FROM messages m
              JOIN conversations c ON m.conversation_id = c.id
              LEFT JOIN sources s ON c.source_id = s.id
@@ -9576,6 +10172,7 @@ impl SearchClient {
             || filters.created_to.is_some()
             || !filters.source_filter.is_all()
             || !filters.session_paths.is_empty()
+            || filters.root_prompts_only
     }
 
     fn sqlite_fts5_hit_matches_filters(hit: &SearchHit, filters: &SearchFilters) -> bool {
@@ -9736,6 +10333,7 @@ impl SearchClient {
             session_paths.as_slice(),
             None,
             scan_page_rows,
+            filters.root_prompts_only.then(RootPromptSchemaCols::full),
         )
     }
 
@@ -9744,9 +10342,22 @@ impl SearchClient {
         session_paths: &[&str],
         after_message_id: Option<i64>,
         scan_page_rows: usize,
+        root_cols: Option<RootPromptSchemaCols>,
     ) -> (String, Vec<ParamValue>) {
         let normalized_source_sql =
             normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
+        let (role_expr, extra_json_expr, extra_bin_expr, meta_json_expr, meta_bin_expr, ext_expr) =
+            match root_cols {
+                Some(cols) => (
+                    cols.msg_role_expr(true),
+                    cols.msg_extra_json_expr(true),
+                    cols.msg_extra_bin_expr(true),
+                    cols.conv_metadata_json_expr(),
+                    cols.conv_metadata_bin_expr(),
+                    cols.conv_external_id_expr(),
+                ),
+                None => ("''", "NULL", "NULL", "NULL", "NULL", "NULL"),
+            };
 
         let mut sql = format!(
             "SELECT m.id,
@@ -9760,7 +10371,13 @@ impl SearchClient {
                     c.id,
                     {normalized_source_sql},
                     c.origin_host,
-                    s.kind
+                    s.kind,
+                    {role_expr},
+                    {extra_json_expr},
+                    {extra_bin_expr},
+                    {meta_json_expr},
+                    {meta_bin_expr},
+                    {ext_expr}
              FROM messages m
              JOIN conversations c ON m.conversation_id = c.id
              LEFT JOIN sources s ON c.source_id = s.id
@@ -9824,6 +10441,10 @@ impl SearchClient {
             }
         }
 
+        if filters.root_prompts_only && root_cols.is_some_and(|cols| cols.msg_role) {
+            sql.push_str(" AND LOWER(TRIM(COALESCE(m.role, ''))) = 'user'");
+        }
+
         if let Some(after_message_id) = after_message_id {
             sql.push_str(" AND m.id > ?");
             params.push(ParamValue::from(after_message_id));
@@ -9840,8 +10461,8 @@ impl SearchClient {
         row: SqliteFtsMessageRow,
         scan_query: &SqliteMessageScanQuery,
         request: SqliteMessageScanRequest<'_>,
-    ) -> Option<(i64, SearchHit)> {
-        let (
+    ) -> Option<SqliteMessageScanCandidate> {
+        let SqliteFtsMessageRow {
             message_id,
             title,
             content,
@@ -9854,7 +10475,23 @@ impl SearchClient {
             raw_source_id,
             origin_host,
             raw_origin_kind,
-        ) = row;
+            role,
+            msg_extra_json,
+            msg_extra_bin,
+            conv_metadata_json,
+            conv_metadata_bin,
+            external_id,
+        } = row;
+
+        if request.filters.root_prompts_only {
+            let msg_extra = crate::storage::sqlite::decode_json_or_msgpack(
+                msg_extra_json.as_deref(),
+                msg_extra_bin.as_deref(),
+            );
+            if !message_is_human_prompt(&agent, &role, msg_extra.as_ref()) {
+                return None;
+            }
+        }
 
         // The primary CASS lexical query targets title/content; agent,
         // workspace, and source are filters rather than searchable text.
@@ -9911,7 +10548,20 @@ impl SearchClient {
             origin_host,
         };
 
-        Self::sqlite_fts5_hit_matches_filters(&hit, request.filters).then_some((message_id, hit))
+        Self::sqlite_fts5_hit_matches_filters(&hit, request.filters).then(|| {
+            let root_check = request.filters.root_prompts_only.then(|| {
+                let conv_metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                    conv_metadata_json.as_deref(),
+                    conv_metadata_bin.as_deref(),
+                );
+                (external_id, conv_metadata)
+            });
+            SqliteMessageScanCandidate {
+                message_id,
+                hit,
+                root_check,
+            }
+        })
     }
 
     fn trim_sqlite_message_scan_hits(
@@ -9989,6 +10639,11 @@ impl SearchClient {
         }
 
         let mut scored_hits = Vec::with_capacity(retained_hit_count.min(request.scan_page_rows));
+        let mut opencode_parents = crate::connectors::opencode::OpenCodeParentCache::default();
+        let root_cols = request
+            .filters
+            .root_prompts_only
+            .then(|| RootPromptSchemaCols::detect_conn(conn));
         let session_path_chunks = if session_paths.is_empty() {
             vec![session_paths.as_slice()]
         } else {
@@ -10002,25 +10657,32 @@ impl SearchClient {
                     session_path_chunk,
                     after_message_id,
                     request.scan_page_rows,
+                    root_cols,
                 );
                 // Drop decoded nonmatches while mapping the engine's page.
                 // Keep their IDs for keyset progress through empty pages.
                 let page_rows = franken_query_map_collect_retry(conn, &sql, &params, |row| {
                     let message_id = row.get_typed(0)?;
-                    let message = (
+                    let message = SqliteFtsMessageRow {
                         message_id,
-                        row.get_typed(1)?,
-                        row.get_typed(2)?,
-                        row.get_typed(3)?,
-                        row.get_typed(4)?,
-                        row.get_typed(5)?,
-                        row.get_typed(6)?,
-                        row.get_typed(7)?,
-                        row.get_typed(8)?,
-                        row.get_typed(9)?,
-                        row.get_typed(10)?,
-                        row.get_typed(11)?,
-                    );
+                        title: row.get_typed(1)?,
+                        content: row.get_typed(2)?,
+                        agent: row.get_typed(3)?,
+                        workspace: row.get_typed(4)?,
+                        source_path: row.get_typed(5)?,
+                        created_at: row.get_typed(6)?,
+                        idx: row.get_typed(7)?,
+                        conversation_id: row.get_typed(8)?,
+                        raw_source_id: row.get_typed(9)?,
+                        origin_host: row.get_typed(10)?,
+                        raw_origin_kind: row.get_typed(11)?,
+                        role: row.get_typed(12)?,
+                        msg_extra_json: row.get_typed(13)?,
+                        msg_extra_bin: row.get_typed(14)?,
+                        conv_metadata_json: row.get_typed(15)?,
+                        conv_metadata_bin: row.get_typed(16)?,
+                        external_id: row.get_typed(17)?,
+                    };
                     Ok((
                         message_id,
                         Self::sqlite_message_scan_row_to_hit(message, &scan_query, request),
@@ -10028,7 +10690,26 @@ impl SearchClient {
                 })?;
                 let page_len = page_rows.len();
                 let next_after_message_id = page_rows.last().map(|(id, _)| *id);
-                scored_hits.extend(page_rows.into_iter().filter_map(|(_, hit)| hit));
+                scored_hits.extend(page_rows.into_iter().filter_map(|(_, entry)| {
+                    let SqliteMessageScanCandidate {
+                        message_id: id,
+                        hit,
+                        root_check,
+                    } = entry?;
+                    if let Some((external_id, conv_metadata)) = root_check
+                        && !conversation_is_root_session(
+                            &hit.agent,
+                            &hit.source_path,
+                            &hit.origin_kind,
+                            external_id.as_deref(),
+                            conv_metadata.as_ref(),
+                            &mut opencode_parents,
+                        )
+                    {
+                        return None;
+                    }
+                    Some((id, hit))
+                }));
                 if scored_hits.len() > retained_hit_count {
                     Self::trim_sqlite_message_scan_hits(&mut scored_hits, retained_hit_count);
                 }
@@ -10180,6 +10861,11 @@ impl SearchClient {
             request.limit
         };
         let mut hits = Vec::new();
+        let mut opencode_parents = crate::connectors::opencode::OpenCodeParentCache::default();
+        let root_cols = request
+            .filters
+            .root_prompts_only
+            .then(|| RootPromptSchemaCols::detect_tx(snapshot));
         loop {
             let (rank_sql, rank_params) = Self::sqlite_fts5_rank_query(
                 fts_query,
@@ -10202,29 +10888,36 @@ impl SearchClient {
             }
             for rank_chunk in Self::sqlite_fts5_hydrate_row_chunks(&ranked_rows) {
                 let ids: Vec<i64> = rank_chunk.iter().map(|(id, _)| *id).collect();
-                let hydrate_sql = Self::sqlite_fts5_message_hydrate_query(&ids, request.field_mask);
+                let hydrate_sql =
+                    Self::sqlite_fts5_message_hydrate_query(&ids, request.field_mask, root_cols);
                 let rows: Vec<SqliteFtsMessageRow> =
                     snapshot.query_map_collect(&hydrate_sql, &[], |row| {
-                        Ok((
-                            row.get_typed(0)?,
-                            row.get_typed(1)?,
-                            row.get_typed(2)?,
-                            row.get_typed(3)?,
-                            row.get_typed(4)?,
-                            row.get_typed(5)?,
-                            row.get_typed(6)?,
-                            row.get_typed(7)?,
-                            row.get_typed(8)?,
-                            row.get_typed(9)?,
-                            row.get_typed(10)?,
-                            row.get_typed(11)?,
-                        ))
+                        Ok(SqliteFtsMessageRow {
+                            message_id: row.get_typed(0)?,
+                            title: row.get_typed(1)?,
+                            content: row.get_typed(2)?,
+                            agent: row.get_typed(3)?,
+                            workspace: row.get_typed(4)?,
+                            source_path: row.get_typed(5)?,
+                            created_at: row.get_typed(6)?,
+                            idx: row.get_typed(7)?,
+                            conversation_id: row.get_typed(8)?,
+                            raw_source_id: row.get_typed(9)?,
+                            origin_host: row.get_typed(10)?,
+                            raw_origin_kind: row.get_typed(11)?,
+                            role: row.get_typed(12)?,
+                            msg_extra_json: row.get_typed(13)?,
+                            msg_extra_bin: row.get_typed(14)?,
+                            conv_metadata_json: row.get_typed(15)?,
+                            conv_metadata_bin: row.get_typed(16)?,
+                            external_id: row.get_typed(17)?,
+                        })
                     })?;
                 let mut canonical: HashMap<_, _> =
-                    rows.into_iter().map(|row| (row.0, row)).collect();
+                    rows.into_iter().map(|row| (row.message_id, row)).collect();
                 for (id, bm25_score) in rank_chunk {
-                    let (
-                        _,
+                    let SqliteFtsMessageRow {
+                        message_id: _,
                         title,
                         content,
                         agent,
@@ -10236,7 +10929,13 @@ impl SearchClient {
                         raw_source_id,
                         origin_host,
                         raw_origin_kind,
-                    ) = canonical
+                        role,
+                        msg_extra_json,
+                        msg_extra_bin,
+                        conv_metadata_json,
+                        conv_metadata_bin,
+                        external_id,
+                    } = canonical
                         .remove(id)
                         .context("FTS candidate has no canonical message")?;
                     let source_id = normalized_search_hit_source_id_parts(
@@ -10246,6 +10945,30 @@ impl SearchClient {
                     );
                     let origin_kind =
                         normalized_search_hit_origin_kind(&source_id, raw_origin_kind.as_deref());
+                    if request.filters.root_prompts_only {
+                        let conv_metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                            conv_metadata_json.as_deref(),
+                            conv_metadata_bin.as_deref(),
+                        );
+                        let msg_extra = crate::storage::sqlite::decode_json_or_msgpack(
+                            msg_extra_json.as_deref(),
+                            msg_extra_bin.as_deref(),
+                        );
+                        if !is_root_human_prompt_record(
+                            &RootPromptMessageRecord {
+                                agent: &agent,
+                                role: &role,
+                                source_path: &source_path,
+                                origin_kind: &origin_kind,
+                                external_id: external_id.as_deref(),
+                                conv_metadata: conv_metadata.as_ref(),
+                                msg_extra: msg_extra.as_ref(),
+                            },
+                            &mut opencode_parents,
+                        ) {
+                            continue;
+                        }
+                    }
                     let line_number = idx
                         .and_then(|i| usize::try_from(i).ok())
                         .map(|i| i.saturating_add(1));
@@ -10358,6 +11081,8 @@ impl SearchClient {
             source_id: String,
             origin_kind: String,
             origin_host: Option<String>,
+            external_id: Option<String>,
+            metadata: Option<serde_json::Value>,
         }
 
         let order = if newest_first { "DESC" } else { "ASC" };
@@ -10365,6 +11090,18 @@ impl SearchClient {
             "c.title"
         } else {
             "''"
+        };
+        let root_cols = filters
+            .root_prompts_only
+            .then(|| RootPromptSchemaCols::detect_conn(conn));
+        let root_meta_expr = match root_cols {
+            Some(cols) => format!(
+                "{}, {}, {}",
+                cols.conv_external_id_expr(),
+                cols.conv_metadata_json_expr(),
+                cols.conv_metadata_bin_expr()
+            ),
+            None => "NULL, NULL, NULL".to_string(),
         };
         // Empty-query browsing is conversation-oriented. Do not join and sort
         // the full messages table: V17 deliberately removed the global
@@ -10381,7 +11118,7 @@ impl SearchClient {
             "SELECT c.id, {title_expr}, \
                  COALESCE((SELECT a.slug FROM agents a WHERE a.id = c.agent_id), 'unknown'), \
                  w.path, c.source_path, {browse_created_at_sql}, {last_message_idx_sql}, \
-                 {normalized_source_sql}, c.origin_host, s.kind
+                 {normalized_source_sql}, c.origin_host, s.kind, {root_meta_expr}
              FROM conversations c
              LEFT JOIN conversation_tail_state ts ON ts.conversation_id = c.id
              LEFT JOIN workspaces w ON c.workspace_id = w.id
@@ -10485,6 +11222,13 @@ impl SearchClient {
                     .unwrap_or_else(default_source_id);
                 let origin_host: Option<String> = row.get_typed(8)?;
                 let raw_origin_kind: Option<String> = row.get_typed(9)?;
+                let external_id: Option<String> = row.get_typed(10)?;
+                let metadata_json: Option<String> = row.get_typed(11)?;
+                let metadata_bin: Option<Vec<u8>> = row.get_typed(12)?;
+                let metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                    metadata_json.as_deref(),
+                    metadata_bin.as_deref(),
+                );
                 let source_id = normalized_search_hit_source_id_parts(
                     raw_source_id.as_str(),
                     raw_origin_kind.as_deref().unwrap_or_default(),
@@ -10506,9 +11250,159 @@ impl SearchClient {
                     source_id,
                     origin_kind,
                     origin_host,
+                    external_id,
+                    metadata,
                 })
             })
         };
+
+        struct BrowseRootMessageRow {
+            content: String,
+            created_at: Option<i64>,
+            idx: Option<i64>,
+            role: String,
+            extra_json: Option<String>,
+            extra_bin: Option<Vec<u8>>,
+        }
+
+        let mut hits = Vec::with_capacity(limit);
+        if let Some(cols) = root_cols {
+            let mut opencode_parents = crate::connectors::opencode::OpenCodeParentCache::default();
+            let mut skip = offset;
+            let role_expr = cols.msg_role_expr(false);
+            let extra_json_expr = cols.msg_extra_json_expr(false);
+            let extra_bin_expr = cols.msg_extra_bin_expr(false);
+            let role_clause = if cols.msg_role {
+                " AND LOWER(TRIM(COALESCE(role, ''))) = 'user'"
+            } else {
+                ""
+            };
+            let user_msg_sql = format!(
+                "SELECT content, created_at, idx, {role_expr}, {extra_json_expr}, {extra_bin_expr}
+                 FROM messages
+                 WHERE conversation_id = ?1{role_clause}
+                 ORDER BY idx {order}"
+            );
+            let mut process_candidates = |batch: Vec<ConversationTailCandidate>| -> Result<bool> {
+                for candidate in batch {
+                    if !conversation_is_root_session(
+                        &candidate.agent,
+                        &candidate.source_path,
+                        &candidate.origin_kind,
+                        candidate.external_id.as_deref(),
+                        candidate.metadata.as_ref(),
+                        &mut opencode_parents,
+                    ) {
+                        continue;
+                    }
+                    let msg_rows: Vec<BrowseRootMessageRow> = snapshot.query_map_collect(
+                        &user_msg_sql,
+                        &[ParamValue::from(candidate.conversation_id)],
+                        |row: &crate::franken_sync::Row| {
+                            Ok(BrowseRootMessageRow {
+                                content: row.get_typed(0)?,
+                                created_at: row.get_typed(1)?,
+                                idx: row.get_typed(2)?,
+                                role: row.get_typed(3)?,
+                                extra_json: row.get_typed(4)?,
+                                extra_bin: row.get_typed(5)?,
+                            })
+                        },
+                    )?;
+                    let Some(BrowseRootMessageRow {
+                        content: raw_content,
+                        created_at: message_created_at,
+                        idx,
+                        ..
+                    }) = msg_rows.into_iter().find(|msg| {
+                        let extra = crate::storage::sqlite::decode_json_or_msgpack(
+                            msg.extra_json.as_deref(),
+                            msg.extra_bin.as_deref(),
+                        );
+                        message_is_human_prompt(&candidate.agent, &msg.role, extra.as_ref())
+                    })
+                    else {
+                        continue;
+                    };
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let created_at = message_created_at.or(candidate.browse_created_at);
+                    let line_number = idx
+                        .and_then(|i| usize::try_from(i).ok())
+                        .map(|i| i.saturating_add(1));
+                    let snippet = if field_mask.wants_snippet() {
+                        snippet_from_content(&raw_content)
+                    } else {
+                        String::new()
+                    };
+                    let content_hash = stable_hit_hash(
+                        &raw_content,
+                        &candidate.source_path,
+                        line_number,
+                        created_at,
+                    );
+                    let hit = SearchHit {
+                        title: candidate.title,
+                        snippet,
+                        content: raw_content,
+                        content_hash,
+                        conversation_id: Some(candidate.conversation_id),
+                        score: 0.0,
+                        source_path: candidate.source_path,
+                        agent: candidate.agent,
+                        workspace: candidate.workspace,
+                        workspace_original: None,
+                        created_at,
+                        line_number,
+                        match_type: MatchType::Exact,
+                        source_id: candidate.source_id,
+                        origin_kind: candidate.origin_kind,
+                        origin_host: candidate.origin_host,
+                    };
+                    hits.push(project_hit_content(hit, field_mask));
+                    if hits.len() == limit {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+
+            if limit > 0 {
+                if paths.len() <= path_capacity {
+                    let batch_size = limit.saturating_add(offset).clamp(32, 256);
+                    let mut conv_offset = 0usize;
+                    loop {
+                        let batch = query_page(&paths, batch_size, conv_offset)?;
+                        let batch_len = batch.len();
+                        if process_candidates(batch)? || batch_len < batch_size {
+                            break;
+                        }
+                        conv_offset = conv_offset.saturating_add(batch_len);
+                    }
+                } else {
+                    let window = limit.saturating_add(offset).saturating_mul(4).max(256);
+                    let mut merged = Vec::new();
+                    for chunk in paths.chunks(path_capacity) {
+                        merged.extend(query_page(chunk, window, 0)?);
+                        merged.sort_unstable_by(|left, right| {
+                            let date = left.browse_created_at.cmp(&right.browse_created_at);
+                            let id = left.conversation_id.cmp(&right.conversation_id);
+                            left.browse_created_at
+                                .is_none()
+                                .cmp(&right.browse_created_at.is_none())
+                                .then(if newest_first { date.reverse() } else { date })
+                                .then(if newest_first { id.reverse() } else { id })
+                        });
+                        merged.truncate(window);
+                    }
+                    let _ = process_candidates(merged)?;
+                }
+            }
+            snapshot.rollback()?;
+            return Ok(hits);
+        }
 
         let candidates = if paths.len() <= path_capacity {
             query_page(&paths, limit, offset)?
@@ -10533,7 +11427,6 @@ impl SearchClient {
             merged.into_iter().skip(offset).collect()
         };
 
-        let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let exact_tail_sql = candidate.last_message_idx.map(|_| {
                 "SELECT content, created_at, idx
@@ -11015,6 +11908,9 @@ fn filters_fingerprint(filters: &SearchFilters) -> String {
         let mut v: Vec<_> = filters.session_paths.iter().cloned().collect();
         v.sort();
         parts.push(format!("sp:{v:?}"));
+    }
+    if filters.root_prompts_only {
+        parts.push("rp:1".to_string());
     }
     parts.join("|")
 }
@@ -11893,6 +12789,7 @@ public: sibling' WHERE id = 13;"#,
             created_to: Some(2500),
             source_filter: SourceFilter::Local,
             session_paths: HashSet::from(["/archive/shared.sqlite".to_string()]),
+            root_prompts_only: false,
         };
         let context = client.pack_answer_context(std::slice::from_ref(&anchor), &allowed)?;
         assert_eq!(
@@ -16484,7 +17381,8 @@ public: sibling' WHERE id = 13;"#,
             },
             SqliteFtsMatchMode::Table,
         );
-        let hydrate_sql = SearchClient::sqlite_fts5_message_hydrate_query(&[1, 2], FieldMask::FULL);
+        let hydrate_sql =
+            SearchClient::sqlite_fts5_message_hydrate_query(&[1, 2], FieldMask::FULL, None);
 
         assert!(
             !rank_sql.contains("fts_messages.content") && !rank_sql.contains("m.content"),
@@ -17644,6 +18542,7 @@ public: sibling' WHERE id = 13;"#,
             created_to: Some(20),
             source_filter: SourceFilter::SourceId("remote-a".to_string()),
             session_paths: HashSet::from(["/tmp/session.jsonl".to_string()]),
+            root_prompts_only: false,
         };
         let (sql, params) = SearchClient::sqlite_message_scan_query_sql(&filters, 7);
         assert_eq!(sql.matches("COALESCE(m.content, '')").count(), 1);
@@ -17728,6 +18627,7 @@ public: sibling' WHERE id = 13;"#,
             created_to: Some(60),
             source_filter: SourceFilter::SourceId("LOCAL".to_string()),
             session_paths: HashSet::from(["/tmp/target.jsonl".to_string()]),
+            root_prompts_only: false,
         };
         let client = cass_layer_b_test_client(None);
 
@@ -18234,7 +19134,7 @@ public: sibling' WHERE id = 13;"#,
             2,
             0,
             FieldMask::new(false, true, true, true),
-        );
+        )?;
         assert_eq!(projected.len(), 2);
         assert!(projected.iter().all(|hit| hit.content.is_empty()));
 

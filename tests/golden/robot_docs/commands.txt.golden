@@ -22,6 +22,7 @@ commands:
     --aggregate F1,F2 Server-side aggregation by fields (agent,workspace,date,match_type)
                       Returns buckets with counts. Reduces tokens by ~99% for overview queries
     --mode lexical|semantic|hybrid  Search mode (default: hybrid; hybrid fails open to lexical when semantic assets are unavailable)
+    --root-prompts    Filter to root-session human prompts only (exclude synthetic/generated messages, non-user roles, and child/subagent sessions)
     --no-maintenance  Strict read-only search: never joins/spawns index maintenance or a daemon; conflicts with --refresh and --daemon
     --robot-meta     Include readiness, requested/realized mode, semantic refinement, fallback tier/reason, cursor, and timing metadata
   cass pack <query> [--robot] [--max-tokens N] [--limit N]
@@ -73,6 +74,8 @@ commands:
                     Add --rebuild-profile bounded for a single-core, low-memory lexical rebuild of a wedged or
                     memory-starved archive; explicit CASS_TANTIVY_REBUILD_* values still win, and --json
                     reports the values used under rebuild_profile.
+                    Add --reconcile-sources (with --full or --watch-once <path>) to reconcile deferred sources whose
+                    current transcript projection differs from archived canonical rows (only complete, inactive files).
                     From another shell: `cass status --json` shows live progress.
   cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]
   cass capabilities [--json]   First-stop self-description: workflows, mistake recoveries, commands, flags, exit codes, env vars, limits.

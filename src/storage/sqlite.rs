@@ -1566,6 +1566,25 @@ fn deserialize_msgpack_to_json(bytes: &[u8]) -> serde_json::Value {
     })
 }
 
+/// Decode a JSON/MessagePack column pair (`metadata_json` + `metadata_bin` or
+/// `extra_json` + `extra_bin`), preferring the modern MessagePack binary column
+/// over the legacy JSON text column.
+pub(crate) fn decode_json_or_msgpack(
+    json_text: Option<&str>,
+    bin: Option<&[u8]>,
+) -> Option<serde_json::Value> {
+    if let Some(bytes) = bin
+        && !bytes.is_empty()
+        && let Ok(value) = rmp_serde::from_slice::<serde_json::Value>(bytes)
+    {
+        return Some(value);
+    }
+    json_text
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+}
+
 /// Read metadata from a frankensqlite Row, preferring binary (msgpack) over JSON.
 fn franken_read_metadata_compat(
     row: &FrankenRow,
@@ -1823,26 +1842,48 @@ fn semantic_parent_digest(
     native_extra: impl FnOnce() -> Result<serde_json::Value>,
 ) -> Result<(i64, [u8; 32])> {
     use crate::franken_sync::compat::FromSqliteValue;
-    let message_id = i64::from_sqlite_value(numbers[0])?;
+    let message_id = match numbers[0] {
+        SqliteValue::Integer(value) => *value,
+        other => i64::from_sqlite_value(other)?,
+    };
     anyhow::ensure!(message_id > 0, "nonpositive canonical semantic message ID");
     let mut hash = Sha256::new();
     hash.update(b"cass-semantic-parent-v1\0");
     for number in numbers {
-        let value = Option::<i64>::from_sqlite_value(number)?;
+        let value = match number {
+            SqliteValue::Null => None,
+            SqliteValue::Integer(v) => Some(*v),
+            other => Option::<i64>::from_sqlite_value(other)?,
+        };
         hash_semantic_parent_field(
             &mut hash,
             value.map(i64::to_le_bytes).as_ref().map(|v| v.as_slice()),
         );
     }
     for field in text {
-        let value = Option::<String>::from_sqlite_value(field)?;
-        hash_semantic_parent_field(&mut hash, value.as_deref().map(str::as_bytes));
+        match field {
+            SqliteValue::Null => hash_semantic_parent_field(&mut hash, None),
+            SqliteValue::Text(value) => {
+                hash_semantic_parent_field(&mut hash, Some(value.as_bytes()))
+            }
+            other => {
+                let value = Option::<String>::from_sqlite_value(other)?;
+                hash_semantic_parent_field(&mut hash, value.as_deref().map(str::as_bytes));
+            }
+        }
     }
-    let agent_slug = Option::<String>::from_sqlite_value(text[3])?;
-    let native_identity = match agent_slug.as_deref() {
-        Some("codebuff") => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
-        Some("grok_bot") => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
-        _ => None,
+    let native_identity = match text[3] {
+        SqliteValue::Null => None,
+        SqliteValue::Text(slug) => match slug.as_ref() {
+            "codebuff" => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
+            "grok_bot" => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
+            _ => None,
+        },
+        other => match Option::<String>::from_sqlite_value(other)?.as_deref() {
+            Some("codebuff") => Some(codebuff_native_message_id(&native_extra()?)?.to_owned()),
+            Some("grok_bot") => Some(grok_bot_native_entry_id(&native_extra()?)?.to_owned()),
+            _ => None,
+        },
     };
     hash_semantic_parent_field(&mut hash, native_identity.as_deref().map(str::as_bytes));
     Ok((message_id, hash.finalize().into()))
@@ -2039,6 +2080,12 @@ const FTS_FALLBACK_REPAIR_PENDING_DETAIL_MAX_BYTES: usize = 400;
 /// streak length, and reset once a run completes without deferring.
 const LEXICAL_REPAIR_DEFERRED_COUNT_META_KEY: &str = "lexical_repair_deferred_consecutive_runs";
 const LEXICAL_REPAIR_DEFERRED_REASON_META_KEY: &str = "lexical_repair_deferred_reason";
+/// GH #593: persisted bounded summary of sources deferred for canonical
+/// reconciliation during the most recent non-watch index run, cleared once a
+/// full/broad scan finishes with zero deferred reconciliation sources.
+pub(crate) const CANONICAL_RECONCILIATION_DEFERRED_META_KEY: &str =
+    "canonical_reconciliation_deferred_v1";
+const CANONICAL_RECONCILIATION_DEFERRED_SAMPLE_MAX: usize = 20;
 const FTS_FRANKEN_REBUILD_GENERATION: i64 = 1;
 /// Rowid parity cannot certify content after an in-place canonical revision.
 const FTS_FRANKEN_CONTENT_REVISION_PENDING: i64 = -1;
@@ -6159,6 +6206,17 @@ impl FrankenStorage {
         )
     }
 
+    /// Open an independent read-only archive observer without ever running
+    /// dirty-WAL read-write checkpoint recovery or creating mutation locks on a
+    /// healthy archive. Uses strict read-only open first and falls back to
+    /// derived WAL-index recovery only on `BusyRecovery`.
+    pub(crate) fn open_readonly_observer(path: &Path) -> Result<Self> {
+        Self::open_applied_forget_inspection_with_timeout(
+            path,
+            DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT,
+        )
+    }
+
     fn open_applied_forget_inspection_with_timeout(path: &Path, timeout: Duration) -> Result<Self> {
         let path_str = path.to_string_lossy().to_string();
         let deadline = Instant::now() + timeout;
@@ -8325,6 +8383,19 @@ pub struct InsertOutcome {
     /// Existing messages need new derived workspace associations, paths or titles,
     /// not reinsertion. Provider metadata alone does not set this flag.
     pub workspace_changed: bool,
+    /// True when explicit `--reconcile-sources` replaced an archived
+    /// stable-prefix conversation's projection in place (GH #593).
+    pub source_prefix_reconciled: bool,
+}
+
+/// Bounded summary persisted in `meta` when sources are deferred pending
+/// canonical reconciliation (GH #593).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DeferredReconciliationSummary {
+    pub total_sources: usize,
+    pub by_connector: std::collections::BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_paths: Vec<String>,
 }
 
 /// A completed source observation committed with its final canonical batch.
@@ -17106,25 +17177,47 @@ impl FrankenStorage {
         let conv = normalized_conv.as_ref();
         self.ensure_source_for_conversation(conv)?;
         let defer_lexical_updates = defer_storage_lexical_updates_enabled();
-        let conversation_key = conversation_merge_key(agent_id, conv);
         let mut tx = self.conn.transaction()?;
-        let reconciled_conv = franken_reconcile_native_message_indices(&tx, agent_id, conv)?;
+        let resolved_conv = franken_resolve_pi_family_project_collision(&tx, agent_id, conv)?;
+        let reconciled_conv =
+            franken_reconcile_native_message_indices(&tx, agent_id, resolved_conv.as_ref())?;
         let conv = reconciled_conv.as_ref();
+        let conversation_key = conversation_merge_key(agent_id, conv);
         let existing = franken_find_existing_conversation_with_tail_by_key(
             &tx,
             &conversation_key,
             Some(conv),
         )?;
         if let Some(existing) = existing {
+            let prefix_reconciled = franken_reconcile_source_prefix_if_authorized(
+                self,
+                &tx,
+                agent_id,
+                workspace_id,
+                conv,
+                defer_lexical_updates,
+                false,
+            )?;
+            let tail_state = if prefix_reconciled.is_some() {
+                None
+            } else {
+                existing.tail_state
+            };
             let mut outcome = self.franken_append_messages_with_tail_in_tx(
                 &tx,
                 agent_id,
                 existing.id,
                 conv,
-                existing.tail_state,
+                tail_state,
                 defer_lexical_updates,
                 defer_analytics_updates,
             )?;
+            if prefix_reconciled.is_some() {
+                outcome
+                    .updated_indices
+                    .append(&mut outcome.inserted_indices);
+                outcome.source_prefix_reconciled = true;
+            }
             outcome.workspace_changed = franken_reconcile_provider_workspace(
                 &tx,
                 agent_id,
@@ -17269,6 +17362,7 @@ impl FrankenStorage {
                     inserted_indices,
                     updated_indices: Vec::new(),
                     workspace_changed,
+                    source_prefix_reconciled: false,
                 });
             }
         };
@@ -17370,6 +17464,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            source_prefix_reconciled: false,
         })
     }
 
@@ -17557,6 +17652,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            source_prefix_reconciled: false,
         })
     }
 
@@ -17781,6 +17877,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            source_prefix_reconciled: false,
         })
     }
 
@@ -17947,6 +18044,7 @@ impl FrankenStorage {
             inserted_indices,
             updated_indices: Vec::new(),
             workspace_changed: false,
+            source_prefix_reconciled: false,
         })
     }
 
@@ -18404,6 +18502,88 @@ impl FrankenStorage {
             )
             .with_context(|| "clearing lexical-repair deferral reason")?;
         Ok(())
+    }
+
+    /// Persist a bounded summary of sources deferred for canonical
+    /// reconciliation on the latest non-watch index run (GH #593).
+    /// Skips the write when the persisted value is already byte-identical so
+    /// repeated unchanged refusals do not dirty SQLite or WAL state.
+    pub(crate) fn record_canonical_reconciliation_deferred(
+        &self,
+        summary: &DeferredReconciliationSummary,
+    ) -> Result<()> {
+        if summary.total_sources == 0 {
+            return self.clear_canonical_reconciliation_deferred();
+        }
+        let mut bounded = summary.clone();
+        bounded
+            .sample_paths
+            .truncate(CANONICAL_RECONCILIATION_DEFERRED_SAMPLE_MAX);
+        let serialized = serde_json::to_string(&bounded)
+            .context("serializing deferred canonical reconciliation summary")?;
+        let existing: Option<String> = self
+            .conn
+            .query_row_map(
+                "SELECT value FROM meta WHERE key = ?1",
+                fparams![CANONICAL_RECONCILIATION_DEFERRED_META_KEY],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        if existing.as_deref() == Some(serialized.as_str()) {
+            return Ok(());
+        }
+        self.conn
+            .execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                fparams![CANONICAL_RECONCILIATION_DEFERRED_META_KEY, serialized],
+            )
+            .with_context(|| "recording deferred canonical reconciliation summary")?;
+        Ok(())
+    }
+
+    /// Clear any persisted deferred-reconciliation marker once a broad scan
+    /// succeeds without canonical source deferrals (GH #593).
+    /// Skips the delete when no marker is present to avoid needless WAL writes.
+    pub(crate) fn clear_canonical_reconciliation_deferred(&self) -> Result<()> {
+        let existing: Option<String> = self
+            .conn
+            .query_row_map(
+                "SELECT value FROM meta WHERE key = ?1",
+                fparams![CANONICAL_RECONCILIATION_DEFERRED_META_KEY],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        if existing.is_none() {
+            return Ok(());
+        }
+        self.conn
+            .execute_compat(
+                "DELETE FROM meta WHERE key = ?1",
+                fparams![CANONICAL_RECONCILIATION_DEFERRED_META_KEY],
+            )
+            .with_context(|| "clearing deferred canonical reconciliation summary")?;
+        Ok(())
+    }
+
+    /// Read the persisted deferred-reconciliation summary, if any.
+    #[cfg(test)]
+    pub(crate) fn read_canonical_reconciliation_deferred(
+        &self,
+    ) -> Result<Option<DeferredReconciliationSummary>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row_map(
+                "SELECT value FROM meta WHERE key = ?1",
+                fparams![CANONICAL_RECONCILIATION_DEFERRED_META_KEY],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let parsed: DeferredReconciliationSummary = serde_json::from_str(&raw)
+            .context("parsing deferred canonical reconciliation summary")?;
+        Ok((parsed.total_sources > 0).then_some(parsed))
     }
 
     /// The consecutive-deferral streak length and last reason, if a non-watch
@@ -20524,21 +20704,26 @@ impl FrankenStorage {
 
         for &(agent_id, workspace_id, raw_conv) in conversations {
             let normalized_conv = normalized_conversation_for_storage(raw_conv);
+            let resolved_conv = franken_resolve_pi_family_project_collision(
+                &tx,
+                agent_id,
+                normalized_conv.as_ref(),
+            )?;
             let codex_promoted = codex_recovery::promote(
                 self,
                 &tx,
                 agent_id,
                 workspace_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 defer_lexical_updates,
                 pending_conversation_ids
-                    .contains_key(&conversation_merge_key(agent_id, normalized_conv.as_ref())),
+                    .contains_key(&conversation_merge_key(agent_id, resolved_conv.as_ref())),
             )?;
             let resegmented = franken_clear_aider_conversation_for_resegmentation(
                 self,
                 &tx,
                 agent_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 defer_lexical_updates,
             )?
             .or(codex_promoted);
@@ -20550,18 +20735,40 @@ impl FrankenStorage {
                 resegmented_any = true;
             }
             let revision_start = native_revisions.len();
-            if claude_redaction_candidate(&normalized_conv) {
+            if claude_redaction_candidate(resolved_conv.as_ref()) {
                 franken_repair_claude_redaction(
                     &tx,
                     agent_id,
-                    &normalized_conv,
+                    resolved_conv.as_ref(),
                     &mut native_revisions,
                 )?;
+            }
+            let prefix_reconciled = if resegmented.is_none()
+                && native_revisions.len() == revision_start
+            {
+                franken_reconcile_source_prefix_if_authorized(
+                    self,
+                    &tx,
+                    agent_id,
+                    workspace_id,
+                    resolved_conv.as_ref(),
+                    defer_lexical_updates,
+                    pending_conversation_ids
+                        .contains_key(&conversation_merge_key(agent_id, resolved_conv.as_ref())),
+                )?
+            } else {
+                None
+            };
+            let resegmented = resegmented.or(prefix_reconciled);
+            if let Some(conversation_id) = prefix_reconciled {
+                pending_message_fingerprints.remove(&conversation_id);
+                pending_message_replay_fingerprints.remove(&conversation_id);
+                resegmented_any = true;
             }
             let codebuff_conv = franken_reconcile_codebuff_messages(
                 &tx,
                 agent_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 &mut native_revisions,
             )?;
             let snapshot_conv = franken_reconcile_snapshot_messages(
@@ -21063,6 +21270,7 @@ impl FrankenStorage {
                     workspace_id,
                     normalized_conv.as_ref(),
                 )?,
+                source_prefix_reconciled: prefix_reconciled.is_some(),
             });
         }
 
@@ -21948,6 +22156,105 @@ fn franken_promote_legacy_hermes_profile_collision(
         Some((&profile, external_id)),
     )?;
     Ok(())
+}
+
+/// Disambiguate Pi-family (`omp`, `pi_agent`) transcripts that share the same
+/// embedded session ID across distinct project folders or profiles (GH #592).
+///
+/// Ordinary single-copy sessions keep their bare embedded session ID for full
+/// backward compatibility with existing archives and store relocations. When
+/// a second transcript with the same session ID arrives from a different
+/// project folder (such as a moved or forked `omp` session plus its subagent
+/// sidecars), it receives a deterministic project-folder-scoped `external_id`
+/// (`<session_id>@<scope>`) so both copies are indexed independently and
+/// neither collides on the strict prefix guard.
+fn franken_resolve_pi_family_project_collision<'a>(
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    conv: &'a Conversation,
+) -> Result<Cow<'a, Conversation>> {
+    if !matches!(conv.agent_slug.as_str(), "omp" | "pi_agent") {
+        return Ok(Cow::Borrowed(conv));
+    }
+    let Some(raw_external_id) = conv
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let Some(incoming_scope) =
+        crate::connectors::omp::pi_family_session_folder_scope(&conv.source_path)
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let Some(scoped_external_id) =
+        crate::connectors::omp::pi_family_scoped_external_id(raw_external_id, &conv.source_path)
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+
+    // Step 1: If this exact source_path already owns a canonical row whose
+    // external_id is either the bare session ID or its deterministic scoped
+    // variant, keep that exact identity even if the sibling folder is later
+    // removed. Legacy path-derived external IDs fall through to Step 2 so the
+    // existing in-place rekey path still runs.
+    let source_path_str = path_to_string(&conv.source_path);
+    let path_rows: Vec<Option<String>> = tx.query_map_collect(
+        "SELECT external_id
+         FROM conversations
+         WHERE source_id = ?1 AND agent_id = ?2 AND source_path = ?3
+         ORDER BY id ASC
+         LIMIT 2",
+        fparams![conv.source_id.as_str(), agent_id, source_path_str.as_str()],
+        |row| row.get_typed(0),
+    )?;
+    if let [Some(existing_external_id)] = path_rows.as_slice() {
+        if existing_external_id == raw_external_id {
+            return Ok(Cow::Borrowed(conv));
+        }
+        if existing_external_id == &scoped_external_id {
+            let mut disambiguated = conv.clone();
+            disambiguated.external_id = Some(scoped_external_id);
+            return Ok(Cow::Owned(disambiguated));
+        }
+    }
+
+    // Step 2: Check whether the bare session ID already belongs to a
+    // conversation in a different project folder or profile.
+    let existing_owner: Option<String> = tx
+        .query_row_map(
+            "SELECT source_path
+             FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+             LIMIT 1",
+            fparams![conv.source_id.as_str(), agent_id, raw_external_id],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    let Some(existing_source_path) = existing_owner else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let existing_path = Path::new(&existing_source_path);
+    if existing_path == conv.source_path {
+        return Ok(Cow::Borrowed(conv));
+    }
+    if let (Ok(existing_physical), Ok(incoming_physical)) = (
+        dunce::canonicalize(existing_path),
+        dunce::canonicalize(&conv.source_path),
+    ) && existing_physical == incoming_physical
+    {
+        return Ok(Cow::Borrowed(conv));
+    }
+    let existing_scope = crate::connectors::omp::pi_family_session_folder_scope(existing_path);
+    if existing_scope.as_deref() != Some(incoming_scope.as_str()) {
+        let mut disambiguated = conv.clone();
+        disambiguated.external_id = Some(scoped_external_id);
+        return Ok(Cow::Owned(disambiguated));
+    }
+
+    Ok(Cow::Borrowed(conv))
 }
 
 /// Recover the first ingest after a previously indexed transcript acquires a
@@ -23912,6 +24219,418 @@ fn franken_validate_source_prefix_overlap<'a>(
         );
     }
     Ok(plan)
+}
+
+std::thread_local! {
+    static SOURCE_PREFIX_RECONCILIATION_AUTHORIZED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static SOURCE_PREFIX_LATE_SLICE_CONFLICT_PROVEN: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// True when the current indexer thread is running under explicit
+/// `--reconcile-sources` authorization (GH #593).
+pub(crate) fn source_prefix_reconciliation_authorized() -> bool {
+    SOURCE_PREFIX_RECONCILIATION_AUTHORIZED.with(std::cell::Cell::get)
+}
+
+/// Scope explicit `--reconcile-sources` authorization to the current thread.
+pub(crate) fn with_source_prefix_reconciliation_authorized<T>(
+    enabled: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SOURCE_PREFIX_RECONCILIATION_AUTHORIZED.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = SOURCE_PREFIX_RECONCILIATION_AUTHORIZED.with(|flag| flag.replace(enabled));
+    let _guard = Guard(previous);
+    f()
+}
+
+/// Scope proof that a later slice (`idx >= slice_len`) of a sliced
+/// conversation disagrees with canonical rows so Slice 0 can reconcile
+/// atomically before the trailing slices append (GH #593).
+pub(crate) fn with_source_prefix_late_slice_conflict_proven<T>(
+    proven: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SOURCE_PREFIX_LATE_SLICE_CONFLICT_PROVEN.with(|flag| flag.set(self.0));
+        }
+    }
+    let previous = SOURCE_PREFIX_LATE_SLICE_CONFLICT_PROVEN.with(|flag| flag.replace(proven));
+    let _guard = Guard(previous);
+    f()
+}
+
+fn source_prefix_late_slice_conflict_proven() -> bool {
+    SOURCE_PREFIX_LATE_SLICE_CONFLICT_PROVEN.with(std::cell::Cell::get)
+}
+
+fn source_path_eligible_for_prefix_reconciliation(
+    stored_path: &Path,
+    incoming_path: &Path,
+) -> bool {
+    if stored_path == incoming_path {
+        return true;
+    }
+    if let (Ok(stored_phys), Ok(incoming_phys)) = (
+        dunce::canonicalize(stored_path),
+        dunce::canonicalize(incoming_path),
+    ) && stored_phys == incoming_phys
+    {
+        return true;
+    }
+    // Only allow a path transition when the previously stored file is genuinely
+    // absent (e.g. a relocated home directory). Never allow a stale duplicate
+    // copy to clobber a distinct live transcript on disk.
+    matches!(
+        fs::symlink_metadata(stored_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+struct SourcePrefixReconciliationPlan {
+    conversation_id: i64,
+    provider: crate::connectors::codex::StablePrefixProvider,
+    canonical_metadata: serde_json::Value,
+    receipt: crate::connectors::codex::StablePrefixReceipt,
+}
+
+/// Evaluate whether `conv` is eligible for explicit in-place canonical source
+/// reconciliation (`cass index --reconcile-sources`, GH #593).
+///
+/// Fails closed (returns `Ok(None)` so ordinary strict validation runs) for:
+/// - unauthorized runs,
+/// - active/partial captures or truncated/0-message files,
+/// - non-initial slices (`first.idx != 0`) or non-contiguous message indices,
+/// - conversations that already match canonical rows without conflict,
+/// - live distinct-path copies (e.g. stale linked rollouts),
+/// - sources modified concurrently since capture.
+fn source_prefix_reconciliation_plan(
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    conv: &Conversation,
+    previously_written_in_batch: bool,
+    late_slice_conflict_proven: bool,
+) -> Result<Option<SourcePrefixReconciliationPlan>> {
+    use crate::connectors::codex::StablePrefixProvider;
+
+    if !source_prefix_reconciliation_authorized() {
+        return Ok(None);
+    }
+    let Some(provider) = StablePrefixProvider::from_slug(&conv.agent_slug) else {
+        return Ok(None);
+    };
+    let Some(receipt) = source_prefix_receipt(conv)? else {
+        return Ok(None);
+    };
+    if receipt.partial
+        || receipt.admitted_bytes != receipt.committed_bytes
+        || receipt.message_count == 0
+        || conv.messages.is_empty()
+        || conv.messages.len() > receipt.message_count
+    {
+        return Ok(None);
+    }
+    if !conv
+        .messages
+        .iter()
+        .enumerate()
+        .all(|(idx, message)| usize::try_from(message.idx).ok() == Some(idx))
+    {
+        return Ok(None);
+    }
+    let Some(external_id) = conv.external_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let existing_id: Option<i64> = tx
+        .query_row_map(
+            "SELECT id FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+             LIMIT 1",
+            fparams![conv.source_id.as_str(), agent_id, external_id],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    let Some(conversation_id) = existing_id else {
+        return Ok(None);
+    };
+    franken_check_source_canonical_identity(tx, conversation_id, conv, provider)?;
+    let stored_path: Option<String> = tx
+        .query_row_map(
+            "SELECT source_path FROM conversations WHERE id = ?1",
+            fparams![conversation_id],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    let Some(stored_path) = stored_path else {
+        return Ok(None);
+    };
+    if !source_path_eligible_for_prefix_reconciliation(Path::new(&stored_path), &conv.source_path) {
+        return Ok(None);
+    }
+    let canonical_metadata = franken_source_integrity_metadata(tx, conversation_id)?;
+    let has_reconcilable_conflict =
+        match franken_plan_source_prefix_overlap(tx, conversation_id, conv, &canonical_metadata) {
+            Ok(_) => late_slice_conflict_proven,
+            Err(error) => match error.downcast_ref::<CodexCanonicalRefusal>() {
+                Some(refusal)
+                    if matches!(
+                        refusal.reason,
+                        CodexCanonicalRefusalReason::ProjectionMismatch(_)
+                            | CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                    ) =>
+                {
+                    true
+                }
+                _ => return Err(error),
+            },
+        };
+    if !has_reconcilable_conflict {
+        return Ok(None);
+    }
+    if previously_written_in_batch {
+        // Refuse rather than mix buffered FTS/analytics state from an earlier
+        // packet for the same conversation in this batch.
+        return Ok(None);
+    }
+    // Re-verify the live file on disk right before authorizing canonical
+    // replacement so a concurrent truncate/rewrite fails closed.
+    if receipt.validate_source().is_err() {
+        return Ok(None);
+    }
+    let current_len = match fs::symlink_metadata(&receipt.source_path) {
+        Ok(meta) if meta.is_file() => meta.len(),
+        _ => return Ok(None),
+    };
+    if current_len != receipt.committed_bytes {
+        return Ok(None);
+    }
+    Ok(Some(SourcePrefixReconciliationPlan {
+        conversation_id,
+        provider,
+        canonical_metadata,
+        receipt,
+    }))
+}
+
+fn franken_reconcile_source_prefix_if_authorized(
+    storage: &FrankenStorage,
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    workspace_id: Option<i64>,
+    conv: &Conversation,
+    defer_lexical_updates: bool,
+    previously_written_in_batch: bool,
+) -> Result<Option<i64>> {
+    let Some(plan) = source_prefix_reconciliation_plan(
+        tx,
+        agent_id,
+        conv,
+        previously_written_in_batch,
+        source_prefix_late_slice_conflict_proven(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let id = plan.conversation_id;
+    let mut metadata = conv.metadata_json.clone();
+    // Preserve raw-mirror provenance from the prior canonical row if the
+    // freshly parsed packet does not carry one.
+    if let Some(raw_mirror) = plan
+        .canonical_metadata
+        .get("cass")
+        .and_then(|cass| cass.get("raw_mirror"))
+        .cloned()
+    {
+        if metadata.is_null() {
+            metadata = serde_json::json!({});
+        }
+        if let Some(object) = metadata.as_object_mut() {
+            let cass = object
+                .entry("cass")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(cass_obj) = cass.as_object_mut() {
+                cass_obj.entry("raw_mirror").or_insert(raw_mirror);
+            }
+        }
+    }
+    set_source_prefix_requirement(&mut metadata, plan.provider)?;
+    let (json, binary) = franken_metadata_insert_payload(&metadata)?;
+    ensure_source_prefix_metadata_budget(json.as_deref(), binary.as_deref())?;
+
+    tracing::info!(
+        conversation_id = id,
+        provider = plan.provider.slug(),
+        source_path = %conv.source_path.display(),
+        committed_bytes = plan.receipt.committed_bytes,
+        projected_messages = plan.receipt.message_count,
+        "reconciling deferred canonical source projection in place"
+    );
+
+    franken_clear_conversation_for_resegmentation(storage, tx, id, conv, defer_lexical_updates)?;
+    let updated = tx.execute_compat(
+        "UPDATE conversations
+         SET source_path = ?1, title = ?2, workspace_id = ?3,
+             started_at = ?4, ended_at = ?5, approx_tokens = ?6, origin_host = ?7,
+             metadata_json = ?8, metadata_bin = ?9
+         WHERE id = ?10",
+        fparams![
+            path_to_string(&conv.source_path),
+            conv.title.as_deref(),
+            workspace_id,
+            conv.started_at,
+            conv.ended_at,
+            conv.approx_tokens,
+            conv.origin_host.as_deref(),
+            json.as_deref(),
+            binary.as_deref(),
+            id
+        ],
+    )?;
+    anyhow::ensure!(
+        updated == 1,
+        "canonical reconciliation target disappeared during replacement"
+    );
+    tx.execute_compat(
+        "UPDATE conversation_external_tail_lookup SET ended_at = ?1
+         WHERE conversation_id = ?2",
+        fparams![conv.ended_at, id],
+    )?;
+    Ok(Some(id))
+}
+
+impl FrankenStorage {
+    /// Read-only preflight for `prepare_native_canonical_repair`: true when
+    /// explicit `--reconcile-sources` will replace `conv`'s archived messages
+    /// in place so lexical authority is revoked before SQLite commits.
+    pub(crate) fn source_prefix_reconciliation_needed(&self, conv: &Conversation) -> Result<bool> {
+        if !source_prefix_reconciliation_authorized() {
+            return Ok(false);
+        }
+        if crate::connectors::codex::StablePrefixProvider::from_slug(&conv.agent_slug).is_none() {
+            return Ok(false);
+        }
+        let conv = normalized_conversation_for_storage(conv);
+        let mut tx = self.conn.transaction()?;
+        let result = (|| -> Result<bool> {
+            let agent_id: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM agents WHERE slug = ?1 LIMIT 1",
+                    fparams![conv.agent_slug.as_str()],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let Some(agent_id) = agent_id else {
+                return Ok(false);
+            };
+            let resolved =
+                franken_resolve_pi_family_project_collision(&tx, agent_id, conv.as_ref())?;
+            if claude_redaction_candidate(resolved.as_ref())
+                && claude_redaction_plan(&tx, resolved.as_ref())?.is_some()
+            {
+                return Ok(false);
+            }
+            Ok(source_prefix_reconciliation_plan(
+                &tx,
+                agent_id,
+                resolved.as_ref(),
+                false,
+                source_prefix_late_slice_conflict_proven(),
+            )?
+            .is_some())
+        })();
+        tx.rollback()
+            .context("roll back canonical source reconciliation preflight")?;
+        result
+    }
+
+    /// Read-only probe: true when `conv` (or one slice of `conv`) would hit a
+    /// typed `ProjectionMismatch` or `HistoryBeyondPrefix` refusal against its
+    /// existing canonical rows.
+    ///
+    /// Used in two places:
+    /// 1. Avoiding premature `CanonicalMetadataRepair` checkpoint writes when a
+    ///    non-reconciling run will refuse the packet and roll back cleanly.
+    /// 2. Detecting late-slice divergence (`idx >= slice_limit`) during
+    ///    `--reconcile-sources` so Slice 0 reconciles atomically.
+    pub(crate) fn source_prefix_has_reconcilable_conflict(
+        &self,
+        conv: &Conversation,
+    ) -> Result<bool> {
+        let Some(provider) =
+            crate::connectors::codex::StablePrefixProvider::from_slug(&conv.agent_slug)
+        else {
+            return Ok(false);
+        };
+        let conv = normalized_conversation_for_storage(conv);
+        let mut tx = self.conn.transaction()?;
+        let result = (|| -> Result<bool> {
+            let agent_id: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM agents WHERE slug = ?1 LIMIT 1",
+                    fparams![conv.agent_slug.as_str()],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let Some(agent_id) = agent_id else {
+                return Ok(false);
+            };
+            let resolved =
+                franken_resolve_pi_family_project_collision(&tx, agent_id, conv.as_ref())?;
+            let Some(external_id) = resolved.external_id.as_deref().filter(|id| !id.is_empty())
+            else {
+                return Ok(false);
+            };
+            let existing_id: Option<i64> = tx
+                .query_row_map(
+                    "SELECT id FROM conversations
+                     WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+                     LIMIT 1",
+                    fparams![resolved.source_id.as_str(), agent_id, external_id],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let Some(conversation_id) = existing_id else {
+                return Ok(false);
+            };
+            franken_check_source_canonical_identity(
+                &tx,
+                conversation_id,
+                resolved.as_ref(),
+                provider,
+            )?;
+            let metadata = franken_source_integrity_metadata(&tx, conversation_id)?;
+            match franken_plan_source_prefix_overlap(
+                &tx,
+                conversation_id,
+                resolved.as_ref(),
+                &metadata,
+            ) {
+                Ok(_) => Ok(false),
+                Err(error) => {
+                    Ok(error
+                        .downcast_ref::<CodexCanonicalRefusal>()
+                        .is_some_and(|refusal| {
+                            matches!(
+                                refusal.reason,
+                                CodexCanonicalRefusalReason::ProjectionMismatch(_)
+                                    | CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                            )
+                        }))
+                }
+            }
+        })();
+        tx.rollback()
+            .context("roll back source prefix conflict probe")?;
+        result
+    }
 }
 
 fn franken_collect_batched_existing_new_messages<'a>(

@@ -1911,7 +1911,16 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         && index_path.join("meta.json").exists();
     let checkpoint_db_matches =
         checkpoint.map(|state| crate::stored_path_identity_matches(&state.db_path, db_path));
-    let schema_matches = checkpoint.map(|state| state.schema_hash == SCHEMA_HASH);
+    // GH #596: detect on-disk `schema_hash.json` tokenizer/schema version drift
+    // even when `.lexical-rebuild-state.json` is absent or out of sync.
+    let artifact_schema_mismatch = exists
+        && index_path.join("schema_hash.json").exists()
+        && crate::search::tantivy::current_schema_hash_file_matches(index_path).is_err();
+    let schema_matches = if artifact_schema_mismatch {
+        Some(false)
+    } else {
+        checkpoint.map(|state| state.schema_hash == SCHEMA_HASH)
+    };
     let page_size_matches =
         checkpoint.map(|state| state.page_size == LEXICAL_REBUILD_PAGE_SIZE_PUBLIC);
     let page_size_compatible =
@@ -2048,6 +2057,11 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         Some(CORRUPT_MANIFEST_STATUS_REASON.to_string())
     } else if checkpoint_db_mismatch {
         Some("lexical rebuild checkpoint points at a different database".to_string())
+    } else if artifact_schema_mismatch {
+        Some(
+            "lexical artifact schema no longer matches this cass binary (built by a different cass version)"
+                .to_string(),
+        )
     } else if contract_mismatch {
         Some("lexical rebuild checkpoint no longer matches the active lexical contract".to_string())
     } else if fingerprint_mismatch {

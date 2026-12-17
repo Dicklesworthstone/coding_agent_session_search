@@ -238,7 +238,7 @@ mod tests {
                         1,
                         offset,
                         mask,
-                    );
+                    )?;
                     assert_eq!(expected.len(), 1);
                     let actual = client.search(query, SearchFilters::default(), 1, offset, mask)?;
                     assert_eq!(

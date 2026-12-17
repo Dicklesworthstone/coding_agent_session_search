@@ -396,24 +396,69 @@ pub(super) fn certify_after_index(
     progress: Option<Arc<IndexingProgress>>,
     progress_bump: Option<Arc<AtomicI64>>,
 ) -> Result<bool> {
+    certify_after_index_outcome(
+        db_path,
+        index_path,
+        allow_full_audit,
+        progress,
+        progress_bump,
+    )
+    .map(Certification::is_certified)
+}
+
+/// How [`certify_after_index`] left the completed generation, so an index run
+/// can report why its lexical status is (or is not) certified (GH #603).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Certification {
+    /// No completed generation exists to certify.
+    NoCompletedGeneration,
+    /// The archive's physical epoch still matches the certified one.
+    Current,
+    /// The archive changed; the read-only content audit ran and renewed it.
+    Renewed,
+    /// The archive changed; the content audit ran but did not renew it.
+    AuditNotRenewed,
+    /// The archive changed and the caller's policy skipped the content audit.
+    AuditSkipped,
+}
+
+impl Certification {
+    pub(super) fn is_certified(self) -> bool {
+        matches!(self, Self::Current | Self::Renewed)
+    }
+}
+
+pub(super) fn certify_after_index_outcome(
+    db_path: &Path,
+    index_path: &Path,
+    allow_full_audit: bool,
+    progress: Option<Arc<IndexingProgress>>,
+    progress_bump: Option<Arc<AtomicI64>>,
+) -> Result<Certification> {
     let Some(state) = super::load_lexical_rebuild_state(index_path)? else {
-        return Ok(false);
+        return Ok(Certification::NoCompletedGeneration);
     };
     if !state.completed {
-        return Ok(false);
+        return Ok(Certification::NoCompletedGeneration);
     }
     if super::completed_lexical_checkpoint_freshness_for_state(index_path, db_path, &state)?
         == super::LexicalCheckpointFreshness::Current
     {
-        return Ok(true);
+        return Ok(Certification::Current);
     }
     // Routine indexing on a large archive must retain its existing bounded
     // maintenance policy. A deferred audit leaves freshness unverified; it
     // never copies the current epoch onto unexamined content.
     if !allow_full_audit {
-        return Ok(false);
+        return Ok(Certification::AuditSkipped);
     }
-    Ok(revalidate_completed(db_path, index_path, state, progress, progress_bump)?.is_some())
+    Ok(
+        if revalidate_completed(db_path, index_path, state, progress, progress_bump)?.is_some() {
+            Certification::Renewed
+        } else {
+            Certification::AuditNotRenewed
+        },
+    )
 }
 
 #[cfg(test)]

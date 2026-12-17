@@ -533,6 +533,10 @@ fn conversation_is_subagent(conversation: &NormalizedConversation) -> bool {
                 .pointer("/shelley/parent_conversation_id")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|parent| !parent.trim().is_empty()))
+        || (conversation.agent_slug == "opencode"
+            && crate::connectors::opencode::metadata_parent_id_state(&conversation.metadata)
+                .flatten()
+                .is_some())
 }
 
 fn should_skip_subagent(conversation: &NormalizedConversation) -> bool {
@@ -593,6 +597,46 @@ mod subagent_skip_tests {
         conversation.metadata["source"] = serde_json::json!("other");
         assert!(!conversation_is_subagent(&conversation));
         conversation.metadata["source"] = serde_json::json!("shelley");
+        conversation.agent_slug = "codex".into();
+        assert!(!conversation_is_subagent(&conversation));
+    }
+
+    #[test]
+    fn gh613_opencode_subagent_requires_non_empty_parent_id() {
+        let mut conversation = NormalizedConversation {
+            agent_slug: "opencode".into(),
+            external_id: Some("ses_child".into()),
+            title: Some("Child".into()),
+            workspace: Some("/work".into()),
+            source_path: "/home/u/.local/share/opencode/opencode.db/ses_child".into(),
+            started_at: None,
+            ended_at: None,
+            messages: Vec::new(),
+            metadata: serde_json::json!({
+                "session_id": "ses_child",
+                "source": "sqlite",
+                "parent_id": "ses_root"
+            }),
+        };
+        assert!(conversation_is_subagent(&conversation));
+        for parent in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(42),
+        ] {
+            conversation.metadata["parent_id"] = parent;
+            assert!(!conversation_is_subagent(&conversation));
+        }
+        conversation.metadata = serde_json::json!({
+            "session_id": "ses_root",
+            "source": "sqlite"
+        });
+        assert!(!conversation_is_subagent(&conversation));
+        conversation.metadata = serde_json::json!({
+            "session_id": "ses_child",
+            "parent_id": "ses_root"
+        });
         conversation.agent_slug = "codex".into();
         assert!(!conversation_is_subagent(&conversation));
     }
@@ -1050,6 +1094,10 @@ pub struct StaleStats {
     pub config_threshold_hours: u64,
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Per-connector statistics for structured logging (T7.4).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ConnectorStats {
@@ -1059,6 +1107,17 @@ pub struct ConnectorStats {
     pub scan_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Number of sources for this connector deferred because canonical
+    /// reconciliation is required (GH #593).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub deferred_reconciliation: usize,
+    /// First `DEFERRED_ACTIVE_SOURCE_SAMPLE` sorted source paths deferred for
+    /// canonical reconciliation on this connector (GH #593).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_reconciliation_sample: Vec<String>,
+    /// Number of sources reconciled in place during `--reconcile-sources`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reconciled_sources: usize,
 }
 
 /// Structured lexical repair metadata for JSON output.
@@ -1071,6 +1130,35 @@ pub struct LexicalRepairStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_tantivy_docs: Option<usize>,
 }
+
+/// How an index run left the completed lexical generation's certification,
+/// for JSON output (GH #603). Any archive write, even the scan watermarks of
+/// a run that found nothing new, changes the archive's physical identity.
+/// The generation stays certified only when a read-only content audit
+/// re-checks it, and plain `cass index` skips that audit on an archive larger
+/// than `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LexicalCertificationStats {
+    /// `current` (archive unchanged since the generation was certified),
+    /// `renewed` (the content audit ran and re-certified it) or `unverified`.
+    pub status: &'static str,
+    /// `not_needed`, `ran`, or `skipped_size_limit` when the archive is larger
+    /// than the automatic-audit limit.
+    pub content_audit: &'static str,
+    /// Archive database size compared with the limit (when skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_size_bytes: Option<u64>,
+    /// `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` (when skipped).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_automatic_audit_db_size_bytes: Option<u64>,
+    /// What re-certifies the generation, when this run left it unverified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
+}
+
+/// Re-certifies a generation that plain indexing left unverified because the
+/// archive is over the automatic content-audit limit (GH #603).
+pub(crate) const LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION: &str = "run `cass index --full`, or one `cass index` with CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1, to re-audit the archive and re-certify the lexical index";
 
 /// Structured proof for `cass index --semantic --watch-once <path>`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1132,6 +1220,10 @@ pub struct IndexingStats {
     /// Automatic lexical repair/catch-up performed before normal indexing work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lexical_repair: Option<LexicalRepairStats>,
+    /// How this run left the completed lexical generation's certification
+    /// (GH #603). Omitted when there was no completed generation to certify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lexical_certification: Option<LexicalCertificationStats>,
     /// Targeted semantic watch-once publish proof.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_watch_once: Option<SemanticWatchOnceStats>,
@@ -1152,9 +1244,21 @@ pub struct IndexingStats {
     pub deferred_active_source_sample: Vec<String>,
     #[serde(skip)]
     deferred_active_source_paths: BTreeSet<PathBuf>,
+    /// Sources deferred across connectors because canonical reconciliation is
+    /// required (GH #593). Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub deferred_reconciliation_sources: usize,
+    /// The first `DEFERRED_ACTIVE_SOURCE_SAMPLE` sorted deferred-reconciliation
+    /// source paths across connectors (GH #593).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_reconciliation_source_sample: Vec<String>,
+    /// Sources reconciled in place during `--reconcile-sources` (GH #593).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub reconciled_sources: usize,
 }
 
 const DEFERRED_ACTIVE_SOURCE_SAMPLE: usize = 20;
+const DEFERRED_RECONCILIATION_SAMPLE: usize = 32;
 
 fn record_deferred_active_sources(
     progress: Option<&Arc<IndexingProgress>>,
@@ -1236,6 +1340,7 @@ impl CanonicalMutationCounts {
 struct NonWatchIngestOutcome {
     canonical_mutations: CanonicalMutationCounts,
     quarantined_conversations: usize,
+    reconciled_sources: usize,
     lexical_update_deferred: bool,
     scanned_connectors: BTreeSet<String>,
     opencode_sqlite_coverage: OpenCodeSqliteScanCoverage,
@@ -1261,6 +1366,9 @@ impl NonWatchIngestOutcome {
             quarantined_conversations: self
                 .quarantined_conversations
                 .saturating_add(other.quarantined_conversations),
+            reconciled_sources: self
+                .reconciled_sources
+                .saturating_add(other.reconciled_sources),
             lexical_update_deferred: self.lexical_update_deferred || other.lexical_update_deferred,
             scanned_connectors,
             opencode_sqlite_coverage,
@@ -2270,6 +2378,18 @@ pub(crate) fn incremental_authoritative_lexical_repair_max_db_bytes() -> u64 {
 
 fn force_incremental_authoritative_lexical_repair_enabled() -> bool {
     dotenvy_truthy("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR")
+}
+
+/// Unverified-status reason for a changed archive that plain `cass index` will
+/// not re-audit, because it is over the automatic content-audit limit (GH #603).
+const LEXICAL_SOURCE_CHANGED_OVER_AUDIT_LIMIT_REASON: &str = "lexical source changed after its last content audit, and plain `cass index` skips that audit on an archive larger than CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES (default 1 GiB); run `cass index --full`, or one `cass index` with CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1, to re-certify";
+
+/// Whether a plain `cass index` would skip the content audit that re-certifies
+/// a changed archive: the same size rule both index paths apply (GH #603).
+fn plain_index_skips_lexical_content_audit(db_path: &Path) -> bool {
+    !force_incremental_authoritative_lexical_repair_enabled()
+        && db_size_bytes_for_incremental_lexical_repair_policy(db_path)
+            > incremental_authoritative_lexical_repair_max_db_bytes()
 }
 
 fn incremental_missing_watermark_full_scan_max_db_bytes() -> u64 {
@@ -13828,8 +13948,14 @@ fn completed_lexical_checkpoint_freshness_for_state(
         ));
     }
     if !state.completed_source_matches(db_path) {
+        // GH #603: on a large archive, plain `cass index` leaves this state
+        // behind on purpose, so name what re-certifies it.
         return Ok(Unverified(
-            "lexical source epoch changed or is unverified; content verification is required",
+            if plain_index_skips_lexical_content_audit(db_path) {
+                LEXICAL_SOURCE_CHANGED_OVER_AUDIT_LIMIT_REASON
+            } else {
+                "lexical source epoch changed or is unverified; content verification is required"
+            },
         ));
     }
     // An atomic index swap or a count-only checkpoint refresh must not combine
@@ -15047,6 +15173,12 @@ pub enum IndexMessage {
         connector_name: &'static str,
         error: String,
     },
+    /// Source paths deferred at prefix admission because canonical
+    /// reconciliation is required (GH #616).
+    DeferredReconciliation {
+        connector_name: &'static str,
+        sources: Vec<PathBuf>,
+    },
     /// Producer has finished scanning
     Done {
         connector_name: &'static str,
@@ -15889,6 +16021,217 @@ fn invalidated_prefix_observation(observation: &str) -> Result<Option<String>> {
     Ok(Some(invalidated))
 }
 
+/// GH #616: A certified prefix receipt committed under `--reconcile-sources`.
+/// Different index modes (ordinary `cass index`, `--watch`, `--watch-once`)
+/// hash different scan-root contexts into `source_ingest_v1:*` keys for the
+/// same physical transcript. Synchronizing sibling prefix entries atomically
+/// ensures a targeted `--watch-once <path> --reconcile-sources` clears the
+/// stale receipt ordinary runs check (and vice versa) while never falsely
+/// authorizing reuse under a different scan context.
+pub(super) struct ReconciledPrefixSiblingTarget {
+    committed_key: String,
+    provider: crate::connectors::codex::StablePrefixProvider,
+    raw_source_path: PathBuf,
+    canonical_source_path: Option<PathBuf>,
+    source_origin_remote: bool,
+    observation: serde_json::Value,
+}
+
+impl ReconciledPrefixSiblingTarget {
+    pub(super) fn from_entry(
+        entry: &crate::storage::sqlite::SourceIngestLedgerEntry,
+    ) -> Result<Option<Self>> {
+        let observation: serde_json::Value = serde_json::from_str(&entry.observation)?;
+        let Some(receipt) = crate::connectors::codex::observation_receipt(&observation)? else {
+            return Ok(None);
+        };
+        if receipt.partial {
+            return Ok(None);
+        }
+        let canonical_source_path = dunce::canonicalize(&receipt.source_path).ok();
+        let source_origin_remote = observation["source_origin_remote"]
+            .as_bool()
+            .unwrap_or(false);
+        Ok(Some(Self {
+            committed_key: entry.key.clone(),
+            provider: receipt.provider,
+            raw_source_path: receipt.source_path,
+            canonical_source_path,
+            source_origin_remote,
+            observation,
+        }))
+    }
+}
+
+fn build_invalidated_sibling_prefix_observation(
+    existing: &serde_json::Value,
+    existing_receipt: &crate::connectors::codex::StablePrefixReceipt,
+    reconciled: &serde_json::Value,
+) -> Result<Option<String>> {
+    let obs_key = existing_receipt.provider.observation_key();
+    let mut updated = reconciled.clone();
+    let Some(updated_obj) = updated.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(receipt_obj) = updated_obj
+        .get_mut(obs_key)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    // Preserve the sibling entry's path spelling (for example symlinked or
+    // /var vs /private/var roots) so `receipt.source_path == source.source_path`
+    // passes when that scan mode revisits the file.
+    receipt_obj.insert(
+        "source_path".to_string(),
+        serde_json::to_value(&existing_receipt.source_path)?,
+    );
+    if let Some(existing_primary_path) = existing
+        .get("primary")
+        .and_then(|primary| primary.get("path"))
+        .cloned()
+        && let Some(primary_obj) = updated_obj
+            .get_mut("primary")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        primary_obj.insert("path".to_string(), existing_primary_path);
+    }
+    // Keep publication_invalidated=true so the sibling scan context re-parses
+    // under its own contract/rewrites rather than blindly reusing, while
+    // advancing its stored prefix proof to the freshly reconciled bytes (and
+    // continuing to reject any later rewrite).
+    updated_obj.insert(
+        "publication_invalidated".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    updated_obj.insert(
+        "watch_published".to_string(),
+        serde_json::Value::Bool(false),
+    );
+    let encoded = serde_json::to_string(&updated)?;
+    if encoded.len() > MAX_CODEX_PREFIX_OBSERVATION_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(encoded))
+}
+
+pub(super) fn sync_reconciled_sibling_prefix_entries_in_tx(
+    tx: &mut crate::franken_sync::compat::Transaction<'_>,
+    reconciled: &[ReconciledPrefixSiblingTarget],
+) -> Result<usize> {
+    if reconciled.is_empty() {
+        return Ok(0);
+    }
+    let committed_keys: HashSet<&str> = reconciled
+        .iter()
+        .map(|target| target.committed_key.as_str())
+        .collect();
+    let mut by_raw: HashMap<(&'static str, PathBuf, bool), usize> =
+        HashMap::with_capacity(reconciled.len());
+    let mut by_canonical: HashMap<(&'static str, PathBuf, bool), usize> =
+        HashMap::with_capacity(reconciled.len());
+    for (idx, target) in reconciled.iter().enumerate() {
+        by_raw.insert(
+            (
+                target.provider.slug(),
+                target.raw_source_path.clone(),
+                target.source_origin_remote,
+            ),
+            idx,
+        );
+        if let Some(canonical) = &target.canonical_source_path {
+            by_canonical.insert(
+                (
+                    target.provider.slug(),
+                    canonical.clone(),
+                    target.source_origin_remote,
+                ),
+                idx,
+            );
+        }
+    }
+
+    let mut updates: Vec<(String, String)> = Vec::new();
+    let mut cursor = "source_ingest_v1:".to_owned();
+    let max_bytes = i64::try_from(MAX_CODEX_PREFIX_OBSERVATION_BYTES)?;
+    loop {
+        let page: Vec<(String, String)> = tx.query_map_collect(
+            "SELECT key, value FROM meta \
+             WHERE key > ?1 AND key < 'source_ingest_v1;' \
+               AND typeof(value) = 'text' \
+               AND length(CAST(value AS BLOB)) <= ?2 \
+             ORDER BY key LIMIT 256",
+            &[
+                ParamValue::from(cursor.as_str()),
+                ParamValue::from(max_bytes),
+            ],
+            |row| Ok((row.get_typed::<String>(0)?, row.get_typed::<String>(1)?)),
+        )?;
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        anyhow::ensure!(
+            last_key > &cursor,
+            "reconciled sibling source-ledger scan cursor did not advance"
+        );
+        cursor = last_key.clone();
+        for (key, value) in page {
+            if committed_keys.contains(key.as_str()) {
+                continue;
+            }
+            let Ok(existing_json) = serde_json::from_str::<serde_json::Value>(&value) else {
+                continue;
+            };
+            let Ok(Some(existing_receipt)) =
+                crate::connectors::codex::observation_receipt(&existing_json)
+            else {
+                continue;
+            };
+            let existing_remote = existing_json["source_origin_remote"]
+                .as_bool()
+                .unwrap_or(false);
+            let target_idx = by_raw
+                .get(&(
+                    existing_receipt.provider.slug(),
+                    existing_receipt.source_path.clone(),
+                    existing_remote,
+                ))
+                .copied()
+                .or_else(|| {
+                    if by_canonical.is_empty() {
+                        return None;
+                    }
+                    let canonical = dunce::canonicalize(&existing_receipt.source_path).ok()?;
+                    by_canonical
+                        .get(&(existing_receipt.provider.slug(), canonical, existing_remote))
+                        .copied()
+                });
+            let Some(target) = target_idx.map(|idx| &reconciled[idx]) else {
+                continue;
+            };
+            let Some(updated) = build_invalidated_sibling_prefix_observation(
+                &existing_json,
+                &existing_receipt,
+                &target.observation,
+            )?
+            else {
+                continue;
+            };
+            updates.push((key, updated));
+        }
+    }
+    for (key, value) in &updates {
+        tx.execute_compat(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            &[
+                ParamValue::from(key.as_str()),
+                ParamValue::from(value.as_str()),
+            ],
+        )?;
+    }
+    Ok(updates.len())
+}
+
 fn bounded_rebuild_prefix_observation(observation: &str) -> Result<Option<String>> {
     // Rebuild preparation receives arbitrary durable rows. Bound them before
     // decoding; ordinary completion handling retains its existing behavior.
@@ -16119,20 +16462,32 @@ fn scan_with_durable_source_boundaries(
                 saved.map(String::as_str),
             )
         {
-            // A prior proof belongs to this source alone. Preserve its retry
-            // debt and report the refusal after scanning healthy siblings;
-            // only a failed sender/flush may latch the entire producer off.
-            config
-                .active_source_filter
-                .defer_source(&source.source_path);
-            sender.borrow_mut().partial_sources_observed = true;
-            if source.origin.is_remote() {
+            if config.reconcile_sources
+                && should_reset_stale_prefix_receipt_for_reconciliation(&source.source_path, &error)
+            {
+                tracing::info!(
+                    connector = sender.borrow().connector_name,
+                    source = %source.source_path.display(),
+                    error = %error,
+                    "re-capturing non-empty regular source with stale persisted prefix receipt under --reconcile-sources"
+                );
+                crate::connectors::codex::stable_prefix::clear_previous_prefix_receipt();
+            } else {
+                // A prior proof belongs to this source alone. Preserve its retry
+                // debt and report the refusal after scanning healthy siblings;
+                // only a failed sender/flush may latch the entire producer off.
                 config
-                    .incomplete_remote_sources
-                    .store(true, Ordering::Relaxed);
+                    .active_source_filter
+                    .defer_source(&source.source_path);
+                sender.borrow_mut().partial_sources_observed = true;
+                if source.origin.is_remote() {
+                    config
+                        .incomplete_remote_sources
+                        .store(true, Ordering::Relaxed);
+                }
+                source_failures.borrow_mut().record(source, error);
+                return false;
             }
-            source_failures.borrow_mut().record(source, error);
-            return false;
         }
         tracing::debug!(connector=%source.provider_slug, skipped=skip,"source_ingest_observation");
         if skip {
@@ -16547,6 +16902,26 @@ fn is_streaming_consumer_disconnected(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+/// Under explicit `--reconcile-sources`, allow a non-empty regular file whose
+/// previously persisted prefix receipt no longer matches (e.g. an offline edit
+/// or migration mismatch) to be freshly captured for storage's strict
+/// reconciliation gate. Oversized files (`FileTooLarge`), symlinks, and empty
+/// truncated files still fail closed immediately.
+pub(super) fn should_reset_stale_prefix_receipt_for_reconciliation(
+    path: &Path,
+    error: &anyhow::Error,
+) -> bool {
+    let is_size_budget_error = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::FileTooLarge)
+    });
+    if is_size_budget_error {
+        return false;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
 #[derive(Clone)]
 struct StreamingProducerConfig {
     source_ledger: Arc<HashMap<String, String>>,
@@ -16561,6 +16936,7 @@ struct StreamingProducerConfig {
     local_since_ts_by_connector: Arc<HashMap<&'static str, Option<i64>>>,
     progress: Option<Arc<IndexingProgress>>,
     active_source_filter: Arc<ActiveSessionSourceFilter>,
+    reconcile_sources: bool,
 }
 
 /// Connector scans can run FrankenSQLite themselves: the opt-in Codex SQLite
@@ -16786,6 +17162,18 @@ where
                         .first()
                         .map_or(ctx.data_dir.as_path(), |root| root.path.as_path());
                     ingest_diagnostics.observe_connector_scan_error(scanned_root, &e);
+                    let mut deferred_reconciliation_paths = Vec::new();
+                    crate::connectors::codex::for_each_source_failure(&e, |path, reason| {
+                        if reason == crate::connectors::codex::SourceFailureReason::SourceChanged {
+                            deferred_reconciliation_paths.push(path.to_path_buf());
+                        }
+                    });
+                    if !deferred_reconciliation_paths.is_empty() {
+                        let _ = tx.send(IndexMessage::DeferredReconciliation {
+                            connector_name: name,
+                            sources: deferred_reconciliation_paths,
+                        });
+                    }
                     tracing::warn!(connector = name, "local scan failed: {}", e);
                     let _ = tx.send(IndexMessage::ScanError {
                         connector_name: name,
@@ -16964,6 +17352,18 @@ where
                     }
                     scan_succeeded = false;
                     ingest_diagnostics.observe_connector_scan_error(&root.path, &e);
+                    let mut deferred_reconciliation_paths = Vec::new();
+                    crate::connectors::codex::for_each_source_failure(&e, |path, reason| {
+                        if reason == crate::connectors::codex::SourceFailureReason::SourceChanged {
+                            deferred_reconciliation_paths.push(path.to_path_buf());
+                        }
+                    });
+                    if !deferred_reconciliation_paths.is_empty() {
+                        let _ = tx.send(IndexMessage::DeferredReconciliation {
+                            connector_name: name,
+                            sources: deferred_reconciliation_paths,
+                        });
+                    }
                     tracing::warn!(
                         connector = name,
                         root = %root.path.display(),
@@ -17213,10 +17613,20 @@ fn source_exclusive_codex_canonical_refusal<'a>(
         _ => return None,
     };
     let refusal = error.downcast_ref::<crate::storage::sqlite::CodexCanonicalRefusal>()?;
+    let external_id_matches = conversation.external_id == refusal.external_id
+        || (matches!(
+            provider,
+            crate::connectors::codex::StablePrefixProvider::Omp
+                | crate::connectors::codex::StablePrefixProvider::PiAgent
+        ) && crate::connectors::omp::pi_family_external_id_matches_scoped(
+            &conversation.source_path,
+            conversation.external_id.as_deref(),
+            refusal.external_id.as_deref(),
+        ));
     (provider == connector_provider
         && provider == refusal.provider
         && conversation.source_path == refusal.source_path
-        && conversation.external_id == refusal.external_id)
+        && external_id_matches)
         .then_some(refusal)
 }
 
@@ -17296,6 +17706,9 @@ fn run_streaming_consumer(
     // A source-exclusive canonical refusal holds provider coverage without
     // revoking a later sibling's independent canonical completion receipt.
     let mut canonically_refused_connectors = BTreeSet::new();
+    let mut deferred_reconciliation_by_connector: HashMap<String, BTreeSet<PathBuf>> =
+        HashMap::new();
+    let mut reconciled_prefix_targets: Vec<ReconciledPrefixSiblingTarget> = Vec::new();
     let mut partial_scan_connectors = BTreeSet::new();
     let source_commit_limit = dotenvy::var("CASS_INDEX_MAX_SOURCE_COMMITS")
         .ok()
@@ -17696,13 +18109,28 @@ fn run_streaming_consumer(
                             );
                             if deferred.is_ok() {
                                 canonically_refused_connectors.insert(connector_name.to_string());
-                                connector_stats
+                                let connector_deferred = deferred_reconciliation_by_connector
+                                    .entry(connector_name.to_string())
+                                    .or_default();
+                                connector_deferred.insert(refusal.source_path.clone());
+                                let stats = connector_stats
                                     .entry(connector_name.to_string())
                                     .or_insert_with(|| ConnectorStats {
                                         name: connector_name.to_string(),
                                         ..Default::default()
-                                    })
-                                    .error = Some(format!("canonical source deferred: {error}"));
+                                    });
+                                stats.deferred_reconciliation = connector_deferred.len();
+                                stats.deferred_reconciliation_sample = connector_deferred
+                                    .iter()
+                                    .take(DEFERRED_RECONCILIATION_SAMPLE)
+                                    .map(|path| path.display().to_string())
+                                    .collect();
+                                if stats.error.is_none() {
+                                    stats.error = Some(format!(
+                                        "canonical source deferred: {error} ({})",
+                                        refusal.source_path.display()
+                                    ));
+                                }
                                 tracing::warn!(
                                     connector = connector_name,
                                     source = %refusal.source_path.display(),
@@ -17729,7 +18157,16 @@ fn run_streaming_consumer(
                 }
                 drop(conversations);
                 flow_limiter.release(byte_reservation);
-                ingest_outcome = ingest_outcome.accumulate(result?);
+                let outcome = result?;
+                let reconciled_this_source = outcome.reconciled_sources;
+                if outcome.lexical_update_deferred {
+                    // Stop inline lexical writes once a source-reconciliation or
+                    // revision commit has already scheduled an authoritative
+                    // end-of-run lexical rebuild.
+                    t_index = None;
+                    lexical_strategy = LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild;
+                }
+                ingest_outcome = ingest_outcome.accumulate(outcome);
                 total_conversations += count;
                 total_messages += messages;
                 remember_discovered_connector(&mut discovered_names, connector_name);
@@ -17741,10 +18178,19 @@ fn run_streaming_consumer(
                     });
                 stats.conversations += count;
                 stats.messages += messages;
+                stats.reconciled_sources = stats
+                    .reconciled_sources
+                    .saturating_add(reconciled_this_source);
                 if commit_pacer.due() {
                     commit_pacer.commit(t_index.as_deref_mut());
                 }
                 if completion_written {
+                    if crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                        && let Some(target) =
+                            ReconciledPrefixSiblingTarget::from_entry(&completion)?
+                    {
+                        reconciled_prefix_targets.push(target);
+                    }
                     tracing::info!(
                         connector = connector_name,
                         conversations = count,
@@ -17758,20 +18204,49 @@ fn run_streaming_consumer(
                     }
                 }
             }
-            Ok(IndexMessage::ScanError {
+            Ok(IndexMessage::DeferredReconciliation {
                 connector_name,
-                error,
+                sources,
             }) => {
-                ingest_outcome.scan_had_errors = true;
-                failed_scan_connectors.insert(connector_name.to_string());
-                // Record error in connector stats
+                let connector_deferred = deferred_reconciliation_by_connector
+                    .entry(connector_name.to_string())
+                    .or_default();
+                connector_deferred.extend(sources);
                 let stats = connector_stats
                     .entry(connector_name.to_string())
                     .or_insert_with(|| ConnectorStats {
                         name: connector_name.to_string(),
                         ..Default::default()
                     });
-                stats.error = Some(error.clone());
+                stats.deferred_reconciliation = connector_deferred.len();
+                stats.deferred_reconciliation_sample = connector_deferred
+                    .iter()
+                    .take(DEFERRED_RECONCILIATION_SAMPLE)
+                    .map(|path| path.display().to_string())
+                    .collect();
+            }
+            Ok(IndexMessage::ScanError {
+                connector_name,
+                error,
+            }) => {
+                ingest_outcome.scan_had_errors = true;
+                failed_scan_connectors.insert(connector_name.to_string());
+                // Record error in connector stats without silently dropping
+                // earlier scan/reconciliation failures on the same connector.
+                let stats = connector_stats
+                    .entry(connector_name.to_string())
+                    .or_insert_with(|| ConnectorStats {
+                        name: connector_name.to_string(),
+                        ..Default::default()
+                    });
+                match &mut stats.error {
+                    Some(existing) if !existing.contains(&error) => {
+                        existing.push_str("; ");
+                        existing.push_str(&error);
+                    }
+                    Some(_) => {}
+                    None => stats.error = Some(error.clone()),
+                }
 
                 tracing::warn!(
                     connector = connector_name,
@@ -17871,6 +18346,21 @@ fn run_streaming_consumer(
         }
     }
 
+    if !reconciled_prefix_targets.is_empty() {
+        persist::with_ephemeral_writer(
+            storage,
+            defer_streaming_checkpoints,
+            "synchronizing reconciled sibling source-ledger receipts",
+            |writer| {
+                use crate::franken_sync::compat::TransactionExt;
+                let mut tx = writer.raw().transaction()?;
+                sync_reconciled_sibling_prefix_entries_in_tx(&mut tx, &reconciled_prefix_targets)?;
+                tx.commit()?;
+                Ok(())
+            },
+        )?;
+    }
+
     // Final commit to ensure all data is persisted
     if let Some(t_index) = t_index
         && !ingest_outcome.lexical_update_deferred
@@ -17895,15 +18385,31 @@ fn run_streaming_consumer(
     if let Some(p) = progress
         && let Ok(mut stats) = p.stats.lock()
     {
+        let mut all_deferred_reconciliation: BTreeSet<PathBuf> = BTreeSet::new();
+        for paths in deferred_reconciliation_by_connector.values() {
+            all_deferred_reconciliation.extend(paths.iter().cloned());
+        }
         stats.scan_ms = scan_ms;
         stats.index_ms = index_ms;
         stats.connectors = connector_stats.values().cloned().collect();
+        stats
+            .connectors
+            .sort_by(|left, right| left.name.cmp(&right.name));
         stats.agents_discovered = discovered_names.clone();
         stats.total_conversations = total_conversations;
         stats.total_messages = total_messages;
         stats.quarantined_conversations = stats
             .quarantined_conversations
             .saturating_add(ingest_outcome.quarantined_conversations);
+        stats.reconciled_sources = stats
+            .reconciled_sources
+            .saturating_add(ingest_outcome.reconciled_sources);
+        stats.deferred_reconciliation_sources = all_deferred_reconciliation.len();
+        stats.deferred_reconciliation_source_sample = all_deferred_reconciliation
+            .iter()
+            .take(DEFERRED_RECONCILIATION_SAMPLE)
+            .map(|path| path.display().to_string())
+            .collect();
         stats.lexical_update_deferred |= ingest_outcome.lexical_update_deferred;
         stats.scan_had_errors |= ingest_outcome.scan_had_errors;
         stats.incomplete_remote_sources |= ingest_outcome.incomplete_remote_sources;
@@ -18101,6 +18607,7 @@ where
         active_source_filter: Arc::new(ActiveSessionSourceFilter::new(
             opts.watch && opts.watch_once_paths.as_ref().is_none_or(Vec::is_empty),
         )),
+        reconcile_sources: crate::storage::sqlite::source_prefix_reconciliation_authorized(),
     };
 
     // Spawn producer threads for each connector
@@ -18791,6 +19298,7 @@ where
                 messages: msgs,
                 scan_ms,
                 error: pending.scan_error.clone(),
+                ..Default::default()
             }
         })
         .collect();
@@ -19156,13 +19664,22 @@ pub fn run_index(
 }
 
 /// Preserve the existing explicit `cass index` admission for automatic raw
-/// retention. Refresh, doctor, TUI and library indexing do not acquire it just
-/// because maintenance now lives inside the observed index owner.
-pub(crate) fn run_cli_index(opts: IndexOptions, source_ids: Option<Vec<String>>) -> Result<()> {
-    match source_ids {
-        Some(source_ids) => run_index_for_mirror_sources_inner(opts, source_ids, true),
-        None => run_index_inner(opts, None, None, None, true),
-    }
+/// retention while carrying explicit `--reconcile-sources` authorization
+/// (GH #593). Refresh, doctor, TUI and library indexing do not acquire it just
+/// because maintenance now lives inside the observed index owner. Scoped to
+/// the indexer worker thread via RAII so parallel library callers and ordinary
+/// runs retain strict fail-closed prefix admission.
+pub(crate) fn run_cli_index_with_reconcile(
+    opts: IndexOptions,
+    source_ids: Option<Vec<String>>,
+    reconcile_sources: bool,
+) -> Result<()> {
+    crate::storage::sqlite::with_source_prefix_reconciliation_authorized(reconcile_sources, || {
+        match source_ids {
+            Some(source_ids) => run_index_for_mirror_sources_inner(opts, source_ids, true),
+            None => run_index_inner(opts, None, None, None, true),
+        }
+    })
 }
 
 /// Re-read only the selected remote mirrors, without advancing local scan
@@ -19778,6 +20295,17 @@ fn run_index_with_storage_ownership(
         );
     }
     complete_preflight_phase!();
+    // GH #595: capture any already-valid completed semantic backfill skip
+    // caches before `cass index` writes non-canonical `meta` timestamps
+    // (`last_scan_ts`, `last_indexed_at`). If this index run makes zero
+    // canonical mutations, rebinding those pre-validated caches after the
+    // final WAL checkpoint preserves O(1) no-op `cass models backfill` calls
+    // without weakening raw-SQL mutation detection.
+    let semantic_backfill_rebind_candidates = if !canonical_storage_rebuilt && !opts.force_rebuild {
+        semantic::capture_completed_backfill_rebind_candidates(&storage, &opts.data_dir)
+    } else {
+        Default::default()
+    };
 
     preflight_phase!("watch_startup:fts_shadow_viability");
     // GH #413 follow-up (iify0): decide BEFORE the first write on this
@@ -20938,7 +21466,11 @@ fn run_index_with_storage_ownership(
                 // If full rebuild or force_rebuild, scan everything (since_ts = None).
                 // Otherwise, only scan files modified since last successful scan.
                 let last_scan_ts = storage.get_last_scan_ts().unwrap_or(None);
-                let bootstrap_missing_scan_watermark =
+                let reconcile_sources =
+                    crate::storage::sqlite::source_prefix_reconciliation_authorized();
+                let bootstrap_missing_scan_watermark = if reconcile_sources {
+                    None
+                } else {
                     should_bootstrap_missing_incremental_scan_watermark(
                         &opts,
                         canonical_storage_rebuilt,
@@ -20946,7 +21478,8 @@ fn run_index_with_storage_ownership(
                         needs_rebuild,
                         stale_index_ingest_quarantine_retry.is_some(),
                         last_scan_ts,
-                    );
+                    )
+                };
                 let since_ts = if let Some(bootstrap) = &bootstrap_missing_scan_watermark {
                     tracing::warn!(
                         db_path = %opts.db_path.display(),
@@ -20960,7 +21493,7 @@ fn run_index_with_storage_ownership(
                     Some(scan_start_ts.saturating_sub(1).max(0))
                 } else {
                     non_watch_scan_since_ts(
-                        opts.full,
+                        opts.full || reconcile_sources,
                         needs_rebuild,
                         stale_index_ingest_quarantine_retry.is_some(),
                         last_scan_ts,
@@ -22010,7 +22543,11 @@ fn run_index_with_storage_ownership(
         // run deferred inline lexical updates; clear the streak when a scan
         // completed without deferring. Best-effort observability — a marker
         // write must never fail a run whose indexing work already succeeded.
-        if scan_lexical_update_deferred {
+        let explicit_reconciliation_succeeded =
+            crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                && !scan_had_errors
+                && post_scan_lexical_publication_completed;
+        if scan_lexical_update_deferred && !explicit_reconciliation_succeeded {
             if let Err(err) = storage.record_lexical_repair_deferred(
                 "inline lexical publication deferred during non-watch scan; \
                  authoritative canonical lexical rebuild performed",
@@ -22022,6 +22559,36 @@ fn run_index_with_storage_ownership(
             }
         } else if performed_scan {
             let _ = storage.clear_lexical_repair_deferred();
+        }
+        // GH #593: persist bounded deferred-reconciliation diagnostics so
+        // `cass status --json` and `search_completeness` reflect incomplete
+        // coverage accurately until reconciliation clears them.
+        let deferred_reconciliation_summary = opts.progress.as_ref().and_then(|progress| {
+            let stats = progress.stats.lock().ok()?;
+            if stats.deferred_reconciliation_sources == 0 {
+                return None;
+            }
+            let by_connector = stats
+                .connectors
+                .iter()
+                .filter(|c| c.deferred_reconciliation > 0)
+                .map(|c| (c.name.clone(), c.deferred_reconciliation))
+                .collect();
+            Some(crate::storage::sqlite::DeferredReconciliationSummary {
+                total_sources: stats.deferred_reconciliation_sources,
+                by_connector,
+                sample_paths: stats.deferred_reconciliation_source_sample.clone(),
+            })
+        });
+        if let Some(summary) = deferred_reconciliation_summary {
+            if let Err(err) = storage.record_canonical_reconciliation_deferred(&summary) {
+                tracing::debug!(
+                    error = %format!("{err:#}"),
+                    "recording deferred canonical reconciliation marker failed (non-fatal)"
+                );
+            }
+        } else if performed_scan && !scan_had_errors && !targeted_watch_once_only_run {
+            let _ = storage.clear_canonical_reconciliation_deferred();
         }
         if performed_scan_for_connector_watermarks {
             persist_connector_scan_watermarks(
@@ -22831,6 +23398,17 @@ fn run_index_with_storage_ownership(
     // settled-archive audit, just as the final canonical writes/checkpoint do.
     drop(t_index);
     close_storage_after_index(storage, &opts.db_path, "index run")?;
+    if !canonical_storage_rebuilt
+        && !opts.force_rebuild
+        && !scan_canonical_mutations.changed()
+        && !semantic_backfill_rebind_candidates.is_empty()
+    {
+        semantic::rebind_completed_backfill_caches_after_noop_index(
+            &opts.db_path,
+            &opts.data_dir,
+            semantic_backfill_rebind_candidates,
+        );
+    }
     work_phase!("lexical:certify");
     let allow_final_content_audit = should_defer_incremental_authoritative_lexical_repair(
         &opts,
@@ -22840,15 +23418,16 @@ fn run_index_with_storage_ownership(
         None,
     )
     .is_none();
-    if !lexical_resume::certify_after_index(
+    let certification = lexical_resume::certify_after_index_outcome(
         &opts.db_path,
         &index_path,
         allow_final_content_audit,
         opts.progress.clone(),
         Some(Arc::clone(&progress_bump)),
     )
-    .context("verifying completed lexical content after final archive checkpoint")?
-    {
+    .context("verifying completed lexical content after final archive checkpoint")?;
+    record_lexical_certification(opts.progress.as_ref(), certification, &opts.db_path);
+    if !certification.is_certified() {
         tracing::warn!(
             db_path = %opts.db_path.display(),
             allow_final_content_audit,
@@ -22869,15 +23448,16 @@ fn certify_completed_watch_once_index(
     progress_bump: &Arc<AtomicI64>,
 ) -> Result<()> {
     let allow_full_audit = watch_once_lexical_content_audit_allowed(opts);
-    if !lexical_resume::certify_after_index(
+    let certification = lexical_resume::certify_after_index_outcome(
         &opts.db_path,
         index_path,
         allow_full_audit,
         opts.progress.clone(),
         Some(Arc::clone(progress_bump)),
     )
-    .context("verifying completed lexical content after watch-once archive checkpoint")?
-    {
+    .context("verifying completed lexical content after watch-once archive checkpoint")?;
+    record_lexical_certification(opts.progress.as_ref(), certification, &opts.db_path);
+    if !certification.is_certified() {
         tracing::warn!(
             db_path = %opts.db_path.display(),
             allow_full_audit,
@@ -22885,6 +23465,54 @@ fn certify_completed_watch_once_index(
         );
     }
     Ok(())
+}
+
+/// Report how this run left the completed lexical generation (GH #603). Both
+/// callers skip the content audit only for an archive over the automatic-audit
+/// size limit, so a skipped audit is reported with that cause.
+fn record_lexical_certification(
+    progress: Option<&Arc<IndexingProgress>>,
+    certification: lexical_resume::Certification,
+    db_path: &Path,
+) {
+    use lexical_resume::Certification;
+
+    let Some(progress) = progress else {
+        return;
+    };
+    let report = |status: &'static str,
+                  content_audit: &'static str,
+                  next_action: Option<&'static str>| LexicalCertificationStats {
+        status,
+        content_audit,
+        db_size_bytes: None,
+        max_automatic_audit_db_size_bytes: None,
+        next_action,
+    };
+    let stats = match certification {
+        Certification::NoCompletedGeneration => return,
+        Certification::Current => report("current", "not_needed", None),
+        Certification::Renewed => report("renewed", "ran", None),
+        Certification::AuditNotRenewed => report(
+            "unverified",
+            "ran",
+            Some("run `cass index --full` for an authoritative content check and rebuild"),
+        ),
+        Certification::AuditSkipped => LexicalCertificationStats {
+            db_size_bytes: Some(db_size_bytes_for_incremental_lexical_repair_policy(db_path)),
+            max_automatic_audit_db_size_bytes: Some(
+                incremental_authoritative_lexical_repair_max_db_bytes(),
+            ),
+            ..report(
+                "unverified",
+                "skipped_size_limit",
+                Some(LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION),
+            )
+        },
+    };
+    if let Ok(mut indexing_stats) = progress.stats.lock() {
+        indexing_stats.lexical_certification = Some(stats);
+    }
 }
 
 fn watch_once_lexical_content_audit_allowed(opts: &IndexOptions) -> bool {
@@ -31994,6 +32622,7 @@ fn ingest_batch_detailed_with_source_completion(
             updated_messages: batch_outcome.updated_messages,
         },
         quarantined_conversations: 0,
+        reconciled_sources: batch_outcome.reconciled_sources,
         lexical_update_deferred: batch_outcome.lexical_update_deferred,
         scanned_connectors: BTreeSet::new(),
         opencode_sqlite_coverage: batch_outcome.opencode_sqlite_coverage,
@@ -32230,6 +32859,7 @@ fn ingest_non_watch_oom_retry_or_quarantine(
         return Ok(NonWatchIngestOutcome {
             canonical_mutations: CanonicalMutationCounts::default(),
             quarantined_conversations: 0,
+            reconciled_sources: 0,
             lexical_update_deferred: true,
             scanned_connectors: BTreeSet::new(),
             opencode_sqlite_coverage: OpenCodeSqliteScanCoverage::default(),
@@ -32264,6 +32894,7 @@ fn ingest_non_watch_oom_retry_or_quarantine(
     Ok(NonWatchIngestOutcome {
         canonical_mutations: CanonicalMutationCounts::default(),
         quarantined_conversations: 1,
+        reconciled_sources: 0,
         lexical_update_deferred: true,
         scanned_connectors: BTreeSet::new(),
         opencode_sqlite_coverage: OpenCodeSqliteScanCoverage::default(),
@@ -38521,6 +39152,7 @@ fn reindex_paths_with_semantic_delta(
                 messages: 0,
                 scan_ms,
                 error: Some(error.clone()),
+                ..Default::default()
             });
             if !stats
                 .agents_discovered
@@ -38702,6 +39334,7 @@ fn reindex_paths_with_semantic_delta(
         // instead of retrying the same oversized transaction forever.
         let index_start = Instant::now();
         let mut inserted_messages = 0usize;
+        let mut reconciled_sources = 0usize;
         let mut processed_conversations = 0usize;
         let mut quarantined_conversations = 0usize;
         let mut deferred_conversations = nomem_backoff_held;
@@ -38911,6 +39544,8 @@ fn reindex_paths_with_semantic_delta(
             }
             inserted_messages =
                 inserted_messages.saturating_add(chunk_outcome.batch_outcome.inserted_messages);
+            reconciled_sources =
+                reconciled_sources.saturating_add(chunk_outcome.batch_outcome.reconciled_sources);
             processed_conversations =
                 processed_conversations.saturating_add(chunk_outcome.processed_conversations);
             quarantined_conversations =
@@ -39092,12 +39727,15 @@ fn reindex_paths_with_semantic_delta(
             stats.index_ms = stats.index_ms.saturating_add(index_ms);
             stats.total_conversations = stats.total_conversations.saturating_add(conv_count);
             stats.total_messages = stats.total_messages.saturating_add(inserted_messages);
+            stats.reconciled_sources = stats.reconciled_sources.saturating_add(reconciled_sources);
             let connector_stats = ConnectorStats {
                 name: connector_name.clone(),
                 conversations: conv_count,
                 messages: inserted_messages,
                 scan_ms,
                 error: scan_error.or(canonical_preflight_error),
+                reconciled_sources,
+                ..Default::default()
             };
             if let Some(index) = failed_stats_index {
                 stats.connectors[index] = connector_stats;
@@ -40816,6 +41454,7 @@ mod mirror_scan_skip_tests {
                 active_source_filter: Arc::new(
                     ActiveSessionSourceFilter::with_recent_write_window_for_test(None),
                 ),
+                reconcile_sources: false,
             };
             let ctx = crate::connectors::ScanContext::with_roots(
                 data_dir.to_path_buf(),
@@ -43584,6 +44223,9 @@ pub mod persist {
         /// An identical compressed rollout changes no message rows, but watch
         /// must still refresh its lexical checkpoint and semantic coverage.
         pub republished_conversations: usize,
+        /// Sources whose archived projection was reconciled in place under
+        /// explicit `--reconcile-sources` (GH #593).
+        pub reconciled_sources: usize,
         pub semantic_delta_max_message_id: Option<i64>,
         pub semantic_delta_inputs: Vec<EmbeddingInput>,
         pub lexical_update_deferred: bool,
@@ -43648,6 +44290,9 @@ pub mod persist {
             self.updated_messages = self
                 .updated_messages
                 .saturating_add(outcome.updated_indices.len());
+            self.reconciled_sources = self
+                .reconciled_sources
+                .saturating_add(usize::from(outcome.source_prefix_reconciled));
             if !outcome.updated_indices.is_empty() {
                 // Inline upserts do not certify the pre-mutation repair
                 // checkpoint. Tell every ingest caller to finish the existing
@@ -43701,6 +44346,9 @@ pub mod persist {
             self.republished_conversations = self
                 .republished_conversations
                 .saturating_add(other.republished_conversations);
+            self.reconciled_sources = self
+                .reconciled_sources
+                .saturating_add(other.reconciled_sources);
             self.inserted_conversations = self
                 .inserted_conversations
                 .saturating_add(other.inserted_conversations);
@@ -45319,6 +45967,7 @@ pub mod persist {
             inserted_indices,
             updated_indices,
             workspace_changed: _,
+            source_prefix_reconciled: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
                 id: None,
@@ -45386,6 +46035,7 @@ pub mod persist {
             inserted_indices,
             updated_indices,
             workspace_changed: _,
+            source_prefix_reconciled: _,
         } = with_ephemeral_writer(storage, false, "persist_conversation", |writer| {
             let agent = Agent {
                 id: None,
@@ -45570,6 +46220,8 @@ pub mod persist {
         // later privacy transition. Only the latter revokes retained readers.
         let mut needs_checkpoint = false;
         let mut redaction = false;
+        let reconcile_authorized =
+            crate::storage::sqlite::source_prefix_reconciliation_authorized();
         for conv in convs {
             if needs_checkpoint && conv.agent_slug != "claude_code" {
                 continue;
@@ -45580,7 +46232,7 @@ pub mod persist {
                         redaction = true;
                         break;
                     }
-                    false
+                    reconcile_authorized && storage.source_prefix_reconciliation_needed(conv)?
                 }
                 "codebuff" => storage.codebuff_message_revisions_needed(conv)?,
                 // Re-segmentation replaces message rows (k05sp); their
@@ -45589,20 +46241,27 @@ pub mod persist {
                 "codex" => {
                     storage.codex_sqlite_recovery_promotion_needed(conv)?
                         || storage.snapshot_message_revisions_needed(conv)?
+                        || (reconcile_authorized
+                            && storage.source_prefix_reconciliation_needed(conv)?)
+                }
+                "omp" | "pi_agent" => {
+                    reconcile_authorized && storage.source_prefix_reconciliation_needed(conv)?
                 }
                 "chatgpt" | "opencode" => storage.snapshot_message_revisions_needed(conv)?,
                 _ => continue,
             };
-            needs_checkpoint = needs_checkpoint
-                || revision_needed
-                || storage.provider_workspace_repair_needed(
+            let workspace_repair = !revision_needed
+                && storage.provider_workspace_repair_needed(
                     &conv.agent_slug,
                     &conv.source_id,
                     conv.external_id.as_deref(),
                     &conv.source_path,
                     conv.workspace.as_deref(),
                     &conv.metadata_json,
-                )?;
+                )?
+                && (reconcile_authorized
+                    || !storage.source_prefix_has_reconcilable_conflict(conv)?);
+            needs_checkpoint = needs_checkpoint || revision_needed || workspace_repair;
         }
         if needs_checkpoint || redaction {
             let index_path = index_path.context(
@@ -45909,8 +46568,24 @@ pub mod persist {
             if let Some(progress) = heartbeat.progress {
                 progress.check_stop()?;
             }
-            if refusal.is_some() {
-                return Ok(refusal);
+            if let Some(refusal) = refusal {
+                let eligible_for_reconcile = crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                    && matches!(
+                        refusal.reason,
+                        crate::storage::sqlite::CodexCanonicalRefusalReason::ProjectionMismatch(_)
+                            | crate::storage::sqlite::CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                    )
+                    && crate::connectors::codex::metadata_receipt(&conv.metadata)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|receipt| {
+                            !receipt.partial
+                                && receipt.admitted_bytes == receipt.committed_bytes
+                                && receipt.message_count > 0
+                        });
+                if !eligible_for_reconcile {
+                    return Ok(Some(refusal));
+                }
             }
         }
         Ok(None)
@@ -46032,8 +46707,11 @@ pub mod persist {
             Slice {
                 slice: Box<NormalizedConversation>,
                 finishes: Option<&'a NormalizedConversation>,
+                late_slice_conflict_proven: bool,
             },
         }
+        let reconcile_authorized =
+            crate::storage::sqlite::source_prefix_reconciliation_authorized();
         let mut parts = Vec::new();
         let mut run_start = 0;
         for (pos, conv) in convs.iter().enumerate() {
@@ -46045,11 +46723,35 @@ pub mod persist {
             }
             let ranges = persist_slice_ranges(conv, limits);
             let last = ranges.len() - 1;
+            // Under `--reconcile-sources`, check trailing slices (`1..`) read-only
+            // one slice at a time so a divergence at `idx >= slice_len` (GH #593)
+            // authorizes Slice 0 to reconcile atomically before trailing slices append.
+            let mut late_conflict = false;
+            if reconcile_authorized
+                && crate::connectors::codex::StablePrefixProvider::from_slug(&conv.agent_slug)
+                    .is_some()
+            {
+                for (slice_idx, range) in ranges.iter().enumerate().skip(1) {
+                    let probe_slice =
+                        persist_conversation_slice(conv, range.clone(), slice_idx == last);
+                    let mut redactor = super::redact_secrets::MemoizingRedactor::new();
+                    let internal = map_to_internal_with_redactor_and_heartbeat(
+                        &probe_slice,
+                        Some(&mut redactor),
+                        heartbeat,
+                    );
+                    if storage.source_prefix_has_reconcilable_conflict(&internal)? {
+                        late_conflict = true;
+                        break;
+                    }
+                }
+            }
             for (slice, range) in ranges.into_iter().enumerate() {
                 let is_final = slice == last;
                 parts.push(Part::Slice {
                     slice: Box::new(persist_conversation_slice(conv, range, is_final)),
                     finishes: is_final.then_some(conv),
+                    late_slice_conflict_proven: slice == 0 && late_conflict,
                 });
             }
             run_start = pos + 1;
@@ -46091,17 +46793,26 @@ pub mod persist {
                     heartbeat,
                     completion,
                 ),
-                Part::Slice { slice, .. } => persist_conversations_batched_whole(
-                    storage,
-                    t_index.as_deref_mut(),
-                    std::slice::from_ref(slice.as_ref()),
-                    part_strategy,
-                    defer_checkpoints,
-                    capture_semantic_delta,
-                    raw_mirror_data_dir,
-                    false,
-                    heartbeat,
-                    completion,
+                Part::Slice {
+                    slice,
+                    late_slice_conflict_proven,
+                    ..
+                } => crate::storage::sqlite::with_source_prefix_late_slice_conflict_proven(
+                    *late_slice_conflict_proven,
+                    || {
+                        persist_conversations_batched_whole(
+                            storage,
+                            t_index.as_deref_mut(),
+                            std::slice::from_ref(slice.as_ref()),
+                            part_strategy,
+                            defer_checkpoints,
+                            capture_semantic_delta,
+                            raw_mirror_data_dir,
+                            false,
+                            heartbeat,
+                            completion,
+                        )
+                    },
                 ),
             }
             .map_err(|error| {
@@ -46214,7 +46925,14 @@ pub mod persist {
         if convs.iter().any(|conv| {
             matches!(
                 conv.agent_slug.as_str(),
-                "codebuff" | "chatgpt" | "opencode" | "codex" | "aider" | "claude_code"
+                "codebuff"
+                    | "chatgpt"
+                    | "opencode"
+                    | "codex"
+                    | "aider"
+                    | "claude_code"
+                    | "omp"
+                    | "pi_agent"
             )
         }) {
             let canonical_index_path = raw_mirror_data_dir
@@ -46237,10 +46955,13 @@ pub mod persist {
             );
         }
 
-        // Keep a compression handoff and its publication on one writer.
+        // Keep a compression handoff or explicit source reconciliation and its
+        // publication on one serial writer thread.
         let compressed = convs.iter().any(compressed_codex_packet);
-        let begin_concurrent_enabled =
-            !compressed && source_completion.is_none() && begin_concurrent_writes_enabled();
+        let begin_concurrent_enabled = !compressed
+            && !crate::storage::sqlite::source_prefix_reconciliation_authorized()
+            && source_completion.is_none()
+            && begin_concurrent_writes_enabled();
         let duplicate_keys_present =
             begin_concurrent_enabled && duplicate_conversation_keys_present(convs);
 
@@ -67117,6 +67838,7 @@ mod tests {
                 local_since_ts_by_connector: Arc::new(HashMap::new()),
                 progress: Some(progress.clone()),
                 active_source_filter: Arc::new(ActiveSessionSourceFilter::default()),
+                reconcile_sources: false,
             },
         );
 
@@ -68268,6 +68990,7 @@ mod tests {
                 local_since_ts_by_connector: Arc::new(HashMap::new()),
                 progress: None,
                 active_source_filter: Arc::new(ActiveSessionSourceFilter::default()),
+                reconcile_sources: false,
             },
         );
 

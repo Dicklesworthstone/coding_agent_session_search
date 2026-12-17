@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::WorkerEmbedderKind;
 use crate::indexer::semantic::{
-    SemanticBuildSnapshot, expected_vector_space_revision,
+    CanonicalDocumentDigestHasher, SemanticBuildSnapshot, expected_vector_space_revision,
     invalidate_identity_stale_semantic_shards, semantic_doc_id_for_input,
     semantic_index_document_digest_for_canonical_ids, visit_packet_embedding_inputs_from_storage,
 };
@@ -134,9 +134,11 @@ impl PublicationAdmission {
         verify(snapshot.as_ref())?;
 
         let mut documents = HashSet::new();
+        let mut doc_hasher = CanonicalDocumentDigestHasher::new();
         visit_packet_embedding_inputs_from_storage(storage, |input| {
             check_cancelled(cancelled)?;
             if let Some(id) = semantic_doc_id_for_input(&input) {
+                doc_hasher.update_document(&id, input.message_id, input.content.len());
                 ensure!(
                     documents.insert(id),
                     "daemon publication encountered duplicate canonical document identities"
@@ -144,6 +146,9 @@ impl PublicationAdmission {
             }
             Ok(())
         })?;
+        if let Some(snapshot) = snapshot.as_mut() {
+            snapshot.bind_canonical_document_digest(doc_hasher.finish());
+        }
         verify(snapshot.as_ref())?;
 
         let path = vector_index_path(data_dir, &self.embedder_id);

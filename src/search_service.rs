@@ -616,6 +616,7 @@ impl Session {
             created_from: filters.created_from,
             created_to: filters.created_to,
             session_paths: HashSet::new(),
+            root_prompts_only: false,
         };
         // No payload hydration and no query-prefix response cache: every call
         // uses the production lexical parser, scorer and result reducer against

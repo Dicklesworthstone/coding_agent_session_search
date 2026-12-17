@@ -11,7 +11,7 @@ use super::*;
 use crate::franken_sync::compat::TransactionExt;
 use crate::storage::sqlite::SourceIngestLedgerEntry;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 #[cfg(test)]
 #[path = "watch_source_ledger_tests.rs"]
@@ -267,6 +267,7 @@ impl WatchSourceLedger {
         let terminal_admission_error = RefCell::new(None);
         let source_failures =
             RefCell::new(crate::connectors::codex::SourceAdmissionFailures::default());
+        let sibling_prefixes = OnceCell::<SiblingPrefixIndex>::new();
         let mut should_scan = |source: &DiscoveredSourceFile| {
             if terminal_admission_error.borrow().is_some() {
                 return false;
@@ -386,17 +387,42 @@ impl WatchSourceLedger {
                 ledger.borrow_mut().active_sources_skipped += 1;
                 return false;
             }
-            if let Some(provider) = prefix_provider
-                && let Err(error) = crate::connectors::codex::set_previous_prefix_receipt_for(
+            if let Some(provider) = prefix_provider {
+                let sibling_observation = if saved_observation.is_none() {
+                    sibling_prefixes
+                        .get_or_init(|| SiblingPrefixIndex::from_saved(saved))
+                        .lookup(provider, &source.source_path, source.origin.is_remote())
+                } else {
+                    None
+                };
+                let effective_prefix_observation = saved_observation
+                    .map(Cow::Borrowed)
+                    .or_else(|| sibling_observation.map(Cow::Owned));
+                if let Err(error) = crate::connectors::codex::set_previous_prefix_receipt_for(
                     provider,
                     &source.source_path,
-                    saved_observation,
-                )
-            {
-                ledger.borrow_mut().unstable_sources = true;
-                active_filter.defer_source(&source.source_path);
-                source_failures.borrow_mut().record(source, error);
-                return false;
+                    effective_prefix_observation.as_deref(),
+                ) {
+                    if crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                        && super::should_reset_stale_prefix_receipt_for_reconciliation(
+                            &source.source_path,
+                            &error,
+                        )
+                    {
+                        tracing::info!(
+                            connector = connector_name,
+                            source = %source.source_path.display(),
+                            error = %error,
+                            "re-capturing non-empty regular watch source with stale persisted prefix receipt under --reconcile-sources"
+                        );
+                        crate::connectors::codex::stable_prefix::clear_previous_prefix_receipt();
+                    } else {
+                        ledger.borrow_mut().unstable_sources = true;
+                        active_filter.defer_source(&source.source_path);
+                        source_failures.borrow_mut().record(source, error);
+                        return false;
+                    }
+                }
             }
             if let Some(key) = key {
                 let invalidation = if prefix_provider.is_some() {
@@ -763,16 +789,25 @@ impl WatchSourceLedger {
         if ready.is_empty() && completed_debts.is_empty() {
             return Ok(());
         }
+        let reconcile_sources = crate::storage::sqlite::source_prefix_reconciliation_authorized();
         persist::with_ephemeral_writer(
             storage,
             false,
             "acknowledging published watch sources",
             |writer| {
                 let mut tx = writer.raw().transaction()?;
+                let mut reconciled_prefix_targets = Vec::new();
                 for path in &ready {
                     let Some(completion) = self.completions.get(path) else {
                         continue;
                     };
+                    if reconcile_sources
+                        && !completion.partial
+                        && let Some(target) =
+                            ReconciledPrefixSiblingTarget::from_entry(&completion.entry)?
+                    {
+                        reconciled_prefix_targets.push(target);
+                    }
                     if !completion.can_publish_receipt {
                         // Keep the invalidated write-ahead overlap proof. It
                         // protects a later parse after a crash or source growth
@@ -793,6 +828,12 @@ impl WatchSourceLedger {
                             ParamValue::from(completion.entry.key.as_str()),
                             ParamValue::from(&*observation),
                         ],
+                    )?;
+                }
+                if !reconciled_prefix_targets.is_empty() {
+                    sync_reconciled_sibling_prefix_entries_in_tx(
+                        &mut tx,
+                        &reconciled_prefix_targets,
                     )?;
                 }
                 // The last receipt and its covered debt disappear together.
@@ -822,6 +863,107 @@ fn observation_has_watch_publication(observation: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(observation)
         .ok()
         .is_some_and(|value| value["watch_published"].as_bool() == Some(true))
+}
+
+/// GH #616: Lazy lookup of prior prefix receipts persisted under a sibling
+/// scan-context ledger key (for example ordinary `cass index` vs `--watch-once`).
+/// Used strictly to enforce prefix-continuity admission on cache misses; never
+/// authorizes source reuse across distinct scan contexts.
+struct SiblingPrefixEntry {
+    key: String,
+    committed_bytes: u64,
+    observation: String,
+    source_path: PathBuf,
+}
+
+struct SiblingPrefixIndex {
+    by_raw: HashMap<(&'static str, PathBuf, bool), SiblingPrefixEntry>,
+    by_canonical: HashMap<(&'static str, PathBuf, bool), SiblingPrefixEntry>,
+}
+
+impl SiblingPrefixIndex {
+    fn from_saved(saved: &HashMap<String, String>) -> Self {
+        let mut by_raw: HashMap<(&'static str, PathBuf, bool), SiblingPrefixEntry> = HashMap::new();
+        let mut by_canonical: HashMap<(&'static str, PathBuf, bool), SiblingPrefixEntry> =
+            HashMap::new();
+        for (key, value) in saved {
+            if !key.starts_with("source_ingest_v1:") {
+                continue;
+            }
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(value) else {
+                continue;
+            };
+            let Ok(Some(receipt)) = crate::connectors::codex::observation_receipt(&json) else {
+                continue;
+            };
+            let is_remote = json["source_origin_remote"].as_bool().unwrap_or(false);
+            let slug = receipt.provider.slug();
+            let raw_key = (slug, receipt.source_path.clone(), is_remote);
+            let should_replace = |existing: Option<&SiblingPrefixEntry>| {
+                existing.is_none_or(|prev| {
+                    (receipt.committed_bytes, key.as_str())
+                        > (prev.committed_bytes, prev.key.as_str())
+                })
+            };
+            if should_replace(by_raw.get(&raw_key)) {
+                by_raw.insert(
+                    raw_key,
+                    SiblingPrefixEntry {
+                        key: key.clone(),
+                        committed_bytes: receipt.committed_bytes,
+                        observation: value.clone(),
+                        source_path: receipt.source_path.clone(),
+                    },
+                );
+            }
+            if let Ok(canonical) = dunce::canonicalize(&receipt.source_path) {
+                let canon_key = (slug, canonical, is_remote);
+                if should_replace(by_canonical.get(&canon_key)) {
+                    by_canonical.insert(
+                        canon_key,
+                        SiblingPrefixEntry {
+                            key: key.clone(),
+                            committed_bytes: receipt.committed_bytes,
+                            observation: value.clone(),
+                            source_path: receipt.source_path,
+                        },
+                    );
+                }
+            }
+        }
+        Self {
+            by_raw,
+            by_canonical,
+        }
+    }
+
+    fn lookup(
+        &self,
+        provider: crate::connectors::codex::StablePrefixProvider,
+        source_path: &Path,
+        is_remote: bool,
+    ) -> Option<String> {
+        let slug = provider.slug();
+        let entry = self
+            .by_raw
+            .get(&(slug, source_path.to_path_buf(), is_remote))
+            .or_else(|| {
+                let canonical = dunce::canonicalize(source_path).ok()?;
+                self.by_canonical.get(&(slug, canonical, is_remote))
+            })?;
+        if entry.source_path == source_path {
+            return Some(entry.observation.clone());
+        }
+        let mut json: serde_json::Value = serde_json::from_str(&entry.observation).ok()?;
+        let receipt_obj = json
+            .get_mut(provider.observation_key())
+            .and_then(serde_json::Value::as_object_mut)?;
+        receipt_obj.insert(
+            "source_path".to_string(),
+            serde_json::to_value(source_path).ok()?,
+        );
+        serde_json::to_string(&json).ok()
+    }
 }
 
 #[cfg(test)]
