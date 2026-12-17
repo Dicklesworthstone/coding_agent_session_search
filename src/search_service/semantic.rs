@@ -21,6 +21,7 @@ use coding_agent_search::search::model_manager::{
     covered_semantic_record, load_hash_semantic_context_strict,
     load_semantic_context_for_embedder_strict,
 };
+use coding_agent_search::search::privacy::PrivacyError;
 use coding_agent_search::search::query::{
     FieldMask, SearchClient, SearchClientOptions, SearchFilters, SearchHit, SemanticTierMode,
     rrf_fuse_hits_with_coverage,
@@ -156,6 +157,17 @@ pub(super) fn error_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
+// The service retains the last failure for status and admission backoff.
+// Bound it before retention, including a backoff prefix on later replies.
+fn bounded_reason(mut reason: String) -> String {
+    const MAX_BYTES: usize = 1024;
+    if reason.len() > MAX_BYTES {
+        reason.truncate(reason.floor_char_boundary(MAX_BYTES - 3));
+        reason.push_str("...");
+    }
+    reason
+}
+
 /// Keep a handle as well as metadata so same-size path replacement is visible.
 /// On Unix ctime also detects in-place writes whose mtime was restored.
 #[derive(Debug, PartialEq, Eq)]
@@ -274,10 +286,17 @@ impl AssetGuard {
         self.add(path)
     }
 
-    fn capture(data_dir: &Path, db: &Path, embedder_id: &str) -> Result<Self> {
+    fn capture(config: &Configuration, db: &Path, embedder_id: &str) -> Result<Self> {
+        let data_dir = &config.data_dir;
         let mut guard = Self::default();
+        // A coverage certificate proves vector ownership. It cannot authorize
+        // another HTTP request after the external publication changed.
+        let external = matches!(config.embedder, EmbedderChoice::External);
+        if external {
+            guard.add(SemanticManifest::path(data_dir))?;
+        }
         if let Some((record, certificate)) =
-            covered_semantic_record(data_dir, embedder_id).map_err(anyhow::Error::msg)?
+            covered_semantic_record(data_dir, embedder_id).map_err(Refusal::Unavailable)?
         {
             guard.1 = Some((db.to_path_buf(), archive_identity(db)?));
             guard.add(SemanticCurrentPointerV1::path(data_dir))?;
@@ -286,11 +305,13 @@ impl AssetGuard {
             guard.check()?;
             return Ok(guard);
         }
+        if !external {
+            guard.add(SemanticManifest::path(data_dir))?;
+        }
         for path in [
             db.to_path_buf(),
             suffixed(db, "-wal"),
             suffixed(db, "-journal"),
-            SemanticManifest::path(data_dir),
             SemanticShardManifest::path(data_dir),
             SemanticCurrentPointerV1::path(data_dir),
         ] {
@@ -471,6 +492,11 @@ impl Semantic {
         self.admit_request(Instant::now())?;
         if self.client.is_some() {
             self.check()?;
+            // Only local providers can refresh a certified generation in
+            // place. External publication changes require explicit admission.
+            if self.external_selected() {
+                return Ok(());
+            }
             let generation = self
                 .client
                 .as_ref()
@@ -489,8 +515,10 @@ impl Semantic {
                 // Their candidates still pass canonical validation per request.
                 match self.load(db) {
                     Ok(()) => self.admission_retry = AdmissionRetry::default(),
+                    Err(error) if error.is::<PrivacyError>() => return Err(error),
                     Err(error) => {
-                        self.last_failure = Some(format!("semantic refresh: {error:#}"));
+                        self.last_failure =
+                            Some(bounded_reason(format!("semantic refresh: {error:#}")));
                         self.admission_retry.failed(Instant::now());
                     }
                 }
@@ -518,7 +546,7 @@ impl Semantic {
         // status and ordinary lexical search must not consult endpoint consent
         // or credentials, much less construct a client or send public probes.
         let expected_id = config.embedder.id()?;
-        let guard = AssetGuard::capture(&config.data_dir, db, &expected_id)?;
+        let guard = AssetGuard::capture(config, db, &expected_id)?;
         let setup = match config.embedder {
             EmbedderChoice::Hash => load_hash_semantic_context_strict(&config.data_dir, db),
             _ => load_semantic_context_for_embedder_strict(
@@ -644,7 +672,11 @@ impl Session {
         offset: usize,
     ) -> Result<Value> {
         let started = Instant::now();
-        let reused = self.semantic.client.is_some();
+        let previous_epoch = self
+            .semantic
+            .client
+            .as_ref()
+            .map(|_| self.semantic.successful_loads);
         let setup = self.semantic.admit_request(Instant::now()).and_then(|()| {
             let lease = if self.reader_lease.is_none() {
                 self.acquire_reader_lease()?
@@ -664,6 +696,17 @@ impl Session {
             setup
         });
         let setup_ms = started.elapsed().as_millis();
+        // A refresh can replace a retained reader during setup. A failed
+        // admission never queried the reader, even if it was loaded on entry.
+        let reused = setup.is_ok() && previous_epoch == Some(self.semantic.successful_loads);
+        let request = completion::Request {
+            mode,
+            limit,
+            offset,
+            approximate,
+            semantic_reused: reused,
+            semantic_setup_ms: setup_ms,
+        };
         let started = Instant::now();
         // Independent retrieval introduces semantic candidates absent from the
         // lexical shortlist. Both legs use a bounded page candidate window.
@@ -795,6 +838,7 @@ impl Session {
                         }
                         (fused, "hybrid", ann, None, coverage)
                     }
+                    Err(error) if error.is::<PrivacyError>() => return Err(error),
                     Err(error) => (
                         semantic_hits
                             .into_iter()
@@ -803,7 +847,7 @@ impl Session {
                             .collect(),
                         "semantic",
                         ann,
-                        Some(format!("{error:#}")),
+                        Some(bounded_reason(format!("{error:#}"))),
                         coverage,
                     ),
                 }
@@ -813,13 +857,10 @@ impl Session {
                 // Privacy refusals apply to the entire read, even when only
                 // SQLite carries a pending repair marker. Do not convert a
                 // title admission refusal into successful lexical fallback.
-                if error
-                    .downcast_ref::<coding_agent_search::search::privacy::PrivacyError>()
-                    .is_some()
-                {
+                if error.is::<PrivacyError>() {
                     return Err(error);
                 }
-                let reason = format!("{error:#}");
+                let reason = bounded_reason(format!("{error:#}"));
                 // Keep the original failure actionable during backoff rather
                 // than replacing it with the retry gate's synthetic refusal.
                 if !matches!(
@@ -831,14 +872,8 @@ impl Session {
                 if mode == Mode::Semantic {
                     return Err(error);
                 }
-                let mut lexical = self.search(query, filters, limit, offset)?;
-                lexical["requested_mode"] = json!(mode);
-                lexical["realized_mode"] = json!("lexical");
-                lexical["semantic_fallback_reason"] = json!(reason);
-                lexical["semantic_reused"] = json!(reused);
-                lexical["semantic_setup_ms"] = json!(setup_ms);
-                lexical["ann"] = ann_metadata(approximate);
-                return Ok(lexical);
+                let lexical = self.search(query, filters, limit, offset)?;
+                return completion::lexical_fallback(lexical, request, &error, reason);
             }
         };
         // Check again after the lexical leg before returning any fused result.
@@ -856,14 +891,7 @@ impl Session {
                 self,
                 error,
                 native_lexical_page,
-                completion::Request {
-                    mode,
-                    limit,
-                    offset,
-                    approximate,
-                    semantic_reused: reused,
-                    semantic_setup_ms: setup_ms,
-                },
+                request,
                 lexical_failure,
             );
         }
@@ -889,7 +917,8 @@ impl Session {
             "has_more": if has_next { Some(true) } else { None }, "next_offset": next_offset,
             "page_window_exhausted": has_next && next_offset.is_none(), "preview_only": true,
             "requested_mode": mode, "realized_mode": realized,
-            "semantic_fallback_reason": null, "lexical_degrade_reason": lexical_degrade,
+            "semantic_fallback_kind": null, "semantic_fallback_reason": null,
+            "lexical_degrade_reason": lexical_degrade,
             "degraded": lexical_degrade.is_some() || lexical_fallback.is_some(),
             "lexical_backend": if realized == "hybrid" {
                 Some(if lexical_fallback.is_some() { "frankensqlite" } else { "quill" })

@@ -109,6 +109,8 @@ fn invalidation_preserves_native_scores_identities_and_pagination_for_both_queri
         assert_eq!(result["next_offset"], 5);
         assert_eq!(result["backend"], "quill");
         assert_eq!(result["realized_mode"], "lexical");
+        ensure!(result["requested_mode"] == "hybrid" && result["semantic_reused"] == true);
+        ensure!(result["semantic_fallback_kind"] == "semantic_reload_required");
         assert_eq!(result["degraded"], true);
         assert!(result["fallback"].is_null());
         assert_eq!(result["result_reader_epoch"], opens);

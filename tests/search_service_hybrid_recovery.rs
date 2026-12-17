@@ -472,6 +472,32 @@ fn recovered_hybrid_pages_apply_offset_after_fusion_without_duplicates() -> Resu
 }
 
 #[test]
+fn hybrid_without_vectors_keeps_the_archive_recovery_receipt() -> Result<()> {
+    let fixture = fixture(true)?;
+    let vector = vector_index_path(&fixture.data, HashEmbedder::default().id());
+    std::fs::rename(vector, fixture.data.join("retained-vectors.fsvi"))?;
+    let before = inventory(&fixture.data)?;
+    let replies = serve(&fixture, true, 1, &[hybrid(1), hybrid(2)])?;
+    ensure!(replies.len() == 2);
+    for (index, reply) in replies.iter().enumerate() {
+        let page = reply.get("result").context("expected a fallback page")?;
+        ensure!(page["requested_mode"] == "hybrid" && page["realized_mode"] == "lexical");
+        ensure!(page["degraded"] == true && page["backend"] == "frankensqlite");
+        ensure!(
+            page["semantic_fallback_kind"] == "semantic_unavailable",
+            "{page}"
+        );
+        ensure!(page["semantic_reused"] == false && page["reader_reused"] == false);
+        ensure!(page.get("result_reader_epoch") == Some(&Value::Null));
+        ensure!(page["fallback"]["reason"] == "quill_query_fuel_exhausted");
+        ensure!(page["snapshot"]["lexical_fallback"]["completed"] == index + 1);
+        ensure!(page["count"] == 2, "{page}");
+    }
+    ensure!(inventory(&fixture.data)? == before);
+    Ok(())
+}
+
+#[test]
 fn missing_quill_index_keeps_semantic_results_without_authorizing_archive_recovery() -> Result<()> {
     let fixture = fixture(true)?;
     let expected = expected_index_dir(&fixture.data);

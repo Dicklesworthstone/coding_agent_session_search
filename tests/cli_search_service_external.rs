@@ -628,21 +628,36 @@ fn external_service_refuses_changed_publication_before_sending_another_query() -
         2,
         "private query after publication changed",
     ))?;
+    ensure!(
+        endpoint.count() == base,
+        "changed publication must refuse before any HTTP request"
+    );
     assert_eq!(
         refused["error"]["kind"], "semantic_reload_required",
         "{refused}"
     );
-    assert_eq!(endpoint.count(), base);
+    ensure!(refused["ok"] == false && refused.get("result").is_none_or(Value::is_null));
     let status = worker.request(json!({"op": "status", "id": 3}))?;
     assert_eq!(status["result"]["semantic"]["loaded"], false);
     assert!(status["result"]["semantic"]["embedder_id"].is_null());
     assert_eq!(status["result"]["semantic"]["requires_reload"], true);
-    worker.request(json!({"op": "unload", "id": 4}))?;
+    let fallback = worker.request(json!({"op": "semantic_search", "id": 4,
+        "mode": "hybrid", "query": "localfallback", "limit": 1}))?;
+    let page = fallback.get("result").context("missing local fallback")?;
+    ensure!(fallback["ok"] == true && page["count"] == 1, "{fallback}");
+    ensure!(page["requested_mode"] == "hybrid" && page["realized_mode"] == "lexical");
+    ensure!(page["degraded"] == true && page["semantic_reused"] == false);
+    ensure!(page["semantic_fallback_kind"] == refused["error"]["kind"]);
+    ensure!(
+        endpoint.count() == base,
+        "hybrid contacted a stale provider"
+    );
+    worker.request(json!({"op": "unload", "id": 5}))?;
     let mut manifest: Value = serde_json::from_slice(&original)?;
     manifest["quality_tier"]["ready"] = json!(false);
     fs::write(&path, serde_json::to_vec(&manifest)?)?;
     let refused = worker.request(semantic_request(
-        5,
+        6,
         "private query for unfinished publication",
     ))?;
     assert_eq!(
@@ -653,6 +668,14 @@ fn external_service_refuses_changed_publication_before_sending_another_query() -
         endpoint.count(),
         base,
         "invalid publication must precede even public preflight"
+    );
+    fs::write(&path, original)?;
+    worker.request(json!({"op": "unload", "id": 7}))?;
+    let fresh = worker.request(semantic_request(8, "externalneedle restored provider"))?;
+    ensure!(fresh["ok"] == true && fresh["result"]["semantic_reused"] == false);
+    ensure!(
+        endpoint.count() > base,
+        "fresh admission must use the provider"
     );
     worker.stop()?;
     Ok(())

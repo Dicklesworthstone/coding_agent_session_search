@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use coding_agent_search::search::privacy::PrivacyError;
 use coding_agent_search::search::query::{
     FieldMask, SearchClient, SearchClientOptions, SearchFilters, SearchHit,
 };
@@ -63,7 +64,7 @@ impl Recovery {
         primary_error: anyhow::Error,
         search: Search<'_>,
     ) -> Result<Page> {
-        if !is_query_fuel_exhausted(&primary_error) {
+        if primary_error.is::<PrivacyError>() || !is_query_fuel_exhausted(&primary_error) {
             return Err(primary_error);
         }
         let remedy = "Rebuild separately with `cass index --full --json`, using the same \
@@ -136,6 +137,9 @@ impl Recovery {
                 self.completed = self.completed.saturating_add(1);
                 Ok(page)
             }
+            // Preserve the typed archive refusal. Replacing it with a fuel
+            // error could let hybrid search publish the other leg alone.
+            Err(error) if error.is::<PrivacyError>() => Err(error),
             Err(error) => Err(primary_error.context(format!(
                 "Quill refused the query's work budget and the bounded archive fallback failed: \
                  {error:#}. {remedy}"
@@ -192,6 +196,42 @@ mod tests {
         assert_eq!(archive_bytes(&db, size + 3)?, size + 3);
         assert!(archive_bytes(temp.path(), u64::MAX).is_err());
         assert!(archive_bytes(&temp.path().join("absent"), u64::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn archive_privacy_refusal_survives_a_quill_fuel_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = root.path().join("archive.db");
+        drop(coding_agent_search::storage::sqlite::FrankenStorage::open(
+            &db,
+        )?);
+        coding_agent_search::search::privacy::begin_forget(&db)?;
+        let mut recovery = Recovery {
+            enabled: true,
+            ..Recovery::default()
+        };
+        let error = recovery
+            .recover(
+                Some(&db),
+                anyhow::anyhow!("scalar Quill query fuel exhausted after 10000000/10000000 units"),
+                Search {
+                    query: "git fixture",
+                    filters: SearchFilters::default(),
+                    limit: 1,
+                    offset: 0,
+                },
+            )
+            .err()
+            .context("a pending forget must refuse archive recovery")?;
+        ensure!(
+            matches!(
+                error.downcast_ref::<PrivacyError>(),
+                Some(PrivacyError::RepairPending { .. })
+            ),
+            "{error:#}"
+        );
+        ensure!(recovery.attempts == 1 && recovery.completed == 0);
         Ok(())
     }
 

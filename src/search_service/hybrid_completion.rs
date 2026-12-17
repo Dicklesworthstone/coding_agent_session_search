@@ -3,7 +3,7 @@
 //! These candidates belong only to the current request and its pinned Quill
 //! reader. They are not a cache, a fused page, or a fresh archive snapshot.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use coding_agent_search::search::query::SearchHit;
 use serde_json::{Value, json};
 
@@ -29,6 +29,27 @@ pub(super) struct Request {
     pub semantic_setup_ms: u128,
 }
 
+/// Keep the actual lexical backend, reader epoch and any nested archive
+/// recovery. Losing the semantic leg degrades even a successful Quill page.
+pub(super) fn lexical_fallback(
+    mut page: Value,
+    request: Request,
+    error: &anyhow::Error,
+    reason: String,
+) -> Result<Value> {
+    let kind = super::super::admission_error_kind(error, super::error_kind(error));
+    let fields = page.as_object_mut().context("expected a lexical page")?;
+    fields.insert("requested_mode".into(), json!(request.mode));
+    fields.insert("realized_mode".into(), json!("lexical"));
+    fields.insert("degraded".into(), Value::Bool(true));
+    fields.insert("semantic_fallback_kind".into(), json!(kind));
+    fields.insert("semantic_fallback_reason".into(), Value::String(reason));
+    fields.insert("semantic_reused".into(), json!(request.semantic_reused));
+    fields.insert("semantic_setup_ms".into(), json!(request.semantic_setup_ms));
+    fields.insert("ann".into(), ann_metadata(request.approximate));
+    Ok(page)
+}
+
 /// Only a final semantic change refusal can select a previously completed
 /// native page. This function deliberately has no query/filter input, engine
 /// invocation, archive open, new deadline or retry callback.
@@ -39,7 +60,7 @@ pub(super) fn after_invalidation(
     request: Request,
     lexical_failure: Option<&str>,
 ) -> Result<Value> {
-    let reason = format!("{error:#}");
+    let reason = super::bounded_reason(format!("{error:#}"));
     session.semantic.last_failure = Some(reason.clone());
     if request.mode != Mode::Hybrid
         || !matches!(error.downcast_ref::<Refusal>(), Some(Refusal::Changed))
@@ -95,19 +116,17 @@ pub(super) fn after_invalidation(
     hits.truncate(request.limit);
     let hits = super::super::summarize_hits(hits)?;
     session.queries_completed = session.queries_completed.saturating_add(1);
-    Ok(json!({
+    let page = json!({
         "hits": hits, "count": hits.len(), "limit": request.limit, "offset": request.offset,
         "has_more": if has_next { Some(true) } else { None }, "next_offset": next_offset,
         "page_window_exhausted": has_next && next_offset.is_none(), "preview_only": true,
-        "backend": "quill", "degraded": true, "fallback": null,
+        "backend": "quill", "fallback": null,
         "reader_reused": native.reader_reused, "result_reader_epoch": native.reader_epoch,
-        "requested_mode": request.mode, "realized_mode": "lexical",
-        "semantic_fallback_reason": reason, "semantic_reused": request.semantic_reused,
-        "semantic_setup_ms": request.semantic_setup_ms,
         "setup_ms": native.setup_ms, "search_ms": native.search_ms,
         "lexical_candidates_reused": true, "candidate_window": native.window,
-        "ann": ann_metadata(request.approximate), "snapshot": session.status(),
-    }))
+        "snapshot": session.status(),
+    });
+    lexical_fallback(page, request, &error, reason)
 }
 
 #[cfg(test)]

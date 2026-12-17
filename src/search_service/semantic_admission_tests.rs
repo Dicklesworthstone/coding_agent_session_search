@@ -194,6 +194,39 @@ fn failed_hybrid_fallback_releases_capacity_after_both_readers_are_gone() -> Res
 }
 
 #[test]
+fn lexical_privacy_refusal_after_admission_cannot_publish_semantic_hits() -> Result<()> {
+    use coding_agent_search::search::privacy;
+
+    let (root, mut session, _pool) = fixture()?;
+    // The service can use an index outside its canonical database directory.
+    // Warm only the semantic leg, then fence that separate lexical location
+    // after initial admission but before opening its reader.
+    let other = root.path().join("separate");
+    session.index = other.join("index/lexical");
+    let first = semantic_query(&mut session, "semantic");
+    ensure!(first.ok, "{first:?}");
+    let completed = session.semantic.calls_completed;
+    let published = session.queries_completed;
+    session.admit_privacy()?;
+    privacy::begin_forget(&other.join("agent_search.db"))?;
+    let error = session
+        .semantic_search(
+            "capacityneedle",
+            Mode::Hybrid,
+            false,
+            Filters::default(),
+            1,
+            0,
+        )
+        .err()
+        .context("a fenced lexical reader must refuse the entire hybrid result")?;
+    ensure!(error.is::<PrivacyError>(), "{error:#}");
+    ensure!(session.semantic.calls_completed == completed + 1);
+    ensure!(session.queries_completed == published);
+    Ok(())
+}
+
+#[test]
 fn successful_hybrid_fallback_keeps_its_lexical_owner_admitted() -> Result<()> {
     let (root, mut session, pool) = fixture()?;
     assert!(semantic_query(&mut session, "semantic").ok);
@@ -201,6 +234,9 @@ fn successful_hybrid_fallback_keeps_its_lexical_owner_admitted() -> Result<()> {
     let fallback = semantic_query(&mut session, "hybrid");
     assert!(fallback.ok, "{fallback:?}");
     let result = fallback.result.unwrap();
+    ensure!(result["requested_mode"] == "hybrid" && result["degraded"] == true);
+    ensure!(result["semantic_fallback_kind"] == "semantic_reload_required");
+    ensure!(result["semantic_reused"] == false);
     assert_eq!(result["realized_mode"], "lexical");
     assert_eq!(result["count"], 1);
     assert!(result["semantic_fallback_reason"].is_string());
@@ -358,6 +394,15 @@ fn expired_admission_retry_loads_repaired_vectors_and_clears_the_failure() -> Re
 }
 
 #[test]
+fn fallback_detail_bounds_multibyte_text_without_breaking_the_prefix() -> Result<()> {
+    let boundary = "a".repeat(1024);
+    ensure!(bounded_reason(boundary.clone()) == boundary);
+    let prefix = "b".repeat(1020);
+    ensure!(bounded_reason(format!("{prefix}🚀x")) == format!("{prefix}..."));
+    Ok(())
+}
+
+#[test]
 fn hybrid_uses_retained_lexical_results_during_semantic_admission_backoff() -> Result<()> {
     let (root, mut session, pool) = fixture()?;
     let vector = vector_index_path(root.path(), HashEmbedder::default().id());
@@ -370,6 +415,8 @@ fn hybrid_uses_retained_lexical_results_during_semantic_admission_backoff() -> R
     let second = semantic_query(&mut session, "hybrid");
     assert!(second.ok, "{second:?}");
     let result = second.result.unwrap();
+    ensure!(result["degraded"] == true && result["semantic_reused"] == false);
+    ensure!(result["semantic_fallback_kind"] == "semantic_unavailable");
     assert_eq!(result["count"], 1);
     assert_eq!(result["realized_mode"], "lexical");
     assert_eq!(result["reader_reused"], true);

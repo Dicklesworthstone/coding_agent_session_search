@@ -330,6 +330,8 @@ fn hybrid_one_shot_uses_both_legs_and_filters_before_returning_the_page() -> Res
         )?;
         let reply = successful_reply(status, &out, &err)?;
         assert_eq!(reply["result"]["realized_mode"], "hybrid");
+        anyhow::ensure!(reply["result"]["degraded"] == false);
+        anyhow::ensure!(reply["result"].get("semantic_fallback_kind") == Some(&Value::Null));
         assert_eq!(reply["result"]["count"], expected);
         if expected > 0 {
             assert_eq!(reply["result"]["hits"][0]["conversation_id"], conversation);
@@ -363,6 +365,11 @@ fn missing_vectors_fail_semantic_but_hybrid_retains_explicit_lexical_fallback() 
     )?;
     let reply = successful_reply(status, &out, &err)?;
     assert_eq!(reply["result"]["realized_mode"], "lexical");
+    anyhow::ensure!(reply["result"]["requested_mode"] == "hybrid");
+    anyhow::ensure!(reply["result"]["degraded"] == true);
+    anyhow::ensure!(reply["result"]["semantic_fallback_kind"] == failure["error"]["kind"]);
+    anyhow::ensure!(reply["result"]["backend"] == "quill");
+    anyhow::ensure!(reply["result"]["fallback"].is_null());
     assert_eq!(reply["result"]["count"], 1);
     assert_eq!(reply["result"]["hits"][0]["conversation_id"], conversation);
     assert!(

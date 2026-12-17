@@ -197,16 +197,23 @@ and ordinary `search` remain lazy and model-free.
 `mode` defaults to `hybrid`. Hybrid retrieves lexical and semantic candidates
 independently and fuses them using CASS's production reciprocal-rank fusion.
 Semantic retrieval can introduce messages absent from the lexical shortlist.
-If semantic setup or querying is unavailable, hybrid returns lexical results
-with `realized_mode: "lexical"` and `semantic_fallback_reason`. Explicit
-`mode: "semantic"` returns a typed error instead. If the lexical leg fails
-after semantic retrieval succeeds, hybrid returns the semantic page and names
-the failure in `lexical_degrade_reason`.
+If semantic setup or querying fails, hybrid can return a lexical page with
+`requested_mode: "hybrid"`, `realized_mode: "lexical"` and `degraded: true`.
+`semantic_fallback_kind` carries the same error category as a strict request,
+such as `semantic_unavailable` or `semantic_reload_required`. The accompanying
+`semantic_fallback_reason` is limited to 1,024 UTF-8 bytes. The page keeps its
+own lexical backend, reader epoch and any archive recovery details. Explicit
+`mode: "semantic"` returns a typed error. If the lexical leg fails after
+semantic retrieval succeeds, hybrid can return the semantic page and name
+the failure in `lexical_degrade_reason`. Privacy refusals on either leg
+reject the entire request.
 
 The model, opened vector owners, semantic filter maps, query-embedding cache,
 and strict canonical hydration connection are retained between requests.
-`semantic_reused`, `semantic_setup_ms`, and `snapshot.semantic` expose actual
-reuse, successful-load epochs, attempts and completed semantic calls. Ordinary
+`semantic_reused` is true only when the existing reader was admitted for the
+query. A refused or replaced reader does not count. `semantic_setup_ms` and
+`snapshot.semantic` report setup time, successful loads, attempts and completed
+semantic calls. Ordinary
 `search` keeps its independent index-only reader. Semantic-only calls do not
 open the lexical reader at all. One admission lease covers this process's
 lexical, semantic and canonical readers; `unload`, `reload`, shutdown and EOF
@@ -233,25 +240,28 @@ false, `ann.stats` is null, and `ann.unavailable_reason` is
 lazy ANN diagnostic runs. Invalid or missing optional ANN sidecars do not
 prevent exact semantic search. Ordinary one-shot search has its own ANN policy.
 
-Reuse is guarded by retained file-identity handles, lengths and modification
-times for the canonical DB and WAL/journal, semantic manifests/current pointer,
-and selected embedder's vector/WAL files, including shard records. Optional ANN
-files and their generation payloads are neither loaded nor guarded. Unix
-also checks ctime, which catches same-size writes with restored mtime. Witnesses
-are captured before semantic admission and checked before and after queries.
-Changed or replaced files discard the semantic context and report
-`semantic_reload_required`; hybrid can continue with lexical results until the
-caller reloads. Final-component symlinks and unguarded artifact layouts are
-refused. The strict production loader still validates model/vector producer
-identity, dimensions, revisions, readiness and canonical invalidation markers.
+The service checks file identity, size and modification time before and after
+queries. Unix also checks ctime. Legacy readers watch the canonical DB and
+WAL/journal, manifests, current pointer and selected vector/WAL files,
+including shards. A certified reader pins the database file identity, current
+pointer, covered vectors, their WAL path and parent proof. It validates
+candidates against the canonical transaction, so ordinary ingest can continue.
+Local certified readers can admit a newer covered generation between queries.
+Optional ANN files are outside both sets of checks.
 
-These checks detect ordinary concurrent publication and archive changes; they
-do **not** certify an immutable cross-index/archive generation or defend against
-an adversary preserving filesystem change metadata. Non-Unix systems lack the
-ctime check. Status therefore reports
-`immutable_generation_certified: false`; the retained semantic epoch is only a
-session-local counter. Changes after the final check remain a normal concurrent
-publication boundary, and the next query checks again.
+An external reader also watches the publication manifest, even with certified
+vectors. A change detected before the next query drops that reader before
+contacting the provider. Strict requests report `semantic_reload_required`.
+Hybrid requests can continue locally with lexical results. Use `unload` or
+`reload` to allow a fresh admission. An unfinished publication is refused
+before HTTP preflight. A change detected after an HTTP request can discard
+its results but cannot recall text already sent.
+
+`immutable_generation_certified` reports the presence of semantic coverage.
+It does not certify a shared lexical and semantic snapshot. The retained epoch
+is a session-local counter. File witnesses reject final-component symlinks and
+unguarded artifact layouts. They cannot detect changes that preserve all
+checked metadata or changes after the final check until the next query.
 
 With `--mcp`, the same opt-in capability appears as `cass_semantic_search` with
 identical arguments and bounds. It is absent from the tool catalog unless
