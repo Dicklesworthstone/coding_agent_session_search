@@ -582,6 +582,18 @@ fn path_parts(path: &Path) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// A copied transcript can retain the old cwd. The directory directly
+/// below sessions owns both the main transcript and its nested subagents.
+pub(crate) fn session_project(path: &Path) -> Option<String> {
+    path.to_str()?;
+    let parts = path_parts(path)?;
+    let index = parts.iter().rposition(|part| part == "sessions")?;
+    let [project, _, ..] = parts.get(index + 1..)? else {
+        return None;
+    };
+    Some(project.to_owned())
+}
+
 fn has_config_omp_layout_marker(parts: &[String]) -> bool {
     parts
         .windows(2)

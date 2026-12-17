@@ -61,6 +61,117 @@ fn runtime_connector(name: &str) -> Box<dyn Connector + Send> {
 }
 
 #[test]
+fn gh592_omp_divergent_projects_survive_repeated_index_and_append() -> anyhow::Result<()> {
+    use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
+    use coding_agent_search::storage::sqlite::SqliteStorage;
+    use std::io::Write as _;
+
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path();
+    let data = home.join("data");
+    let sessions = home.join(".omp/agent/sessions");
+    fs::create_dir_all(&data)?;
+    let message = |project: &str, n: usize| {
+        let marker = if n <= 20 { "common" } else { project };
+        json!({"type":"message", "id":format!("entry{n}"),
+            "timestamp":format!("2026-08-23T12:00:{n:02}Z"),
+            "message":{"role":"user", "content":format!("{marker}needle turn {n}")}})
+    };
+    let write = |dir: &Path, project: &str, count: usize| -> anyhow::Result<PathBuf> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("2026-08-23T12-00-00_same592.jsonl");
+        let mut file = fs::File::create_new(&path)?;
+        // Copying the prefix also copies the header and its original cwd.
+        let header = json!({"type":"session","id":"same592","version":3,
+            "timestamp":"2026-08-23T12:00:00Z","cwd":"/projects/alpha"});
+        writeln!(file, "{header}")?;
+        for n in 1..=count {
+            writeln!(file, "{}", message(project, n))?;
+        }
+        file.sync_all()?;
+        Ok(path)
+    };
+    let run = |args: &[&str]| -> anyhow::Result<std::process::Output> {
+        let result = Command::new(assert_cmd::cargo::cargo_bin!("cass"))
+            .env_clear()
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("RUST_MIN_STACK", "134217728")
+            .current_dir(home)
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .output()?;
+        anyhow::ensure!(result.status.success(), "{args:?} exited {}", result.status);
+        Ok(result)
+    };
+    type Session = (i64, String, String, i64);
+    let canonical = || -> anyhow::Result<Vec<Session>> {
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))?;
+        let rows = storage.raw().query_map_collect(
+            "SELECT c.id, c.external_id, c.source_path, COUNT(*)
+             FROM conversations c
+             JOIN agents a ON a.id = c.agent_id JOIN messages m ON m.conversation_id = c.id
+             WHERE a.slug = 'omp' GROUP BY c.id, c.external_id, c.source_path ORDER BY c.id",
+            &[],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                ))
+            },
+        )?;
+        storage.close()?;
+        Ok(rows)
+    };
+    let alpha = write(&sessions.join("-projects-alpha"), "alpha", 30)?;
+    run(&["index", "--full", "--json"])?;
+    let original = canonical()?;
+    let [owner] = original.as_slice() else {
+        anyhow::bail!("expected one original OMP session");
+    };
+    anyhow::ensure!(owner.1 == "same592" && Path::new(&owner.2) == alpha && owner.3 == 30);
+    let mirror = write(&sessions.join("-projects-mirror"), "alpha", 30)?;
+    anyhow::ensure!(fs::read(&alpha)? == fs::read(&mirror)?);
+    run(&["index", "--json"])?;
+    anyhow::ensure!(canonical()? == original);
+
+    let beta = write(&sessions.join("-projects-beta"), "beta", 23)?;
+    run(&["index", "--json"])?;
+    let pair = canonical()?;
+    let [primary, fork] = pair.as_slice() else {
+        anyhow::bail!("the fork must have its own canonical conversation");
+    };
+    anyhow::ensure!(primary == owner && fork.0 != owner.0 && fork.1 != owner.1);
+    anyhow::ensure!(Path::new(&fork.2) == beta && fork.3 == 23);
+    run(&["index", "--full", "--json"])?;
+    anyhow::ensure!(canonical()? == pair);
+    let mut append = fs::OpenOptions::new().append(true).open(beta)?;
+    writeln!(append, "{}", message("beta", 24))?;
+    append.sync_all()?;
+    drop(append);
+    run(&["index", "--json"])?;
+    run(&["index", "--json"])?;
+    let mut expected = pair;
+    expected.last_mut().context("missing fork")?.3 = 24;
+    anyhow::ensure!(canonical()? == expected);
+    for (word, count) in [("alphaneedle", 10), ("betaneedle", 4)] {
+        let output = run(&["search", word, "--agent", "omp", "--robot", "--limit", "60"])?;
+        let payload: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let hits = payload.get("hits").and_then(serde_json::Value::as_array);
+        anyhow::ensure!(hits.is_some_and(|rows| rows.len() == count), "{word}");
+    }
+    Ok(())
+}
+
+#[test]
 fn gh424_deferred_omp_analytics_cli_maintenance_preserves_published_search() -> anyhow::Result<()> {
     use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
     use coding_agent_search::model::types::{Agent, AgentKind, Conversation, Message, MessageRole};

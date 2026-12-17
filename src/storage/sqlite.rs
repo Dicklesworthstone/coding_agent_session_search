@@ -12101,6 +12101,94 @@ pub struct MessageForEmbedding {
 // =========================================================================
 
 impl FrankenStorage {
+    /// GH592. Keep the original native key on its established history.
+    /// A second project may use the same native ID after copying a session.
+    /// A path change or a shorter copy alone is never evidence of a fork.
+    pub(crate) fn omp_project_fork_id<'a>(
+        &self,
+        source_id: &str,
+        native: &str,
+        project: &str,
+        path: &Path,
+        messages: impl Iterator<Item = (i64, Cow<'a, str>)>,
+    ) -> Result<Option<String>> {
+        anyhow::ensure!(
+            !native.starts_with("omp:fork:v1:"),
+            "OMP session ID conflicts with the derived fork namespace"
+        );
+        let original = self
+            .conn
+            .query_row_map(
+                "SELECT id, source_path FROM conversations
+                 WHERE source_id = ?1 AND external_id = ?2
+                   AND agent_id = (SELECT id FROM agents WHERE slug = 'omp')
+                 LIMIT 1",
+                fparams![source_id, native],
+                |row| {
+                    Ok((
+                        row.get_typed::<i64>(0)?,
+                        row.get_typed::<Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((_, Some(owner))) = &original
+            && Path::new(owner) == path
+        {
+            return Ok(None);
+        }
+
+        // Reuse the established branch on append or rewrite, including
+        // after the original was forgotten. A rewrite must still pass the
+        // canonical prefix check and cannot mint a new branch at this path.
+        let mut namespace = format!("omp:fork:v1:{}:", blake3::hash(native.as_bytes()));
+        let bound = self.conn.query_map_collect(
+            "SELECT external_id FROM conversations INDEXED BY idx_conversations_source_path
+             WHERE source_path = ?1 AND source_id = ?2
+               AND agent_id = (SELECT id FROM agents WHERE slug = 'omp')
+             LIMIT 2",
+            fparams![path_to_string(path).as_str(), source_id],
+            |row| row.get_typed::<Option<String>>(0),
+        )?;
+        anyhow::ensure!(bound.len() < 2, "ambiguous OMP source path");
+        if let Some(key) = bound.into_iter().flatten().next()
+            && key.starts_with(&namespace)
+        {
+            return Ok(Some(key));
+        }
+        let Some((id, Some(owner))) = original else {
+            return Ok(None);
+        };
+        let previous = crate::connectors::omp::session_project(Path::new(&owner));
+        if previous.as_deref().is_none_or(|name| name == project) {
+            return Ok(None);
+        }
+        // The first different projected turn is stable across later appends
+        // and directory renames. Missing positions are not disagreements.
+        // Compare one redacted message at a time without loading the archive.
+        for (idx, text) in messages {
+            let differs = self
+                .conn
+                .query_row_map(
+                    "SELECT CASE WHEN content IS ?3 THEN 0 ELSE 1 END
+                     FROM messages INDEXED BY sqlite_autoindex_messages_1
+                     WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
+                    fparams![id, idx, text.as_ref()],
+                    |row| row.get_typed::<i64>(0),
+                )
+                .optional()?;
+            if differs == Some(1) {
+                let mut digest = blake3::Hasher::new_derive_key("cass omp project fork v1");
+                digest.update(namespace.as_bytes());
+                digest.update(&idx.to_le_bytes());
+                digest.update(text.as_bytes());
+                namespace.push_str(digest.finalize().to_hex().as_str());
+                return Ok(Some(namespace));
+            }
+        }
+        Ok(None)
+    }
+
     /// Detect a known Codex history conflict before a watch batch writes any
     /// canonical rows. The caller supplies the same normalized, redacted
     /// projection used for persistence; this method never reads source bytes.

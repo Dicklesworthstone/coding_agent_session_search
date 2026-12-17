@@ -17549,10 +17549,11 @@ fn run_streaming_consumer(
                 }
                 let prefix = match (|| -> Result<_> {
                     let prefix = revalidate_prefix_observation(&mut completion.observation)?;
-                    if let Some(prefix) = &prefix {
-                        for conversation in &mut conversations {
+                    for conversation in &mut conversations {
+                        if let Some(prefix) = &prefix {
                             align_source_prefix_metadata(conversation, prefix)?;
                         }
+                        resolve_omp_project_fork(storage, conversation)?;
                     }
                     Ok(prefix)
                 })() {
@@ -32348,6 +32349,54 @@ fn ingest_batch_with_semantic_delta(
     Ok(batch_outcome)
 }
 
+/// Choose a key for the entire validated OMP source before retention,
+/// persistence slicing, raw-mirror links and lexical projection can diverge.
+fn resolve_omp_project_fork(
+    storage: &FrankenStorage,
+    conversation: &mut NormalizedConversation,
+) -> Result<()> {
+    use std::borrow::Cow;
+    if conversation.agent_slug != "omp" {
+        return Ok(());
+    }
+    let Some(native) = conversation.external_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(project) = crate::connectors::omp::session_project(&conversation.source_path) else {
+        return Ok(());
+    };
+    if native.is_empty()
+        || conversation
+            .metadata
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            != Some(native)
+    {
+        return Ok(());
+    }
+    let (source, _) = persist::extract_provenance(&conversation.metadata);
+    let redact = redact_secrets::redaction_enabled();
+    let messages = conversation.messages.iter().map(|message| {
+        let text = if redact {
+            Cow::Owned(redact_secrets::redact_content(&message.content))
+        } else {
+            Cow::Borrowed(message.content.as_str())
+        };
+        (message.idx, text)
+    });
+    if let Some(fork) = storage.omp_project_fork_id(
+        &source,
+        native,
+        &project,
+        &conversation.source_path,
+        messages,
+    )? {
+        conversation.external_id = Some(fork);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct WatchCodexPreflightOutcome {
     deferred_conversations: usize,
@@ -32374,6 +32423,7 @@ fn preflight_watch_codex_sources(
         }
         if ledger.may_publish_source(&conversation.source_path) {
             ledger.align_prefix_metadata(conversation)?;
+            resolve_omp_project_fork(storage, conversation)?;
         }
     }
     if !conversations.iter().any(|conv| conv.agent_slug == "codex") {
@@ -35315,9 +35365,17 @@ impl WatchConversationBatches {
     ) -> Result<Vec<NormalizedConversation>> {
         let mut batch = Vec::new();
         let mut retained_bytes = 0usize;
+        let mut omp_ids = HashSet::new();
         while let Some(next) = self.entries.peek() {
+            // Resolve a copied OMP session against the previous project's
+            // committed rows, even when both arrive in the first watch scan.
             if !batch.is_empty()
                 && (batch.len() >= self.count_limit
+                    || next
+                        .key
+                        .external_id
+                        .as_ref()
+                        .is_some_and(|id| omp_ids.contains(id))
                     || retained_bytes.saturating_add(next.retained_bytes) > self.memory_limit)
             {
                 break;
@@ -35349,6 +35407,11 @@ impl WatchConversationBatches {
             };
             for path in &entry.non_utf8_paths {
                 path.restore(&mut conversation);
+            }
+            if conversation.agent_slug == "omp"
+                && let Some(id) = entry.key.external_id
+            {
+                omp_ids.insert(id);
             }
             retained_bytes = retained_bytes
                 .saturating_add(conversation_batch_footprint(&conversation).retained_bytes);
@@ -83576,6 +83639,35 @@ c.close()
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn gh592_watch_spool_commits_before_reusing_an_omp_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for limit in [2, 8] {
+            let mut spool = WatchConversationSpool::new(temp.path(), limit);
+            for (n, native) in [(2, "copied"), (0, "copied"), (1, "distinct")] {
+                let mut conversation = watch_spool_fixture(n, 1, 40);
+                conversation.agent_slug = "omp".into();
+                conversation.external_id = Some(native.into());
+                spool.push(conversation, None)?;
+            }
+            let mut batches = spool.into_sorted_batches()?;
+            anyhow::ensure!(batches.file.is_some() == (limit == 2));
+            let initial = batches.next_batch(None)?;
+            let copy = batches.next_batch(None)?;
+            let ([first, other], [second]) = (initial.as_slice(), copy.as_slice()) else {
+                anyhow::bail!("expected the repeated OMP session to start a new batch");
+            };
+            anyhow::ensure!(first.external_id == second.external_id);
+            anyhow::ensure!(first.external_id != other.external_id);
+            anyhow::ensure!(first.source_path != second.source_path);
+            anyhow::ensure!(
+                first.started_at < other.started_at && other.started_at < second.started_at
+            );
+            anyhow::ensure!(batches.next_batch(None)?.is_empty());
+        }
+        Ok(())
     }
 
     #[test]
