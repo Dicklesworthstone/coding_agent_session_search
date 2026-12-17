@@ -17070,10 +17070,12 @@ impl FrankenStorage {
         let conv = normalized_conv.as_ref();
         self.ensure_source_for_conversation(conv)?;
         let defer_lexical_updates = defer_storage_lexical_updates_enabled();
-        let conversation_key = conversation_merge_key(agent_id, conv);
         let mut tx = self.conn.transaction()?;
-        let reconciled_conv = franken_reconcile_native_message_indices(&tx, agent_id, conv)?;
+        let resolved_conv = franken_resolve_pi_family_project_collision(&tx, agent_id, conv)?;
+        let reconciled_conv =
+            franken_reconcile_native_message_indices(&tx, agent_id, resolved_conv.as_ref())?;
         let conv = reconciled_conv.as_ref();
+        let conversation_key = conversation_merge_key(agent_id, conv);
         let existing = franken_find_existing_conversation_with_tail_by_key(
             &tx,
             &conversation_key,
@@ -20488,21 +20490,26 @@ impl FrankenStorage {
 
         for &(agent_id, workspace_id, raw_conv) in conversations {
             let normalized_conv = normalized_conversation_for_storage(raw_conv);
+            let resolved_conv = franken_resolve_pi_family_project_collision(
+                &tx,
+                agent_id,
+                normalized_conv.as_ref(),
+            )?;
             let codex_promoted = codex_recovery::promote(
                 self,
                 &tx,
                 agent_id,
                 workspace_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 defer_lexical_updates,
                 pending_conversation_ids
-                    .contains_key(&conversation_merge_key(agent_id, normalized_conv.as_ref())),
+                    .contains_key(&conversation_merge_key(agent_id, resolved_conv.as_ref())),
             )?;
             let resegmented = franken_clear_aider_conversation_for_resegmentation(
                 self,
                 &tx,
                 agent_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 defer_lexical_updates,
             )?
             .or(codex_promoted);
@@ -20514,18 +20521,18 @@ impl FrankenStorage {
                 resegmented_any = true;
             }
             let revision_start = native_revisions.len();
-            if claude_redaction_candidate(&normalized_conv) {
+            if claude_redaction_candidate(resolved_conv.as_ref()) {
                 franken_repair_claude_redaction(
                     &tx,
                     agent_id,
-                    &normalized_conv,
+                    resolved_conv.as_ref(),
                     &mut native_revisions,
                 )?;
             }
             let codebuff_conv = franken_reconcile_codebuff_messages(
                 &tx,
                 agent_id,
-                normalized_conv.as_ref(),
+                resolved_conv.as_ref(),
                 &mut native_revisions,
             )?;
             let snapshot_conv = franken_reconcile_snapshot_messages(
@@ -21912,6 +21919,105 @@ fn franken_promote_legacy_hermes_profile_collision(
         Some((&profile, external_id)),
     )?;
     Ok(())
+}
+
+/// Disambiguate Pi-family (`omp`, `pi_agent`) transcripts that share the same
+/// embedded session ID across distinct project folders or profiles (GH #592).
+///
+/// Ordinary single-copy sessions keep their bare embedded session ID for full
+/// backward compatibility with existing archives and store relocations. When
+/// a second transcript with the same session ID arrives from a different
+/// project folder (such as a moved or forked `omp` session plus its subagent
+/// sidecars), it receives a deterministic project-folder-scoped `external_id`
+/// (`<session_id>@<scope>`) so both copies are indexed independently and
+/// neither collides on the strict prefix guard.
+fn franken_resolve_pi_family_project_collision<'a>(
+    tx: &FrankenTransaction<'_>,
+    agent_id: i64,
+    conv: &'a Conversation,
+) -> Result<Cow<'a, Conversation>> {
+    if !matches!(conv.agent_slug.as_str(), "omp" | "pi_agent") {
+        return Ok(Cow::Borrowed(conv));
+    }
+    let Some(raw_external_id) = conv
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let Some(incoming_scope) =
+        crate::connectors::omp::pi_family_session_folder_scope(&conv.source_path)
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let Some(scoped_external_id) =
+        crate::connectors::omp::pi_family_scoped_external_id(raw_external_id, &conv.source_path)
+    else {
+        return Ok(Cow::Borrowed(conv));
+    };
+
+    // Step 1: If this exact source_path already owns a canonical row whose
+    // external_id is either the bare session ID or its deterministic scoped
+    // variant, keep that exact identity even if the sibling folder is later
+    // removed. Legacy path-derived external IDs fall through to Step 2 so the
+    // existing in-place rekey path still runs.
+    let source_path_str = path_to_string(&conv.source_path);
+    let path_rows: Vec<Option<String>> = tx.query_map_collect(
+        "SELECT external_id
+         FROM conversations
+         WHERE source_id = ?1 AND agent_id = ?2 AND source_path = ?3
+         ORDER BY id ASC
+         LIMIT 2",
+        fparams![conv.source_id.as_str(), agent_id, source_path_str.as_str()],
+        |row| row.get_typed(0),
+    )?;
+    if let [Some(existing_external_id)] = path_rows.as_slice() {
+        if existing_external_id == raw_external_id {
+            return Ok(Cow::Borrowed(conv));
+        }
+        if existing_external_id == &scoped_external_id {
+            let mut disambiguated = conv.clone();
+            disambiguated.external_id = Some(scoped_external_id);
+            return Ok(Cow::Owned(disambiguated));
+        }
+    }
+
+    // Step 2: Check whether the bare session ID already belongs to a
+    // conversation in a different project folder or profile.
+    let existing_owner: Option<String> = tx
+        .query_row_map(
+            "SELECT source_path
+             FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+             LIMIT 1",
+            fparams![conv.source_id.as_str(), agent_id, raw_external_id],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    let Some(existing_source_path) = existing_owner else {
+        return Ok(Cow::Borrowed(conv));
+    };
+    let existing_path = Path::new(&existing_source_path);
+    if existing_path == conv.source_path {
+        return Ok(Cow::Borrowed(conv));
+    }
+    if let (Ok(existing_physical), Ok(incoming_physical)) = (
+        dunce::canonicalize(existing_path),
+        dunce::canonicalize(&conv.source_path),
+    ) && existing_physical == incoming_physical
+    {
+        return Ok(Cow::Borrowed(conv));
+    }
+    let existing_scope = crate::connectors::omp::pi_family_session_folder_scope(existing_path);
+    if existing_scope.as_deref() != Some(incoming_scope.as_str()) {
+        let mut disambiguated = conv.clone();
+        disambiguated.external_id = Some(scoped_external_id);
+        return Ok(Cow::Owned(disambiguated));
+    }
+
+    Ok(Cow::Borrowed(conv))
 }
 
 /// Recover the first ingest after a previously indexed transcript acquires a

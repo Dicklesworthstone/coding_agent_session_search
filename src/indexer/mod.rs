@@ -17257,10 +17257,20 @@ fn source_exclusive_codex_canonical_refusal<'a>(
         _ => return None,
     };
     let refusal = error.downcast_ref::<crate::storage::sqlite::CodexCanonicalRefusal>()?;
+    let external_id_matches = conversation.external_id == refusal.external_id
+        || (matches!(
+            provider,
+            crate::connectors::codex::StablePrefixProvider::Omp
+                | crate::connectors::codex::StablePrefixProvider::PiAgent
+        ) && crate::connectors::omp::pi_family_external_id_matches_scoped(
+            &conversation.source_path,
+            conversation.external_id.as_deref(),
+            refusal.external_id.as_deref(),
+        ));
     (provider == connector_provider
         && provider == refusal.provider
         && conversation.source_path == refusal.source_path
-        && conversation.external_id == refusal.external_id)
+        && external_id_matches)
         .then_some(refusal)
 }
 

@@ -1102,6 +1102,90 @@ pub(crate) fn promote_transcript_session_ids(conversations: &mut [NormalizedConv
     }
 }
 
+/// Extract the Pi-family project-folder scope (and named profile, if any)
+/// owning `path`, e.g. `--tmp-proj-a--` or `profile:work/--tmp-proj-a--`.
+///
+/// Both top-level transcripts (`.../sessions/<project>/<ts>_<sid>.jsonl`) and
+/// their nested subagent sidecars (`.../sessions/<project>/<ts>_<sid>/0-Worker.jsonl`)
+/// resolve to the same `<project>` scope so moved/forked copies in different
+/// project folders disambiguate cleanly without colliding on the embedded
+/// session header ID (GH #592).
+#[must_use]
+pub(crate) fn pi_family_session_folder_scope(path: &Path) -> Option<String> {
+    let parts = path_parts(path)?;
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let mut folder: Option<&str> = None;
+    for index in (0..parts.len().saturating_sub(2)).rev() {
+        if parts[index] == "sessions" {
+            let candidate = parts[index + 1].as_str();
+            if !candidate.is_empty() && candidate != "." && candidate != ".." {
+                folder = Some(candidate);
+                break;
+            }
+        }
+    }
+    if folder.is_none() {
+        // Direct session root override (e.g. `PI_CODING_AGENT_SESSION_DIR`)
+        // without a literal `sessions` ancestor still uses OMP's `--project--`
+        // encoded folder convention.
+        for candidate in parts[..parts.len() - 1].iter().rev() {
+            if candidate.len() > 4 && candidate.starts_with("--") && candidate.ends_with("--") {
+                folder = Some(candidate.as_str());
+                break;
+            }
+        }
+    }
+
+    let folder = folder?;
+    if let Some(profile) = profile_from_session_path(path) {
+        Some(format!("profile:{profile}/{folder}"))
+    } else {
+        Some(folder.to_owned())
+    }
+}
+
+/// Build the deterministic project-folder-scoped `external_id` used only when
+/// two Pi-family transcripts share an embedded session ID across distinct
+/// project folders or profiles (GH #592).
+#[must_use]
+pub(crate) fn pi_family_scoped_external_id(
+    raw_external_id: &str,
+    source_path: &Path,
+) -> Option<String> {
+    let trimmed = raw_external_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let scope = pi_family_session_folder_scope(source_path)?;
+    let suffix = format!("@{scope}");
+    if trimmed.ends_with(&suffix) {
+        Some(trimmed.to_owned())
+    } else {
+        Some(format!("{trimmed}{suffix}"))
+    }
+}
+
+/// True when `canonical_external_id` matches `incoming_external_id` either
+/// directly or via the deterministic Pi-family project-folder scope for
+/// `source_path`.
+#[must_use]
+pub(crate) fn pi_family_external_id_matches_scoped(
+    source_path: &Path,
+    incoming_external_id: Option<&str>,
+    canonical_external_id: Option<&str>,
+) -> bool {
+    if incoming_external_id == canonical_external_id {
+        return true;
+    }
+    let (Some(incoming), Some(canonical)) = (incoming_external_id, canonical_external_id) else {
+        return false;
+    };
+    pi_family_scoped_external_id(incoming, source_path).as_deref() == Some(canonical)
+}
+
 fn unrecognized_direct_session_roots(
     ctx: &ScanContext,
     ownership: &PiFamilyOwnership,
@@ -1972,5 +2056,62 @@ mod tests {
                 .iter()
                 .all(|(root, _)| !root.starts_with(copied_home.join(".pi")))
         );
+    }
+
+    #[test]
+    fn pi_family_session_folder_scope_handles_sessions_sidecars_profiles_and_overrides() {
+        let main_a = Path::new(
+            "/home/u/.omp/agent/sessions/--tmp-proj-a--/2026-11-01T10-00-00-000Z_0199c0de.jsonl",
+        );
+        let sidecar_a = Path::new(
+            "/home/u/.omp/agent/sessions/--tmp-proj-a--/2026-11-01T10-00-00-000Z_0199c0de/0-Worker.jsonl",
+        );
+        let main_b = Path::new(
+            "/home/u/.omp/agent/sessions/--tmp-proj-b--/2026-11-01T10-00-00-000Z_0199c0de.jsonl",
+        );
+        let profile_work = Path::new(
+            "/home/u/.omp/profiles/work/agent/sessions/--tmp-proj-a--/2026-11-01_0199c0de.jsonl",
+        );
+        let direct_override =
+            Path::new("/srv/custom-omp/--tmp-proj-c--/2026-11-01_0199c0de/0-Worker.jsonl");
+
+        assert_eq!(
+            pi_family_session_folder_scope(main_a).as_deref(),
+            Some("--tmp-proj-a--")
+        );
+        assert_eq!(
+            pi_family_session_folder_scope(sidecar_a).as_deref(),
+            Some("--tmp-proj-a--")
+        );
+        assert_eq!(
+            pi_family_session_folder_scope(main_b).as_deref(),
+            Some("--tmp-proj-b--")
+        );
+        assert_eq!(
+            pi_family_session_folder_scope(profile_work).as_deref(),
+            Some("profile:work/--tmp-proj-a--")
+        );
+        assert_eq!(
+            pi_family_session_folder_scope(direct_override).as_deref(),
+            Some("--tmp-proj-c--")
+        );
+        assert_eq!(
+            pi_family_scoped_external_id("0199c0de", main_b).as_deref(),
+            Some("0199c0de@--tmp-proj-b--")
+        );
+        assert_eq!(
+            pi_family_scoped_external_id("0199c0de@--tmp-proj-b--", main_b).as_deref(),
+            Some("0199c0de@--tmp-proj-b--")
+        );
+        assert!(pi_family_external_id_matches_scoped(
+            main_b,
+            Some("0199c0de"),
+            Some("0199c0de@--tmp-proj-b--")
+        ));
+        assert!(!pi_family_external_id_matches_scoped(
+            main_a,
+            Some("0199c0de"),
+            Some("0199c0de@--tmp-proj-b--")
+        ));
     }
 }
