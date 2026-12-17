@@ -66,6 +66,37 @@ fn decode(bytes: &[u8], digest: &str, field: Field) -> (Vec<u8>, Payload) {
 }
 
 #[test]
+fn parent_replay_rejects_a_different_prefix_even_if_the_parent_exists() -> Result<()> {
+    let archive =
+        include_str!("../../tests/fixtures/logical_archive/conversation_recovery_v1.jsonl");
+    let mut input = Cursor::new(archive.as_bytes());
+    let Some(Record::Header { header }) = codec::read_record(&mut input, 1)? else {
+        bail!("missing fixture header");
+    };
+    let mut validator = Validator::new(header)?;
+    let mut line = 2;
+    let checkpoint = loop {
+        let Some(record) = codec::read_record(&mut input, line)? else {
+            bail!("missing fixture messages");
+        };
+        validator.validate(&record)?;
+        if matches!(record, Record::Table { table } if table.name == "messages") {
+            break validator.completion();
+        }
+        line += 1;
+    };
+    verify_parent(&mut input, 7, &checkpoint)?;
+    let changed = archive.replace("PRIVATE-TARGET title", "another title");
+    let mut replay = Cursor::new(changed.as_bytes());
+    let Err(error) = verify_parent(&mut replay, 7, &checkpoint) else {
+        bail!("accepted a prefix from a different snapshot");
+    };
+    ensure!(super::super::classify_failure(&error) == (5, "logical-archive-integrity", false));
+    ensure!(error.to_string().contains("changed during parent lookup"));
+    Ok(())
+}
+
+#[test]
 fn complete_text_and_json_are_exact_in_both_versions_without_added_newlines() {
     for version in [
         codec::VERSION,

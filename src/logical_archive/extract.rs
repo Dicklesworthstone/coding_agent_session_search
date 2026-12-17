@@ -128,8 +128,66 @@ fn write_payload(field: Field, cell: &Cell, output: &mut impl Write) -> Result<P
     })
 }
 
+/// Tables are ordered by name, so the parent rows precede messages. Replay
+/// just that prefix on the pinned handle instead of retaining every ID or
+/// decoding the rest of the messages again. Bind it to the validated pass.
+fn verify_parent(
+    input: &mut (impl BufRead + Seek),
+    parent: i64,
+    prefix: &Completion,
+) -> Result<()> {
+    input.rewind()?;
+    let Some(Record::Header { header }) = codec::read_record(input, 1)? else {
+        return Err(super::integrity("missing logical archive header on replay"));
+    };
+    let mut validator = Validator::new(header).map_err(super::integrity_unless_io)?;
+    let mut id = None;
+    let mut found = false;
+    for line in 2..=u64::MAX {
+        let Some(record) = codec::read_record(input, line)? else {
+            break;
+        };
+        validator
+            .validate(&record)
+            .map_err(super::integrity_unless_io)?;
+        match record {
+            Record::Table { table } if table.name == "messages" => {
+                if validator.completion() != *prefix {
+                    return Err(super::integrity(
+                        "logical backup changed during parent lookup",
+                    ));
+                }
+                if !found {
+                    return Err(super::integrity(
+                        "selected message refers to a missing canonical conversation",
+                    ));
+                }
+                return Ok(());
+            }
+            Record::Table { table } => {
+                id = None;
+                if table.name == "conversations" {
+                    id = table.columns.iter().position(|name| name == "id");
+                    if id.is_none() || table.primary_key.as_slice() != id.as_slice() {
+                        return Err(super::integrity(
+                            "logical extraction requires conversations.id as its sole primary key",
+                        ));
+                    }
+                }
+            }
+            Record::Row { values } => {
+                if let Some(offset) = id {
+                    found |= values.get(offset) == Some(&Cell::Integer(parent));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(super::integrity("missing messages table on replay"))
+}
+
 fn scan(
-    input: &mut impl BufRead,
+    input: &mut (impl BufRead + Seek),
     output: &mut impl Write,
     message_id: i64,
     expected_digest: &str,
@@ -141,6 +199,9 @@ fn scan(
     let mut validator = Validator::new(header).map_err(super::integrity_unless_io)?;
     let mut selected = None;
     let mut offsets = None;
+    let mut conversations = false;
+    let mut prefix = None;
+    let mut selected_parent = None;
     let mut line = 2_u64;
     while let Some(record) = codec::read_record(input, line)? {
         validator
@@ -148,20 +209,47 @@ fn scan(
             .map_err(|error| super::integrity(format!("record {line}: {error}")))?;
         match &record {
             Record::Table { table } => {
+                conversations |= table.name == "conversations";
                 offsets = if table.name == "messages" {
-                    Some(columns(table, field)?)
+                    let parent = table
+                        .columns
+                        .iter()
+                        .position(|name| name == "conversation_id");
+                    // A standalone field-only table has no relationship to
+                    // validate. A relational backup must supply both sides.
+                    if conversations != parent.is_some() {
+                        return Err(super::integrity("incomplete message parent schema"));
+                    }
+                    if parent.is_some() {
+                        prefix = Some(validator.completion());
+                    }
+                    Some((columns(table, field)?, parent))
                 } else {
                     None
                 };
             }
             Record::Row { values } => {
-                if let Some((id, value)) = offsets {
-                    let Cell::Integer(id) = &values[id] else {
+                if let Some(((id, value), parent)) = offsets {
+                    let Some(Cell::Integer(id)) = values.get(id) else {
                         bail!("logical extraction requires integer message identities");
                     };
                     if *id == message_id {
                         ensure!(selected.is_none(), "selected message identity is ambiguous");
-                        selected = Some(write_payload(field, &values[value], output)?);
+                        if let Some(offset) = parent {
+                            let Some(Cell::Integer(key)) = values.get(offset) else {
+                                return Err(super::integrity("invalid message parent identity"));
+                            };
+                            if *key <= 0 {
+                                return Err(super::integrity(
+                                    "nonpositive message parent identity",
+                                ));
+                            }
+                            selected_parent = Some(*key);
+                        }
+                        let cell = values
+                            .get(value)
+                            .ok_or_else(|| super::integrity("missing message field"))?;
+                        selected = Some(write_payload(field, cell, output)?);
                     }
                 }
             }
@@ -179,6 +267,10 @@ fn scan(
     let payload = selected.ok_or_else(|| {
         anyhow!("message ID not found in the verified logical backup; no substitute was extracted")
     })?;
+    if let Some(parent) = selected_parent {
+        let checkpoint = prefix.ok_or_else(|| super::integrity("missing parent checkpoint"))?;
+        verify_parent(input, parent, &checkpoint)?;
+    }
     output
         .flush()
         .map_err(|error| export::io_failure("cannot flush private extracted field", error))?;

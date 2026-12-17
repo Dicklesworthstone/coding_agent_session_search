@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
+use anyhow::{Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -20,6 +21,70 @@ fn command(root: &Path) -> Command {
         .arg("--db")
         .arg(root.join("never-open.db"));
     command
+}
+
+#[test]
+fn field_extraction_checks_the_selected_parent_before_publication() -> Result<()> {
+    // Move conversation 7 to 8 without changing any messages. This second
+    // independently hashed archive is wire-valid but messages 10 and 18
+    // now point to a missing parent. Message 11 still belongs to 1.
+    let other_digest = "328e1106744dd2881f03cceda369fbd9ae939bd24cf0599ccfd94f90fb74f4e5";
+    let orphan = std::str::from_utf8(SOURCE)?
+        .replacen(r#""value":7}"#, r#""value":8}"#, 1)
+        .replace(SOURCE_DIGEST, other_digest);
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    for (dir, input, digest) in [
+        (root.join("original"), SOURCE, SOURCE_DIGEST),
+        (root.join("orphan"), orphan.as_bytes(), other_digest),
+    ] {
+        fs::create_dir(&dir)?;
+        let backup = dir.join("backup.jsonl");
+        fs::write(&backup, input)?;
+        let verified = command(root)
+            .args(["archive", "verify"])
+            .arg(&backup)
+            .arg("--json")
+            .output()?;
+        ensure!(verified.status.success());
+        let proof: Value = serde_json::from_slice(&verified.stdout)?;
+        ensure!(proof["content_sha256"] == digest);
+        for (id, field, expected) in [
+            ("10", "content", "PRIVATE-TARGET first\0 café\n".as_bytes()),
+            ("10", "extra-bin", b"\0\xff\x80\x01".as_slice()),
+            ("11", "content", b"PRIVATE-UNRELATED-MESSAGE".as_slice()),
+        ] {
+            let output = match (id, field) {
+                ("10", "content") => dir.join("text"),
+                ("10", "extra-bin") => dir.join("binary"),
+                _ => dir.join("unrelated"),
+            };
+            let result = command(root)
+                .args(["archive", "extract"])
+                .arg(&backup)
+                .args(["--message-id", id, "--content-sha256", digest])
+                .args(["--field", field, "--include-private", "--json", "--output"])
+                .arg(&output)
+                .output()?;
+            ensure!(fs::read(&backup)? == input);
+            if digest == other_digest && id == "10" {
+                ensure!(result.status.code() == Some(5));
+                ensure!(result.stdout.is_empty() && !output.try_exists()?);
+                let error = std::str::from_utf8(&result.stderr)?;
+                ensure!(error.contains("missing canonical conversation"));
+                ensure!(!error.contains("PRIVATE-"));
+            } else {
+                ensure!(result.status.success());
+                ensure!(fs::read(&output)? == expected);
+                let receipt: Value = serde_json::from_slice(&result.stdout)?;
+                ensure!(receipt["database_opened"] == false);
+                ensure!(receipt["provider_files_opened"] == false);
+            }
+        }
+    }
+    ensure!(!root.join("never-open.db").try_exists()?);
+    ensure!(!root.join("never-open-data").try_exists()?);
+    Ok(())
 }
 
 fn extract(root: &Path, input: &Path, output: &Path, private: bool) -> Output {
