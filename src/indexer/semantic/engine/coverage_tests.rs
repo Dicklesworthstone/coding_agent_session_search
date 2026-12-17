@@ -448,3 +448,101 @@ fn same_count_mutation_cannot_inherit_a_completed_cache_boundary() -> Result<()>
     assert!(manifest.coverage[indexer.embedder_id()].mutation_seq < newer.mutation_seq);
     Ok(())
 }
+
+#[test]
+fn gh587_backfill_converges_across_wal_checkpoint_and_non_canonical_writes_during_embedding()
+-> Result<()> {
+    // Exercise both the fresh-build path (no prior artifact) and the reconcile
+    // path (existing candidate artifact with new appended conversation) under:
+    //   1) WAL checkpoint (TRUNCATE) mid-embedding, and
+    //   2) non-canonical bookkeeping writes (meta watermark + unrelated table)
+    //      mid-embedding.
+    for reconcile_path in [false, true] {
+        for benign_event in ["wal_checkpoint", "non_canonical_write"] {
+            let mut fixture = Fixture::new()?;
+            let baseline = SemanticIndexer::new("hash", None)?;
+            if reconcile_path {
+                assert!(fixture.publish(&baseline)?.published);
+                fixture.append()?;
+            }
+            let database = fixture.storage.database_path()?;
+            let mut indexer = SemanticIndexer::new("hash", None)?;
+            indexer.embedder = Box::new(MutatingHash {
+                inner: HashEmbedder::default(),
+                once: Mutex::new(Some(Box::new(move || {
+                    let handle = FrankenStorage::open(&database)?;
+                    match benign_event {
+                        "wal_checkpoint" => {
+                            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                        }
+                        "non_canonical_write" => {
+                            handle.set_last_embedded_message_id("other-tier-watermark", 77)?;
+                            handle.raw().execute(
+                                "CREATE TABLE IF NOT EXISTS gh587_non_canonical (id INTEGER PRIMARY KEY, val TEXT)",
+                            )?;
+                            handle.raw().execute(
+                                "INSERT OR REPLACE INTO gh587_non_canonical VALUES (1, 'bookkeeping')",
+                            )?;
+                            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    let _ = handle.close_without_checkpoint();
+                    Ok(())
+                }))),
+            });
+            let outcome = fixture.publish(&indexer)?;
+            assert!(
+                outcome.published,
+                "frozen archive must converge across {benign_event} (reconcile={reconcile_path})"
+            );
+            let manifest = SemanticManifest::load_or_default(fixture.root.path())?;
+            let certificate = &manifest.coverage[indexer.embedder_id()];
+            let expected_docs = if reconcile_path { 2 } else { 1 };
+            assert_eq!(certificate.doc_count, expected_docs);
+            assert_eq!(
+                fixture
+                    .storage
+                    .get_last_embedded_message_id(indexer.embedder_id())?,
+                Some(certificate.max_message_id)
+            );
+        }
+    }
+
+    // Negative controls: raw SQL content mutation AND raw SQL conversation
+    // title/provenance mutation during embedding MUST still fail closed and
+    // preserve the earlier certified generation intact.
+    for raw_sql in [
+        "UPDATE messages SET content = 'raw sql content tamper during embedding' WHERE id = 1",
+        "UPDATE conversations SET title = 'raw sql title tamper during embedding' WHERE id = 1",
+    ] {
+        let mut fixture = Fixture::new()?;
+        let baseline = SemanticIndexer::new("hash", None)?;
+        assert!(fixture.publish(&baseline)?.published);
+        let original = SemanticManifest::load_or_default(fixture.root.path())?;
+        fixture.append()?;
+        let database = fixture.storage.database_path()?;
+        let sql = raw_sql.to_owned();
+        let mut racing = SemanticIndexer::new("hash", None)?;
+        racing.embedder = Box::new(MutatingHash {
+            inner: HashEmbedder::default(),
+            once: Mutex::new(Some(Box::new(move || {
+                let handle = FrankenStorage::open(&database)?;
+                handle.raw().execute(&sql)?;
+                let _ = handle.close_without_checkpoint();
+                Ok(())
+            }))),
+        });
+        let err = fixture.publish(&racing).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("canonical archive changed")
+                || rendered.contains("canonical semantic build boundary changed"),
+            "raw SQL mutation `{raw_sql}` must fail closed; got: {rendered}"
+        );
+        let after = SemanticManifest::load_or_default(fixture.root.path())?;
+        assert_eq!(after.coverage, original.coverage);
+        assert_eq!(after.fast_tier, original.fast_tier);
+    }
+    Ok(())
+}

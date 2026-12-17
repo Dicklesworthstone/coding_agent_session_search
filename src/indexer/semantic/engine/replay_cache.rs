@@ -12,8 +12,12 @@
 //! fresh replay. Journal deltas cover the canonical store's supported writers;
 //! they never replace candidate hydration or publication correctness checks.
 
+use super::archive_stability::{
+    CanonicalArchiveBoundary, CanonicalDocumentDigestHasher, compute_canonical_document_digest,
+    compute_conversation_ids_digest, main_unchanged_and_wal_empty, wal_has_valid_frames,
+};
 use super::*;
-use crate::storage::sqlite::SemanticArchiveState;
+use crate::storage::sqlite::{SemanticArchiveState, database_sidecar_path};
 use std::mem::size_of;
 use std::sync::Mutex;
 
@@ -48,6 +52,7 @@ impl ReplayKey {
         let Some(archive) = BackfillFilePair::archive(storage) else {
             return Ok(None);
         };
+        let wal_frames_before = wal_has_valid_frames(&database_sidecar_path(&archive.path, "-wal"));
         // Old archives and malformed optional journal metadata retain the
         // canonical replay path. Never create authority on a read-only probe.
         let journal = match storage.semantic_archive_state() {
@@ -57,8 +62,12 @@ impl ReplayKey {
                 None
             }
         };
+        let current_archive = BackfillFilePair::archive(storage);
         anyhow::ensure!(
-            BackfillFilePair::archive(storage).as_ref() == Some(&archive),
+            current_archive.as_ref().is_some_and(|current| {
+                *current == archive
+                    || main_unchanged_and_wal_empty(&archive, wal_frames_before, current)
+            }),
             "canonical archive changed while observing semantic replay; retry backfill"
         );
         Ok(Some(Self {
@@ -263,18 +272,85 @@ pub(super) struct ReconcileSelection {
     loaded_selected_conversations: usize,
 }
 
-/// Keep a stable archive observation through replay and the final embedding
-/// batch, whether the inventory was cached or freshly read. A changed or
-/// unavailable stamp cannot authorize publication from either inventory.
-/// Platforms and explicit transactions without an observation retain the
-/// existing uncached reconciliation path.
-pub(super) struct ReplayProof(Option<BackfillFilePair>);
+/// Keep a stable canonical archive proof through replay and the final embedding
+/// batch, whether the inventory was cached or freshly read. Physical file-pair
+/// equality stays the fast path; benign empty-WAL churn, WAL checkpoints, and
+/// non-canonical bookkeeping writes verify against the captured canonical
+/// boundary and 256-bit replay digests instead of discarding long embedding
+/// runs. Any genuine canonical mutation (supported or raw SQL) or descriptor
+/// swap still fails closed.
+pub(super) struct ReplayProof(Option<ReplayStabilityWitness>);
+
+struct ReplayStabilityWitness {
+    boundary: CanonicalArchiveBoundary,
+    documents_digest: Option<[u8; 32]>,
+    conversation_ids_digest: Option<[u8; 32]>,
+}
 
 impl ReplayProof {
+    fn from_boundary(boundary: Option<CanonicalArchiveBoundary>) -> Self {
+        Self(boundary.map(|boundary| ReplayStabilityWitness {
+            boundary,
+            documents_digest: None,
+            conversation_ids_digest: None,
+        }))
+    }
+
+    fn bind_digests(&mut self, documents_digest: [u8; 32], conversation_ids_digest: [u8; 32]) {
+        if let Some(witness) = self.0.as_mut() {
+            witness.documents_digest = Some(documents_digest);
+            witness.conversation_ids_digest = Some(conversation_ids_digest);
+        }
+    }
+
+    pub(super) fn document_digest(&self) -> Option<[u8; 32]> {
+        self.0.as_ref().and_then(|witness| witness.documents_digest)
+    }
+
+    #[cfg(test)]
     pub(super) fn verify(&self, storage: &FrankenStorage) -> Result<()> {
-        if let Some(expected) = &self.0 {
+        self.verify_with_cancel(storage, || Ok(()))
+    }
+
+    pub(super) fn verify_with_cancel(
+        &self,
+        storage: &FrankenStorage,
+        mut check_cancelled: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        if let Some(witness) = &self.0 {
+            let Some(current) = witness.boundary.same_descriptor(storage) else {
+                bail!("canonical archive changed during semantic replay; retry backfill");
+            };
+            if witness.boundary.physical_or_empty_wal_matches(&current) {
+                return Ok(());
+            }
             anyhow::ensure!(
-                BackfillFilePair::archive(storage).as_ref() == Some(expected),
+                witness
+                    .boundary
+                    .canonical_metadata_matches(storage, false)?,
+                "canonical archive changed during semantic replay; retry backfill"
+            );
+            let (Some(expected_docs), Some(expected_convs)) =
+                (witness.documents_digest, witness.conversation_ids_digest)
+            else {
+                bail!("canonical archive changed during semantic replay; retry backfill");
+            };
+            check_cancelled()?;
+            let actual_convs = compute_conversation_ids_digest(storage)?;
+            anyhow::ensure!(
+                actual_convs == expected_convs,
+                "canonical archive changed during semantic replay; retry backfill"
+            );
+            let actual_docs = compute_canonical_document_digest(storage, &mut check_cancelled)?;
+            anyhow::ensure!(
+                actual_docs == expected_docs,
+                "canonical archive changed during semantic replay; retry backfill"
+            );
+            anyhow::ensure!(
+                witness.boundary.same_descriptor(storage).is_some()
+                    && witness
+                        .boundary
+                        .canonical_metadata_matches(storage, false)?,
                 "canonical archive changed during semantic replay; retry backfill"
             );
         }
@@ -508,7 +584,12 @@ impl CanonicalReplayCache {
             // turn into an expensive uncached replay.
             indexer.check_external_cancelled()?;
         }
-        let proof = ReplayProof(key.as_ref().map(|key| key.archive.clone()));
+        let boundary = if key.is_some() {
+            CanonicalArchiveBoundary::capture(storage, false)?
+        } else {
+            None
+        };
+        let mut proof = ReplayProof::from_boundary(boundary);
         let mut selected = ReconcileSelection::default();
         let new_memory_inventory = || {
             key.clone().filter(|_| budget > 0).map(|key| CachedReplay {
@@ -522,11 +603,27 @@ impl CanonicalReplayCache {
         let mut disk_hit = false;
         let mut journal_hit = false;
         let mut writer = None;
+        let mut doc_hasher = CanonicalDocumentDigestHasher::new();
+        let mut conv_hasher = blake3::Hasher::new();
+        conv_hasher.update(b"cass-canonical-conversation-ids-v1\0");
+        let mut conv_count = 0_u64;
         let visit = |selected: &mut ReconcileSelection,
                      conversation: ConversationIdentity,
                      inventory: &mut Option<CachedReplay>,
-                     writer: &mut Option<persist::InventoryWriter>|
+                     writer: &mut Option<persist::InventoryWriter>,
+                     doc_hasher: &mut CanonicalDocumentDigestHasher,
+                     conv_hasher: &mut blake3::Hasher,
+                     conv_count: &mut u64|
          -> Result<()> {
+            conv_hasher.update(&conversation.conversation_id.to_le_bytes());
+            *conv_count = conv_count.saturating_add(1);
+            for document in &conversation.documents {
+                doc_hasher.update_document(
+                    &document.id,
+                    document.message_id,
+                    document.content_bytes,
+                );
+            }
             selected.visit(
                 indexer,
                 storage,
@@ -600,11 +697,26 @@ impl CanonicalReplayCache {
                         saved = source.next(indexer)?;
                         conversation
                     };
-                    visit(&mut selected, conversation, &mut inventory, &mut writer)?;
+                    visit(
+                        &mut selected,
+                        conversation,
+                        &mut inventory,
+                        &mut writer,
+                        &mut doc_hasher,
+                        &mut conv_hasher,
+                        &mut conv_count,
+                    )?;
                 }
                 // Disk records remain tentative until counts, checksum, and
                 // EOF agree. No partially checked inputs escape this scope.
-                proof.verify(storage)
+                let mut finalized_conv = conv_hasher.clone();
+                finalized_conv.update(&conv_count.to_le_bytes());
+                proof.bind_digests(
+                    std::mem::replace(&mut doc_hasher, CanonicalDocumentDigestHasher::new())
+                        .finish(),
+                    *finalized_conv.finalize().as_bytes(),
+                );
+                proof.verify_with_cancel(storage, || indexer.check_external_cancelled())
             })();
             match replayed {
                 Ok(()) => {
@@ -614,11 +726,19 @@ impl CanonicalReplayCache {
                 }
                 Err(error) => {
                     indexer.check_external_cancelled()?;
-                    proof.verify(storage)?;
+                    proof.verify_with_cancel(storage, || indexer.check_external_cancelled())?;
                     tracing::debug!(%error, "semantic replay inventory rejected; discarding tentative selection");
                     selected = ReconcileSelection::default();
                     inventory = new_memory_inventory();
                     writer = None;
+                    doc_hasher = CanonicalDocumentDigestHasher::new();
+                    conv_hasher = blake3::Hasher::new();
+                    conv_hasher.update(b"cass-canonical-conversation-ids-v1\0");
+                    conv_count = 0;
+                    if let Some(witness) = proof.0.as_mut() {
+                        witness.documents_digest = None;
+                        witness.conversation_ids_digest = None;
+                    }
                 }
             }
         }
@@ -661,13 +781,23 @@ impl CanonicalReplayCache {
                     );
                     let conversation = project_conversation(indexer, storage, id)?;
                     selected.replayed_conversations += 1;
-                    visit(&mut selected, conversation, &mut inventory, &mut writer)?;
+                    visit(
+                        &mut selected,
+                        conversation,
+                        &mut inventory,
+                        &mut writer,
+                        &mut doc_hasher,
+                        &mut conv_hasher,
+                        &mut conv_count,
+                    )?;
                     after_id = Some(id);
                 }
             }
+            conv_hasher.update(&conv_count.to_le_bytes());
+            proof.bind_digests(doc_hasher.finish(), *conv_hasher.finalize().as_bytes());
         }
         indexer.check_external_cancelled()?;
-        proof.verify(storage)?;
+        proof.verify_with_cancel(storage, || indexer.check_external_cancelled())?;
         let retained_bytes = inventory.as_ref().map_or(0, |cache| cache.retained_bytes);
         if ReplayKey::capture(indexer, storage, plan)? == key {
             // A cold or journal pass streamed every frame to private scratch.
@@ -687,7 +817,7 @@ impl CanonicalReplayCache {
         // Persisting a large inventory is optional I/O, but its time still
         // belongs to this selection. Refuse a concurrent write before handing
         // inputs to an expensive embedding batch.
-        proof.verify(storage)?;
+        proof.verify_with_cancel(storage, || indexer.check_external_cancelled())?;
         tracing::debug!(
             cache_hit,
             disk_hit,

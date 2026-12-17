@@ -222,6 +222,7 @@ impl SemanticIndexer {
         if let Some(snapshot) = &mut coverage {
             snapshot.prepare_parents(storage, data_dir)?;
         }
+        let mut doc_hasher = engine::CanonicalDocumentDigestHasher::new();
         let published = self.build_and_save_index_with_producer(
             data_dir,
             |emit| {
@@ -232,6 +233,7 @@ impl SemanticIndexer {
                         storage,
                         |input| {
                             self.inner.check_external_cancelled()?;
+                            doc_hasher.update_input(&input);
                             outcome.input_passages = outcome.input_passages.saturating_add(1);
                             if crate::search::canonicalize::is_hard_message_noise(
                                 crate::indexer::semantic_role_name(input.role),
@@ -289,7 +291,13 @@ impl SemanticIndexer {
                             &on_progress,
                         )?);
                 self.inner.check_external_cancelled()?;
-                if let Some(snapshot) = &coverage {
+                let doc_digest = std::mem::replace(
+                    &mut doc_hasher,
+                    engine::CanonicalDocumentDigestHasher::new(),
+                )
+                .finish();
+                if let Some(snapshot) = &mut coverage {
+                    snapshot.bind_canonical_document_digest(doc_digest);
                     snapshot.verify(storage)?;
                 }
                 (on_progress.borrow_mut())(

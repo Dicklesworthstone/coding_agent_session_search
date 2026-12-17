@@ -6178,6 +6178,17 @@ impl FrankenStorage {
         )
     }
 
+    /// Open an independent read-only archive observer without ever running
+    /// dirty-WAL read-write checkpoint recovery or creating mutation locks on a
+    /// healthy archive. Uses strict read-only open first and falls back to
+    /// derived WAL-index recovery only on `BusyRecovery`.
+    pub(crate) fn open_readonly_observer(path: &Path) -> Result<Self> {
+        Self::open_applied_forget_inspection_with_timeout(
+            path,
+            DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT,
+        )
+    }
+
     fn open_applied_forget_inspection_with_timeout(path: &Path, timeout: Duration) -> Result<Self> {
         let path_str = path.to_string_lossy().to_string();
         let deadline = Instant::now() + timeout;

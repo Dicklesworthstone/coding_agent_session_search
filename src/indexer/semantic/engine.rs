@@ -46,10 +46,13 @@ use crate::search::vector_index::{
 };
 use crate::storage::sqlite::FrankenStorage;
 
+mod archive_stability;
 mod coverage;
 mod replay_cache;
 mod retained_rows;
 mod reuse_ids;
+pub(crate) use archive_stability::CanonicalDocumentDigestHasher;
+pub(in crate::indexer::semantic) use archive_stability::wal_has_valid_frames;
 use coverage::validated_semantic_index_digest;
 use retained_rows::SnapshotDocuments;
 
@@ -4140,7 +4143,6 @@ impl SemanticIndexer {
         sink: &SemanticProgressSink,
     ) -> Result<SemanticBackfillBatchOutcome> {
         self.check_external_cancelled()?;
-        let mut coverage = SemanticBuildSnapshot::capture(storage, self.embedder_id())?;
         let (candidate_path, caps) = candidate;
         if let Some(certificate) = manifest.coverage.get(self.embedder_id())
             && candidate_path == data_dir.join(&certificate.artifact_path)
@@ -4210,9 +4212,14 @@ impl SemanticIndexer {
                 ..Default::default()
             },
         );
+        let mut coverage = SemanticBuildSnapshot::capture(storage, self.embedder_id())?;
         let (selection, replay_proof) =
             self.replay_cache
                 .select(self, storage, data_dir, &plan, &existing_ids, caps, sink)?;
+        if let (Some(snapshot), Some(doc_digest)) = (&mut coverage, replay_proof.document_digest())
+        {
+            snapshot.bind_canonical_document_digest(doc_digest);
+        }
         let replay_cache::ReconcileSelection {
             retained_rows,
             missing_count,
@@ -4247,7 +4254,7 @@ impl SemanticIndexer {
         // Every descriptor-bound selection, cached or freshly replayed, remains
         // valid only while the canonical archive is unchanged, including across
         // a potentially long embedding batch.
-        replay_proof.verify(storage)?;
+        replay_proof.verify_with_cancel(storage, || self.check_external_cancelled())?;
         let embedded_docs = saturating_u64_from_usize(embeddings.len());
         let staging_path = semantic_staging_index_path(
             data_dir,
@@ -4412,6 +4419,7 @@ impl SemanticIndexer {
     ) -> Result<SemanticBackfillBatchOutcome> {
         self.check_external_cancelled()?;
         let archive_before = BackfillFilePair::archive(storage);
+        let boundary_before = archive_stability::CanonicalArchiveBoundary::capture(storage, false)?;
         let watermark_boundary = storage
             .semantic_archive_state()?
             .map(|state| {
@@ -4484,8 +4492,25 @@ impl SemanticIndexer {
         // Publish a cache only when the entire canonical scan observed a
         // stable archive. This is a skip hint, never serving authority: every
         // manifest, producer and artifact check above must also agree.
-        let archive_stable =
-            archive_before.is_some() && BackfillFilePair::archive(storage) == archive_before;
+        let archive_stable = match (&archive_before, &boundary_before) {
+            (Some(expected), _)
+                if BackfillFilePair::archive(storage).as_ref() == Some(expected) =>
+            {
+                true
+            }
+            (_, Some(boundary)) => {
+                boundary
+                    .same_descriptor(storage)
+                    .is_some_and(|current| boundary.physical_or_empty_wal_matches(&current))
+                    || (outcome.published
+                        && boundary.state.is_some()
+                        && boundary.same_descriptor(storage).is_some()
+                        && boundary
+                            .canonical_metadata_matches(storage, false)
+                            .unwrap_or(false))
+            }
+            _ => false,
+        };
         // Certify the published generation's watermark before the cache
         // captures the archive: a later write would move the WAL and cost the
         // next unchanged run its cache. An archive seen to move during the
@@ -4787,6 +4812,20 @@ impl SemanticIndexer {
         if batch.cursor_exhausted
             && let Some(snapshot) = &mut coverage
         {
+            if after_conversation_id == 0 && prior_last_message_id.is_none() {
+                let min_conversation_id: i64 = storage.raw().query_row_map(
+                    "SELECT COALESCE(MIN(id), 1) FROM conversations",
+                    &[] as &[ParamValue],
+                    |row| row.get_typed(0),
+                )?;
+                if min_conversation_id > 0 {
+                    let mut doc_hasher = CanonicalDocumentDigestHasher::new();
+                    for input in &batch.inputs {
+                        doc_hasher.update_input(input);
+                    }
+                    snapshot.bind_canonical_document_digest(doc_hasher.finish());
+                }
+            }
             snapshot.prepare_parents(storage, data_dir)?;
         }
         let outcome = self.run_backfill_batch_with_coverage(

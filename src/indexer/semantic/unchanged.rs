@@ -125,6 +125,9 @@ where
     let Some(archive_before) = ArchiveStamp::capture(storage)? else {
         return Ok(None);
     };
+    let wal_frames_before = engine::wal_has_valid_frames(
+        &crate::storage::sqlite::database_sidecar_path(&archive_before.path, "-wal"),
+    );
     let manifest_path = SemanticManifest::path(data_dir);
     let manifest_before = stamp(&manifest_path)?;
     let vector_before = stamp(&path)?;
@@ -210,9 +213,21 @@ where
     checkpoint()?;
     engine.check_external_cancelled()?;
     // Detect mutation across the entire proof, including WAL-only commits,
-    // restored mtimes, replaced pathnames, and a pinned old SQL snapshot.
+    // restored mtimes, replaced pathnames, and a pinned old SQL snapshot, while
+    // tolerating empty/header-only WAL churn when the main file is untouched.
+    let archive_after = ArchiveStamp::capture(storage)?;
+    let archive_unchanged = archive_after.as_ref().is_some_and(|after| {
+        *after == archive_before
+            || (after.path == archive_before.path
+                && after.main == archive_before.main
+                && wal_frames_before == Some(false)
+                && engine::wal_has_valid_frames(&crate::storage::sqlite::database_sidecar_path(
+                    &after.path,
+                    "-wal",
+                )) == Some(false))
+    });
     ensure!(
-        ArchiveStamp::capture(storage)?.as_ref() == Some(&archive_before)
+        archive_unchanged
             && stamp(&path)? == vector_before
             && stamp(&wal)?.is_none()
             && stamp(&manifest_path)? == manifest_before

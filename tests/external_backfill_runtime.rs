@@ -27,9 +27,11 @@ const BAD_DIMENSION: usize = 1;
 const PARTIAL: usize = 2;
 const SERVER_FAILURE: usize = 3;
 const CANCEL_AFTER_RESPONSE: usize = 4;
+const NULL_VECTOR: usize = 5;
 
 struct State {
     fault: AtomicUsize,
+    one_shot_fault: AtomicBool,
     dimension: AtomicUsize,
     good_requests_before_fault: AtomicUsize,
     cancel: Arc<AtomicBool>,
@@ -52,6 +54,7 @@ impl Server {
         let url = format!("http://{}/v1/embeddings", listener.local_addr()?);
         let state = Arc::new(State {
             fault: AtomicUsize::new(GOOD),
+            one_shot_fault: AtomicBool::new(false),
             dimension: AtomicUsize::new(dimension),
             good_requests_before_fault: AtomicUsize::new(0),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -199,6 +202,9 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
             .good_requests_before_fault
             .fetch_sub(1, Ordering::SeqCst);
         GOOD
+    } else if configured_fault != GOOD && state.one_shot_fault.swap(false, Ordering::SeqCst) {
+        state.fault.store(GOOD, Ordering::SeqCst);
+        configured_fault
     } else {
         configured_fault
     };
@@ -216,7 +222,11 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
             if fault == BAD_DIMENSION {
                 vector.push(0.0);
             }
-            json!({"index": index, "embedding": vector})
+            let mut embedding: Vec<Value> = vector.into_iter().map(Value::from).collect();
+            if fault == NULL_VECTOR && index == 0 && embedding.len() > 7 {
+                embedding[7] = Value::Null;
+            }
+            json!({"index": index, "embedding": embedding})
         })
         .collect();
     if fault == PARTIAL {

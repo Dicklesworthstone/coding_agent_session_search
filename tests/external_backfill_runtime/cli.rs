@@ -240,8 +240,12 @@ fn external_cli_canonical_resume_rejects_partial_batches_and_preserves_durable_v
         assert!(!error.status.success());
         assert_eq!(
             corpus(&server).len(),
-            3 + if fault == SERVER_FAILURE { retries } else { 0 },
-            "only the one-input transient failure may be retried"
+            3 + if matches!(fault, SERVER_FAILURE | PARTIAL) {
+                retries
+            } else {
+                0
+            },
+            "only transient HTTP and partial-response failures may be retried"
         );
         assert_eq!(fs::read(&staging)?, before);
         let retained = SemanticManifest::load(dir.path())?
@@ -1002,5 +1006,217 @@ fn external_cli_protected_worker_refuses_ledger_and_consent_before_storage_or_ht
     let sent = corpus(&server);
     assert_eq!(sent.len(), 4);
     assert!(sent.iter().all(|text| !text.contains("conversation 1")));
+    Ok(())
+}
+
+#[test]
+fn gh587_external_cli_transient_null_vector_retries_and_persistent_fails_closed() -> Result<()> {
+    // 1) Transient HTTP 200 null-vector fault with MAX_RETRIES=5 retries only
+    // the malformed sub-batch and converges to the exact same published vectors
+    // as a clean independent run.
+    let dir = tempfile::tempdir()?;
+    let db = seed(dir.path())?;
+    let server = Server::start(384)?;
+    // Four preflight requests (two rounds x two sub-batches of 2+1 probes),
+    // then two good corpus requests; corrupt only the third corpus request once.
+    server
+        .state
+        .good_requests_before_fault
+        .store(6, Ordering::SeqCst);
+    server.state.one_shot_fault.store(true, Ordering::SeqCst);
+    server.state.fault.store(NULL_VECTOR, Ordering::SeqCst);
+    let mut retrying = backfill(&server, dir.path(), &db, 10);
+    retrying
+        .args(["--embedder", "external"])
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "5");
+    let report = success(run(retrying)?)?;
+    assert_eq!(report["published"], true);
+    let sent = corpus(&server);
+    assert_eq!(
+        sent.len(),
+        6,
+        "only the single failed one-input sub-batch should be resent (5 corpus inputs + 1 retry)"
+    );
+    let clean_dir = tempfile::tempdir()?;
+    let clean_db = seed(clean_dir.path())?;
+    let mut clean = backfill(&server, clean_dir.path(), &clean_db, 10);
+    clean.args(["--embedder", "external"]);
+    let clean_report = success(run(clean)?)?;
+    assert_eq!(
+        signature(Path::new(report["index_path"].as_str().unwrap()))?,
+        signature(Path::new(clean_report["index_path"].as_str().unwrap()))?,
+        "retried null-vector backfill must match a clean independent build bit-for-bit"
+    );
+
+    // 2) Negative control: persistent HTTP 200 null-vector fault exhausts
+    // retries, never publishes or poisons vectors, and retains the prior
+    // checkpoint untouched.
+    let neg_dir = tempfile::tempdir()?;
+    let neg_db = seed(neg_dir.path())?;
+    server.take_inputs();
+    let mut first = backfill(&server, neg_dir.path(), &neg_db, 1);
+    first.args(["--embedder", "external"]);
+    let first_report = success(run(first)?)?;
+    let staging = PathBuf::from(first_report["index_path"].as_str().unwrap());
+    let staging_before = fs::read(&staging)?;
+    let checkpoint_before = SemanticManifest::load(neg_dir.path())?
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    server.take_inputs();
+    server
+        .state
+        .good_requests_before_fault
+        .store(5, Ordering::SeqCst);
+    server.state.one_shot_fault.store(false, Ordering::SeqCst);
+    server.state.fault.store(NULL_VECTOR, Ordering::SeqCst);
+    let mut persistent = backfill(&server, neg_dir.path(), &neg_db, 10);
+    persistent
+        .args(["--embedder", "external"])
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_RETRIES", "2");
+    let failed = run(persistent)?;
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("external_response_json"),
+        "expected external_response_json error, got: {stderr}"
+    );
+    assert_eq!(
+        corpus(&server).len(),
+        5,
+        "2 good inputs + 1 failed input + 2 bounded retries = 5, with no later batches sent"
+    );
+    assert_eq!(fs::read(&staging)?, staging_before);
+    assert_eq!(
+        SemanticManifest::load(neg_dir.path())?.unwrap().checkpoint,
+        Some(checkpoint_before)
+    );
+    assert!(
+        SemanticManifest::load(neg_dir.path())?
+            .unwrap()
+            .quality_tier
+            .is_none()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn gh587_external_cli_backfill_converges_across_wal_checkpoint_and_bookkeeping() -> Result<()> {
+    // End-to-end CLI regression for GH #587 Part 1:
+    // 1) A frozen archive undergoing WAL checkpointing + non-canonical
+    //    bookkeeping writes mid-embedding MUST converge and publish cleanly.
+    // 2) Negative control: a real canonical content edit mid-embedding MUST
+    //    still fail closed with "canonical archive changed".
+    for mutate_canonical in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let db = seed(dir.path())?;
+        let server = Server::start(384)?;
+        // First batch creates a staging checkpoint so the second invocation
+        // exercises `reconcile_backfill_from_storage` (both ReplayProof and
+        // SemanticBuildSnapshot active across embedding).
+        let mut first = backfill(&server, dir.path(), &db, 1);
+        first.args(["--embedder", "external"]);
+        let first_report = success(run(first)?)?;
+        assert_eq!(first_report["checkpoint_saved"], true);
+        assert_eq!(first_report["published"], false);
+
+        server.state.corpus_waiting.store(false, Ordering::SeqCst);
+        server.state.hold_corpus_reply.store(true, Ordering::SeqCst);
+        let mut command = process(&server, dir.path(), &db);
+        command
+            .args([
+                "models",
+                "backfill",
+                "--tier",
+                "quality",
+                "--embedder",
+                "external",
+                "--batch-conversations",
+                "10",
+                "--max-batches",
+                "1",
+                "--json",
+                "--data-dir",
+            ])
+            .arg(dir.path())
+            .env("CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS", "10000")
+            .env("CASS_SEMANTIC_STREAM_REPLAY", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !server.state.corpus_waiting.load(Ordering::SeqCst) {
+            if let Some(status) = child.try_wait()? {
+                let output = child.wait_with_output()?;
+                anyhow::bail!(
+                    "CLI exited before corpus wait ({status}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for CLI backfill to enter embedding phase"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Perform concurrent archive activity while `cass models backfill` is
+        // actively blocked inside `embed_messages_with_sink`.
+        let handle = FrankenStorage::open(&db)?;
+        if mutate_canonical {
+            handle
+                .raw()
+                .execute("UPDATE messages SET content = 'mutated mid-cli-backfill' WHERE id = 1")?;
+        } else {
+            handle.set_last_embedded_message_id("other-cli-watermark", 42)?;
+            handle.raw().execute(
+                "CREATE TABLE IF NOT EXISTS gh587_cli_bookkeeping (id INTEGER PRIMARY KEY)",
+            )?;
+            handle
+                .raw()
+                .execute("INSERT OR REPLACE INTO gh587_cli_bookkeeping VALUES (1)")?;
+            let _ = handle.raw().query("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        }
+        let _ = handle.close_without_checkpoint();
+        server
+            .state
+            .hold_corpus_reply
+            .store(false, Ordering::SeqCst);
+
+        let output = child.wait_with_output()?;
+        if mutate_canonical {
+            assert!(
+                !output.status.success(),
+                "canonical mutation mid-embedding must fail closed"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("canonical archive changed"),
+                "expected canonical archive changed error, got: {stderr}"
+            );
+            assert!(
+                SemanticManifest::load(dir.path())?
+                    .unwrap()
+                    .quality_tier
+                    .is_none(),
+                "failed canonical verification must not publish"
+            );
+        } else {
+            let report = success(output)?;
+            assert_eq!(report["published"], true);
+            let clean_dir = tempfile::tempdir()?;
+            let clean_db = seed(clean_dir.path())?;
+            let mut clean = backfill(&server, clean_dir.path(), &clean_db, 10);
+            clean.args(["--embedder", "external"]);
+            let clean_report = success(run(clean)?)?;
+            assert_eq!(
+                signature(Path::new(report["index_path"].as_str().unwrap()))?,
+                signature(Path::new(clean_report["index_path"].as_str().unwrap()))?,
+                "backfill across WAL checkpoint + bookkeeping must match clean build bit-for-bit"
+            );
+        }
+    }
     Ok(())
 }
