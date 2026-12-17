@@ -7866,7 +7866,85 @@ fn gh607_undo_and_diff_refuse_invalid_journals_before_effects() -> anyhow::Resul
 }
 
 #[test]
-fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() {
+fn gh607_undo_checks_paths_and_operation_evidence_before_touching_siblings() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let data = home.path().join("cass-data");
+    let id = "2026-10-30T00-00-01Z__123abc";
+    let run = data.join("doctor/runs").join(id);
+    fs::create_dir_all(run.join("backups"))?;
+    let sibling = data.join("sibling");
+    let payload = b"created by the original run";
+    fs::write(&sibling, payload)?;
+    let outside = home.path().join("outside");
+    fs::write(&outside, payload)?;
+    let cases = vec![
+        ("outside", outside.clone(), "write"),
+        ("parent", data.join("../outside"), "write"),
+        ("duplicate", sibling.clone(), "write"),
+        ("unknown", data.join("unrecognized"), "future-op"),
+        ("journal", run.join("actions.jsonl"), "write"),
+    ];
+    #[cfg(unix)]
+    let cases = {
+        use std::os::unix::fs::symlink;
+        let mut cases = cases;
+        symlink(&outside, data.join("link"))?;
+        symlink(home.path(), data.join("alias"))?;
+        symlink(&outside, run.join("backups/restore"))?;
+        cases.extend([
+            ("file-link", data.join("link"), "write"),
+            ("ancestor-link", data.join("alias/outside"), "write"),
+            ("backup-link", data.join("restore"), "quarantine"),
+        ]);
+        cases
+    };
+    let hash = blake3::hash(payload).to_hex().to_string();
+    let mutation = |path: &Path, op: &str| {
+        json!({"kind":"mutation","run_id":id,"fm_id":"test","path":path,"op":op,
+            "before_blake3":(op == "quarantine").then_some(&hash),
+            "after_blake3":(op == "write").then_some(&hash),
+            "started_at_ms":1,"ended_at_ms":2})
+    };
+    for (case, path, op) in cases {
+        let first = mutation(&path, op);
+        let last = mutation(&sibling, "write");
+        let mut journal = fs::File::create(run.join("actions.jsonl"))?;
+        writeln!(journal, "{first}")?;
+        writeln!(journal, "{last}")?;
+        journal.sync_all()?;
+        drop(journal);
+        let before = doctor_no_write_snapshot(&data);
+        for flag in ["--diff", "--undo"] {
+            let out = cass_cmd(home.path())
+                .args(["doctor", flag, id, "--json", "--data-dir"])
+                .arg(&data)
+                .output()?;
+            let value: Value = serde_json::from_slice(if out.stdout.is_empty() {
+                &out.stderr
+            } else {
+                &out.stdout
+            })?;
+            if flag == "--diff" {
+                anyhow::ensure!(out.status.success(), "{case} diff failed");
+                anyhow::ensure!(
+                    value["next_command"]
+                        .as_str()
+                        .is_some_and(|command| command.contains("--explain")),
+                    "{case} prompted an unsafe undo"
+                );
+            } else {
+                anyhow::ensure!(out.status.code() == Some(4), "{case} undo exit");
+                anyhow::ensure!(test_error_kind(&value) == Some("refused-unsafe"));
+            }
+            anyhow::ensure!(doctor_no_write_snapshot(&data) == before, "{case} changed");
+            anyhow::ensure!(fs::read(&outside)? == payload);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() -> anyhow::Result<()> {
     let home = tempfile::tempdir().expect("home");
     let data = home.path().join("cass-data");
     let run = "2026-10-30T00-00-00Z__123abc";
@@ -7897,6 +7975,7 @@ fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() {
             .output()
             .expect("doctor reader")
     };
+    let comparison = format!("{run}..{run}");
     for _ in 0..2 {
         for args in [&["--ls"][..], &["--diff", run], &["--explain", run]] {
             let output = invoke(args);
@@ -7924,6 +8003,14 @@ fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() {
                 );
             }
         }
+        let pair = invoke(&["--diff", &comparison]);
+        anyhow::ensure!(pair.status.code() == Some(4));
+        let error: Value = serde_json::from_slice(if pair.stdout.is_empty() {
+            &pair.stderr
+        } else {
+            &pair.stdout
+        })?;
+        anyhow::ensure!(test_error_kind(&error) == Some("refused-unsafe"));
         let triage = invoke(&["--robot-triage"]);
         assert!(triage.status.success());
         let advice: Value = serde_json::from_slice(&triage.stdout).expect("triage JSON");
@@ -7943,6 +8030,7 @@ fn gh607_interrupted_cleanup_is_read_only_and_irreversible_across_restarts() {
     );
     assert!(present.is_dir());
     assert!(!gone.exists());
+    Ok(())
 }
 
 #[cfg(unix)]

@@ -82,6 +82,20 @@ fn exercise_undo(
     let journal = run.join("actions.jsonl");
     let mut log = fs::File::create_new(&journal)?;
     writeln!(log, "{record}")?;
+    // The last mutation is undone first. A late refusal of the earlier
+    // record used to leave this independent file already restored.
+    let sibling = data.join("settings.bin");
+    let sibling_backup = backups.join("settings.bin");
+    let prior = vec![0xa5; 128 * 1024 + 1];
+    let replacement = b"new settings";
+    fs::write(&sibling_backup, &prior)?;
+    fs::write(&sibling, replacement)?;
+    let last = json!({
+        "kind":"mutation", "fm_id":case, "run_id":RUN, "path":sibling,
+        "op":"write", "before_blake3":digest(&prior), "after_blake3":digest(replacement),
+        "started_at_ms":3, "ended_at_ms":4
+    });
+    writeln!(log, "{last}")?;
     log.sync_all()?;
     drop(log);
     let recorded = fs::read(&journal)?;
@@ -118,6 +132,7 @@ fn exercise_undo(
         );
         ensure!(out.status.code() == Some(expected), "{case} {flag} exit");
         ensure!(fs::read(&journal)? == recorded, "original journal changed");
+        ensure!(fs::read(&sibling_backup)? == prior);
         if let Some(bytes) = backup {
             ensure!(fs::read(&saved)? == bytes);
         } else {
@@ -126,6 +141,8 @@ fn exercise_undo(
         Ok(response)
     };
     let check_current = || -> Result<()> {
+        ensure!(fs::read(&sibling)? == replacement, "partial undo");
+        ensure!(fs::read_dir(data.join("doctor/runs"))?.count() == 1);
         if let Some(bytes) = current {
             ensure!(fs::read(&target)? == bytes);
         } else {
@@ -135,8 +152,19 @@ fn exercise_undo(
     };
     let diff = invoke("--diff", 0)?;
     ensure!(diff["target_run"]["run_id"] == RUN);
-    ensure!(diff["summary"]["total_mutations"] == 1);
-    ensure!(fs::read_dir(data.join("doctor/runs"))?.count() == 1);
+    ensure!(diff["summary"]["total_mutations"] == 2);
+    let verified = |path: &str| diff.pointer(path).and_then(Value::as_bool);
+    ensure!(verified("/entries/0/backup_verified") == Some(backup == Some(original)));
+    ensure!(verified("/entries/1/backup_verified") == Some(true));
+    let advice = diff
+        .get("next_command")
+        .and_then(Value::as_str)
+        .context("missing advice")?;
+    if refusal.is_some() {
+        ensure!(advice.contains("--explain"));
+    } else {
+        ensure!(advice.contains("--undo"));
+    }
     check_current()?;
     if let Some((code, kind)) = refusal {
         let error = invoke("--undo", code)?;
@@ -146,24 +174,28 @@ fn exercise_undo(
         let report = invoke("--undo", 0)?;
         let receipt = report.get("undo_receipt").context("missing undo receipt")?;
         ensure!(receipt["original_run_id"] == RUN);
-        ensure!(receipt["steps_total"] == 1 && receipt["steps_succeeded"] == 1);
+        ensure!(receipt["steps_total"] == 2 && receipt["steps_succeeded"] == 2);
         ensure!(receipt["steps_failed"] == 0 && receipt["steps_skipped"] == 0);
+        ensure!(fs::read(&sibling)? == prior);
         ensure!(fs::read(&target)? == original);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             ensure!(target.metadata()?.permissions().mode() & 0o777 == 0o400);
         }
-        if after.is_none() {
-            let again = invoke("--undo", 0)?;
-            ensure!(
-                again
-                    .pointer("/undo_receipt/steps/0/action_taken")
-                    .and_then(Value::as_str)
-                    == Some("noop-already-idempotent-restored")
-            );
-            ensure!(fs::read(&target)? == original);
-        }
+        let again = invoke("--undo", 0)?;
+        let steps = again
+            .pointer("/undo_receipt/steps")
+            .and_then(Value::as_array)
+            .context("missing repeated undo steps")?;
+        ensure!(steps.len() == 2);
+        ensure!(
+            steps
+                .iter()
+                .all(|step| step["action_taken"] == "noop-already-idempotent-restored")
+        );
+        ensure!(fs::read(&target)? == original);
+        ensure!(fs::read(&sibling)? == prior);
     }
     tracker.complete();
     Ok(())
@@ -181,6 +213,15 @@ fn fixture_round_trip_for_pass1_foundation() -> Result<()> {
         Some(after),
         Some(after),
         None,
+    )?;
+    exercise_undo(
+        "fm-pass1-foundation-drift",
+        "config.toml",
+        original,
+        Some(original),
+        Some(after),
+        Some(b"third party write"),
+        Some((4, "refused-unsafe")),
     )
 }
 

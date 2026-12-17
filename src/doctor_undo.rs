@@ -1,7 +1,9 @@
 //! `cass doctor --undo <run-id>` — restore byte-identically from a per-run
 //! backup directory.
 //!
-//! Walks `<run-dir>/actions.jsonl` in reverse. For each `Mutation` record:
+//! Check the entire journal before starting an undo. Repeat the checks in
+//! reverse mutation order during application. Each file is restored atomically.
+//! A concurrent change or late I/O failure can still interrupt a multi-file run.
 //!
 //! 1. Verify the current on-disk file's Blake3 matches the recorded
 //!    `after_blake3` (proves no third-party touched the file since the
@@ -25,16 +27,12 @@
 
 use std::fs;
 use std::io;
-use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::doctor_runs::{
-    ActionRecord, RUN_ARTIFACT_SCHEMA_VERSION, RunId, append_action, create_run_dir, read_actions,
-    run_dir_for,
-};
+use crate::doctor_runs::{ActionRecord, RunId, RunJournal, read_actions, run_dir_for};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UndoError {
@@ -66,6 +64,10 @@ pub(crate) enum UndoError {
     IrreversibleCleanup,
     #[error("the journal contains no recorded mutations to undo")]
     NoMutations,
+    #[error("unsafe undo path or file type: {0:?}")]
+    UnsafePath(PathBuf),
+    #[error("the journal does not establish a unique reversible file mutation for {0:?}")]
+    AmbiguousMutation(PathBuf),
     /// Pass-12 fix: Op::Rename records the stable_kind "rename" but drops the
     /// destination `to` field on serialization. Without `to`, undo cannot
     /// rename the file back to its original location — restoring from backup
@@ -105,8 +107,7 @@ pub(crate) struct UndoReceipt {
 }
 
 /// Run undo for `original_run_id`. The new undo run's id is generated and
-/// returned. The function fails closed: at the first hash mismatch the undo
-/// refuses to proceed (rather than producing a half-undone state).
+/// returned. A pre-existing hash mismatch must not affect any sibling.
 ///
 /// `target_sha` should be the cass build sha (used only to seed the new
 /// undo-run's id); if unknown, "unknown" is acceptable.
@@ -123,6 +124,8 @@ pub(crate) fn undo_run(
         ));
     }
 
+    let actions = original_run_dir.join(crate::doctor_runs::ACTIONS_JSONL_NAME);
+    check_file_path(data_dir, &actions)?;
     let (records, parse_errors) = read_actions(&original_run_dir)?;
     if records.is_empty() && parse_errors.is_empty() {
         return Err(UndoError::ActionsParseError(
@@ -158,31 +161,47 @@ pub(crate) fn undo_run(
     if mutations_rev.is_empty() {
         return Err(UndoError::NoMutations);
     }
+    let mut targets = std::collections::HashSet::new();
     for record in &mutations_rev {
-        if let ActionRecord::Mutation { op, path, .. } = record
-            && op == "rename"
-        {
+        let ActionRecord::Mutation {
+            op,
+            path,
+            before_blake3,
+            after_blake3,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        if op == "rename" {
             return Err(UndoError::OpRenameNotReversible {
                 path: PathBuf::from(path),
             });
         }
+        // The journal stores one backup per relative path. Repeated writes
+        // cannot be reversed independently from that single preimage.
+        let target = Path::new(path);
+        if !reversible_file_op(op, before_blake3.as_deref(), after_blake3.as_deref())
+            || !targets.insert(std::path::absolute(target)?)
+        {
+            return Err(UndoError::AmbiguousMutation(path.into()));
+        }
+        match undo_one(
+            data_dir,
+            &original_run_dir,
+            target,
+            before_blake3.as_deref(),
+            after_blake3.as_deref(),
+            UndoPhase::Check,
+        ) {
+            Ok(_) | Err(UndoError::TargetMissing(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
 
-    // Initialize the undo run dir
-    let undo_run_id = RunId::new(target_sha);
-    let undo_dir = create_run_dir(data_dir, &undo_run_id)?;
-
-    let started_at_ms = current_unix_ms();
-    append_action(
-        &undo_dir,
-        &ActionRecord::RunStarted {
-            schema_version: RUN_ARTIFACT_SCHEMA_VERSION,
-            run_id: undo_run_id.as_str().to_string(),
-            target_sha: target_sha.to_string(),
-            mode: format!("undo:{}", original_run_id.as_str()),
-            started_at_ms,
-        },
-    )?;
+    let mode = format!("undo:{original_run_id}");
+    let journal = RunJournal::start(data_dir, target_sha, &mode)?;
+    let undo_run_id = journal.id().to_owned();
 
     let mut steps = Vec::with_capacity(mutations_rev.len());
     let mut succeeded = 0usize;
@@ -208,6 +227,7 @@ pub(crate) fn undo_run(
             &target,
             before_blake3.as_deref(),
             after_blake3.as_deref(),
+            UndoPhase::Apply(&undo_run_id),
         );
         let elapsed_ms = current_unix_ms() - step_start;
         let receipt = match step_result {
@@ -248,16 +268,7 @@ pub(crate) fn undo_run(
                 // surfaced; the journal's RunEnded record is the canonical
                 // failure signal here.
                 if !matches!(e, UndoError::TargetMissing(_)) {
-                    let ended_at_ms = current_unix_ms();
-                    append_action(
-                        &undo_dir,
-                        &ActionRecord::RunEnded {
-                            run_id: undo_run_id.as_str().to_string(),
-                            exit_code: 3, // fix failed and rolled back
-                            exit_code_kind: "repair-failure".to_string(),
-                            ended_at_ms,
-                        },
-                    )?;
+                    journal.finish(3, "repair-failure")?;
                     return Err(e);
                 }
                 continue;
@@ -266,21 +277,12 @@ pub(crate) fn undo_run(
         steps.push(receipt);
     }
 
-    let ended_at_ms = current_unix_ms();
-    append_action(
-        &undo_dir,
-        &ActionRecord::RunEnded {
-            run_id: undo_run_id.as_str().to_string(),
-            exit_code: 0,
-            exit_code_kind: "success".to_string(),
-            ended_at_ms,
-        },
-    )?;
+    journal.finish(0, "success")?;
 
     Ok(UndoReceipt {
         schema_version: 1,
         original_run_id: original_run_id.as_str().to_string(),
-        undo_run_id: undo_run_id.as_str().to_string(),
+        undo_run_id,
         steps_total: mutations_rev.len(),
         steps_succeeded: succeeded,
         steps_skipped: skipped,
@@ -289,131 +291,114 @@ pub(crate) fn undo_run(
     })
 }
 
+enum UndoPhase<'a> {
+    Check,
+    Apply(&'a str),
+}
+
+pub(crate) fn reversible_file_op(op: &str, before: Option<&str>, after: Option<&str>) -> bool {
+    let valid = |s: &str| blake3::Hash::from_hex(s).is_ok();
+    match op {
+        "write" | "append-line" => after.is_some_and(valid) && before.is_none_or(valid),
+        "quarantine" => before.is_some_and(valid) && after.is_none(),
+        // In particular, create-dir records no evidence of prior existence.
+        _ => false,
+    }
+}
+
+fn check_file_path(root: &Path, path: &Path) -> Result<(), UndoError> {
+    if crate::existing_path_has_symlink_below_root(path, root) {
+        return Err(UndoError::UnsafePath(path.to_owned()));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(UndoError::UnsafePath(path.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn target_relative_path(data_dir: &Path, target: &Path) -> Result<PathBuf, UndoError> {
+    let root = std::path::absolute(data_dir)?;
+    let absolute = std::path::absolute(target)?;
+    let rel = absolute
+        .strip_prefix(&root)
+        .map_err(|_| UndoError::UnsafePath(target.to_owned()))?;
+    if rel.as_os_str().is_empty()
+        || rel.starts_with("doctor")
+        || !crate::doctor_chokepoint::path_is_in_scope(data_dir, target)
+    {
+        return Err(UndoError::UnsafePath(target.to_owned()));
+    }
+    check_file_path(&root, &absolute)?;
+    Ok(rel.to_owned())
+}
+
 fn undo_one(
     data_dir: &Path,
     original_run_dir: &Path,
     target: &Path,
     before_blake3: Option<&str>,
     after_blake3: Option<&str>,
+    phase: UndoPhase<'_>,
 ) -> Result<&'static str, UndoError> {
-    // Step 1: tamper-check the post-mutation state. The recorded
-    // `after_blake3` is what the chokepoint observed RIGHT after the
-    // mutation; the current file's hash must match (or both must be None
-    // for a mutation that moved/quarantined the file out of req.path).
-    //
-    // **Pass-11 fix:** the previous `(None, None) → noop` arm silently
-    // skipped Op::Quarantine / Op::Rename undos because those mutations
-    // record `after_blake3 = None` (the file is gone from req.path) but
-    // `before_blake3 = Some(...)` (we still have a backup). We now fall
-    // through to step 2 + step 3 in that case so the backup actually
-    // gets restored. Genuine no-ops (where both `before` and `after` are
-    // None — e.g. Op::CreateDir on an existing dir) are handled by the
-    // step-2 branch returning early.
+    let rel = target_relative_path(data_dir, target)?;
+    // A previous undo may have restored this file before an interruption.
+    // Equal before/after bytes alone cannot establish a mode-only restore.
     let current = blake3_of_file_if_exists(target)?;
-    match (current.as_deref(), after_blake3) {
-        (Some(actual), Some(expected)) if actual == expected => {
-            // OK — post-mutation state intact; proceed to restore.
-        }
-        (None, Some(_)) => {
-            // The mutation produced a file but it's gone now — skip.
-            return Err(UndoError::TargetMissing(target.to_path_buf()));
-        }
-        (Some(actual), Some(expected)) => {
-            return Err(UndoError::AfterHashMismatch {
-                path: target.to_path_buf(),
-                expected: expected.to_string(),
-                actual: actual.to_string(),
-            });
-        }
-        (None, None) => {
-            // Both absent: this is the Op::Quarantine / Op::Rename case
-            // (req.path was emptied) OR a true noop (Op::CreateDir on a
-            // dir that's still missing). Step 2 below distinguishes via
-            // before_blake3 and either restores or no-ops.
-        }
-        (Some(actual), None) => {
-            // The mutation moved/removed the file from req.path, but a
-            // file is now back at req.path. Two sub-cases:
-            //   1. Idempotent re-undo: the file matches before_blake3,
-            //      so we're already in the desired post-undo state.
-            //   2. Tamper: someone wrote arbitrary content to req.path.
-            //      Refuse to overwrite.
-            if let Some(before) = before_blake3
-                && actual == before
-            {
-                return Ok("noop-already-idempotent-restored");
-            }
-            return Err(UndoError::AfterHashMismatch {
-                path: target.to_path_buf(),
-                expected: "<absent>".to_string(),
-                actual: actual.to_string(),
-            });
-        }
+    if before_blake3.is_some()
+        && current.as_deref() == before_blake3
+        && before_blake3 != after_blake3
+    {
+        return Ok("noop-already-idempotent-restored");
+    }
+    if current.as_deref() != after_blake3 {
+        let actual = current.ok_or_else(|| UndoError::TargetMissing(target.to_owned()))?;
+        return Err(UndoError::AfterHashMismatch {
+            path: target.to_owned(),
+            expected: after_blake3.unwrap_or("<absent>").to_owned(),
+            actual,
+        });
     }
 
     // Step 2: if before_blake3 is None, the mutation was a CREATE; quarantine instead of unlink.
     // (Per AGENTS.md RULE NUMBER 1: never delete files; quarantine instead.)
     let Some(expected_before) = before_blake3 else {
-        // Genuine no-op when there's nothing on disk to quarantine
-        // (e.g., Op::CreateDir on a directory that was already removed
-        // out of band).
-        if !target.exists() {
-            return Ok("noop-create-already-removed");
+        let quarantine = data_dir.join("doctor").join("undo-quarantine");
+        if crate::existing_path_has_symlink_below_root(&quarantine, data_dir)
+            || (quarantine.try_exists()? && !quarantine.is_dir())
+        {
+            return Err(UndoError::UnsafePath(quarantine));
         }
-        let undo_quarantine_dir = data_dir
-            .join("doctor")
-            .join("undo-quarantine")
-            .join(format!("{}", current_unix_ms()));
-        create_private_undo_quarantine_dir(&undo_quarantine_dir)?;
-        let dest = undo_quarantine_dir.join(
-            target
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("orphan")),
-        );
+        let UndoPhase::Apply(run_id) = phase else {
+            return Ok("checked-create");
+        };
+        let dest = quarantine.join(run_id).join(rel);
+        check_file_path(data_dir, &dest)?;
+        let parent = dest
+            .parent()
+            .ok_or_else(|| UndoError::UnsafePath(dest.clone()))?;
+        create_private_undo_quarantine_dir(parent)?;
         match fs::symlink_metadata(&dest) {
             Ok(_) => return Err(UndoError::QuarantineDestinationExists(dest)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(UndoError::Io(err)),
         }
         fs::rename(target, &dest)?;
+        crate::search::semantic_manifest::sync_parent_directory(&dest)?;
+        crate::search::semantic_manifest::sync_parent_directory(target)?;
         return Ok("quarantined-because-original-was-create");
     };
 
     // Step 3: locate and verify backup, then atomically restore.
-    let rel = target
-        .strip_prefix(data_dir)
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|_| {
-            target
-                .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("orphan"))
-        });
     let backup_path = original_run_dir.join("backups").join(&rel);
+    check_file_path(data_dir, &backup_path)?;
     // Get both mode and bytes from the same open file. A path replacement
     // between the two reads must never determine the restored permissions.
-    let mut backup = match fs::File::open(&backup_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(UndoError::BackupMissing(backup_path));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    #[cfg(unix)]
-    let mode = {
-        use std::os::unix::fs::PermissionsExt;
-        backup.metadata()?.permissions().mode() & 0o777
-    };
-    let mut backup_bytes = Vec::new();
-    backup.read_to_end(&mut backup_bytes)?;
-    let backup_hash = blake3::hash(&backup_bytes).to_hex().to_string();
-    if backup_hash != expected_before {
-        return Err(UndoError::BackupHashMismatch {
-            path: backup_path,
-            expected: expected_before.to_string(),
-            actual: backup_hash,
-        });
+    let mut backup = open_backup(&backup_path)?;
+    if matches!(phase, UndoPhase::Check) {
+        verify_backup(&mut backup, &mut io::sink(), &backup_path, expected_before)?;
+        return Ok("checked-backup");
     }
 
     // Atomic restore: write-tmp-then-rename
@@ -436,15 +421,28 @@ fn undo_one(
     ));
     {
         let mut f = create_new_undo_temp_file(&tmp)?;
-        f.write_all(&backup_bytes)?;
+        verify_backup(&mut backup, &mut f, &backup_path, expected_before)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let mode = backup.metadata()?.permissions().mode() & 0o777;
             f.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         f.sync_all()?;
     }
+    // Streaming a large backup may take long enough for the live target to
+    // change. Refuse to replace it if the verified postimage has drifted.
+    target_relative_path(data_dir, target)?;
+    let observed = blake3_of_file_if_exists(target)?;
+    if observed != current {
+        return Err(UndoError::AfterHashMismatch {
+            path: target.to_owned(),
+            expected: current.unwrap_or_else(|| "<absent>".to_owned()),
+            actual: observed.unwrap_or_else(|| "<absent>".to_owned()),
+        });
+    }
     fs::rename(&tmp, target)?;
+    crate::search::semantic_manifest::sync_parent_directory(target)?;
 
     // Verify post-undo hash
     let post = blake3_of_file(target)?;
@@ -459,6 +457,67 @@ fn undo_one(
     Ok("restored-from-backup")
 }
 
+fn open_backup(path: &Path) -> Result<fs::File, UndoError> {
+    match fs::File::open(path) {
+        Ok(file) => Ok(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(UndoError::BackupMissing(path.into())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn verify_backup(
+    backup: &mut fs::File,
+    out: &mut impl io::Write,
+    path: &Path,
+    expected: &str,
+) -> Result<(), UndoError> {
+    let mut hasher = blake3::Hasher::new();
+    use std::io::BufRead as _;
+    let mut reader = io::BufReader::with_capacity(32 * 1024, backup);
+    loop {
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        hasher.update(chunk);
+        out.write_all(chunk)?;
+        let count = chunk.len();
+        reader.consume(count);
+    }
+    let actual = hasher.finalize().to_hex().to_string();
+    if actual != expected {
+        return Err(UndoError::BackupHashMismatch {
+            path: path.to_owned(),
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Report the live hash even when the preimage is unusable. The diff can
+/// still describe drift without recommending an undo that would fail.
+pub(crate) fn inspect_target(
+    data_dir: &Path,
+    run_dir: &Path,
+    path: &Path,
+    before: Option<&str>,
+) -> Result<(Option<String>, bool), UndoError> {
+    let rel = target_relative_path(data_dir, path)?;
+    let current = blake3_of_file_if_exists(path)?;
+    let usable = before.is_none_or(|expected| {
+        let backup = run_dir.join("backups").join(rel);
+        check_file_path(data_dir, &backup)
+            .and_then(|()| open_backup(&backup))
+            .and_then(|mut f| verify_backup(&mut f, &mut io::sink(), &backup, expected))
+            .is_ok()
+    });
+    Ok((current, usable))
+}
+
 fn blake3_of_file_if_exists(path: &Path) -> std::io::Result<Option<String>> {
     match fs::metadata(path) {
         Ok(_) => Ok(Some(blake3_of_file(path)?)),
@@ -468,9 +527,8 @@ fn blake3_of_file_if_exists(path: &Path) -> std::io::Result<Option<String>> {
 }
 
 fn blake3_of_file(path: &Path) -> std::io::Result<String> {
-    let bytes = fs::read(path)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&bytes);
+    hasher.update_reader(fs::File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -550,6 +608,7 @@ fn tmp_nonce_undo() -> u64 {
 mod tests {
     use super::*;
     use crate::doctor_chokepoint::{MutationRequest, Op, mutate};
+    use crate::doctor_runs::create_run_dir;
 
     #[test]
     fn gh607_missing_or_empty_actions_cannot_confirm_undo() -> io::Result<()> {
@@ -829,6 +888,42 @@ mod tests {
         // "noop-already-idempotent-restored" path — not classified as
         // failure.
         assert_eq!(r2.steps_failed, 0);
+    }
+
+    #[test]
+    fn gh607_undo_preserves_distinct_created_files_with_the_same_name() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let run_id = RunId::from_parts("two-files", 1_700_000_000_000);
+        create_run_dir(root, &run_id)?;
+        let create = |folder: PathBuf, content: &[u8]| -> anyhow::Result<()> {
+            fs::create_dir(&folder)?;
+            mutate(MutationRequest {
+                run_id: run_id.clone(),
+                data_dir: root.to_owned(),
+                fm_id: "fm-test".into(),
+                path: folder.join("settings"),
+                op: Op::Write {
+                    content: content.to_vec(),
+                },
+            })?;
+            Ok(())
+        };
+        create(root.join("first"), b"one")?;
+        create(root.join("second"), b"two")?;
+        let receipt = undo_run(root, &run_id, "sha")?;
+        let quarantine = root
+            .join("doctor/undo-quarantine")
+            .join(&receipt.undo_run_id);
+        anyhow::ensure!(receipt.steps_succeeded == 2);
+        anyhow::ensure!(!root.join("first/settings").try_exists()?);
+        anyhow::ensure!(!root.join("second/settings").try_exists()?);
+        anyhow::ensure!(fs::read(quarantine.join("first/settings"))? == b"one");
+        anyhow::ensure!(fs::read(quarantine.join("second/settings"))? == b"two");
+        let again = undo_run(root, &run_id, "sha")?;
+        anyhow::ensure!(again.undo_run_id != receipt.undo_run_id);
+        anyhow::ensure!(again.steps_skipped == 2);
+        Ok(())
     }
 
     #[test]

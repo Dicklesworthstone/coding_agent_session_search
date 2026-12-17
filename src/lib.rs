@@ -63934,6 +63934,14 @@ fn run_doctor_undo(
                 hint: Some("Inspect the run with `cass doctor --explain <run-id> --json` and rebuild any needed derived artifacts.".to_string()),
                 retryable: false,
             },
+            error @ (crate::doctor_undo::UndoError::UnsafePath(_)
+            | crate::doctor_undo::UndoError::AmbiguousMutation(_)) => CliError {
+                code: 4,
+                kind: "refused-unsafe",
+                message: error.to_string(),
+                hint: Some("Inspect the original run and its backups. Undo requires one recorded file change per target inside the selected data directory.".to_string()),
+                retryable: false,
+            },
             crate::doctor_undo::UndoError::NoMutations => CliError {
                 code: 13,
                 kind: "not-found",
@@ -64261,6 +64269,7 @@ fn run_doctor_diff(
     let mut appeared_count = 0usize;
     let mut unknown_count = 0usize;
     let pending = crate::doctor_runs::unconfirmed_cleanup(&data_dir, &target.run_id, &records);
+    let mut seen = std::collections::HashSet::new();
     let mut refuses_undo = records.is_empty()
         || !errors.is_empty()
         || records.iter().any(|record| {
@@ -64273,6 +64282,7 @@ fn run_doctor_diff(
         if let crate::doctor_runs::ActionRecord::Mutation {
             path,
             op,
+            before_blake3,
             after_blake3,
             ..
         } = r
@@ -64302,8 +64312,27 @@ fn run_doctor_diff(
                 }));
                 continue;
             }
-            refuses_undo |= op == "rename";
-            let current_hash = doctor_diff_blake3_of_file(&path_buf);
+            let reversible = crate::doctor_undo::reversible_file_op(
+                op,
+                before_blake3.as_deref(),
+                after_blake3.as_deref(),
+            );
+            refuses_undo |= !reversible || !seen.insert(path_buf.clone());
+            let Ok((current_hash, usable)) = crate::doctor_undo::inspect_target(
+                &data_dir,
+                &run_dir,
+                &path_buf,
+                before_blake3.as_deref(),
+            ) else {
+                refuses_undo = true;
+                unknown_count += 1;
+                entries.push(serde_json::json!({
+                    "path": path, "op": op, "status": "unknown", "reversible": false,
+                    "expected_blake3": after_blake3, "current_blake3": null,
+                }));
+                continue;
+            };
+            refuses_undo |= !usable;
             let status = match (current_hash.as_deref(), after_blake3.as_deref()) {
                 (Some(c), Some(e)) if c == e => {
                     intact_count += 1;
@@ -64314,13 +64343,12 @@ fn run_doctor_diff(
                     "drifted"
                 }
                 (None, Some(_)) => {
+                    refuses_undo = true;
                     missing_count += 1;
                     "missing"
                 }
                 (Some(_), None) => {
-                    // Post-mutation state was "no file at req.path" (e.g.
-                    // Op::Quarantine), but a file is back. Idempotent-undo
-                    // territory; not a hard drift.
+                    refuses_undo |= &current_hash != before_blake3;
                     appeared_count += 1;
                     "appeared-after-delete"
                 }
@@ -64337,6 +64365,7 @@ fn run_doctor_diff(
                 "op": op,
                 "expected_blake3": after_blake3,
                 "current_blake3": current_hash,
+                "backup_verified": before_blake3.as_ref().map(|_| usable),
                 "status": status,
             }));
         }
@@ -64441,8 +64470,8 @@ fn diff_run_to_run(
         retryable: false,
     })?;
 
-    let load = |run_dir: &str| -> CliResult<std::collections::BTreeMap<String, serde_json::Value>> {
-        let path = std::path::Path::new(run_dir);
+    let load = |run: &crate::doctor_runs::RunSummary| -> CliResult<std::collections::BTreeMap<String, serde_json::Value>> {
+        let path = std::path::Path::new(&run.run_dir);
         let (records, errors) = crate::doctor_runs::read_actions(path).map_err(|e| CliError {
             code: 14,
             kind: "io",
@@ -64457,6 +64486,15 @@ fn diff_run_to_run(
                 message: "Cannot compare runs with a missing, empty or invalid actions.jsonl."
                     .to_string(),
                 hint: Some("Use `cass doctor --ls --json` to inspect incomplete runs.".to_string()),
+                retryable: false,
+            });
+        }
+        if !crate::doctor_runs::unconfirmed_cleanup(data_dir, &run.run_id, &records).is_empty() {
+            return Err(CliError {
+                code: 4,
+                kind: "refused-unsafe",
+                message: format!("Run {} has unconfirmed cleanup actions. Its mutations cannot be compared reliably.", run.run_id),
+                hint: Some(format!("Inspect the pending actions with `cass doctor --diff {} --json`.", run.run_id)),
                 retryable: false,
             });
         }
@@ -64482,8 +64520,8 @@ fn diff_run_to_run(
         }
         Ok(map)
     };
-    let a_map = load(&a.run_dir)?;
-    let b_map = load(&b.run_dir)?;
+    let a_map = load(&a)?;
+    let b_map = load(&b)?;
 
     let mut added = Vec::new();
     let mut removed = Vec::new();
@@ -64541,15 +64579,6 @@ fn diff_run_to_run(
         );
     }
     Ok(())
-}
-
-/// Pass-9 helper: blake3 of a file by path. Returns None if the file is
-/// missing or unreadable. Used by --diff to detect post-run drift.
-fn doctor_diff_blake3_of_file(path: &std::path::Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let mut h = blake3::Hasher::new();
-    h.update(&bytes);
-    Some(h.finalize().to_hex().to_string())
 }
 
 /// World-class-doctor pass-3: `cass doctor --gc-before <ISO8601> --yes`.
@@ -75321,7 +75350,8 @@ fn apply_diag_quarantine_cleanup(
     }
 
     let target_sha = option_env!("VERGEN_GIT_SHA").unwrap_or("unknown");
-    let mut journal = match crate::doctor_runs::CleanupJournal::start(data_dir, target_sha) {
+    let start = crate::doctor_runs::RunJournal::start(data_dir, target_sha, "cleanup-apply");
+    let mut journal = match start {
         Ok(journal) => journal,
         Err(err) => {
             cleanup_journal_failure(&mut result, "run-started", &err);
@@ -75534,12 +75564,7 @@ fn apply_diag_quarantine_cleanup(
             result.pruned_asset_count,
             !result.blocked_reasons.is_empty() || result.skipped_asset_count > 0,
         );
-        if let Err(err) = journal.append(&crate::doctor_runs::ActionRecord::RunEnded {
-            run_id: journal.id().to_owned(),
-            exit_code: 0,
-            exit_code_kind: kind.to_owned(),
-            ended_at_ms: doctor_now_ms(),
-        }) {
+        if let Err(err) = journal.finish(0, kind) {
             cleanup_journal_failure(&mut result, "run-ended", &err);
         }
     }
@@ -75659,7 +75684,7 @@ fn cleanup_journal_failure(result: &mut DiagCleanupApplyResult, phase: &str, err
 /// executor. Preserve the real receipt on a post-effect error, stop the run,
 /// and leave the intent visible to read-only recovery.
 fn execute_doctor_fs_mutation_with_journal(
-    journal: &mut crate::doctor_runs::CleanupJournal,
+    journal: &mut crate::doctor_runs::RunJournal,
     result: &mut DiagCleanupApplyResult,
     request: DoctorFsMutationRequest<'_>,
 ) -> DoctorFsMutationReceipt {

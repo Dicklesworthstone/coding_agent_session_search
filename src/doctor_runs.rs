@@ -393,7 +393,7 @@ fn write_record(file: &mut fs::File, rec: &ActionRecord) -> io::Result<()> {
 
 /// Keep one file open from the exclusive run opener through the last receipt.
 /// An append failure must stop the run, including after a partial JSON line.
-pub(crate) struct CleanupJournal {
+pub(crate) struct RunJournal {
     run_id: RunId,
     path: PathBuf,
     file: fs::File,
@@ -401,14 +401,17 @@ pub(crate) struct CleanupJournal {
     targets: std::collections::HashSet<PathBuf>,
 }
 
-impl CleanupJournal {
-    pub(crate) fn start(data_dir: &Path, target_sha: &str) -> io::Result<Self> {
+impl RunJournal {
+    pub(crate) fn start(data_dir: &Path, target_sha: &str, mode: &str) -> io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let now = current_unix_ms();
-        let seed = format!("{target_sha}-cleanup-{}-{now}", std::process::id());
+        let seed = format!("{target_sha}-{mode}-{}-{sequence}", std::process::id());
         let run_id = RunId::from_parts(&seed, now);
         let run_dir = run_dir_for(data_dir, &run_id);
         if crate::existing_path_has_symlink_below_root(&run_dir, data_dir) {
-            return Err(io::Error::other("unsafe cleanup journal directory"));
+            return Err(io::Error::other("unsafe doctor journal directory"));
         }
         let dir = create_run_dir(data_dir, &run_id)?;
         let path = dir.join(ACTIONS_JSONL_NAME);
@@ -427,7 +430,7 @@ impl CleanupJournal {
             schema_version: RUN_ARTIFACT_SCHEMA_VERSION,
             run_id: journal.id().to_owned(),
             target_sha: target_sha.to_owned(),
-            mode: "cleanup-apply".to_owned(),
+            mode: mode.to_owned(),
             started_at_ms: now,
         })?;
         // Persist the new file and each directory entry up through doctor/.
@@ -465,21 +468,30 @@ impl CleanupJournal {
         })
     }
 
+    pub(crate) fn finish(mut self, exit_code: i32, kind: &str) -> io::Result<()> {
+        self.append(&ActionRecord::RunEnded {
+            run_id: self.id().to_owned(),
+            exit_code,
+            exit_code_kind: kind.to_owned(),
+            ended_at_ms: current_unix_ms(),
+        })
+    }
+
     pub(crate) fn append(&mut self, record: &ActionRecord) -> io::Result<()> {
         if self.file.metadata()?.len() != self.written {
-            return Err(io::Error::other("cleanup journal length changed"));
+            return Err(io::Error::other("doctor journal length changed"));
         }
         write_record(&mut self.file, record)?;
         let visible = fs::symlink_metadata(&self.path)?;
         let opened = self.file.metadata()?;
         if !visible.is_file() || visible.len() != opened.len() {
-            return Err(io::Error::other("cleanup journal changed during append"));
+            return Err(io::Error::other("doctor journal changed during append"));
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if (visible.dev(), visible.ino()) != (opened.dev(), opened.ino()) {
-                return Err(io::Error::other("cleanup journal was replaced"));
+                return Err(io::Error::other("doctor journal was replaced"));
             }
         }
         self.written = opened.len();
@@ -497,6 +509,17 @@ pub(crate) fn read_actions(
 ) -> std::io::Result<(Vec<ActionRecord>, Vec<ParseError>)> {
     use std::io::BufRead;
     let path = run_dir.join(ACTIONS_JSONL_NAME);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Ok((
+                Vec::new(),
+                vec![(0, "journal is not a regular file".into())],
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e),
+    }
     let file = match fs::File::open(&path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -800,7 +823,7 @@ mod tests {
     #[test]
     fn gh607_lost_completion_is_visible_once_after_reopen() -> io::Result<()> {
         let data = tempfile::tempdir()?;
-        let mut journal = CleanupJournal::start(data.path(), "test")?;
+        let mut journal = RunJournal::start(data.path(), "test", "cleanup-apply")?;
         let first = data.path().join("first");
         let second = data.path().join("second");
         assert!(journal.prepare("", "a", &first, 1).is_err());
