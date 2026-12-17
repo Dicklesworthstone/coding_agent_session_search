@@ -1448,3 +1448,406 @@ fn gh594_gh595_cli_noop_cache_and_incremental_progress_events() -> Result<()> {
     assert_eq!(rep_repair["embedded_docs"], 1);
     Ok(())
 }
+
+#[test]
+fn gh599_external_backfill_packs_full_configured_http_batches_on_mixed_lengths() -> Result<()> {
+    let seed_mixed_db = |db_path: &Path| -> Result<()> {
+        let storage = FrankenStorage::open(db_path)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        let mut messages = Vec::new();
+        for idx in 0..24 {
+            // Mix 4 long unsplit messages (~1,900 chars) with 20 short (~160 char)
+            // messages. Under the local-ONNX 16 KiB char budget, 16384 / 1900 = 8
+            // would slice this 24-item batch into >=3 tiny HTTP calls even with
+            // CASS_EXTERNAL_EMBEDDING_BATCH_SIZE=24.
+            let content = if idx % 6 == 0 {
+                format!(
+                    "private corpus long message {idx} {}",
+                    "diagnostics-payload ".repeat(90)
+                )
+            } else {
+                format!(
+                    "private corpus short message {idx} compiler token sequence verification {}",
+                    "word ".repeat(16)
+                )
+            };
+            messages.push(Message {
+                id: None,
+                idx,
+                role: MessageRole::User,
+                author: None,
+                created_at: Some(1_700_000_000_500 + idx),
+                content,
+                extra_json: json!({}),
+                snippets: Vec::new(),
+            });
+        }
+        let conversation = Conversation {
+            id: None,
+            agent_slug: "codex".into(),
+            workspace: None,
+            external_id: Some("gh599-mixed".into()),
+            title: Some("gh599 mixed lengths".into()),
+            source_path: PathBuf::from("/fixture/gh599-mixed.jsonl"),
+            started_at: Some(1_700_000_000_000),
+            ended_at: Some(1_700_000_001_000),
+            approx_tokens: None,
+            metadata_json: json!({}),
+            messages,
+            source_id: "local".into(),
+            origin_host: None,
+        };
+        storage.insert_conversation_tree(agent, None, &conversation)?;
+        Ok(())
+    };
+
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    seed_mixed_db(&db)?;
+
+    let server = Server::start_with_max_batch(384, 24)?;
+    let mut bf = process(&server, dir.path(), &db);
+    bf.env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "24")
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES", "262144")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let report = success(run(bf)?)?;
+    assert_eq!(report["status"], "published");
+    assert_eq!(report["embedded_docs"], 24);
+
+    let corpus_requests: Vec<Vec<String>> = server
+        .take_inputs()
+        .into_iter()
+        .filter(|req| req.iter().any(|text| text.starts_with("private corpus")))
+        .collect();
+    assert_eq!(
+        corpus_requests.len(),
+        1,
+        "mixed-length external backfill must pack all 24 items into one configured HTTP batch instead of slicing by the 16 KiB local-ONNX cap; got sizes {:?}",
+        corpus_requests.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert_eq!(corpus_requests[0].len(), 24);
+
+    // Explicit CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET override must still apply
+    // when an operator intentionally requests a smaller per-request char cap.
+    let dir_override = tempfile::tempdir()?;
+    let db_override = dir_override.path().join("agent_search.db");
+    seed_mixed_db(&db_override)?;
+    let mut bf_override = process(&server, dir_override.path(), &db_override);
+    bf_override
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "24")
+        .env("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES", "262144")
+        .env("CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET", "4096")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "64",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir_override.path());
+    let rep_override = success(run(bf_override)?)?;
+    assert_eq!(rep_override["status"], "published");
+    assert_eq!(rep_override["embedded_docs"], 24);
+
+    let override_requests: Vec<Vec<String>> = server
+        .take_inputs()
+        .into_iter()
+        .filter(|req| req.iter().any(|text| text.starts_with("private corpus")))
+        .collect();
+    assert!(
+        override_requests.len() > 1,
+        "explicit CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET=4096 must split requests; got {:?}",
+        override_requests.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn gh599_models_backfill_dry_run_predicts_exact_doc_counts_without_mutating_or_calling_server()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    {
+        let storage = FrankenStorage::open(&db)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        // 4 conversations with deliberately skewed lengths:
+        // Conv 1: 3 long messages (>4,500 chars) -> 3 * 8 = 24 passages
+        // Conv 2: 2 medium messages (2,600 chars) -> 2 * 6 = 12 passages + 1 low-signal "ok" (0 docs)
+        // Conv 3: 5 short messages (1 doc each) -> 5 docs
+        // Conv 4: 4 short messages (1 doc each) -> 4 docs
+        // Total: 4 convs, 15 messages, 5 multi-passage msgs, 1 skipped passage, 45 docs.
+        let long_msg = format!("private corpus long {}", "alpha-beta-gamma ".repeat(300));
+        let med_msg = format!("private corpus medium {}", "delta-epsilon ".repeat(185));
+        assert!(long_msg.chars().count() > 4_500);
+        assert!(med_msg.chars().count() > 2_550 && med_msg.chars().count() < 3_060);
+
+        let conv_specs: Vec<(i64, Vec<String>)> = vec![
+            (1, vec![long_msg.clone(), long_msg.clone(), long_msg]),
+            (2, vec![med_msg.clone(), med_msg, "ok".into()]),
+            (
+                3,
+                (0..5)
+                    .map(|i| format!("private corpus short c3 message {i} unique payload"))
+                    .collect(),
+            ),
+            (
+                4,
+                (0..4)
+                    .map(|i| format!("private corpus short c4 message {i} unique payload"))
+                    .collect(),
+            ),
+        ];
+        for (ordinal, contents) in conv_specs {
+            let messages: Vec<Message> = contents
+                .into_iter()
+                .enumerate()
+                .map(|(idx, content)| Message {
+                    id: None,
+                    idx: idx as i64,
+                    role: MessageRole::User,
+                    author: None,
+                    created_at: Some(1_700_000_000_500 + ordinal * 100 + idx as i64),
+                    content,
+                    extra_json: json!({}),
+                    snippets: Vec::new(),
+                })
+                .collect();
+            let conversation = Conversation {
+                id: None,
+                agent_slug: "codex".into(),
+                workspace: None,
+                external_id: Some(format!("gh599-dryrun-{ordinal}")),
+                title: Some(format!("gh599 dryrun {ordinal}")),
+                source_path: PathBuf::from(format!("/fixture/gh599-dryrun-{ordinal}.jsonl")),
+                started_at: Some(1_700_000_000_000),
+                ended_at: Some(1_700_000_001_000),
+                approx_tokens: None,
+                metadata_json: json!({}),
+                messages,
+                source_id: "local".into(),
+                origin_host: None,
+            };
+            storage.insert_conversation_tree(agent, None, &conversation)?;
+        }
+    }
+
+    let server = Server::start_with_max_batch(384, 64)?;
+
+    // 1) --dry-run --json with consent configured: exact counts, zero HTTP calls, zero disk writes.
+    let mut dry = process(&server, dir.path(), &db);
+    dry.env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let plan = success(run(dry)?)?;
+    assert_eq!(plan["status"], "dry_run");
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["chunking_version"], 2);
+    assert_eq!(plan["max_embed_chars"], 2000);
+    assert_eq!(plan["embedding_passage_chars"], 510);
+    assert_eq!(plan["max_embedding_passages"], 8);
+    assert_eq!(plan["total_conversations"], 4);
+    assert_eq!(plan["total_messages"], 15);
+    assert_eq!(plan["multi_passage_messages"], 5);
+    assert_eq!(plan["skipped_passages"], 1);
+    assert_eq!(plan["estimated_docs"], 45);
+    assert_eq!(plan["max_docs_in_conversation"], 24);
+    assert_eq!(plan["dimension"], 384);
+    assert_eq!(plan["estimated_vector_payload_bytes"], 45 * 384 * 2);
+    assert_eq!(plan["embed_batch_char_budget"], 0);
+    assert_eq!(plan["external_consent_enabled"], true);
+    assert_eq!(plan["external_batch_size"], 64);
+    assert_eq!(plan["first_batch"]["conversations"], 2);
+    assert_eq!(plan["first_batch"]["estimated_docs"], 36);
+    assert_eq!(plan["first_batch"]["stopped_by"], "batch_conversations");
+    assert!(
+        server.take_inputs().is_empty(),
+        "--dry-run must never send preflight probes or archive text to external endpoints"
+    );
+    assert!(
+        !dir.path().join("vector_index").exists(),
+        "--dry-run must not create vector_index or manifest files"
+    );
+
+    // 2) --dry-run accurately reflects CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT caps.
+    let mut dry_capped = process(&server, dir.path(), &db);
+    dry_capped
+        .env("CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT", "4")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "4",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let capped_plan = success(run(dry_capped)?)?;
+    assert_eq!(capped_plan["first_batch"]["conversations"], 1);
+    assert_eq!(capped_plan["first_batch"]["estimated_docs"], 24);
+    assert_eq!(
+        capped_plan["first_batch"]["stopped_by"],
+        "max_messages_per_checkpoint"
+    );
+
+    // 3) --dry-run works for --embedder external even before CASS_EXTERNAL_EMBEDDINGS=1 consent.
+    let mut dry_no_consent = process(&server, dir.path(), &db);
+    dry_no_consent
+        .env("CASS_EXTERNAL_EMBEDDINGS", "0")
+        .env("CASS_EXTERNAL_EMBEDDING_DIMENSION", "1024")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let no_consent_plan = success(run(dry_no_consent)?)?;
+    assert_eq!(no_consent_plan["status"], "dry_run");
+    assert_eq!(no_consent_plan["external_consent_enabled"], false);
+    assert_eq!(no_consent_plan["dimension"], 1024);
+    assert_eq!(
+        no_consent_plan["estimated_vector_payload_bytes"],
+        45 * 1024 * 2
+    );
+    assert!(server.take_inputs().is_empty());
+
+    // 4) Human-readable --dry-run prints the key planning summary cleanly.
+    let mut dry_human = process(&server, dir.path(), &db);
+    dry_human
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--dry-run",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let human_out = run(dry_human)?;
+    assert!(
+        human_out.status.success(),
+        "human --dry-run failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("Semantic backfill (dry-run)"));
+    assert!(human_stdout.contains("Estimated docs: 45"));
+    assert!(human_stdout.contains("First batch (limit 2): 2 conversations, 6 messages, 36 docs"));
+    assert!(server.take_inputs().is_empty());
+
+    // 5) Real backfill matches the dry-run prediction bit-for-bit on Batch 1 and total published docs.
+    let mut batch1 = process(&server, dir.path(), &db);
+    batch1
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--max-batches",
+            "1",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep1 = success(run(batch1)?)?;
+    assert_eq!(rep1["status"], "checkpointed");
+    assert_eq!(
+        rep1["conversations_processed"],
+        plan["first_batch"]["conversations"]
+    );
+    assert_eq!(rep1["embedded_docs"], plan["first_batch"]["estimated_docs"]);
+
+    let mut finish = process(&server, dir.path(), &db);
+    finish
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            "2",
+            "--max-batches",
+            "10",
+            "--json",
+            "--data-dir",
+        ])
+        .arg(dir.path());
+    let rep_done = success(run(finish)?)?;
+    assert_eq!(rep_done["status"], "published");
+    let manifest_raw = fs::read_to_string(dir.path().join("vector_index/semantic_manifest.json"))?;
+    let manifest: Value = serde_json::from_str(&manifest_raw)?;
+    assert_eq!(
+        manifest["quality_tier"]["doc_count"], plan["estimated_docs"],
+        "real published doc_count must match --dry-run estimated_docs exactly"
+    );
+    Ok(())
+}

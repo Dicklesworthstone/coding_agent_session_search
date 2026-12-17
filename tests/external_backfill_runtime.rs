@@ -33,6 +33,7 @@ struct State {
     fault: AtomicUsize,
     one_shot_fault: AtomicBool,
     dimension: AtomicUsize,
+    max_batch_rows: usize,
     good_requests_before_fault: AtomicUsize,
     cancel: Arc<AtomicBool>,
     stopped: AtomicBool,
@@ -49,6 +50,10 @@ struct Server {
 
 impl Server {
     fn start(dimension: usize) -> Result<Self> {
+        Self::start_with_max_batch(dimension, 2)
+    }
+
+    fn start_with_max_batch(dimension: usize, max_batch_rows: usize) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}/v1/embeddings", listener.local_addr()?);
@@ -56,6 +61,7 @@ impl Server {
             fault: AtomicUsize::new(GOOD),
             one_shot_fault: AtomicBool::new(false),
             dimension: AtomicUsize::new(dimension),
+            max_batch_rows,
             good_requests_before_fault: AtomicUsize::new(0),
             cancel: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false),
@@ -172,7 +178,7 @@ fn serve(mut stream: TcpStream, state: &State) -> Result<()> {
     assert_eq!(request["encoding_format"], "float");
     let inputs: Vec<String> = serde_json::from_value(request["input"].clone())?;
     assert!(
-        !inputs.is_empty() && inputs.len() <= 2,
+        !inputs.is_empty() && inputs.len() <= state.max_batch_rows,
         "provider exceeded configured row bound"
     );
     state

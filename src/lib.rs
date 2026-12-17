@@ -2980,6 +2980,9 @@ pub enum ModelsCommand {
         /// Override cass DB path
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Estimate expected passage counts, index size, and first-batch selection without embedding or mutating state
+        #[arg(long)]
+        dry_run: bool,
         /// Output as JSON (`--robot` also works)
         #[arg(long, visible_alias = "robot")]
         json: bool,
@@ -132857,6 +132860,7 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
             scheduled,
             data_dir,
             db,
+            dry_run,
             json,
         } => {
             let structured_format = resolve_subcommand_structured_format(cli, json);
@@ -132867,6 +132871,7 @@ fn run_models_command(cmd: ModelsCommand, cli: &Cli) -> CliResult<()> {
                 ModelsBackfillRunOptions {
                     scheduled,
                     max_batches,
+                    dry_run,
                 },
                 data_dir,
                 db.or_else(|| cli.db.clone()),
@@ -134903,6 +134908,363 @@ fn semantic_identity_backfill_fingerprint(
 struct ModelsBackfillRunOptions {
     scheduled: bool,
     max_batches: u32,
+    dry_run: bool,
+}
+
+struct BackfillDryRunRequest<'a> {
+    tier_raw: &'a str,
+    embedder_override: Option<&'a str>,
+    batch_conversations: usize,
+    scheduled: bool,
+    data_dir_override: Option<PathBuf>,
+    db_override: Option<PathBuf>,
+    cancelled: crate::search::external_embedder::CancelCheck,
+    structured_format: Option<RobotFormat>,
+}
+
+fn run_models_backfill_dry_run(request: BackfillDryRunRequest<'_>) -> CliResult<()> {
+    let BackfillDryRunRequest {
+        tier_raw,
+        embedder_override,
+        batch_conversations,
+        scheduled,
+        data_dir_override,
+        db_override,
+        cancelled,
+        structured_format,
+    } = request;
+    use crate::indexer::semantic::{
+        SemanticBackfillSchedulerSignals, semantic_backfill_scheduler_decision,
+    };
+    use crate::search::policy::{CliSemanticOverrides, SemanticPolicy};
+    use crate::search::semantic_manifest::{SemanticManifest, TierKind};
+    use crate::storage::sqlite::{FrankenStorage, SemanticIdentityTier};
+
+    if batch_conversations == 0 {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "--batch-conversations must be greater than 0".into(),
+            hint: Some("Use a small positive batch such as --batch-conversations 64".into()),
+            retryable: false,
+        });
+    }
+
+    let tier = parse_models_backfill_tier(tier_raw)?;
+    let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
+    if !db_path.is_file() {
+        return Err(CliError {
+            code: 3,
+            kind: CliErrorKind::MissingIndex.kind_str(),
+            message: format!("cass database not found: {}", db_path.display()),
+            hint: Some("Run 'cass index --full' before semantic backfill".into()),
+            retryable: true,
+        });
+    }
+
+    let embedder_type = embedder_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match tier {
+            TierKind::Fast => "hash".to_string(),
+            TierKind::Quality => resolve_semantic_index_embedder(None),
+        });
+    let external = crate::search::embedder_registry::selects_external(Some(&embedder_type));
+    let title_config = title_search_config_from_env()?;
+    if title_config.enabled && external {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "Title indexing requires the same native or hash embedder as body search"
+                .into(),
+            hint: Some("Use a local embedder or disable CASS_SEMANTIC_TITLES".into()),
+            retryable: false,
+        });
+    }
+    if external && tier != TierKind::Quality {
+        return Err(CliError {
+            code: 2,
+            kind: CliErrorKind::Usage.kind_str(),
+            message: "External embeddings require --tier quality; the fast tier remains local"
+                .into(),
+            hint: Some("Use --tier quality --embedder external".into()),
+            retryable: false,
+        });
+    }
+    let canonical_local =
+        crate::search::fastembed_embedder::FastEmbedder::canonical_name(&embedder_type);
+    let embedder_valid = external || embedder_type == "hash" || canonical_local.is_some();
+    if !embedder_valid {
+        return Err(CliError {
+            code: 20,
+            kind: CliErrorKind::Model.kind_str(),
+            message: format!("Unknown embedder '{embedder_type}'."),
+            hint: Some(
+                "Use --embedder hash, --embedder minilm (alias fastembed), --embedder multilingual-minilm, or --tier quality --embedder external"
+                    .into(),
+            ),
+            retryable: false,
+        });
+    }
+
+    let effective_batch_conversations = if scheduled {
+        let policy = SemanticPolicy::resolve(&CliSemanticOverrides::default());
+        let signals = SemanticBackfillSchedulerSignals::from_env();
+        semantic_backfill_scheduler_decision(&policy, batch_conversations, &signals)
+            .scheduled_batch_conversations
+    } else {
+        batch_conversations
+    };
+
+    // Read-only manifest inspection (no locks, no writes, no external probes).
+    let manifest = SemanticManifest::load(&data_dir).map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::SemanticManifest.kind_str(),
+        message: format!("Failed to load semantic manifest: {e}"),
+        hint: Some("Check permissions under the cass data directory".into()),
+        retryable: true,
+    })?;
+    let existing_artifact = manifest.as_ref().and_then(|m| match tier {
+        TierKind::Fast => m.fast_tier.as_ref(),
+        TierKind::Quality => m.quality_tier.as_ref(),
+    });
+
+    let (
+        resolved_embedder_id,
+        dimension,
+        external_consent_enabled,
+        external_batch_size,
+        external_max_request_bytes,
+    ) = if external {
+        match crate::search::external_embedder::ExternalEmbeddingConfig::from_env() {
+            Ok(Some(cfg)) => (
+                cfg.identity(),
+                Some(cfg.dimension()),
+                Some(true),
+                Some(cfg.batch_size()),
+                Some(cfg.max_request_bytes()),
+            ),
+            _ => {
+                let env_dim = dotenvy::var("CASS_EXTERNAL_EMBEDDING_DIMENSION")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&d| (1..=16_384).contains(&d))
+                    .or_else(|| {
+                        existing_artifact
+                            .filter(|a| {
+                                crate::search::external_embedder::is_external_identity(
+                                    &a.embedder_id,
+                                )
+                            })
+                            .map(|a| a.dimension)
+                    });
+                let env_batch = dotenvy::var("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| (1..=128).contains(&n))
+                    .unwrap_or(64);
+                let env_req_bytes = dotenvy::var("CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| (1024..=4 * 1024 * 1024).contains(&n))
+                    .unwrap_or(262_144);
+                (
+                    "external".to_string(),
+                    env_dim,
+                    Some(false),
+                    Some(env_batch),
+                    Some(env_req_bytes),
+                )
+            }
+        }
+    } else if embedder_type == "hash" {
+        ("fnv1a-384".to_string(), Some(384), None, None, None)
+    } else {
+        let canonical = canonical_local.unwrap_or("minilm");
+        let id = match canonical {
+            "multilingual-minilm" => "multilingual-minilm-384",
+            _ => "minilm-384",
+        };
+        (id.to_string(), Some(384), None, None, None)
+    };
+
+    let storage = FrankenStorage::open_readonly_observer(&db_path).map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::Storage.kind_str(),
+        message: format!(
+            "Failed to open cass database read-only at {}: {e}",
+            db_path.display()
+        ),
+        hint: Some("Run 'cass health --json' to inspect the archive database".into()),
+        retryable: true,
+    })?;
+
+    let identity_tier = if resolved_embedder_id == "fnv1a-384" {
+        SemanticIdentityTier::Fast
+    } else {
+        SemanticIdentityTier::Quality
+    };
+    let identity_rebuild_required = storage
+        .semantic_identity_rebuild_generation(identity_tier)
+        .ok()
+        .flatten()
+        .is_some();
+
+    let active_checkpoint = manifest
+        .as_ref()
+        .and_then(|m| m.checkpoint.as_ref())
+        .filter(|cp| {
+            cp.tier == tier
+                && cp.embedder_id == resolved_embedder_id
+                && cp.schema_version == crate::search::policy::SEMANTIC_SCHEMA_VERSION
+                && cp.chunking_version == crate::search::policy::CHUNKING_STRATEGY_VERSION
+        });
+    let after_conversation_id = active_checkpoint.map_or(0, |cp| cp.last_offset);
+    let after_message_id = active_checkpoint.and_then(|cp| cp.last_message_id);
+
+    let plan = crate::indexer::semantic::plan_backfill_from_storage(
+        &storage,
+        crate::indexer::semantic::SemanticBackfillDryRunOptions {
+            batch_conversations: effective_batch_conversations,
+            after_conversation_id,
+            after_message_id,
+            dimension,
+            cancelled: Some(cancelled),
+        },
+    )
+    .map_err(|e| CliError {
+        code: 5,
+        kind: CliErrorKind::SemanticBackfill.kind_str(),
+        message: format!("Semantic backfill dry-run failed: {e}"),
+        hint: Some("Run 'cass health --json' to inspect the archive database".into()),
+        retryable: true,
+    })?;
+
+    let embed_batch_char_budget =
+        crate::indexer::semantic::effective_semantic_embed_batch_char_budget_for_mode(external);
+
+    let mut report = serde_json::json!({
+        "status": "dry_run",
+        "dry_run": true,
+        "tier": tier.as_str(),
+        "embedder_id": resolved_embedder_id,
+        "data_dir": data_dir.display().to_string(),
+        "db_path": db_path.display().to_string(),
+        "batch_conversations_limit": effective_batch_conversations,
+        "requested_batch_conversations_limit": batch_conversations,
+        "chunking_version": plan.chunking_version,
+        "max_embed_chars": plan.max_embed_chars,
+        "embedding_passage_chars": plan.embedding_passage_chars,
+        "max_embedding_passages": plan.max_embedding_passages,
+        "total_conversations": plan.total_conversations,
+        "total_messages": plan.total_messages,
+        "total_content_bytes": plan.total_content_bytes,
+        "multi_passage_messages": plan.multi_passage_messages,
+        "skipped_passages": plan.skipped_passages,
+        "estimated_docs": plan.estimated_docs,
+        "avg_docs_per_conversation": plan.avg_docs_per_conversation,
+        "max_docs_in_conversation": plan.max_docs_in_conversation,
+        "max_docs_conversation_id": plan.max_docs_conversation_id,
+        "dimension": plan.dimension,
+        "estimated_vector_payload_bytes": plan.estimated_vector_payload_bytes,
+        "estimated_index_bytes": plan.estimated_index_bytes,
+        "checkpoint_caps": plan.checkpoint_caps,
+        "embed_batch_char_budget": embed_batch_char_budget,
+        "first_batch": plan.first_batch,
+        "identity_rebuild_required": identity_rebuild_required,
+        "resuming_checkpoint": active_checkpoint.is_some(),
+        "existing_tier": existing_artifact.map(|artifact| serde_json::json!({
+            "embedder_id": artifact.embedder_id,
+            "doc_count": artifact.doc_count,
+            "conversation_count": artifact.conversation_count,
+            "chunking_version": artifact.chunking_version,
+            "dimension": artifact.dimension,
+            "size_bytes": artifact.size_bytes,
+            "ready": artifact.ready,
+        })),
+    });
+    if external {
+        report["external_consent_enabled"] = serde_json::json!(external_consent_enabled);
+        report["external_batch_size"] = serde_json::json!(external_batch_size);
+        report["external_max_request_bytes"] = serde_json::json!(external_max_request_bytes);
+    }
+
+    if let Some(fmt) = structured_format {
+        output_structured_value(report, fmt)?;
+    } else {
+        use colored::Colorize;
+        println!("{}", "Semantic backfill (dry-run)".bold());
+        println!("  Tier: {}", tier.as_str());
+        println!("  Embedder: {resolved_embedder_id}");
+        println!(
+            "  Chunking: v{} (<={} chars: 1 doc; >{} chars: up to {} x {}-char passages)",
+            plan.chunking_version,
+            plan.max_embed_chars,
+            plan.max_embed_chars,
+            plan.max_embedding_passages,
+            plan.embedding_passage_chars
+        );
+        println!("  Conversations: {}", plan.total_conversations);
+        println!(
+            "  Messages: {} (multi-passage: {}, skipped empty/low-signal passages: {})",
+            plan.total_messages, plan.multi_passage_messages, plan.skipped_passages
+        );
+        println!(
+            "  Estimated docs: {} (avg {:.1}/conversation, max {}{})",
+            plan.estimated_docs,
+            plan.avg_docs_per_conversation,
+            plan.max_docs_in_conversation,
+            plan.max_docs_conversation_id
+                .map(|id| format!(" in conversation #{id}"))
+                .unwrap_or_default()
+        );
+        if let (Some(dim), Some(payload_bytes), Some(index_bytes)) = (
+            plan.dimension,
+            plan.estimated_vector_payload_bytes,
+            plan.estimated_index_bytes,
+        ) {
+            println!(
+                "  Estimated FSVI size: {:.1} MiB (F16 vector payload: {:.1} MiB @ {}d)",
+                index_bytes as f64 / (1024.0 * 1024.0),
+                payload_bytes as f64 / (1024.0 * 1024.0),
+                dim
+            );
+        }
+        println!(
+            "  First batch (limit {}): {} conversations, {} messages, {} docs (stopped by: {})",
+            effective_batch_conversations,
+            plan.first_batch.conversations,
+            plan.first_batch.messages,
+            plan.first_batch.estimated_docs,
+            plan.first_batch.stopped_by
+        );
+        println!(
+            "  Checkpoint caps: {} messages / {} bytes (0 = unlimited)",
+            plan.checkpoint_caps.max_messages_per_checkpoint,
+            plan.checkpoint_caps.max_bytes_per_checkpoint
+        );
+        if external {
+            println!(
+                "  External HTTP batching: batch_size={}, max_request_bytes={}, embed_char_budget={}",
+                external_batch_size.unwrap_or(64),
+                external_max_request_bytes.unwrap_or(262_144),
+                embed_batch_char_budget
+            );
+        }
+        if let Some(artifact) = existing_artifact {
+            println!(
+                "  Existing {} index: {} docs across {} conversations (chunking v{}, ready={})",
+                tier.as_str(),
+                artifact.doc_count,
+                artifact.conversation_count,
+                artifact.chunking_version,
+                artifact.ready
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_models_backfill(
@@ -134944,6 +135306,18 @@ fn run_models_backfill(
                 .map_or(true, |mut signals| signals.poll_exit_code().is_some())
         })
     };
+    if options.dry_run {
+        return run_models_backfill_dry_run(BackfillDryRunRequest {
+            tier_raw,
+            embedder_override,
+            batch_conversations,
+            scheduled: options.scheduled,
+            data_dir_override,
+            db_override,
+            cancelled,
+            structured_format,
+        });
+    }
     let mut retained = RetainedBackfillModel {
         cancelled: Some(cancelled),
         ..RetainedBackfillModel::default()

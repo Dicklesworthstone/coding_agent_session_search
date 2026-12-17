@@ -217,6 +217,14 @@ impl ExternalEmbeddingConfig {
     pub fn dimension(&self) -> usize {
         self.dimension
     }
+
+    pub fn batch_size(&self) -> usize {
+        self.batch_size
+    }
+
+    pub fn max_request_bytes(&self) -> usize {
+        self.max_request_bytes
+    }
 }
 
 /// Only recognize canonical identities, never arbitrary path-like strings.

@@ -794,6 +794,7 @@ fn models_backfill_keeps_semantic_work_data_dir_and_db_scoped() -> Result<(), St
                 scheduled: true,
                 data_dir: Some(data_dir),
                 db: Some(db),
+                dry_run: false,
                 json: true,
             })) if tier == "quality"
                 && embedder == "fastembed"

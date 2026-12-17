@@ -145,10 +145,25 @@ fn resolved_semantic_prep_memo_capacity() -> usize {
         .unwrap_or(DEFAULT_SEMANTIC_PREP_MEMO_CAPACITY)
 }
 
-fn resolved_semantic_embed_batch_char_budget() -> usize {
-    resolved_env_usize(
-        "CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET",
-        DEFAULT_SEMANTIC_EMBED_BATCH_CHAR_BUDGET,
+pub fn effective_semantic_embed_batch_char_budget_for_mode(is_external: bool) -> usize {
+    if let Ok(raw) = dotenvy::var("CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET")
+        && let Ok(parsed) = raw.parse::<usize>()
+    {
+        return parsed;
+    }
+    if is_external {
+        // External HTTP providers enforce their own CASS_EXTERNAL_EMBEDDING_BATCH_SIZE
+        // and CASS_EXTERNAL_EMBEDDING_MAX_REQUEST_BYTES budgets. Applying the local
+        // CPU-ONNX 16 KiB padded-attention cap (#309) chops mixed-length windows down
+        // to ~8-item HTTP requests and starves remote GPU servers (GH #599).
+        return 0;
+    }
+    DEFAULT_SEMANTIC_EMBED_BATCH_CHAR_BUDGET
+}
+
+fn resolved_semantic_embed_batch_char_budget_for_embedder(embedder_id: &str) -> usize {
+    effective_semantic_embed_batch_char_budget_for_mode(
+        crate::search::external_embedder::is_external_identity(embedder_id),
     )
 }
 
@@ -3072,10 +3087,13 @@ impl SemanticIndexer {
         let rows_total = u64::try_from(messages.len()).ok();
         let warn_after_ms = resolved_semantic_embed_batch_warn_after_ms();
         let fail_after_ms = resolved_semantic_embed_batch_fail_after_ms();
-        // cass #309: bound `row_count × max_canonical_len` per embed batch so a
-        // long message can't inflate a fixed-128 batch's padded tensor to
-        // multiple GB. Resolved once per call (not per batch).
-        let embed_char_budget = resolved_semantic_embed_batch_char_budget();
+        // cass #309: bound `row_count × max_canonical_len` per embed batch for
+        // local ONNX embedders so a long message can't inflate a fixed-128
+        // batch's padded tensor to multiple GB. External HTTP providers use
+        // their own request batch/byte limits unless explicitly overridden
+        // via CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET (GH #599).
+        let embed_char_budget =
+            resolved_semantic_embed_batch_char_budget_for_embedder(self.embedder.id());
         for (window_index, window_slice) in messages.chunks(window).enumerate() {
             self.check_external_cancelled()?;
             let prepared_window = match prep_memo.as_mut() {
@@ -5323,6 +5341,277 @@ impl SemanticIndexer {
         )?;
         Ok(hnsw_path)
     }
+}
+
+/// Configuration for a read-only semantic backfill dry-run scan (GH #599).
+#[derive(Clone, Default)]
+pub struct SemanticBackfillDryRunOptions {
+    pub batch_conversations: usize,
+    pub after_conversation_id: i64,
+    pub after_message_id: Option<i64>,
+    pub dimension: Option<usize>,
+    pub cancelled: Option<crate::search::external_embedder::CancelCheck>,
+}
+
+/// Active per-checkpoint selection caps reported alongside a dry-run plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct SemanticCheckpointCapsSnapshot {
+    pub max_messages_per_checkpoint: usize,
+    pub max_bytes_per_checkpoint: u64,
+}
+
+/// Projection of what the next single backfill batch will select under the
+/// current `--batch-conversations` limit and checkpoint caps.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SemanticBackfillFirstBatchPlan {
+    pub start_after_conversation_id: i64,
+    pub start_after_message_id: Option<i64>,
+    pub conversations: u64,
+    pub messages: u64,
+    pub content_bytes: u64,
+    pub estimated_docs: u64,
+    pub last_conversation_id: i64,
+    pub stopped_by: &'static str,
+}
+
+/// Read-only archive-wide estimate of semantic backfill passage counts and
+/// index size produced by streaming conversations in primary-key order (GH #599).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SemanticBackfillDryRunPlan {
+    pub chunking_version: u32,
+    pub max_embed_chars: usize,
+    pub embedding_passage_chars: usize,
+    pub max_embedding_passages: usize,
+    pub total_conversations: u64,
+    pub total_messages: u64,
+    pub total_content_bytes: u64,
+    pub multi_passage_messages: u64,
+    pub skipped_passages: u64,
+    pub estimated_docs: u64,
+    pub avg_docs_per_conversation: f64,
+    pub max_docs_in_conversation: u64,
+    pub max_docs_conversation_id: Option<i64>,
+    pub dimension: Option<usize>,
+    pub estimated_vector_payload_bytes: Option<u64>,
+    pub estimated_index_bytes: Option<u64>,
+    pub checkpoint_caps: SemanticCheckpointCapsSnapshot,
+    pub first_batch: SemanticBackfillFirstBatchPlan,
+}
+
+/// Conservative per-document metadata/doc-ID overhead in FSVI files beyond the
+/// F16 vector payload (`dimension * 2` bytes). Used only for dry-run planning.
+const DRY_RUN_FSVI_RECORD_OVERHEAD_BYTES: u64 = 96;
+
+/// Compute exact expected semantic passage counts and first-batch selection
+/// using a read-only streaming pass over canonical storage (GH #599).
+///
+/// Mirrors `fetch_canonical_embedding_batch_inner_with_caps_and_total`,
+/// `select_checkpoint_capped_conversations_lazily`, `embedding_passages`, and
+/// `prepare_window` so `estimated_docs` and `first_batch.estimated_docs` match
+/// the real build path without loading a model, acquiring write locks, or
+/// making external network requests.
+pub fn plan_backfill_from_storage(
+    storage: &FrankenStorage,
+    options: SemanticBackfillDryRunOptions,
+) -> Result<SemanticBackfillDryRunPlan> {
+    let caps = SemanticCheckpointCaps::from_env();
+    let batch_limit = options.batch_conversations.max(1);
+    let cancelled = options.cancelled.as_ref();
+    check_semantic_scan_cancelled(cancelled)?;
+
+    let hot_tail_ids = semantic_hot_tail_ids(storage)?;
+    let page_size = 1_024_i64;
+    let mut page_cursor = 0_i64;
+
+    let mut total_conversations = 0_u64;
+    let mut total_messages = 0_u64;
+    let mut total_content_bytes = 0_u64;
+    let mut multi_passage_messages = 0_u64;
+    let mut skipped_passages = 0_u64;
+    let mut estimated_docs = 0_u64;
+    let mut max_docs_in_conversation = 0_u64;
+    let mut max_docs_conversation_id: Option<i64> = None;
+
+    let mut first_batch_conversations = 0_u64;
+    let mut first_batch_messages = 0_usize;
+    let mut first_batch_bytes = 0_u64;
+    let mut first_batch_docs = 0_u64;
+    let mut first_batch_last_conversation_id = options.after_conversation_id;
+    let mut first_batch_stopped_by: Option<&'static str> = None;
+
+    loop {
+        check_semantic_scan_cancelled(cancelled)?;
+        let page: Vec<(i64, Option<i64>)> = storage
+            .raw()
+            .query_map_collect(
+                "SELECT id, last_message_idx
+                 FROM conversations
+                 WHERE id > ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+                &[ParamValue::from(page_cursor), ParamValue::from(page_size)],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .with_context(|| {
+                format!("listing conversations for backfill dry-run after id {page_cursor}")
+            })?;
+        if page.is_empty() {
+            break;
+        }
+        let page_len = page.len();
+        page_cursor = page
+            .last()
+            .map_or(page_cursor, |(conversation_id, _)| *conversation_id);
+
+        for (conversation_id, legacy_last_message_idx) in page {
+            check_semantic_scan_cancelled(cancelled)?;
+            let likely_non_empty =
+                legacy_last_message_idx.is_some() || hot_tail_ids.contains(&conversation_id);
+            let messages = if likely_non_empty
+                || semantic_conversation_has_message_after(storage, conversation_id, None)?
+            {
+                storage.fetch_messages_for_lexical_rebuild(conversation_id)?
+            } else {
+                Vec::new()
+            };
+            if messages.is_empty() {
+                continue;
+            }
+
+            total_conversations = total_conversations.saturating_add(1);
+            let mut conv_docs = 0_u64;
+            let mut eligible_messages = 0_usize;
+            let mut eligible_bytes = 0_u64;
+            let mut eligible_docs = 0_u64;
+            let after_cursor_conv = conversation_id > options.after_conversation_id;
+
+            for message in &messages {
+                total_messages = total_messages.saturating_add(1);
+                let msg_bytes = saturating_u64_from_usize(message.content.len());
+                total_content_bytes = total_content_bytes.saturating_add(msg_bytes);
+                let msg_eligible = after_cursor_conv
+                    && options.after_message_id.is_none_or(|min_exclusive| {
+                        message.id.is_some_and(|id| id > min_exclusive)
+                    });
+                if msg_eligible {
+                    eligible_messages = eligible_messages.saturating_add(1);
+                    eligible_bytes = eligible_bytes.saturating_add(msg_bytes);
+                }
+
+                if message.content.is_empty() || message.id.and_then(message_id_from_db).is_none() {
+                    continue;
+                }
+                let passages = embedding_passages(&message.content);
+                if passages.len() > 1 {
+                    multi_passage_messages = multi_passage_messages.saturating_add(1);
+                }
+                let mut msg_docs = 0_u64;
+                for passage in passages {
+                    if canonicalize_for_embedding(passage).is_empty() {
+                        skipped_passages = skipped_passages.saturating_add(1);
+                    } else {
+                        msg_docs = msg_docs.saturating_add(1);
+                    }
+                }
+                conv_docs = conv_docs.saturating_add(msg_docs);
+                if msg_eligible {
+                    eligible_docs = eligible_docs.saturating_add(msg_docs);
+                }
+            }
+
+            estimated_docs = estimated_docs.saturating_add(conv_docs);
+            if conv_docs > max_docs_in_conversation {
+                max_docs_in_conversation = conv_docs;
+                max_docs_conversation_id = Some(conversation_id);
+            }
+
+            if after_cursor_conv && first_batch_stopped_by.is_none() && eligible_messages > 0 {
+                let batch_count_full = first_batch_conversations >= batch_limit as u64;
+                let msg_cap_full = caps.message_limited()
+                    && first_batch_conversations > 0
+                    && first_batch_messages >= caps.max_messages;
+                let byte_cap_full = caps.byte_limited()
+                    && first_batch_conversations > 0
+                    && first_batch_bytes >= caps.max_bytes;
+                let would_exceed_msgs = caps.message_limited()
+                    && first_batch_conversations > 0
+                    && first_batch_messages.saturating_add(eligible_messages) > caps.max_messages;
+                let would_exceed_bytes = caps.byte_limited()
+                    && first_batch_conversations > 0
+                    && first_batch_bytes.saturating_add(eligible_bytes) > caps.max_bytes;
+
+                if batch_count_full {
+                    first_batch_stopped_by = Some("batch_conversations");
+                } else if msg_cap_full || would_exceed_msgs {
+                    first_batch_stopped_by = Some("max_messages_per_checkpoint");
+                } else if byte_cap_full || would_exceed_bytes {
+                    first_batch_stopped_by = Some("max_bytes_per_checkpoint");
+                } else {
+                    first_batch_conversations = first_batch_conversations.saturating_add(1);
+                    first_batch_messages = first_batch_messages.saturating_add(eligible_messages);
+                    first_batch_bytes = first_batch_bytes.saturating_add(eligible_bytes);
+                    first_batch_docs = first_batch_docs.saturating_add(eligible_docs);
+                    first_batch_last_conversation_id = conversation_id;
+                }
+            }
+        }
+
+        if page_len < page_size as usize {
+            break;
+        }
+    }
+
+    let avg_docs_per_conversation = if total_conversations == 0 {
+        0.0
+    } else {
+        estimated_docs as f64 / total_conversations as f64
+    };
+    let estimated_vector_payload_bytes = options.dimension.map(|dim| {
+        estimated_docs
+            .saturating_mul(saturating_u64_from_usize(dim))
+            .saturating_mul(2)
+    });
+    let estimated_index_bytes = estimated_vector_payload_bytes.map(|payload| {
+        payload.saturating_add(estimated_docs.saturating_mul(DRY_RUN_FSVI_RECORD_OVERHEAD_BYTES))
+    });
+    let stopped_by = first_batch_stopped_by.unwrap_or(if first_batch_conversations == 0 {
+        "none"
+    } else {
+        "complete"
+    });
+
+    Ok(SemanticBackfillDryRunPlan {
+        chunking_version: CHUNKING_STRATEGY_VERSION,
+        max_embed_chars: crate::search::canonicalize::MAX_EMBED_CHARS,
+        embedding_passage_chars: crate::search::canonicalize::EMBEDDING_PASSAGE_CHARS,
+        max_embedding_passages: crate::search::canonicalize::MAX_EMBEDDING_PASSAGES,
+        total_conversations,
+        total_messages,
+        total_content_bytes,
+        multi_passage_messages,
+        skipped_passages,
+        estimated_docs,
+        avg_docs_per_conversation,
+        max_docs_in_conversation,
+        max_docs_conversation_id,
+        dimension: options.dimension,
+        estimated_vector_payload_bytes,
+        estimated_index_bytes,
+        checkpoint_caps: SemanticCheckpointCapsSnapshot {
+            max_messages_per_checkpoint: caps.max_messages,
+            max_bytes_per_checkpoint: caps.max_bytes,
+        },
+        first_batch: SemanticBackfillFirstBatchPlan {
+            start_after_conversation_id: options.after_conversation_id,
+            start_after_message_id: options.after_message_id,
+            conversations: first_batch_conversations,
+            messages: saturating_u64_from_usize(first_batch_messages),
+            content_bytes: first_batch_bytes,
+            estimated_docs: first_batch_docs,
+            last_conversation_id: first_batch_last_conversation_id,
+            stopped_by,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -9847,6 +10136,37 @@ mod tests {
                 max_messages: DEFAULT_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT,
                 max_bytes: DEFAULT_SEMANTIC_MAX_BYTES_PER_CHECKPOINT,
             }
+        );
+    }
+
+    #[test]
+    fn gh599_embed_batch_char_budget_disables_onnx_cap_for_external_by_default() {
+        let _budget = EnvVarGuard::remove("CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET");
+        let external_id = format!("external-v1-384-{}", "a".repeat(64));
+
+        assert_eq!(
+            resolved_semantic_embed_batch_char_budget_for_embedder("minilm-384"),
+            DEFAULT_SEMANTIC_EMBED_BATCH_CHAR_BUDGET
+        );
+        assert_eq!(
+            resolved_semantic_embed_batch_char_budget_for_embedder("fnv1a-384"),
+            DEFAULT_SEMANTIC_EMBED_BATCH_CHAR_BUDGET
+        );
+        assert_eq!(
+            resolved_semantic_embed_batch_char_budget_for_embedder(&external_id),
+            0,
+            "external HTTP embedders must not default to the local-ONNX 16 KiB char cap"
+        );
+
+        let _override = EnvVarGuard::set("CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET", "4096");
+        assert_eq!(
+            resolved_semantic_embed_batch_char_budget_for_embedder(&external_id),
+            4096,
+            "explicit CASS_SEMANTIC_EMBED_BATCH_CHAR_BUDGET overrides must still apply"
+        );
+        assert_eq!(
+            resolved_semantic_embed_batch_char_budget_for_embedder("minilm-384"),
+            4096
         );
     }
 
