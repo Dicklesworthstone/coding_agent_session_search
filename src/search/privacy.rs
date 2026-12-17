@@ -394,19 +394,34 @@ fn begin_repair(path: &Path, redaction_only: bool) -> Result<()> {
 }
 
 pub fn repair_pending(database: &Path) -> Result<bool> {
+    Ok(current_epoch_and_pending(database)?.1)
+}
+
+/// Read the current durable privacy fence `(epoch, pending)` without failing
+/// when a forget repair is pending. Used by canonical replay to detect
+/// mid-rebuild withdrawals and fence transitions.
+pub(crate) fn current_epoch_and_pending(database: &Path) -> Result<(u64, bool)> {
     if database == Path::new(":memory:") {
-        return Ok(false);
+        return Ok((0, false));
     }
     let logical_fence = state_path_for_database(database);
-    let logical_pending = read_state(&logical_fence)?.pending;
-    let target_pending = match resolve_if_present(database, &logical_fence)? {
+    let logical = read_state(&logical_fence)?;
+    let (target_epoch, target_pending) = match resolve_if_present(database, &logical_fence)? {
         Some(resolved) => {
             let target_fence = state_path_for_database(&resolved);
-            target_fence != logical_fence && read_state(&target_fence)?.pending
+            if target_fence != logical_fence {
+                let target = read_state(&target_fence)?;
+                (target.epoch, target.pending)
+            } else {
+                (0, false)
+            }
         }
-        None => false,
+        None => (0, false),
     };
-    Ok(logical_pending || target_pending)
+    Ok((
+        logical.epoch.max(target_epoch),
+        logical.pending || target_pending,
+    ))
 }
 
 /// Clear pending only after canonical-derived and lexical repairs complete.

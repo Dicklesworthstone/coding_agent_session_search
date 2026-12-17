@@ -889,6 +889,18 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
             include_str!("fixtures/claude_code_real/projects/-test-project/agent-test123.jsonl"),
         )
         .unwrap();
+        // Every write to the session here is a finished one. Since stable-prefix
+        // admission (90e68ceac, for Claude Code JSONL), a source written within
+        // the active-session recent-write window (120 s by default) keeps its
+        // trailing record pending, so its root's watch replay never settles.
+        let age_closed_session = || {
+            fs::File::open(&source)
+                .and_then(|file| {
+                    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+                })
+                .unwrap();
+        };
+        age_closed_session();
         let cass = || {
             let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
             cmd.env_clear();
@@ -965,6 +977,8 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
             })
         )
         .unwrap();
+        // The append still changes the source's size, so it is still reparsed.
+        age_closed_session();
         index(Some(&source), None);
         ready("watch-once append");
         let hit = cass()
@@ -1005,13 +1019,17 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
 
         // A same-count raw edit is not an index-produced metadata transition.
         // Passive reads and a size-deferred one-shot run cannot renew its proof.
+        // The edit leaves role, author, created_at and content alone: since
+        // 90e68ceac a Claude message whose canonical projection differs from
+        // its source is refused as conflicting history ("reconciliation is
+        // required", exit 9) before any audit runs.
         let proof_path = generation.join(".lexical-rebuild-state.json");
         let proof_before = fs::read(&proof_path).unwrap();
         let storage = FrankenStorage::open(&data.join("agent_search.db")).unwrap();
         assert_eq!(
             storage
                 .raw()
-                .execute("UPDATE messages SET content = 'raw replacement body' WHERE idx = 0")
+                .execute("UPDATE messages SET extra_json = '{\"raw_edit\":true}' WHERE idx = 0")
                 .unwrap(),
             1
         );

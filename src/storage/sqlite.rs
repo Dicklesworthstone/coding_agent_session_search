@@ -4094,7 +4094,7 @@ fn wrap_historical_raw_json(raw: String) -> serde_json::Value {
     serde_json::json!({ HISTORICAL_RAW_JSON_SENTINEL_KEY: raw })
 }
 
-fn historical_raw_json(value: &serde_json::Value) -> Option<&str> {
+pub(crate) fn historical_raw_json(value: &serde_json::Value) -> Option<&str> {
     match value {
         serde_json::Value::Object(map) if map.len() == 1 => map
             .get(HISTORICAL_RAW_JSON_SENTINEL_KEY)
@@ -7407,7 +7407,7 @@ INSERT OR IGNORE INTO sources (id, kind, host_label, created_at, updated_at)
 VALUES ('local', 'local', NULL, strftime('%s','now')*1000, strftime('%s','now')*1000);
 ";
 
-const CURRENT_SCHEMA_REPAIR_DAILY_STATS_SQL: &str = r"
+pub(crate) const CURRENT_SCHEMA_REPAIR_DAILY_STATS_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS daily_stats (
     day_id INTEGER NOT NULL,
     agent_slug TEXT NOT NULL,
@@ -7494,7 +7494,7 @@ ON embedding_jobs(db_path, model_id)
 WHERE status IN ('pending', 'running');
 ";
 
-const CURRENT_SCHEMA_REPAIR_TOKEN_ANALYTICS_SQL: &str = r"
+pub(crate) const CURRENT_SCHEMA_REPAIR_TOKEN_ANALYTICS_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS token_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -7580,7 +7580,7 @@ INSERT OR IGNORE INTO model_pricing VALUES
     ('gemini-2%pro%', 'google', 1.25, 10.0, NULL, NULL, '2025-01-01');
 ";
 
-const CURRENT_SCHEMA_REPAIR_MESSAGE_METRICS_SQL: &str = r"
+pub(crate) const CURRENT_SCHEMA_REPAIR_MESSAGE_METRICS_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS message_metrics (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     created_at_ms INTEGER NOT NULL,
@@ -10476,7 +10476,7 @@ fn codebuff_snippet_rows_match(rows: &[FrankenRow], incoming: &[Snippet]) -> Res
     Ok(true)
 }
 
-fn codebuff_tool_count(extra: &serde_json::Value) -> u32 {
+pub(crate) fn codebuff_tool_count(extra: &serde_json::Value) -> u32 {
     fn count(blocks: &[serde_json::Value]) -> u32 {
         blocks.iter().fold(0_u32, |total, block| {
             let own =
@@ -27815,12 +27815,26 @@ impl AnalyticsRollupAggregator {
     pub fn models_daily_entry_count(&self) -> usize {
         self.models_daily.len()
     }
+
+    pub(crate) fn hourly_deltas(&self) -> &HashMap<(i64, String, i64, String), UsageRollupDelta> {
+        &self.hourly
+    }
+
+    pub(crate) fn daily_deltas(&self) -> &HashMap<(i64, String, i64, String), UsageRollupDelta> {
+        &self.daily
+    }
+
+    pub(crate) fn models_daily_deltas(
+        &self,
+    ) -> &HashMap<(i64, String, i64, String, String, String), UsageRollupDelta> {
+        &self.models_daily
+    }
 }
 
 /// Whether the current role should be considered for plan attribution.
 ///
 /// Plan attribution v2 defaults to assistant/agent messages only.
-fn has_plan_for_role(role: &str, content: &str) -> bool {
+pub(crate) fn has_plan_for_role(role: &str, content: &str) -> bool {
     let role = role.trim();
     (role.eq_ignore_ascii_case("assistant") || role.eq_ignore_ascii_case("agent"))
         && has_plan_heuristic(content)
@@ -28012,6 +28026,13 @@ pub struct PricingTable {
 }
 
 impl PricingTable {
+    /// Return an empty pricing table (used when `model_pricing` is absent).
+    pub fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
     /// Load all pricing entries from the database.
     pub fn load(conn: &FrankenConnection) -> Result<Self> {
         Self::franken_load(conn)

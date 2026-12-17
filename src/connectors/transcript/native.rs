@@ -6,21 +6,103 @@ use franken_agent_detection::NormalizedInvocation;
 use serde_json::{Value, json};
 
 use super::{
-    NormalizedMessage, TranscriptFormat, TranscriptGapKind, flatten_content, nonempty_string,
-    normalize_message, normalize_role, parse_timestamp, supported_content, supported_content_block,
+    NormalizedMessage, TranscriptFormat, TranscriptGapKind, flatten_content, invalid_identity,
+    nonempty_string, normalize_message, normalize_role, parse_timestamp, supported_content,
+    supported_content_block,
 };
 
 type Projection = Result<Vec<NormalizedMessage>, TranscriptGapKind>;
 
+pub(super) enum TransitionDecision {
+    NotTransition,
+    Switch {
+        provider: String,
+        format: TranscriptFormat,
+        provider_version: Option<u32>,
+    },
+    Refused(TranscriptGapKind),
+}
+
 #[derive(Default)]
 pub(super) struct Normalizer {
     unsupported_pi_version: bool,
+    transition_fence: Option<TranscriptGapKind>,
 }
 
 impl Normalizer {
+    pub(super) fn reset_fences(&mut self) {
+        self.unsupported_pi_version = false;
+        self.transition_fence = None;
+    }
+
+    pub(super) fn inspect_transition(&mut self, raw: &Value) -> TransitionDecision {
+        if raw.get("type").and_then(Value::as_str) != Some("provider_transition") {
+            return TransitionDecision::NotTransition;
+        }
+        if raw
+            .get("schema_version")
+            .is_some_and(|version| version.as_u64() != Some(1))
+        {
+            self.transition_fence = Some(TranscriptGapKind::UnsupportedVersion);
+            return TransitionDecision::Refused(TranscriptGapKind::UnsupportedVersion);
+        }
+        for key in ["id", "parent_id"] {
+            if let Some(value) = raw.get(key)
+                && !value.is_null()
+                && !value.as_str().is_some_and(|id| !id.is_empty())
+            {
+                return TransitionDecision::Refused(TranscriptGapKind::InvalidMessage);
+            }
+        }
+        let Some(format_name) = raw.get("format").and_then(Value::as_str) else {
+            return TransitionDecision::Refused(TranscriptGapKind::InvalidMessage);
+        };
+        let Some(target_format) = TranscriptFormat::from_name(format_name) else {
+            self.transition_fence = Some(TranscriptGapKind::UnsupportedRecord);
+            return TransitionDecision::Refused(TranscriptGapKind::UnsupportedRecord);
+        };
+        let provider = match raw.get("provider") {
+            None | Some(Value::Null) => target_format.default_provider().to_owned(),
+            Some(Value::String(name)) if !invalid_identity(name) => name.clone(),
+            Some(_) => return TransitionDecision::Refused(TranscriptGapKind::InvalidMessage),
+        };
+        let provider_version = match raw.get("provider_version") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                Some(version) if target_format.supports_provider_version(version) => Some(version),
+                _ => {
+                    self.transition_fence = Some(TranscriptGapKind::UnsupportedVersion);
+                    return TransitionDecision::Refused(TranscriptGapKind::UnsupportedVersion);
+                }
+            },
+        };
+        self.reset_fences();
+        TransitionDecision::Switch {
+            provider,
+            format: target_format,
+            provider_version,
+        }
+    }
+
     pub(super) fn project(&mut self, format: TranscriptFormat, raw: &Value) -> Projection {
         if !raw.is_object() {
             return Err(TranscriptGapKind::UnsupportedRecord);
+        }
+        if let Some(fence) = self.transition_fence {
+            // A version fence on Pi/OMP can be lifted by a valid Pi session header,
+            // whereas an unknown-format fence requires a valid provider_transition.
+            let can_lift_with_pi_header = fence == TranscriptGapKind::UnsupportedVersion
+                && matches!(format, TranscriptFormat::PiAgent | TranscriptFormat::Omp)
+                && raw.get("type").and_then(Value::as_str) == Some("session")
+                && raw
+                    .get("schema_version")
+                    .is_none_or(|version| version.as_u64() == Some(1))
+                && raw
+                    .get("version")
+                    .is_none_or(|version| matches!(version.as_u64(), Some(1..=3)));
+            if !can_lift_with_pi_header {
+                return Err(fence);
+            }
         }
         if raw
             .get("schema_version")
@@ -47,6 +129,7 @@ impl Normalizer {
                 validate_identifiers(format, raw)?;
                 // Only a valid, supported header may clear an earlier fence.
                 self.unsupported_pi_version = false;
+                self.transition_fence = None;
                 return Ok(Vec::new());
             }
             if self.unsupported_pi_version {

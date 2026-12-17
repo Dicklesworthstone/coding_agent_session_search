@@ -1,11 +1,15 @@
 # Normalize supplied transcripts
 
-`coding_agent_search::connectors::transcript` exposes a versioned library
-boundary for callers that already possess transcript bytes. `decode_jsonl`
-takes an explicit format, source identity, input slice, resource limits and tail
-policy. It performs no discovery, filesystem reads, database access, model
-loading, indexing, or daemon startup. A filesystem-looking `source_path` is an
-opaque provenance label; it does not need to exist.
+`coding_agent_search::transcript` (also re-exported at
+`coding_agent_search::connectors::transcript`) exposes a versioned library
+boundary for callers that already possess transcript bytes. One-shot decoding
+(`decode_jsonl`, `decode_jsonl_with_version`, `decode_jsonl_segments`) and
+chunked streaming decoding (`TranscriptDecoder::new` / `new_with_version`,
+`feed`, `transition_provider`, `finish`) take an explicit format, source and
+principal identity, version, resource limits and tail policy. They perform no
+discovery, filesystem reads, database access, model loading, indexing, or
+daemon startup. A filesystem-looking `source_path` is an opaque provenance
+label; it does not need to exist.
 
 This implements the supplied-input portion of the UCR-32 consumer contract
 tracked by `coding_agent_session_search-fos-ucr-32-1my`. It does not assert that
@@ -19,13 +23,21 @@ and owner, and the existing `ConversationPacketProvenance`. Embedded transcript
 fields cannot replace this caller-owned identity. Message authors remain
 separate from the source owner, so multi-participant transcripts retain both.
 
-`DecodedTranscript` contains the output schema version, unchanged source
-identity, input and inspection lengths, positioned records and explicit gaps.
-Each parsed record retains its raw JSON, native and parent IDs, a zero-based
-record ordinal, and zero or more normalized messages. Byte ranges are half-open
-offsets into the original UTF-8 input, excluding the JSON record's surrounding
-whitespace and line terminator. Physical lines are one-based. Message indices
-follow input order, including when timestamps are out of order.
+`DecodedTranscript` contains the output schema version, caller-selected format
+version, unchanged source identity, input and inspection lengths, recorded
+provider/format transitions, positioned records and explicit gaps. Each parsed
+record carries a deterministic ownership-bound stable `record_id`
+(`tr_<64-hex BLAKE3>`), its active `format` and `provider`, raw JSON, native
+and parent IDs, a zero-based record ordinal, and zero or more normalized
+messages. Byte ranges are half-open offsets into the original UTF-8 input,
+excluding the JSON record's surrounding whitespace and line terminator.
+Physical lines are one-based. Message indices follow input order, including
+when timestamps are out of order. Chunked decoding via `TranscriptDecoder`
+produces byte-for-byte identical record IDs, source byte spans, transitions,
+messages and gaps to one-shot decoding across arbitrary chunk boundaries
+(including split multi-byte UTF-8 sequences, `\r\n` boundaries, malformed
+lines, and provider transitions), while capping the pending incomplete-line
+buffer to `TranscriptLimits::max_chunk_buffer_bytes()`.
 
 Exact repeated parsed records with a native ID are annotated with
 `duplicate_of`; every occurrence remains in the output. Changed content or
@@ -71,11 +83,17 @@ as complete.
 Native format selection is explicit: `ClaudeCode`, `Codex`, `PiAgent` and
 `Omp`. Their provider envelopes, metadata and branch/control records remain
 visible in raw records. Unknown shapes produce gaps. A software release label
-is not treated as a wire-schema version. An explicit `schema_version` must be
-the numeric value 1 in every format; omission uses the explicitly selected
-format. Pi-family session `version` values 1 through 3 are checked separately;
-unsupported headers fence subsequent records until a supported header is
-admitted. Native format support does not add live-store discovery.
+is not treated as a wire-schema version. An explicit `schema_version` must be the numeric value 1 in every format;
+omission uses the explicitly selected format. Callers can also pass an explicit
+`TranscriptFormatVersion` (`schema_version` + optional `provider_version`,
+validated before consuming bytes). Pi-family session `version` values 1 through
+3 are checked separately; unsupported headers fence subsequent records until a
+supported header or valid provider transition is admitted. Mid-stream provider
+transitions are supported both explicitly via
+`TranscriptDecoder::transition_provider` / `decode_jsonl_segments` and inline
+via `{"schema_version":1,"type":"provider_transition","format":"...","provider":"..."}`
+control records (with unsupported transition formats/versions fenced explicitly
+as gaps). Native format support does not add live-store discovery.
 
 Claude thinking blocks retain their text and raw signatures. Claude text and
 tool-result blocks retain their relative order. Codex tool output uses the
@@ -117,7 +135,10 @@ cargo run --locked --example normalize_transcript -- \
 ```
 
 Use `--format claude-code`, `codex`, `pi-agent` or `omp` for native JSONL.
-`--packet` emits the shared packet instead of the positioned record view.
+Pass `--chunk-size <BYTES>` to stream stdin through `TranscriptDecoder` in
+fixed-size chunks, `--provider-version <N>` to validate a caller-supplied
+provider version, and `--packet` to emit the shared packet instead of the
+positioned record view.
 The reader rejects input beyond `--max-input-bytes` before printing output.
 Other recoverable refusals appear in the structured gap list, including when
 the process exits successfully. Consumers must check that list or packet
@@ -125,15 +146,18 @@ metadata before treating the projection as complete.
 
 ## Replayable consumer checks
 
-`tests/transcript_boundary.rs` exercises the public Rust API with synthetic
-multi-principal transcripts, duplicates, malformed input, version changes,
-tail policies and packet conversion. The separate executable check invokes
-the real example, compares independent expected projections, verifies an
-actual input-limit refusal, and checks that a deliberately incorrect ordering
-is rejected by its oracle:
+`tests/transcript_boundary.rs`, `tests/transcript_native.rs`, and
+`tests/transcript_ucr32_acceptance.rs` exercise the public Rust API with
+synthetic multi-principal transcripts, duplicates, malformed input, version
+changes, one-shot vs chunked decoding across split UTF-8 characters and
+provider transitions, tail policies, bounded memory ceilings, and packet
+conversion. The separate executable check invokes the real example, compares
+independent expected projections, verifies an actual input-limit refusal,
+checks one-shot vs chunked parity, and checks that a deliberately incorrect
+ordering is rejected by its oracle:
 
 ```sh
-cargo test --locked --test transcript_boundary
+cargo test --locked --test transcript_boundary --test transcript_native --test transcript_ucr32_acceptance
 cargo build --locked --example normalize_transcript
 python3 scripts/tests/transcript_consumer_e2e.py \
   --binary target/debug/examples/normalize_transcript \

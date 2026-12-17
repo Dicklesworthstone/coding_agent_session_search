@@ -228,7 +228,7 @@ fn repair_reason(kind: RepairKind) -> &'static str {
             "Track B rollups are derivable from the intact token_usage ledger and can be rebuilt safely via rebuild_token_daily_stats()."
         }
         RepairKind::TrackAllRebuildUnavailable => {
-            "Track B ledger or cross-track precondition is missing; a full canonical replay is required and is not implemented by --fix. Run 'cass doctor check --json' and restore or repair the canonical archive before rebuilding derived assets."
+            "Track B ledger or cross-track precondition is missing; rollup-only --fix cannot recover this. Run 'cass analytics replay --json' for a bounded canonical analytics replay into a validated isolated generation, or inspect with 'cass doctor check --json'."
         }
         RepairKind::ManualReview => {
             "This validation failure does not have a proven automatic repair path."
@@ -318,6 +318,28 @@ pub fn run_validation(conn: &Connection, config: &ValidateConfig) -> ValidationR
 
     // --- Non-negative counters ---
     checks.extend(validate_non_negative_counters(conn));
+
+    // --- Active canonical replay completeness visibility ---
+    if let Ok(Some(generation)) = super::replay::read_active_replay_generation(conn)
+        && generation.completeness == super::replay::ReplayCompleteness::IncompleteWithGaps
+    {
+        let gap_sources: Vec<&str> = generation.gaps.iter().map(|g| g.source.as_str()).collect();
+        checks.push(Check {
+            id: "replay.completeness".into(),
+            ok: false,
+            severity: Severity::Warning,
+            details: format!(
+                "Active canonical replay generation '{}' is incomplete with {} irrecoverable gap(s): {}",
+                generation.generation_id,
+                generation.gaps.len(),
+                gap_sources.join(", ")
+            ),
+            suggested_action: Some(
+                "Restore missing or withheld canonical sources and re-run 'cass analytics replay --json'"
+                    .into(),
+            ),
+        });
+    }
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let mode = if config.sample_buckets == 0 {
@@ -602,7 +624,8 @@ fn validate_track_b(conn: &Connection, config: &ValidateConfig) -> (Vec<Check>, 
             severity: Severity::Error,
             details: "Track B tables missing (token_daily_stats or token_usage)".into(),
             suggested_action: Some(
-                "Run 'cass analytics rebuild --track all' (requires z9fse.13)".into(),
+                "Run 'cass analytics replay --json' to reconstruct both tracks from canonical records"
+                    .into(),
             ),
         });
         return (checks, 0, 0);
@@ -616,10 +639,16 @@ fn validate_track_b(conn: &Connection, config: &ValidateConfig) -> (Vec<Check>, 
         suggested_action: None,
     });
 
+    // Exclude pre-aggregated "all" permutation rows written by
+    // TokenStatsAggregator::expand() so granular ledger comparisons match real
+    // per-(day, agent, source, model_family) buckets rather than double-counting.
     let total_buckets: usize = conn
-        .query_row_map("SELECT COUNT(*) FROM token_daily_stats", &[], |r: &Row| {
-            r.get_typed::<i64>(0).map(|v| v as usize)
-        })
+        .query_row_map(
+            "SELECT COUNT(*) FROM token_daily_stats
+             WHERE agent_slug != 'all' AND source_id != 'all' AND model_family != 'all'",
+            &[],
+            |r: &Row| r.get_typed::<i64>(0).map(|v| v as usize),
+        )
         .unwrap_or(0);
 
     let limit_clause = if config.sample_buckets > 0 {
@@ -657,6 +686,9 @@ fn validate_track_b(conn: &Connection, config: &ValidateConfig) -> (Vec<Check>, 
                    AND tds.agent_slug = tu.agent_slug
                    AND tds.source_id = tu.source_id
                    AND tds.model_family = tu.model_family
+             WHERE tds.agent_slug != 'all'
+               AND tds.source_id != 'all'
+               AND tds.model_family != 'all'
              ORDER BY tds.day_id DESC
              {limit_clause}"
         )
@@ -838,6 +870,7 @@ fn validate_cross_track_drift(
     let track_b_rows = match conn.query_map_collect(
         "SELECT day_id, agent_slug, source_id, SUM(grand_total_tokens) AS grand_total
          FROM token_daily_stats
+         WHERE agent_slug != 'all' AND source_id != 'all' AND model_family != 'all'
          GROUP BY day_id, agent_slug, source_id",
         &[],
         |row: &Row| {
@@ -1783,5 +1816,48 @@ mod tests {
         assert!(plan.apply_track_a_rebuild);
         assert_eq!(plan.decisions.len(), 1);
         assert_eq!(plan.decisions[0].kind, RepairKind::RebuildTrackA);
+    }
+
+    #[test]
+    fn track_b_and_cross_track_validation_ignore_all_permutation_rows() {
+        let conn = setup_both_tracks_fixture();
+        // Add the pre-aggregated "all" permutation rows that
+        // TokenStatsAggregator::expand() writes on real archives.
+        conn.execute_batch(
+            "INSERT INTO token_daily_stats VALUES
+                (20254, 'all', 'local', 'opus', 1, 0, 1, 0, 500, 300, 50, 20, 10, 880, 800, 3, 0.05, 1, 0),
+                (20254, 'claude_code', 'all', 'opus', 1, 0, 1, 0, 500, 300, 50, 20, 10, 880, 800, 3, 0.05, 1, 0),
+                (20254, 'claude_code', 'local', 'all', 1, 0, 1, 0, 500, 300, 50, 20, 10, 880, 800, 3, 0.05, 1, 0),
+                (20254, 'all', 'all', 'all', 1, 0, 1, 0, 500, 300, 50, 20, 10, 880, 800, 3, 0.05, 1, 0);",
+        )
+        .unwrap();
+
+        let report = run_validation(&conn, &ValidateConfig::deep());
+        assert!(
+            report.all_ok(),
+            "all-permutation rows must not cause false Track B or cross-track failures: {:#?}",
+            report.checks.iter().filter(|c| !c.ok).collect::<Vec<_>>()
+        );
+        assert!(report.drift.is_empty());
+    }
+
+    #[test]
+    fn track_all_rebuild_unavailable_points_operators_to_canonical_replay() {
+        let conn = setup_both_tracks_fixture();
+        conn.execute("DROP TABLE token_usage").unwrap();
+
+        let report = run_validation(&conn, &ValidateConfig::deep());
+        let plan = build_repair_plan(&report);
+        let unavailable = plan
+            .decisions
+            .iter()
+            .find(|d| d.kind == RepairKind::TrackAllRebuildUnavailable)
+            .expect("TrackAllRebuildUnavailable decision");
+        assert!(!unavailable.fixable);
+        assert!(
+            unavailable.reason.contains("cass analytics replay"),
+            "unexpected reason: {}",
+            unavailable.reason
+        );
     }
 }
