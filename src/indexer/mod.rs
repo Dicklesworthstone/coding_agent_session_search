@@ -1225,6 +1225,7 @@ pub struct IndexingStats {
 }
 
 const DEFERRED_ACTIVE_SOURCE_SAMPLE: usize = 20;
+const DEFERRED_RECONCILIATION_SAMPLE: usize = 32;
 
 fn record_deferred_active_sources(
     progress: Option<&Arc<IndexingProgress>>,
@@ -15121,6 +15122,12 @@ pub enum IndexMessage {
         connector_name: &'static str,
         error: String,
     },
+    /// Source paths deferred at prefix admission because canonical
+    /// reconciliation is required (GH #616).
+    DeferredReconciliation {
+        connector_name: &'static str,
+        sources: Vec<PathBuf>,
+    },
     /// Producer has finished scanning
     Done {
         connector_name: &'static str,
@@ -15961,6 +15968,217 @@ fn invalidated_prefix_observation(observation: &str) -> Result<Option<String>> {
         "Codex prefix receipt exceeds its invalidation budget"
     );
     Ok(Some(invalidated))
+}
+
+/// GH #616: A certified prefix receipt committed under `--reconcile-sources`.
+/// Different index modes (ordinary `cass index`, `--watch`, `--watch-once`)
+/// hash different scan-root contexts into `source_ingest_v1:*` keys for the
+/// same physical transcript. Synchronizing sibling prefix entries atomically
+/// ensures a targeted `--watch-once <path> --reconcile-sources` clears the
+/// stale receipt ordinary runs check (and vice versa) while never falsely
+/// authorizing reuse under a different scan context.
+pub(super) struct ReconciledPrefixSiblingTarget {
+    committed_key: String,
+    provider: crate::connectors::codex::StablePrefixProvider,
+    raw_source_path: PathBuf,
+    canonical_source_path: Option<PathBuf>,
+    source_origin_remote: bool,
+    observation: serde_json::Value,
+}
+
+impl ReconciledPrefixSiblingTarget {
+    pub(super) fn from_entry(
+        entry: &crate::storage::sqlite::SourceIngestLedgerEntry,
+    ) -> Result<Option<Self>> {
+        let observation: serde_json::Value = serde_json::from_str(&entry.observation)?;
+        let Some(receipt) = crate::connectors::codex::observation_receipt(&observation)? else {
+            return Ok(None);
+        };
+        if receipt.partial {
+            return Ok(None);
+        }
+        let canonical_source_path = dunce::canonicalize(&receipt.source_path).ok();
+        let source_origin_remote = observation["source_origin_remote"]
+            .as_bool()
+            .unwrap_or(false);
+        Ok(Some(Self {
+            committed_key: entry.key.clone(),
+            provider: receipt.provider,
+            raw_source_path: receipt.source_path,
+            canonical_source_path,
+            source_origin_remote,
+            observation,
+        }))
+    }
+}
+
+fn build_invalidated_sibling_prefix_observation(
+    existing: &serde_json::Value,
+    existing_receipt: &crate::connectors::codex::StablePrefixReceipt,
+    reconciled: &serde_json::Value,
+) -> Result<Option<String>> {
+    let obs_key = existing_receipt.provider.observation_key();
+    let mut updated = reconciled.clone();
+    let Some(updated_obj) = updated.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(receipt_obj) = updated_obj
+        .get_mut(obs_key)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    // Preserve the sibling entry's path spelling (for example symlinked or
+    // /var vs /private/var roots) so `receipt.source_path == source.source_path`
+    // passes when that scan mode revisits the file.
+    receipt_obj.insert(
+        "source_path".to_string(),
+        serde_json::to_value(&existing_receipt.source_path)?,
+    );
+    if let Some(existing_primary_path) = existing
+        .get("primary")
+        .and_then(|primary| primary.get("path"))
+        .cloned()
+        && let Some(primary_obj) = updated_obj
+            .get_mut("primary")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        primary_obj.insert("path".to_string(), existing_primary_path);
+    }
+    // Keep publication_invalidated=true so the sibling scan context re-parses
+    // under its own contract/rewrites rather than blindly reusing, while
+    // advancing its stored prefix proof to the freshly reconciled bytes (and
+    // continuing to reject any later rewrite).
+    updated_obj.insert(
+        "publication_invalidated".to_string(),
+        serde_json::Value::Bool(true),
+    );
+    updated_obj.insert(
+        "watch_published".to_string(),
+        serde_json::Value::Bool(false),
+    );
+    let encoded = serde_json::to_string(&updated)?;
+    if encoded.len() > MAX_CODEX_PREFIX_OBSERVATION_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(encoded))
+}
+
+pub(super) fn sync_reconciled_sibling_prefix_entries_in_tx(
+    tx: &mut crate::franken_sync::compat::Transaction<'_>,
+    reconciled: &[ReconciledPrefixSiblingTarget],
+) -> Result<usize> {
+    if reconciled.is_empty() {
+        return Ok(0);
+    }
+    let committed_keys: HashSet<&str> = reconciled
+        .iter()
+        .map(|target| target.committed_key.as_str())
+        .collect();
+    let mut by_raw: HashMap<(&'static str, PathBuf, bool), usize> =
+        HashMap::with_capacity(reconciled.len());
+    let mut by_canonical: HashMap<(&'static str, PathBuf, bool), usize> =
+        HashMap::with_capacity(reconciled.len());
+    for (idx, target) in reconciled.iter().enumerate() {
+        by_raw.insert(
+            (
+                target.provider.slug(),
+                target.raw_source_path.clone(),
+                target.source_origin_remote,
+            ),
+            idx,
+        );
+        if let Some(canonical) = &target.canonical_source_path {
+            by_canonical.insert(
+                (
+                    target.provider.slug(),
+                    canonical.clone(),
+                    target.source_origin_remote,
+                ),
+                idx,
+            );
+        }
+    }
+
+    let mut updates: Vec<(String, String)> = Vec::new();
+    let mut cursor = "source_ingest_v1:".to_owned();
+    let max_bytes = i64::try_from(MAX_CODEX_PREFIX_OBSERVATION_BYTES)?;
+    loop {
+        let page: Vec<(String, String)> = tx.query_map_collect(
+            "SELECT key, value FROM meta \
+             WHERE key > ?1 AND key < 'source_ingest_v1;' \
+               AND typeof(value) = 'text' \
+               AND length(CAST(value AS BLOB)) <= ?2 \
+             ORDER BY key LIMIT 256",
+            &[
+                ParamValue::from(cursor.as_str()),
+                ParamValue::from(max_bytes),
+            ],
+            |row| Ok((row.get_typed::<String>(0)?, row.get_typed::<String>(1)?)),
+        )?;
+        let Some((last_key, _)) = page.last() else {
+            break;
+        };
+        anyhow::ensure!(
+            last_key > &cursor,
+            "reconciled sibling source-ledger scan cursor did not advance"
+        );
+        cursor = last_key.clone();
+        for (key, value) in page {
+            if committed_keys.contains(key.as_str()) {
+                continue;
+            }
+            let Ok(existing_json) = serde_json::from_str::<serde_json::Value>(&value) else {
+                continue;
+            };
+            let Ok(Some(existing_receipt)) =
+                crate::connectors::codex::observation_receipt(&existing_json)
+            else {
+                continue;
+            };
+            let existing_remote = existing_json["source_origin_remote"]
+                .as_bool()
+                .unwrap_or(false);
+            let target_idx = by_raw
+                .get(&(
+                    existing_receipt.provider.slug(),
+                    existing_receipt.source_path.clone(),
+                    existing_remote,
+                ))
+                .copied()
+                .or_else(|| {
+                    if by_canonical.is_empty() {
+                        return None;
+                    }
+                    let canonical = dunce::canonicalize(&existing_receipt.source_path).ok()?;
+                    by_canonical
+                        .get(&(existing_receipt.provider.slug(), canonical, existing_remote))
+                        .copied()
+                });
+            let Some(target) = target_idx.map(|idx| &reconciled[idx]) else {
+                continue;
+            };
+            let Some(updated) = build_invalidated_sibling_prefix_observation(
+                &existing_json,
+                &existing_receipt,
+                &target.observation,
+            )?
+            else {
+                continue;
+            };
+            updates.push((key, updated));
+        }
+    }
+    for (key, value) in &updates {
+        tx.execute_compat(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            &[
+                ParamValue::from(key.as_str()),
+                ParamValue::from(value.as_str()),
+            ],
+        )?;
+    }
+    Ok(updates.len())
 }
 
 fn bounded_rebuild_prefix_observation(observation: &str) -> Result<Option<String>> {
@@ -16893,6 +17111,18 @@ where
                         .first()
                         .map_or(ctx.data_dir.as_path(), |root| root.path.as_path());
                     ingest_diagnostics.observe_connector_scan_error(scanned_root, &e);
+                    let mut deferred_reconciliation_paths = Vec::new();
+                    crate::connectors::codex::for_each_source_failure(&e, |path, reason| {
+                        if reason == crate::connectors::codex::SourceFailureReason::SourceChanged {
+                            deferred_reconciliation_paths.push(path.to_path_buf());
+                        }
+                    });
+                    if !deferred_reconciliation_paths.is_empty() {
+                        let _ = tx.send(IndexMessage::DeferredReconciliation {
+                            connector_name: name,
+                            sources: deferred_reconciliation_paths,
+                        });
+                    }
                     tracing::warn!(connector = name, "local scan failed: {}", e);
                     let _ = tx.send(IndexMessage::ScanError {
                         connector_name: name,
@@ -17071,6 +17301,18 @@ where
                     }
                     scan_succeeded = false;
                     ingest_diagnostics.observe_connector_scan_error(&root.path, &e);
+                    let mut deferred_reconciliation_paths = Vec::new();
+                    crate::connectors::codex::for_each_source_failure(&e, |path, reason| {
+                        if reason == crate::connectors::codex::SourceFailureReason::SourceChanged {
+                            deferred_reconciliation_paths.push(path.to_path_buf());
+                        }
+                    });
+                    if !deferred_reconciliation_paths.is_empty() {
+                        let _ = tx.send(IndexMessage::DeferredReconciliation {
+                            connector_name: name,
+                            sources: deferred_reconciliation_paths,
+                        });
+                    }
                     tracing::warn!(
                         connector = name,
                         root = %root.path.display(),
@@ -17415,6 +17657,7 @@ fn run_streaming_consumer(
     let mut canonically_refused_connectors = BTreeSet::new();
     let mut deferred_reconciliation_by_connector: HashMap<String, BTreeSet<PathBuf>> =
         HashMap::new();
+    let mut reconciled_prefix_targets: Vec<ReconciledPrefixSiblingTarget> = Vec::new();
     let mut partial_scan_connectors = BTreeSet::new();
     let source_commit_limit = dotenvy::var("CASS_INDEX_MAX_SOURCE_COMMITS")
         .ok()
@@ -17827,7 +18070,7 @@ fn run_streaming_consumer(
                                 stats.deferred_reconciliation = connector_deferred.len();
                                 stats.deferred_reconciliation_sample = connector_deferred
                                     .iter()
-                                    .take(DEFERRED_ACTIVE_SOURCE_SAMPLE)
+                                    .take(DEFERRED_RECONCILIATION_SAMPLE)
                                     .map(|path| path.display().to_string())
                                     .collect();
                                 if stats.error.is_none() {
@@ -17890,6 +18133,12 @@ fn run_streaming_consumer(
                     commit_pacer.commit(t_index.as_deref_mut());
                 }
                 if completion_written {
+                    if crate::storage::sqlite::source_prefix_reconciliation_authorized()
+                        && let Some(target) =
+                            ReconciledPrefixSiblingTarget::from_entry(&completion)?
+                    {
+                        reconciled_prefix_targets.push(target);
+                    }
                     tracing::info!(
                         connector = connector_name,
                         conversations = count,
@@ -17903,20 +18152,49 @@ fn run_streaming_consumer(
                     }
                 }
             }
-            Ok(IndexMessage::ScanError {
+            Ok(IndexMessage::DeferredReconciliation {
                 connector_name,
-                error,
+                sources,
             }) => {
-                ingest_outcome.scan_had_errors = true;
-                failed_scan_connectors.insert(connector_name.to_string());
-                // Record error in connector stats
+                let connector_deferred = deferred_reconciliation_by_connector
+                    .entry(connector_name.to_string())
+                    .or_default();
+                connector_deferred.extend(sources);
                 let stats = connector_stats
                     .entry(connector_name.to_string())
                     .or_insert_with(|| ConnectorStats {
                         name: connector_name.to_string(),
                         ..Default::default()
                     });
-                stats.error = Some(error.clone());
+                stats.deferred_reconciliation = connector_deferred.len();
+                stats.deferred_reconciliation_sample = connector_deferred
+                    .iter()
+                    .take(DEFERRED_RECONCILIATION_SAMPLE)
+                    .map(|path| path.display().to_string())
+                    .collect();
+            }
+            Ok(IndexMessage::ScanError {
+                connector_name,
+                error,
+            }) => {
+                ingest_outcome.scan_had_errors = true;
+                failed_scan_connectors.insert(connector_name.to_string());
+                // Record error in connector stats without silently dropping
+                // earlier scan/reconciliation failures on the same connector.
+                let stats = connector_stats
+                    .entry(connector_name.to_string())
+                    .or_insert_with(|| ConnectorStats {
+                        name: connector_name.to_string(),
+                        ..Default::default()
+                    });
+                match &mut stats.error {
+                    Some(existing) if !existing.contains(&error) => {
+                        existing.push_str("; ");
+                        existing.push_str(&error);
+                    }
+                    Some(_) => {}
+                    None => stats.error = Some(error.clone()),
+                }
 
                 tracing::warn!(
                     connector = connector_name,
@@ -18016,6 +18294,21 @@ fn run_streaming_consumer(
         }
     }
 
+    if !reconciled_prefix_targets.is_empty() {
+        persist::with_ephemeral_writer(
+            storage,
+            defer_streaming_checkpoints,
+            "synchronizing reconciled sibling source-ledger receipts",
+            |writer| {
+                use crate::franken_sync::compat::TransactionExt;
+                let mut tx = writer.raw().transaction()?;
+                sync_reconciled_sibling_prefix_entries_in_tx(&mut tx, &reconciled_prefix_targets)?;
+                tx.commit()?;
+                Ok(())
+            },
+        )?;
+    }
+
     // Final commit to ensure all data is persisted
     if let Some(t_index) = t_index
         && !ingest_outcome.lexical_update_deferred
@@ -18062,7 +18355,7 @@ fn run_streaming_consumer(
         stats.deferred_reconciliation_sources = all_deferred_reconciliation.len();
         stats.deferred_reconciliation_source_sample = all_deferred_reconciliation
             .iter()
-            .take(DEFERRED_ACTIVE_SOURCE_SAMPLE)
+            .take(DEFERRED_RECONCILIATION_SAMPLE)
             .map(|path| path.display().to_string())
             .collect();
         stats.lexical_update_deferred |= ingest_outcome.lexical_update_deferred;

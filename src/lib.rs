@@ -118944,12 +118944,17 @@ fn run_index_with_data(
                     retryable: true,
                 };
             }
-            if e.downcast_ref::<indexer::ConnectorScanFailure>().is_some()
-                && let Err(error) = index_result::require_complete_scan(true, &[])
-            {
-                // The source error and its path remain in connector stats.
-                // A project named "busy" is not canonical-storage contention.
-                return error;
+            if e.downcast_ref::<indexer::ConnectorScanFailure>().is_some() {
+                let connectors = index_progress
+                    .stats
+                    .lock()
+                    .map(|stats| stats.connectors.clone())
+                    .unwrap_or_default();
+                if let Err(error) = index_result::require_complete_scan(true, &connectors) {
+                    // The source error and its path remain in connector stats.
+                    // A project named "busy" is not canonical-storage contention.
+                    return error;
+                }
             }
             let chain = e
                 .chain()

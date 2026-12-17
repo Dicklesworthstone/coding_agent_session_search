@@ -149,7 +149,7 @@ impl SourceAdmissionFailures {
 
     pub(crate) fn finish(self, scan_result: Result<()>) -> Result<()> {
         let Failures {
-            report,
+            mut report,
             budgets,
             first_error,
         } = self.0;
@@ -159,12 +159,40 @@ impl SourceAdmissionFailures {
         // Preserve the existing error's typed causes, including terminal
         // consumer failures, while adding a distinct report type so the
         // visitor can still see the parser's own source-failure report.
+        // When the inner scan already produced an AdmissionFailureReport
+        // (for example parser-level prefix rejections alongside host-level
+        // prior-receipt rejections, GH #616), merge its bounded failed_sources
+        // into the outer report so `for_each_source_failure` and the summary
+        // never drop inner source paths.
         // Budget-only refusals intentionally have no first_error; they still
         // make this admission incomplete and must retain their typed evidence.
-        let error = scan_result
-            .err()
-            .or(first_error)
-            .unwrap_or_else(|| budgets.into());
+        let error = match scan_result {
+            Err(inner) => {
+                if let Some(inner_report) = inner.downcast_ref::<AdmissionFailureReport>() {
+                    for failed in &inner_report.0.failed_sources {
+                        report.failed_source_count = report.failed_source_count.saturating_add(1);
+                        if report.failed_sources.len() < MAX_REJECTION_SAMPLES {
+                            report.failed_sources.push(FailedSource {
+                                source_path: failed.source_path.clone(),
+                                reason: failed.reason,
+                                path: failed.path.clone(),
+                            });
+                        } else {
+                            report.omitted_source_count =
+                                report.omitted_source_count.saturating_add(1);
+                        }
+                    }
+                    report.failed_source_count = report
+                        .failed_source_count
+                        .saturating_add(inner_report.0.omitted_source_count);
+                    report.omitted_source_count = report
+                        .omitted_source_count
+                        .saturating_add(inner_report.0.omitted_source_count);
+                }
+                inner
+            }
+            Ok(()) => first_error.unwrap_or_else(|| budgets.into()),
+        };
         Err(error.context(AdmissionFailureReport(report)))
     }
 }
