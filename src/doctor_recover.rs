@@ -141,11 +141,40 @@ fn is_fts5_shadow_open_corruption_error(err: &anyhow::Error) -> bool {
 /// doctor now says so explicitly and routes to the raw-mirror recovery path
 /// instead of repeating the refusal.
 pub(crate) fn is_fts_shadow_schema_level_open_failure(err: &anyhow::Error) -> bool {
-    let rendered = format!("{err:#}");
-    rendered.contains("fts_messages")
-        && (rendered.contains("missing implicit autoindex slot")
-            || (rendered.contains("database disk image is malformed")
-                && rendered.contains("sqlite_master")))
+    // Outer context can name a directory called fts_messages. Never treat
+    // that as a table name or suggest rebuilding a different virtual table.
+    let rendered = err.root_cause().to_string();
+    if rendered.contains("conflicting virtual-table entries") {
+        return crate::storage::sqlite::conflicting_fts_schema(err);
+    }
+    rendered.split('`').skip(1).step_by(2).any(|name| {
+        matches!(
+            name,
+            "fts_messages"
+                | "fts_messages_config"
+                | "fts_messages_data"
+                | "fts_messages_idx"
+                | "fts_messages_docsize"
+                | "fts_messages_content"
+        )
+    }) && (rendered.contains("missing implicit autoindex slot")
+        || (rendered.contains("database disk image is malformed")
+            && rendered.contains("sqlite_master")))
+}
+
+pub(crate) const FTS_INSPECTION_HINT: &str = "Preserve the complete archive bundle. Inspect a copy with 'cass doctor --rebuild-canonical-fts --dry-run --json' before attempting repair.";
+
+pub(crate) fn schema_repair_required(surface: &str, db: &Path, error: &anyhow::Error) -> CliError {
+    CliError {
+        code: 13,
+        kind: "schema-repair-required",
+        message: format!(
+            "The derived FTS5 catalog prevented {surface} from reading {} ({error:#})",
+            db.display()
+        ),
+        hint: Some(FTS_INSPECTION_HINT.into()),
+        retryable: false,
+    }
 }
 
 /// Whether the pinned frankensqlite's deferred-FTS5 repair open accepts an
@@ -413,22 +442,11 @@ pub fn run_doctor_recover_from_archive(
         ));
     }
 
-    // The recovery source may be the only copy. Ordinary readonly admission
-    // can repair the catalog or checkpoint a WAL before returning a reader.
+    // The recovery source may be the only copy. Even a WAL checkpoint or
+    // lock-file creation is inappropriate on the source bundle.
     let storage = FrankenStorage::open_strict_readonly(&db_path).map_err(|e| {
         if is_fts_shadow_schema_level_open_failure(&e) {
-            return CliError {
-                code: 13,
-                kind: "schema-repair-required",
-                message: format!(
-                    "The derived FTS5 catalog prevented a read-only export of {} ({e:#})",
-                    db_path.display()
-                ),
-                hint: Some(
-                    "Preserve the complete archive bundle. Inspect a copy with 'cass doctor --rebuild-canonical-fts --dry-run --json' before attempting repair.".into(),
-                ),
-                retryable: false,
-            };
+            return schema_repair_required("archive export", &db_path, &e);
         }
         storage_error(
             format!(
@@ -882,14 +900,47 @@ pub fn run_doctor_rebuild_canonical_fts(
     };
 
     let storage_open = if dry_run {
-        // A preview must observe even a broken catalog as-is. The ordinary
-        // reader can deduplicate exactly the rows we are trying to inspect.
+        // Observe the original bundle without creating locks or repairing WAL state.
         FrankenStorage::open_strict_readonly(&db_path)
     } else {
         FrankenStorage::open_existing_schema_only_for_fts_repair(&db_path)
     };
     let storage = match storage_open {
         Ok(storage) => storage,
+        Err(error) if error.is::<crate::storage::sqlite::MissingSqlite3>() => {
+            return Err(CliError {
+                code: 13,
+                kind: "missing-dependency",
+                message: format!("{error:#}"),
+                hint: Some("Install the sqlite3 command-line tool and retry the repair.".into()),
+                retryable: false,
+            });
+        }
+        Err(error) if crate::storage::sqlite::conflicting_fts_schema(&error) => {
+            // The engine rejects duplicate definitions before shadow hydration.
+            // A deferred open cannot fix this by dropping the shadow.
+            if !dry_run {
+                return Err(storage_error(
+                    format!("The duplicate FTS5 catalog could not be resolved ({error:#})"),
+                    Some("Preserve the archive bundle and inspect the conflicting definitions."),
+                ));
+            }
+            if structured_format.is_some() {
+                print_json(&serde_json::json!({
+                    "surface": "doctor_rebuild_canonical_fts_dry_run",
+                    "dry_run": true,
+                    "status": "conflicting_fts_schema",
+                    "planned_action": "deduplicate_fts_schema_then_check_parity",
+                    "requires": ["sqlite3"],
+                    "detail": format!("{error:#}"),
+                }))?;
+            } else {
+                println!(
+                    "Conflicting fts_messages definitions. With --yes, cass uses sqlite3 to remove the duplicate before checking FTS5 parity. Preserve the archive bundle first."
+                );
+            }
+            return Ok(());
+        }
         // #368 defect 3 / #434 defect 2: the FTS5 shadow is corrupt enough that
         // the archive cannot be opened normally (the schema reload decodes the
         // corrupt %_data, or refuses a shadow object's sqlite_master state).

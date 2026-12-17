@@ -20566,6 +20566,9 @@ fn open_franken_cli_read_db(
         busy_timeout,
     ) {
         Ok(storage) => storage.into_raw(),
+        Err(err) if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) => {
+            return Err(doctor_recover::schema_repair_required(reason, &path, &err));
+        }
         Err(err) => {
             let readonly_retryable = crate::storage::sqlite::retryable_franken_anyhow(&err);
             match crate::storage::sqlite::open_franken_raw_readonly_connection_with_timeout(
@@ -20573,6 +20576,9 @@ fn open_franken_cli_read_db(
                 busy_timeout,
             ) {
                 Ok(conn) => conn,
+                Err(err) if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) => {
+                    return Err(doctor_recover::schema_repair_required(reason, &path, &err));
+                }
                 Err(raw_readonly_err) => {
                     let raw_readonly_retryable =
                         crate::storage::sqlite::retryable_franken_anyhow(&raw_readonly_err);
@@ -20660,6 +20666,9 @@ fn open_franken_cli_owner_read_db(
         busy_timeout,
     )
     .map_err(|err| {
+        if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) {
+            return doctor_recover::schema_repair_required(reason, &path, &err);
+        }
         let retryable = crate::storage::sqlite::retryable_franken_anyhow(&err);
         let message = format!(
             "Failed to open {reason} database at {}: dedicated-owner readonly open failed ({err})",
@@ -23582,8 +23591,7 @@ pub(crate) fn bounded_canonical_db_corruption_probe(
             // FTS catalog, not the archive's data. The writable open that
             // follows deduplicates them (dedupe_conflicting_fts_schema_rows_
             // via_sqlite3), so refusing here would block the repair.
-            if lower.contains("conflicting virtual-table entries") && lower.contains("fts_messages")
-            {
+            if crate::storage::sqlite::conflicting_fts_schema(&err) {
                 return None;
             }
             (lower.contains("malformed")
@@ -23669,6 +23677,12 @@ fn state_db_strict_open_error_message(
     }
     if retryable {
         return base;
+    }
+    if crate::storage::sqlite::conflicting_fts_schema(err) {
+        return format!(
+            "{base}. The archive has conflicting fts_messages definitions. This read left them unchanged. {}",
+            doctor_recover::FTS_INSPECTION_HINT
+        );
     }
     // GH #503: the #434 shape. The strict open rejects only the derived
     // fts_messages shadow's catalog (a legacy shape older cass wrote); the
@@ -23965,6 +23979,18 @@ fn probe_state_db_strict_worker(
             Ok(conn) => conn,
             Err(err) => {
                 let retryable = crate::storage::sqlite::retryable_franken_anyhow(&err);
+                if doctor_recover::is_fts_shadow_schema_level_open_failure(&err) {
+                    // Neither version marker nor either row count could be
+                    // read. Explain the refusal using the existing preflight.
+                    snapshot.schema = Some(ArchiveSchemaPreflight {
+                        status: "unverified",
+                        next_action: Some(doctor_recover::FTS_INSPECTION_HINT),
+                        meta_version: None,
+                        migration_version: None,
+                        supported_version: crate::storage::sqlite::CURRENT_SCHEMA_VERSION,
+                    });
+                    snapshot.counts_skipped = true;
+                }
                 snapshot.open_error = Some(state_db_strict_open_error_message(
                     db_path, reason, &err, retryable,
                 ));
@@ -26803,6 +26829,26 @@ fn readiness_recommended_commands(
                     "errors",
                     "recommended_commands",
                 ],
+                retry_after_ms: None,
+            },
+        ));
+        return commands;
+    }
+
+    if recommended_action == Some(doctor_recover::FTS_INSPECTION_HINT) {
+        commands.push(readiness_command_recommendation(
+            ReadinessCommandRecommendation {
+                id: "inspect-fts-schema",
+                command: cass_dataset_command(
+                    data_dir,
+                    db_path,
+                    &["doctor", "--rebuild-canonical-fts", "--dry-run", "--json"],
+                ),
+                purpose: "Inspect the derived FTS5 catalog without writing to the archive.",
+                safety: "read-only",
+                run_when: "The archive open reported schema-repair-required.",
+                success_signal: "The preview reports the planned action.",
+                parse_fields: &["status", "planned_action"],
                 retry_after_ms: None,
             },
         ));
@@ -91731,6 +91777,7 @@ fn gather_projection_signals_from_state(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if !open_retryable
+        && archive_schema_action(state) != Some(doctor_recover::FTS_INSPECTION_HINT)
         && let Some(err) = state
             .pointer("/database/open_error")
             .and_then(serde_json::Value::as_str)
@@ -92243,6 +92290,8 @@ fn run_status(
         Some(cass_not_initialized_recommended_action())
     } else if !db_exists {
         Some("Run 'cass index --full' to create the database".to_string())
+    } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
+        Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
     } else if !db_available {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database".to_string())
     } else if ingest_quarantine_critical {
@@ -93802,6 +93851,8 @@ fn run_health(
         Some(CANONICAL_ARCHIVE_CORRUPT_RECOMMENDED_ACTION.to_string())
     } else if not_initialized {
         Some(cass_not_initialized_recommended_action())
+    } else if archive_schema_action(&state) == Some(doctor_recover::FTS_INSPECTION_HINT) {
+        Some(doctor_recover::FTS_INSPECTION_HINT.to_string())
     } else if db_degraded {
         Some("Run 'cass doctor check --json' before any repair; indexing will not replace an unreadable canonical database.".to_string())
     } else if ingest_quarantine_critical {

@@ -3384,22 +3384,22 @@ enum ReadonlyRebuildBoundary {
     ArchiveWrite,
 }
 
-/// Only these typed failures identify derived state that the ordinary reader
-/// is allowed to repair. In particular, a malformed archive must still fail a
+/// Only these typed failures identify derived state that an admitted
+/// writer may repair. In particular, a malformed archive must still fail a
 /// search-triggered probe before it creates maintenance artifacts (GH #436).
 fn readonly_rebuild_needs_archive_recovery(db_path: &Path, error: &anyhow::Error) -> bool {
     use crate::franken_sync::FrankenError;
 
-    let Some(error) = error
+    let Some(engine_error) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<FrankenError>())
     else {
         return false;
     };
-    match error {
+    match engine_error {
         FrankenError::BusyRecovery => true,
-        FrankenError::DatabaseCorrupt { detail } => {
-            detail.contains("conflicting virtual-table entries") && detail.contains("fts_messages")
+        FrankenError::DatabaseCorrupt { .. } => {
+            crate::storage::sqlite::conflicting_fts_schema(error)
         }
         FrankenError::CannotOpen { .. } => {
             let Ok(canonical_db_path) = archive_lease::canonical_database_path(db_path) else {
@@ -3428,7 +3428,7 @@ fn open_readonly_rebuild_storage(
         Err(error) if readonly_rebuild_needs_archive_recovery(db_path, &error) => {
             before_recovery()?;
             let canonical_db_path = archive_lease::canonical_database_path(db_path)?;
-            FrankenStorage::open_readonly(&canonical_db_path).with_context(|| {
+            FrankenStorage::open_rebuild_reader_after_writer_admission(&canonical_db_path).with_context(|| {
                 format!(
                     "opening canonical rebuild reader after admitted recovery for {} (strict read: {error:#})",
                     db_path.display()
@@ -70531,6 +70531,12 @@ mod tests {
             FrankenError::DatabaseCorrupt {
                 detail: "conflicting virtual-table entries for another_table".into(),
             },
+            FrankenError::DatabaseCorrupt {
+                detail: "sqlite_master contains conflicting virtual-table entries for `fts_messages_old` and `fts_messages_old`".into(),
+            },
+            FrankenError::DatabaseCorrupt {
+                detail: "conflicting virtual-table entries for fts_messages".into(),
+            },
             FrankenError::NotADatabase {
                 path: db_path.clone(),
             },
@@ -70543,7 +70549,7 @@ mod tests {
         assert!(readonly_rebuild_needs_archive_recovery(
             &db_path,
             &FrankenError::DatabaseCorrupt {
-                detail: "conflicting virtual-table entries for fts_messages".into(),
+                detail: "sqlite_master contains conflicting virtual-table entries for `fts_messages` and `fts_messages`".into(),
             }
             .into(),
         ));

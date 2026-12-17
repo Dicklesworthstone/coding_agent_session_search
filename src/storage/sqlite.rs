@@ -997,8 +997,7 @@ pub(crate) fn open_franken_raw_readonly_connection_with_timeout(
 ///
 /// This mirrors [`open_franken_raw_readonly_connection_with_timeout`]'s doctor
 /// lock, explicit WAL-index repair, bounded contention retry, and one-shot
-/// dirty-WAL recovery contract,
-/// and retains the canonical storage opener's duplicate-FTS-schema repair. It
+/// dirty-WAL recovery contract. It leaves schema repair to a writer and
 /// returns the thread-safe dispatch handle required by shared search clients.
 /// The worker creates, uses, closes, and drops the `!Send` raw connection on
 /// that same worker thread.
@@ -1014,7 +1013,6 @@ pub(crate) fn open_franken_async_readonly_connection_with_timeout(
     let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(4);
     let mut wal_recovery_attempted = false;
-    let mut duplicate_fts_repair_attempted = false;
     loop {
         let _doctor_guard = acquire_doctor_mutation_db_open_guard(path, timeout)?;
         match FrankenAsyncConnection::open_schema_only_with_wal_index_recovery_sync(&path_str)
@@ -1038,18 +1036,6 @@ pub(crate) fn open_franken_async_readonly_connection_with_timeout(
                 );
             }
             Err(err)
-                if !duplicate_fts_repair_attempted
-                    && format!("{err:#}").contains("conflicting virtual-table entries") =>
-            {
-                tracing::warn!(
-                    db = %path.display(),
-                    error = %err,
-                    "dedicated-owner readonly open found duplicate fts_messages schema rows; deduplicating through the sanctioned sqlite3 bridge"
-                );
-                dedupe_conflicting_fts_schema_rows_via_sqlite3(path)?;
-                duplicate_fts_repair_attempted = true;
-            }
-            Err(err)
                 if !wal_recovery_attempted && attempt_dirty_wal_recovery_checkpoint(path, &err) =>
             {
                 wal_recovery_attempted = true;
@@ -1061,8 +1047,7 @@ pub(crate) fn open_franken_async_readonly_connection_with_timeout(
 
 /// Open a dedicated-owner read connection without performing or preparing any
 /// repair. Unlike the ordinary read opener, this path never creates the doctor
-/// lock hierarchy, repairs the WAL index, deduplicates schema rows, or
-/// checkpoints a dirty WAL. It is
+/// lock hierarchy, repairs the WAL index, or checkpoints a dirty WAL. It is
 /// the storage seam for `search --no-maintenance`: an archive that requires
 /// recovery is reported as unavailable instead of being changed by a read.
 pub(crate) fn open_franken_async_strict_readonly_connection_with_timeout(
@@ -1152,6 +1137,14 @@ pub(crate) fn retryable_storage_error_message(message: &str) -> bool {
 }
 
 pub(crate) fn retryable_franken_anyhow(err: &anyhow::Error) -> bool {
+    // A database path in an outer context can contain "busy" or "locked".
+    // Never mask a definitive catalog refusal as transient contention.
+    if matches!(
+        err.downcast_ref::<crate::franken_sync::FrankenError>(),
+        Some(crate::franken_sync::FrankenError::DatabaseCorrupt { .. })
+    ) {
+        return false;
+    }
     err.chain().any(|cause| {
         cause
             .downcast_ref::<crate::franken_sync::FrankenError>()
@@ -1225,7 +1218,14 @@ pub(crate) fn attempt_dirty_wal_recovery_checkpoint(
     db_path: &Path,
     original_err: &anyhow::Error,
 ) -> bool {
-    if retryable_franken_anyhow(original_err) {
+    // A WAL alongside a malformed schema is not evidence that a checkpoint
+    // will make the schema readable. In particular, a rejected duplicate
+    // virtual table must never cause a read-write reopen from a reader.
+    if matches!(
+        original_err.downcast_ref::<crate::franken_sync::FrankenError>(),
+        Some(crate::franken_sync::FrankenError::DatabaseCorrupt { .. })
+    ) || retryable_franken_anyhow(original_err)
+    {
         return false;
     }
     // Never let the recovery write-open CREATE a database: a stray `-wal`
@@ -2282,45 +2282,63 @@ pub(crate) fn validate_fts_messages_integrity_for_async_connection(
     )
 }
 
-/// Remove historical duplicate `fts_messages` rows from `sqlite_master`,
-/// keeping the earliest (canonical) row.
-///
-/// fsqlite 0.3.x refuses to open a database whose sqlite_master carries the
-/// pre-fix duplicate `fts_messages` virtual-table row ("conflicting
-/// virtual-table entries"), so this repair must run before the engine open.
-/// writable_schema WRITES are the one documented operation frankensqlite does
-/// not support (AGENTS.md: "PRAGMA writable_schema: Not supported for write
-/// operations"), so the surgery shells to the `sqlite3` CLI — the same
-/// production pattern `scrub_staged_derived_fts_metadata_via_sqlite3` uses
-/// for staged-seed sqlite_master repair.
+/// Match the engine's two catalog identifiers, never a database pathname
+/// or a similarly named virtual table in a rendered error chain.
+pub(crate) fn conflicting_fts_schema(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<crate::franken_sync::FrankenError>(),
+        Some(crate::franken_sync::FrankenError::DatabaseCorrupt { detail })
+            if detail == "sqlite_master contains conflicting virtual-table entries for `fts_messages` and `fts_messages`"
+    )
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{0} needs the sqlite3 command-line tool, which is not installed or not on PATH. Install sqlite3 and retry."
+)]
+pub(crate) struct MissingSqlite3(String);
+
 /// Error for a failed launch of the external `sqlite3` CLI. A host without it
 /// (Windows by default, minimal containers) used to see only "No such file or
 /// directory"; say which tool is missing and what needed it (2l1b0.65).
 fn sqlite3_cli_launch_error(error: std::io::Error, action: &str) -> anyhow::Error {
     if error.kind() == std::io::ErrorKind::NotFound {
-        anyhow::anyhow!(
-            "{action} needs the sqlite3 command-line tool, which is not installed or not on \
-             PATH; install sqlite3 and retry"
-        )
+        MissingSqlite3(action.to_owned()).into()
     } else {
         anyhow::Error::new(error).context(format!("launching sqlite3 for {action}"))
     }
 }
 
-pub(crate) fn dedupe_conflicting_fts_schema_rows_via_sqlite3(db_path: &Path) -> Result<()> {
+/// A writable open may repair older duplicate `fts_messages` definitions.
+/// Keep the materialized root if present, or the earliest of two rootless
+/// rows. Never strand a live B-tree by discarding a positive root page.
+/// The pinned engine cannot edit sqlite_master.
+fn dedupe_conflicting_fts_schema_rows_via_sqlite3(db_path: &Path) -> Result<()> {
     let dedupe_sql = "PRAGMA writable_schema = ON;
          DELETE FROM sqlite_master
           WHERE type = 'table'
             AND name = 'fts_messages'
-            AND rowid NOT IN (
-                SELECT MIN(rowid) FROM sqlite_master
-                 WHERE type = 'table' AND name = 'fts_messages'
+            AND rootpage = 0
+            AND 2 = (SELECT COUNT(*) FROM sqlite_master WHERE name = 'fts_messages')
+            AND 2 = (
+                SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'fts_messages' AND tbl_name = name
+                   AND rootpage >= 0 AND lower(sql) LIKE '%using fts5(%'
+            )
+            AND rowid = (
+                SELECT MAX(rowid) FROM sqlite_master
+                 WHERE name = 'fts_messages' AND rootpage = 0
             );
+         SELECT changes();
          PRAGMA writable_schema = OFF;";
 
     let run_dedupe = |disable_defensive: bool| -> Result<std::process::Output> {
         let mut command = Command::new("sqlite3");
-        command.arg("-batch").arg(db_path);
+        // Never run a user's interactive initialization script on an archive.
+        let empty_init = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        command
+            .args(["-batch", "-bail", "-init", empty_init])
+            .arg(db_path);
         if disable_defensive {
             command.arg(".dbconfig defensive off");
         }
@@ -2343,27 +2361,31 @@ pub(crate) fn dedupe_conflicting_fts_schema_rows_via_sqlite3(db_path: &Path) -> 
         )
     };
 
-    let defensive_off_output = run_dedupe(true)?;
-    if defensive_off_output.status.success() {
-        tracing::info!(
-            db = %db_path.display(),
-            "removed duplicate fts_messages schema rows via sqlite3 bridge"
-        );
-        return Ok(());
-    }
-    let fallback_output = run_dedupe(false)?;
-    if !fallback_output.status.success() {
-        anyhow::bail!(
-            "sqlite3 duplicate fts schema-row repair failed for {}; defensive-off attempt {}; \
-             fallback without .dbconfig {}",
-            db_path.display(),
-            render_output(&defensive_off_output),
-            render_output(&fallback_output)
+    let first = run_dedupe(true)?;
+    let output = if first.status.success() {
+        first
+    } else {
+        let fallback = run_dedupe(false)?;
+        if !fallback.status.success() {
+            bail!(
+                "sqlite3 duplicate fts schema-row repair failed for {}; defensive-off attempt {}; \
+                 fallback without .dbconfig {}",
+                db_path.display(),
+                render_output(&first),
+                render_output(&fallback)
+            );
+        }
+        fallback
+    };
+    if String::from_utf8_lossy(&output.stdout).lines().last() != Some("1") {
+        bail!(
+            "refused ambiguous fts_messages catalog repair at {}: expected two FTS5 definitions with at least one rootless entry",
+            db_path.display()
         );
     }
     tracing::info!(
         db = %db_path.display(),
-        "removed duplicate fts_messages schema rows via sqlite3 bridge (defensive fallback)"
+        "removed one rootless duplicate fts_messages schema row"
     );
     Ok(())
 }
@@ -5617,6 +5639,27 @@ impl FrankenStorage {
         }
     }
 
+    /// Only a writable open may perform the legacy duplicate-row repair.
+    /// Recheck on this open under the doctor guard, since a prior read can
+    /// predate writer admission and describe a different archive.
+    fn open_existing_for_write(path: &Path) -> Result<FrankenConnection> {
+        let path_str = path.to_string_lossy();
+        match FrankenConnection::open_existing_schema_only(path_str.as_ref())
+            .map_err(anyhow::Error::new)
+        {
+            Err(error) if conflicting_fts_schema(&error) => {
+                tracing::warn!(
+                    db = %path.display(),
+                    "repairing duplicate fts_messages catalog rows on writable open"
+                );
+                dedupe_conflicting_fts_schema_rows_via_sqlite3(path)?;
+                FrankenConnection::open_existing_schema_only(path_str.as_ref())
+                    .context("reopening archive after duplicate FTS schema-row repair")
+            }
+            result => result,
+        }
+    }
+
     /// Open a frankensqlite connection, run migrations, and apply config.
     ///
     /// This initializes canonical schema state only. Derived fallback search
@@ -5628,7 +5671,6 @@ impl FrankenStorage {
                 .with_context(|| format!("creating db directory {}", parent.display()))?;
         }
 
-        let path_str = path.to_string_lossy().to_string();
         let _doctor_guard =
             acquire_doctor_mutation_db_open_guard(path, DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT)?;
         let existing_archive = match fs::metadata(path) {
@@ -5647,42 +5689,11 @@ impl FrankenStorage {
             // pager-backed; the compatibility `MemDatabase` is not hydrated
             // eagerly), so ordinary opens stay bounded on multi-gigabyte
             // archives.
-            match FrankenConnection::open_existing_schema_only(&path_str) {
-                Ok(conn) => conn,
-                // fsqlite 0.3.x validates sqlite_master at schema load and
-                // refuses the historical duplicate `fts_messages` row debris
-                // that 0.2.x tolerated (and that cass used to dedupe lazily in
-                // `ensure_search_fallback_fts_consistency`). Repair the
-                // duplicate rows through the rusqlite salvage bridge, then
-                // retry the open once.
-                Err(err)
-                    if err
-                        .to_string()
-                        .contains("conflicting virtual-table entries") =>
-                {
-                    tracing::warn!(
-                        db = %path.display(),
-                        error = %err,
-                        "frankensqlite refused open due to duplicate fts_messages \
-                         schema rows; deduplicating via sqlite3 bridge and retrying"
-                    );
-                    dedupe_conflicting_fts_schema_rows_via_sqlite3(path)?;
-                    FrankenConnection::open_existing_schema_only(&path_str).with_context(|| {
-                        format!(
-                            "opening existing frankensqlite db at {} after \
-                                 duplicate fts schema-row repair",
-                            path.display()
-                        )
-                    })?
-                }
-                Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("opening existing frankensqlite db at {}", path.display())
-                    });
-                }
-            }
+            Self::open_existing_for_write(path).with_context(|| {
+                format!("opening existing frankensqlite db at {}", path.display())
+            })?
         } else {
-            FrankenConnection::open(&path_str)
+            FrankenConnection::open(path.to_string_lossy())
                 .with_context(|| format!("creating frankensqlite db at {}", path.display()))?
         };
         #[cfg(debug_assertions)]
@@ -5709,10 +5720,9 @@ impl FrankenStorage {
     /// objects. The caller may inspect ordinary B-trees and mutate only the
     /// rebuildable FTS shadow under an explicit doctor repair contract.
     pub(crate) fn open_existing_schema_only_for_fts_repair(path: &Path) -> Result<Self> {
-        let path_str = path.to_string_lossy().to_string();
         let _doctor_guard =
             acquire_doctor_mutation_db_open_guard(path, DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT)?;
-        let conn = FrankenConnection::open_existing_schema_only(&path_str).with_context(|| {
+        let conn = Self::open_existing_for_write(path).with_context(|| {
             format!(
                 "opening existing frankensqlite db for FTS repair at {}",
                 path.display()
@@ -6032,6 +6042,24 @@ impl FrankenStorage {
         }
     }
 
+    /// The indexer has acquired archive writer admission after a failed
+    /// strict read. Return a reader even when recovery required a writer.
+    pub(crate) fn open_rebuild_reader_after_writer_admission(path: &Path) -> Result<Self> {
+        match Self::open_readonly(path) {
+            Err(error) if conflicting_fts_schema(&error) => {
+                let _guard = acquire_doctor_mutation_db_open_guard(
+                    path,
+                    DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT,
+                )?;
+                let mut writer = Self::open_existing_for_write(path)?;
+                close_franken_in_place_with_busy_retry(&mut writer, false)?;
+                drop(_guard);
+                Self::open_readonly(path)
+            }
+            result => result,
+        }
+    }
+
     /// Open read-only, allowing locked recovery of the derived WAL index.
     pub fn open_readonly(path: &Path) -> Result<Self> {
         Self::open_readonly_with_doctor_lock_timeout(path, DOCTOR_MUTATION_DB_OPEN_LOCK_TIMEOUT)
@@ -6054,22 +6082,6 @@ impl FrankenStorage {
                 .map_err(anyhow::Error::new)
         }) {
             Ok(conn) => conn,
-            // Same duplicate-fts_messages debris handling as the canonical
-            // open: fsqlite 0.3.x refuses the historical duplicate schema row
-            // at load. The dedupe is a sanctioned mutation from an ordinary
-            // read lane — it repairs sqlite_master metadata only (the lexical
-            // self-healing contract), then the readonly open is retried.
-            Err(err) if format!("{err:#}").contains("conflicting virtual-table entries") => {
-                tracing::warn!(
-                    db = %path.display(),
-                    error = %err,
-                    "frankensqlite refused readonly open due to duplicate \
-                     fts_messages schema rows; deduplicating via sqlite3 bridge"
-                );
-                dedupe_conflicting_fts_schema_rows_via_sqlite3(path)?;
-                FrankenConnection::open_schema_only_with_wal_index_recovery(&path_str)
-                    .map_err(anyhow::Error::new)?
-            }
             // gh #389: a hard (non-busy) readonly failure with a non-empty
             // `-wal` present is the unclean-shutdown dirty-WAL shape — the
             // readonly connection cannot write the wal-index it needs to
@@ -6100,7 +6112,7 @@ impl FrankenStorage {
     /// Open an archive for a strict non-mutating read.
     ///
     /// This deliberately omits the ordinary read opener's sanctioned recovery
-    /// writes (WAL-index repair, duplicate-FTS repair and dirty-WAL checkpoint)
+    /// writes (WAL-index repair and dirty-WAL checkpoint)
     /// and observes only an already-existing doctor lock. Callers must surface
     /// any recovery-required error and leave repair to an explicitly mutating
     /// command.
@@ -29422,6 +29434,7 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::NotFound),
             "recovering historical bundle /tmp/x",
         );
+        assert!(missing.is::<MissingSqlite3>());
         let message = format!("{missing:#}");
         assert!(
             message.contains("needs the sqlite3 command-line tool")
@@ -29433,6 +29446,7 @@ mod tests {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied),
             "importing recovered bundle /tmp/y",
         );
+        assert!(!denied.is::<MissingSqlite3>());
         let message = format!("{denied:#}");
         assert!(
             message.contains("launching sqlite3 for importing recovered bundle /tmp/y")
@@ -51761,9 +51775,26 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         assert_eq!(duplicate_rows, 2);
         drop(conn);
 
+        let before = fs::read(&db_path).expect("read conflicting catalog");
+        let budget = Duration::from_secs(5);
+        for result in [
+            FrankenStorage::open_readonly(&db_path).map(drop),
+            open_franken_async_readonly_connection_with_timeout(&db_path, budget).map(drop),
+            open_franken_raw_readonly_connection_with_timeout(&db_path, budget).map(drop),
+            FrankenStorage::open_strict_readonly(&db_path).map(drop),
+            open_franken_owner_strict_readonly_connection_with_timeout(&db_path, budget).map(drop),
+        ] {
+            let err = result.expect_err("only a writer can repair the conflicting catalog");
+            assert!(conflicting_fts_schema(&err), "{err:#}");
+            assert!(!retryable_franken_anyhow(&err));
+            assert!(fs::read(&db_path).is_ok_and(|after| after == before));
+        }
+
+        let reopened = FrankenStorage::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let mut owner_reader =
-            open_franken_async_readonly_connection_with_timeout(&db_path, Duration::from_secs(5))
-                .expect("dedicated-owner readonly open should repair duplicate FTS schema rows");
+            open_franken_async_readonly_connection_with_timeout(&db_path, budget)
+                .expect("dedicated-owner read after writable schema repair");
         let message_rows = owner_reader
             .query_sync("SELECT COUNT(*) FROM messages")
             .expect("canonical messages must remain readable after schema-row dedupe");
@@ -51776,8 +51807,6 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             .close_without_checkpoint_sync()
             .expect("dedicated-owner duplicate-schema probe should close cleanly");
 
-        let reopened = FrankenStorage::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         let generation_rows: Vec<String> = reopened
             .raw()
             .query_map_collect(
