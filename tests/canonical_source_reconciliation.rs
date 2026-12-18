@@ -453,6 +453,62 @@ fn gh593_migrated_archive_defers_with_diagnostics_avoids_rebuild_loop_and_reconc
         "{status_before}"
     );
 
+    // A preview must leave both the DB and any uncheckpointed receipts or
+    // watermarks in the WAL alone. Check the lexical checkpoint as well.
+    let fingerprints = || {
+        [
+            db_path.clone(),
+            data_dir.join("agent_search.db-wal"),
+            checkpoint_path.clone(),
+            manifest_path.clone(),
+        ]
+        .map(|path| match fs::read(&path) {
+            Ok(bytes) => Some(blake3::hash(&bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("read {}: {err}", path.display()),
+        })
+    };
+    let before = fingerprints();
+    assert!(before[0].is_some());
+    let (code, preview) = index_json(home, &["--full", "--reconcile-sources", "--dry-run"]);
+    assert_eq!(code, Some(0), "{preview}");
+    assert_eq!(fingerprints(), before);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["would_reconcile_sources"], 4);
+    let sources = preview["sources"].as_array().expect("preview sources");
+    assert_eq!(sources.len(), 4, "healthy source must be absent: {preview}");
+    for (path, connector, parsed) in [
+        (&claude_drift, "claude_code", 2),
+        (&codex_shorter, "codex", 1),
+        (&omp_drift, "omp", 2),
+        (&pi_drift, "pi_agent", 2),
+    ] {
+        let entry = sources
+            .iter()
+            .find(|row| row["source_path"] == path.to_str().unwrap())
+            .unwrap_or_else(|| panic!("missing {connector} in {preview}"));
+        assert_eq!(entry["connector"], connector);
+        assert_eq!(entry["archived_rows"], 2);
+        assert_eq!(entry["parsed_rows"], parsed);
+        assert_eq!(entry["unmatched_archived_messages"], 1);
+        assert_eq!(entry["proof_kind"], "stable_prefix");
+        assert_eq!(entry["would_reconcile"], true);
+    }
+    let (code, selected) = index_json(
+        home,
+        &[
+            "--watch-once",
+            codex_shorter.to_str().unwrap(),
+            "--reconcile-sources",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(code, Some(0), "{selected}");
+    assert_eq!(fingerprints(), before);
+    assert_eq!(selected["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["sources"][0]["connector"], "codex");
+    assert!(sources.contains(&selected["sources"][0]));
+
     // Step 3: Run ONE bulk reconciliation command (`cass index --full --reconcile-sources --json`).
     let reconciled_out = cass(home)
         .args([
@@ -481,6 +537,13 @@ fn gh593_migrated_archive_defers_with_diagnostics_avoids_rebuild_loop_and_reconc
         reconciled["indexing_stats"]["reconciled_sources"], 4,
         "{reconciled}"
     );
+    assert_eq!(
+        preview["would_reconcile_sources"],
+        reconciled["indexing_stats"]["reconciled_sources"]
+    );
+    let (code, clean) = index_json(home, &["--full", "--reconcile-sources", "--dry-run"]);
+    assert_eq!(code, Some(0), "{clean}");
+    assert_eq!(clean["sources"], json!([]), "{clean}");
     assert!(
         reconciled["indexing_stats"]
             .get("deferred_reconciliation_sources")
@@ -493,6 +556,11 @@ fn gh593_migrated_archive_defers_with_diagnostics_avoids_rebuild_loop_and_reconc
     {
         let storage = SqliteStorage::open_readonly(&db_path).expect("open ro");
         let healthy_path = claude_healthy.display().to_string();
+        for source in sources {
+            let id = source["conversation_id"].as_i64().unwrap();
+            let actual = storage.fetch_messages(id).expect("reconciled messages");
+            assert_eq!(source["parsed_rows"], actual.len(), "{source}");
+        }
         let healthy_ids_after: Vec<i64> = storage
             .raw()
             .query_map_collect(
@@ -735,6 +803,57 @@ fn gh593_watch_once_reconcile_and_negative_controls_fail_closed() {
         "partial capture must preserve prior canonical history"
     );
     assert_eq!(search_hits(home, "gh593_active_partial_turn0"), 0);
+}
+
+#[test]
+fn gh593_preview_counts_shifted_duplicates_and_reports_refused_compressed_rollouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = home.join(".codex/sessions/2026/08/01/rollout-preview.jsonl");
+    let sid = "codex-preview-593";
+    write_codex(&path, sid, &["old text", "repeat", "shifted", "repeat"]);
+    let (code, initial) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "{initial}");
+
+    write_codex(&path, sid, &["shifted", "repeat"]);
+    let args = ["--full", "--reconcile-sources", "--dry-run"];
+    let (code, preview) = index_json(home, &args);
+    assert_eq!(code, Some(0), "{preview}");
+    let row = &preview["sources"][0];
+    assert_eq!(row["archived_rows"], 4, "{preview}");
+    assert_eq!(row["parsed_rows"], 2);
+    assert_eq!(row["unmatched_archived_messages"], 2);
+    assert_eq!(row["would_reconcile"], true);
+    assert!(!preview.to_string().contains("old text"));
+    assert!(!preview.to_string().contains("shifted"));
+
+    let packed = path.with_extension("jsonl.zst");
+    let compressed = zstd::bulk::compress(&fs::read(&path).unwrap(), 3).unwrap();
+    fs::write(&packed, compressed).unwrap();
+    age_hours(&packed, 3);
+    fs::rename(&path, home.join("retained-original")).unwrap();
+    let (code, preview) = index_json(home, &args);
+    assert_eq!(code, Some(0), "{preview}");
+    let row = &preview["sources"][0];
+    assert_eq!(row["source_path"], packed.to_str().unwrap(), "{preview}");
+    assert_eq!(row["proof_kind"], "codex_compressed_rollout");
+    assert_eq!(row["unmatched_archived_messages"], 2);
+    assert_eq!(row["would_reconcile"], false);
+    assert_eq!(preview["would_reconcile_sources"], 0);
+    let (code, applied) = index_json(home, &["--full", "--reconcile-sources"]);
+    assert_eq!(code, Some(9), "{applied}");
+    assert_eq!(claude_rows(home, &path), (1, 4));
+}
+
+#[test]
+fn gh593_preview_requires_reconcile_sources_and_an_existing_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let (code, report) = index_json(home, &["--dry-run"]);
+    assert_ne!(code, Some(0), "{report}");
+    let (code, report) = index_json(home, &["--full", "--reconcile-sources", "--dry-run"]);
+    assert_eq!(code, Some(3), "{report}");
+    assert!(!home.join("data/agent_search.db").exists());
 }
 
 /// Claude Code writes non-message entries (`last-prompt`, `mode`,

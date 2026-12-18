@@ -76,6 +76,7 @@ commands:
                     reports the values used under rebuild_profile.
                     Add --reconcile-sources (with --full or --watch-once <path>) to reconcile deferred sources whose
                     current transcript projection differs from archived canonical rows (only complete, inactive files).
+                    Add --dry-run to --reconcile-sources to preview row counts, unmatched text and proof kind.
                     From another shell: `cass status --json` shows live progress.
   cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]
   cass capabilities [--json]   First-stop self-description: workflows, mistake recoveries, commands, flags, exit codes, env vars, limits.

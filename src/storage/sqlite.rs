@@ -24302,6 +24302,55 @@ struct SourcePrefixReconciliationPlan {
     receipt: crate::connectors::codex::StablePrefixReceipt,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct SourceReconciliationPreview {
+    pub(crate) connector: String,
+    pub(crate) source_path: PathBuf,
+    pub(crate) conversation_id: i64,
+    pub(crate) archived_rows: usize,
+    pub(crate) parsed_rows: usize,
+    pub(crate) unmatched_archived_messages: usize,
+    pub(crate) proof_kind: &'static str,
+    pub(crate) would_reconcile: bool,
+}
+
+/// Count exact text occurrences independently of position. An inserted row
+/// can shift every index without losing any text. Each parsed occurrence
+/// accounts for at most one archived row, including across page boundaries.
+fn archived_text_overlap(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    conv: &Conversation,
+) -> Result<(usize, usize)> {
+    let mut remaining = HashMap::<&str, usize>::new();
+    for message in &conv.messages {
+        *remaining.entry(message.content.as_str()).or_default() += 1;
+    }
+    let mut archived = 0;
+    let mut unmatched = 0;
+    let mut start = i64::MIN;
+    loop {
+        let rows: Vec<(i64, String)> = tx.query_map_collect(
+            "SELECT idx, content FROM messages INDEXED BY sqlite_autoindex_messages_1
+             WHERE conversation_id = ?1 AND idx >= ?2 ORDER BY idx LIMIT 64",
+            fparams![conversation_id, start],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?;
+        archived += rows.len();
+        for (_, text) in &rows {
+            match remaining.get_mut(text.as_str()) {
+                Some(count) if *count > 0 => *count -= 1,
+                _ => unmatched += 1,
+            }
+        }
+        let Some(next) = rows.last().and_then(|(idx, _)| idx.checked_add(1)) else {
+            break;
+        };
+        start = next;
+    }
+    Ok((archived, unmatched))
+}
+
 /// Evaluate whether `conv` is eligible for explicit in-place canonical source
 /// reconciliation (`cass index --reconcile-sources`, GH #593).
 ///
@@ -24564,14 +24613,66 @@ impl FrankenStorage {
         &self,
         conv: &Conversation,
     ) -> Result<bool> {
+        Ok(self
+            .inspect_source_prefix_conflict(conv, |_, _, _, _| Ok(Some(())))?
+            .is_some())
+    }
+
+    /// Compare the entire unsliced projection against the same snapshot used
+    /// for admission. A compressed proof permits comparison, but does not
+    /// by itself authorize replacing divergent canonical history.
+    pub(crate) fn preview_source_reconciliation(
+        &self,
+        conv: &Conversation,
+    ) -> Result<Option<SourceReconciliationPreview>> {
+        let proof_kind = match source_prefix_receipt(conv)? {
+            Some(receipt)
+                if receipt.partial || receipt.admitted_bytes != receipt.committed_bytes =>
+            {
+                return Ok(None);
+            }
+            Some(_) => "stable_prefix",
+            None if codex_compression::has_proof(conv) => "codex_compressed_rollout",
+            None => return Ok(None),
+        };
+        self.inspect_source_prefix_conflict(conv, |tx, agent_id, conversation_id, resolved| {
+            if claude_redaction_candidate(resolved)
+                && claude_redaction_plan(tx, resolved)?.is_some()
+            {
+                return Ok(None);
+            }
+            let would_reconcile = with_source_prefix_reconciliation_authorized(true, || {
+                source_prefix_reconciliation_plan(tx, agent_id, resolved, false, false)
+            })?
+            .is_some();
+            let (archived_rows, unmatched_archived_messages) =
+                archived_text_overlap(tx, conversation_id, resolved)?;
+            Ok(Some(SourceReconciliationPreview {
+                connector: resolved.agent_slug.clone(),
+                source_path: resolved.source_path.clone(),
+                conversation_id,
+                archived_rows,
+                parsed_rows: resolved.messages.len(),
+                unmatched_archived_messages,
+                proof_kind,
+                would_reconcile,
+            }))
+        })
+    }
+
+    fn inspect_source_prefix_conflict<T>(
+        &self,
+        conv: &Conversation,
+        inspect: impl FnOnce(&FrankenTransaction<'_>, i64, i64, &Conversation) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let Some(provider) =
             crate::connectors::codex::StablePrefixProvider::from_slug(&conv.agent_slug)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let conv = normalized_conversation_for_storage(conv);
         let mut tx = self.conn.transaction()?;
-        let result = (|| -> Result<bool> {
+        let result = (|| {
             let agent_id: Option<i64> = tx
                 .query_row_map(
                     "SELECT id FROM agents WHERE slug = ?1 LIMIT 1",
@@ -24580,13 +24681,13 @@ impl FrankenStorage {
                 )
                 .optional()?;
             let Some(agent_id) = agent_id else {
-                return Ok(false);
+                return Ok(None);
             };
             let resolved =
                 franken_resolve_pi_family_project_collision(&tx, agent_id, conv.as_ref())?;
             let Some(external_id) = resolved.external_id.as_deref().filter(|id| !id.is_empty())
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let existing_id: Option<i64> = tx
                 .query_row_map(
@@ -24598,7 +24699,7 @@ impl FrankenStorage {
                 )
                 .optional()?;
             let Some(conversation_id) = existing_id else {
-                return Ok(false);
+                return Ok(None);
             };
             franken_check_source_canonical_identity(
                 &tx,
@@ -24613,18 +24714,20 @@ impl FrankenStorage {
                 resolved.as_ref(),
                 &metadata,
             ) {
-                Ok(_) => Ok(false),
-                Err(error) => {
-                    Ok(error
-                        .downcast_ref::<CodexCanonicalRefusal>()
-                        .is_some_and(|refusal| {
-                            matches!(
-                                refusal.reason,
-                                CodexCanonicalRefusalReason::ProjectionMismatch(_)
-                                    | CodexCanonicalRefusalReason::HistoryBeyondPrefix
-                            )
-                        }))
-                }
+                Ok(_) => Ok(None),
+                Err(error) => match error.downcast_ref::<CodexCanonicalRefusal>() {
+                    Some(refusal)
+                        if matches!(
+                            refusal.reason,
+                            CodexCanonicalRefusalReason::ProjectionMismatch(_)
+                                | CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                        ) =>
+                    {
+                        inspect(&tx, agent_id, conversation_id, resolved.as_ref())
+                    }
+                    Some(_) => Ok(None),
+                    None => Err(error),
+                },
             }
         })();
         tx.rollback()

@@ -19663,6 +19663,119 @@ pub fn run_index(
     run_index_inner(opts, event_channel, None, None, false)
 }
 
+/// Preview from the live parsers, without entering the index owner. Even
+/// starting an ordinary scan can repair the DB, sync sources, capture raw
+/// files and publish checkpoints before the first conversation is persisted.
+pub(crate) fn preview_source_reconciliation(
+    db_path: &Path,
+    data_dir: &Path,
+    watch_once: Option<&[PathBuf]>,
+) -> Result<Vec<crate::storage::sqlite::SourceReconciliationPreview>> {
+    let storage = FrankenStorage::open_strict_readonly(db_path)?;
+    let additional: Vec<_> = build_scan_roots(Some(&storage), data_dir)
+        .into_iter()
+        .filter(|root| !(root.origin.source_id == LOCAL_SOURCE_ID && root.path == data_dir))
+        .collect();
+    let selected = LocalSourceClaims::default();
+    let targets = watch_once.map(|paths| {
+        selected.claim_all(paths.iter().map(PathBuf::as_path));
+        classify_paths(paths.to_vec(), &build_watch_roots(additional.clone()), true)
+    });
+    let active = ActiveSessionSourceFilter::new(false);
+    let mut sources = Vec::new();
+    for (name, factory) in configured_connector_factories() {
+        let slug = crate::connectors::archive_provider_slug(name);
+        if crate::connectors::codex::StablePrefixProvider::from_slug(slug).is_none() {
+            continue;
+        }
+        let connector = factory();
+        let detection = connector.detect();
+        let defaults = LocalSourceClaims::default();
+        defaults.claim_all(
+            detection
+                .root_paths
+                .iter()
+                .map(PathBuf::as_path)
+                .chain([data_dir]),
+        );
+        let mut scans = Vec::new();
+        if let Some(targets) = &targets {
+            for (kind, root, ..) in targets {
+                if kind.slug() == name {
+                    scans.push(Some(root));
+                }
+            }
+        } else {
+            if detection.detected {
+                scans.push(None);
+            }
+            scans.extend(
+                additional
+                    .iter()
+                    .filter(|root| mirrored_root_may_hold(name, root))
+                    .map(Some),
+            );
+        }
+        for root in scans {
+            let local = Origin::local();
+            let origin = root.map_or(&local, |root| &root.origin);
+            let ctx = match root {
+                Some(root) => ScanContext::with_roots(
+                    explicit_scan_data_dir(name, &root.path, data_dir),
+                    vec![root.clone()],
+                    None,
+                ),
+                None => ScanContext::local_default(data_dir.to_path_buf(), None),
+            };
+            let in_scope = |path: &Path| {
+                (watch_once.is_none() || selected.owns(path))
+                    && !(origin.kind == SourceKind::Local
+                        && origin.source_id != LOCAL_SOURCE_ID
+                        && defaults.owns(path))
+                    && !should_skip_excluded_source(path)
+            };
+            let mut should_scan = |source: &DiscoveredSourceFile| {
+                in_scope(&source.source_path)
+                    && !defer_advisory_locked_source(&active, source)
+                    && !should_skip_active_session_source_before_parse(
+                        &active,
+                        origin.kind,
+                        &source.source_path,
+                        name,
+                    )
+            };
+            let mut hooks = franken_agent_detection::connectors::SourceScanHooks {
+                should_scan_source: Some(&mut should_scan),
+                on_source_complete: None,
+            };
+            connector.scan_with_source_boundaries(&ctx, &mut hooks, &mut |mut conv| {
+                if !in_scope(&conv.source_path)
+                    || should_skip_active_session_source(&active, origin.kind, &conv.source_path)
+                    || should_skip_subagent(&conv)
+                {
+                    return Ok(());
+                }
+                prepare_conversation_metadata_for_ingest(name, origin, root, &mut conv);
+                let batch = std::slice::from_ref(&conv);
+                let keep = persist::preflight_conversation_retention(&storage, batch)?;
+                if keep.first() == Some(&true)
+                    && let Some(preview) =
+                        storage.preview_source_reconciliation(&persist::map_to_internal(&conv))?
+                {
+                    sources.push(preview);
+                }
+                Ok(())
+            })?;
+        }
+    }
+    sources.sort_by(|a, b| {
+        (&a.source_path, a.conversation_id).cmp(&(&b.source_path, b.conversation_id))
+    });
+    sources
+        .dedup_by(|a, b| a.source_path == b.source_path && a.conversation_id == b.conversation_id);
+    Ok(sources)
+}
+
 /// Preserve the existing explicit `cass index` admission for automatic raw
 /// retention while carrying explicit `--reconcile-sources` authorization
 /// (GH #593). Refresh, doctor, TUI and library indexing do not acquire it just

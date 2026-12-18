@@ -1858,8 +1858,27 @@ cass index --full --json --robot-trace-ingest 2>/tmp/cass-ingest-trace.jsonl
 |------|---------|
 | `--idempotency-key KEY` | Safe retries: same key + params returns cached result (24h TTL) |
 | `--json` | JSON output with stats |
+| `--reconcile-sources` | Replace deferred archive rows with the current complete, inactive transcript. Use `--full` or select paths with `--watch-once`. |
+| `--dry-run` | With `--reconcile-sources`, compare archived and parsed messages without writing rows, source receipts, scan watermarks or search indexes. |
 | `--gc` | Reclaim merge-retired lexical segment files and exit: runs the engine's grace-period garbage sweep (a folded segment file is unlinked only once no published MANIFEST generation has referenced it for 300 s) and reports files/bytes reclaimed. Every incremental `cass index` performs the same sweep at open; `doctor --json` reports the reclaimable bytes under `storage_pressure.full_rebuild_readiness` (GH #453) |
 | `--rebuild-profile bounded` | Run any lexical rebuild in this invocation as a single-core, low-memory rebuild for a wedged or memory-starved archive: one rebuild worker, one page-prep thread, a one-page pipeline, 64 conversations per fetch and a durable commit every 64 MiB of text (the *Lexical Rebuild Tuning* recipe below under one name). An explicit `CASS_TANTIVY_REBUILD_*` value still wins over the preset, and the responsiveness governor can still lower it. `--json` reports `rebuild_profile`: each preset knob with `source` `profile` or `env`, and the effective settings. It never changes what is indexed. Default: `default` (host-sized) (GH #483) |
+
+Before replacing archived messages, preview the differences for all sources or just one file.
+
+```bash
+cass index --full --reconcile-sources --dry-run --json
+cass index --watch-once "$HOME/.claude/projects/example/session.jsonl" --reconcile-sources --dry-run
+```
+
+Each entry in `sources` includes the connector, source path, conversation ID,
+archived and parsed row counts, and proof kind. `unmatched_archived_messages`
+counts archived rows whose exact text is missing from the parsed messages.
+Moving a message preserves a match. Two identical archived messages need two
+parsed copies. The preview omits message text and conversations without a
+projection conflict. A complete `stable_prefix` receipt can authorize replacement.
+A `codex_compressed_rollout` proof can establish a conflict but leaves divergent
+history deferred. Check `would_reconcile` before removing `--dry-run`. The
+actual run checks the current files again.
 
 When `health --json` or `status --json` reports `index.status: "hollow"`, the
 live Quill generation serves fewer than half the documents certified by its

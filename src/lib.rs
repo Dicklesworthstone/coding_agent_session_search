@@ -434,6 +434,13 @@ pub enum Commands {
         /// reconciled in place; already-matching conversations stay untouched.
         #[arg(long, default_value_t = false, conflicts_with_all = ["reconcile_conversation", "gc", "watch"])]
         reconcile_sources: bool,
+
+        /// Preview deferred source differences without changing the archive (requires --reconcile-sources)
+        #[arg(long, requires = "reconcile_sources", conflicts_with_all = [
+            "force_rebuild", "semantic", "build_hnsw", "embedder", "idempotency_key", "background"
+        ])]
+        dry_run: bool,
+
         /// Targeted, idempotent lexical reconcile for ONE canonical
         /// conversation id (gh#382 partial-prefix recovery): upserts the
         /// conversation's full capped message set under stable document
@@ -8498,6 +8505,7 @@ async fn execute_cli(
                     full,
                     force_rebuild,
                     reconcile_sources,
+                    dry_run,
                     reconcile_conversation,
                     gc,
                     watch,
@@ -8516,6 +8524,14 @@ async fn execute_cli(
                     rebuild_profile,
                 } => {
                     let structured_format = resolve_subcommand_structured_format(cli, json);
+                    if dry_run {
+                        return run_source_reconciliation_preview(
+                            cli.db.clone(),
+                            data_dir,
+                            watch_once.as_deref(),
+                            structured_format,
+                        );
+                    }
                     // Before any rebuild setting is read in this process.
                     indexer::set_lexical_rebuild_profile(rebuild_profile.into());
                     if let Some(conversation_id) = reconcile_conversation {
@@ -30993,6 +31009,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "                    reports the values used under rebuild_profile.".to_string(),
             "                    Add --reconcile-sources (with --full or --watch-once <path>) to reconcile deferred sources whose".to_string(),
             "                    current transcript projection differs from archived canonical rows (only complete, inactive files).".to_string(),
+            "                    Add --dry-run to --reconcile-sources to preview row counts, unmatched text and proof kind.".to_string(),
             "                    From another shell: `cass status --json` shows live progress.".to_string(),
             "  cass tui [--once] [--data-dir DIR] [--reset-state] [--asciicast FILE]"
                 .to_string(),
@@ -118321,6 +118338,73 @@ mod stall_diagnostics_tests {
         );
         Ok(())
     }
+}
+
+fn run_source_reconciliation_preview(
+    db_override: Option<PathBuf>,
+    data_dir_override: Option<PathBuf>,
+    watch_once: Option<&[PathBuf]>,
+    output_format: Option<RobotFormat>,
+) -> CliResult<()> {
+    use colored::Colorize;
+
+    let data_dir = resolve_data_dir(&data_dir_override, db_override.as_ref());
+    let db_path = db_override.unwrap_or_else(|| data_dir.join("agent_search.db"));
+    if !db_path.is_file() {
+        return Err(CliError {
+            code: 3,
+            kind: CliErrorKind::MissingDb.kind_str(),
+            message: format!("Database not found at {}.", db_path.display()),
+            hint: Some("Select an existing archive with --db or --data-dir.".into()),
+            retryable: true,
+        });
+    }
+    let sources =
+        indexer::preview_source_reconciliation(&db_path, &data_dir, watch_once).map_err(|err| {
+            CliError {
+                code: 5,
+                kind: CliErrorKind::Storage.kind_str(),
+                message: format!("Source reconciliation preview failed: {err:#}"),
+                hint: None,
+                retryable: true,
+            }
+        })?;
+    let eligible = sources.iter().filter(|row| row.would_reconcile).count();
+    if let Some(format) = output_format.or_else(robot_format_from_env) {
+        return output_structured_value(
+            serde_json::json!({
+                "success": true,
+                "dry_run": true,
+                "would_reconcile_sources": eligible,
+                "sources": sources,
+            }),
+            format,
+        );
+    }
+    println!(
+        "{}  {eligible} of {} deferred sources would be reconciled",
+        "Dry run".cyan().bold(),
+        sources.len()
+    );
+    for row in sources {
+        let action = if row.would_reconcile {
+            "would reconcile".yellow()
+        } else {
+            "would stay deferred".dimmed()
+        };
+        println!(
+            "{}  {}  {}  {}",
+            row.connector.bold(),
+            row.source_path.display(),
+            row.proof_kind,
+            action
+        );
+        println!(
+            "  {} archived rows, {} parsed rows, {} archived messages without an exact text match",
+            row.archived_rows, row.parsed_rows, row.unmatched_archived_messages
+        );
+    }
+    Ok(())
 }
 
 /// CLI wrapper for the qhiv2 / gh#382 targeted lexical reconcile: one
