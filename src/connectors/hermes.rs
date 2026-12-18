@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
 
 use super::codex::path_policy::ScanExclusions;
 use super::{
@@ -236,6 +238,97 @@ fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// One store's SQLite database and its present sidecars, observed now.
+/// Discovery and the source-boundary scan describe a store identically.
+fn store_sources(store: &HermesStore) -> Result<(DiscoveredSourceFile, Vec<DiscoveredSourceFile>)> {
+    // Capture a physical SQLite bundle under its containing directory.
+    // Exact DB/WAL selections are siblings, and a file or directory
+    // alias can put the real WAL outside the selected lexical root.
+    // Admission above still checks both spellings before this rewrite.
+    let capture_root = store.root.with_path(
+        store
+            .physical_database
+            .parent()
+            .context("Hermes database has no containing directory")?
+            .to_path_buf(),
+    );
+    let database = DiscoveredSourceFile::new(
+        "hermes",
+        &capture_root,
+        store.physical_database.clone(),
+        DiscoveredSourceRole::SqliteDatabase,
+        true,
+    )
+    .with_fs_metadata();
+    // Committed messages can live only in the WAL. SHM is useful
+    // metadata, but is not required to reconstruct the conversation.
+    let mut sidecars = Vec::new();
+    for (suffix, required) in [("-wal", true), ("-shm", false)] {
+        let path = sidecar_path(&store.physical_database, suffix);
+        if path.is_file() {
+            sidecars.push(
+                DiscoveredSourceFile::new(
+                    "hermes",
+                    &capture_root,
+                    path,
+                    DiscoveredSourceRole::MetadataSidecar,
+                    required,
+                )
+                .with_fs_metadata(),
+            );
+        }
+    }
+    Ok((database, sidecars))
+}
+
+fn directory_modified(database: &Path) -> Option<SystemTime> {
+    fs::metadata(database.parent()?).ok()?.modified().ok()
+}
+
+fn same_observation(left: &DiscoveredSourceFile, right: &DiscoveredSourceFile) -> bool {
+    left.provider_slug == right.provider_slug
+        && left.source_path == right.source_path
+        && left.role == right.role
+        && left.origin == right.origin
+        && left.platform == right.platform
+        && left.size_bytes == right.size_bytes
+        && left.modified_at_ms == right.modified_at_ms
+}
+
+/// Whether a store read from these observations is still exactly them: the
+/// database, the set of required sidecars (a WAL that appeared or vanished)
+/// and each one's size and mtime, and the containing directory, which also
+/// covers a rollback journal. Anything else leaves the store eligible for the
+/// next scan rather than certifying a read of moving data.
+fn store_unchanged(
+    store: &HermesStore,
+    database: &DiscoveredSourceFile,
+    required_sidecars: &[DiscoveredSourceFile],
+    directory_before: Option<SystemTime>,
+) -> Result<bool> {
+    let (database_after, sidecars_after) = store_sources(store)?;
+    let required_after: Vec<_> = sidecars_after
+        .iter()
+        .filter(|sidecar| sidecar.required_for_reconstruction)
+        .collect();
+    let observed = |source: &DiscoveredSourceFile| {
+        source.size_bytes.is_some() && source.modified_at_ms.is_some()
+    };
+    Ok(observed(database)
+        && same_observation(database, &database_after)
+        && !database.fs_metadata_changed()
+        && required_after.len() == required_sidecars.len()
+        && required_sidecars.iter().all(|before| {
+            observed(before)
+                && required_after
+                    .iter()
+                    .any(|after| same_observation(before, after))
+                && !before.fs_metadata_changed()
+        })
+        && directory_before.is_some()
+        && directory_modified(&store.physical_database) == directory_before)
+}
+
 impl Connector for HermesConnector {
     fn detect(&self) -> DetectionResult {
         let Some(root) = configured_root().filter(|root| root.exists()) else {
@@ -254,46 +347,15 @@ impl Connector for HermesConnector {
         let exclusions = ScanExclusions::from_env();
         let mut sources = Vec::new();
         for store in Self::stores(ctx, &exclusions)? {
-            // Capture a physical SQLite bundle under its containing directory.
-            // Exact DB/WAL selections are siblings, and a file or directory
-            // alias can put the real WAL outside the selected lexical root.
-            // Admission above still checks both spellings before this rewrite.
-            let capture_root = store.root.with_path(
-                store
-                    .physical_database
-                    .parent()
-                    .context("Hermes database has no containing directory")?
-                    .to_path_buf(),
-            );
-            sources.push(
-                DiscoveredSourceFile::new(
-                    "hermes",
-                    &capture_root,
-                    store.physical_database.clone(),
-                    DiscoveredSourceRole::SqliteDatabase,
-                    true,
-                )
-                .with_fs_metadata(),
-            );
-            // Committed messages can live only in the WAL. SHM is useful
-            // metadata, but is not required to reconstruct the conversation.
-            for (suffix, required) in [("-wal", true), ("-shm", false)] {
-                let path = sidecar_path(&store.physical_database, suffix);
-                if path.is_file() {
-                    sources.push(
-                        DiscoveredSourceFile::new(
-                            "hermes",
-                            &capture_root,
-                            path,
-                            DiscoveredSourceRole::MetadataSidecar,
-                            required,
-                        )
-                        .with_fs_metadata(),
-                    );
-                }
-            }
+            let (database, sidecars) = store_sources(&store)?;
+            sources.push(database);
+            sources.extend(sidecars);
         }
         Ok(sources)
+    }
+
+    fn supports_source_boundaries(&self) -> bool {
+        true
     }
 
     fn supports_streaming_scan(&self) -> bool {
@@ -314,12 +376,34 @@ impl Connector for HermesConnector {
         ctx: &ScanContext,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
+        self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
+    }
+
+    /// One source per store: the host's ledger can skip a store whose
+    /// database, WAL and directory are unchanged before any query, and a store
+    /// is certified complete only if none of them changed while it was read.
+    fn scan_with_source_boundaries(
+        &self,
+        ctx: &ScanContext,
+        hooks: &mut SourceScanHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
         let exclusions = ScanExclusions::from_env();
         let inner = franken_agent_detection::HermesConnector::new();
         for store in Self::stores(ctx, &exclusions)? {
             if let Some(tick) = &ctx.progress_tick {
                 tick();
             }
+            let (database, sidecars) = store_sources(&store)?;
+            if !hooks.should_scan(&database) {
+                continue;
+            }
+            let required_sidecars: Vec<_> = sidecars
+                .into_iter()
+                .filter(|sidecar| sidecar.required_for_reconstruction)
+                .collect();
+            let directory_before = directory_modified(&store.physical_database);
+            let mut conversations_emitted = 0_usize;
             let mut selected = ctx.clone();
             selected.data_dir.clone_from(&store.database);
             selected.scan_roots = vec![store.root.with_path(store.database.clone())];
@@ -343,13 +427,18 @@ impl Connector for HermesConnector {
             // every WAL commit. Reconcile complete selected stores; exact
             // DB/sidecar watch events still read only their owning store.
             selected.since_ts = None;
+            // A conversation dropped below means this read did not cover the
+            // store as observed; never certify it.
+            let mut dropped = false;
             for mut conversation in inner.scan(&selected)? {
                 // Retain exact scope if an environment-selected file vanishes
                 // while FAD resolves its historical default fallback.
                 if conversation.source_path.parent() != Some(store.database.as_path()) {
+                    dropped = true;
                     continue;
                 }
                 if exclusions.excludes(&conversation.source_path) {
+                    dropped = true;
                     continue;
                 }
                 conversation.metadata["profile"] =
@@ -365,6 +454,17 @@ impl Connector for HermesConnector {
                         Some(qualified_profile_id(&store.physical_database, session_id));
                 }
                 on_conversation(conversation)?;
+                conversations_emitted += 1;
+            }
+            if hooks.on_source_complete.is_some()
+                && !dropped
+                && store_unchanged(&store, &database, &required_sidecars, directory_before)?
+            {
+                hooks.complete(&SourceCompletion {
+                    source: database,
+                    required_sidecars,
+                    conversations_emitted,
+                })?;
             }
         }
         Ok(())

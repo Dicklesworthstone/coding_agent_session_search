@@ -1224,3 +1224,277 @@ fn hermes_cli_indexes_and_searches_same_id_profiles_without_replay_duplicates() 
         "reindexing must preserve canonical conversation and message identities"
     );
 }
+
+/// Run `cass index` once and count this run's Hermes source decisions as
+/// `(skipped, parsed)`.
+fn index_hermes_sources(home: &Path, hermes_home: &Path, step: &str) -> (usize, usize) {
+    let trace = home.join(format!("{step}.trace.jsonl"));
+    let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_cass")), home, hermes_home);
+    command
+        .env(
+            "CASS_TRACE_FILTER",
+            "warn,coding_agent_search::indexer=debug",
+        )
+        .arg("--trace-file")
+        .arg(&trace)
+        .args([
+            "--color",
+            "never",
+            "index",
+            "--json",
+            "--no-progress-events",
+        ]);
+    let output = assert_cmd::Command::from_std(command)
+        .timeout(Duration::from_secs(180))
+        .output()
+        .expect("run CASS against isolated Hermes stores");
+    assert!(output.status.success(), "CASS index failed: {output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("CASS JSON response");
+    assert_eq!(report["success"], true, "{report}");
+    assert_eq!(
+        report["indexing_stats"]["scan_had_errors"], false,
+        "{report}"
+    );
+    let log = fs::read_to_string(&trace).expect("index trace");
+    let (mut skipped, mut parsed) = (0, 0);
+    for line in log.lines() {
+        let event: Value = serde_json::from_str(line).expect("trace event");
+        assert_ne!(event["event"], "trace_truncated", "{log}");
+        if event["fields"]["message"] == "source_ingest_observation"
+            && event["fields"]["connector"] == "hermes"
+        {
+            if event["fields"]["skipped"].as_bool().expect("skipped flag") {
+                skipped += 1;
+            } else {
+                parsed += 1;
+            }
+        }
+    }
+    (skipped, parsed)
+}
+
+/// #618: a second `cass index` over unchanged Hermes stores read every
+/// session again. Unchanged stores are now reused; a changed one is reread.
+#[test]
+fn hermes_cli_reuses_unchanged_stores_and_rereads_only_a_changed_one() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom-hermes");
+    let mut databases = Vec::new();
+    for (relative, session, content) in [
+        ("", "root-session", "hermesreuse root"),
+        ("profiles/dev", "dev-session", "hermesreuse dev"),
+        ("profiles/work", "work-session", "hermesreuse work"),
+    ] {
+        databases.push(write_store(&hermes_home.join(relative), session, content));
+    }
+    assert_eq!(index_hermes_sources(home, &hermes_home, "first"), (0, 3));
+    assert_eq!(
+        index_hermes_sources(home, &hermes_home, "unchanged"),
+        (3, 0)
+    );
+
+    let conn = Connection::open(databases[1].to_string_lossy().as_ref()).expect("reopen dev store");
+    insert_message(
+        &conn,
+        "dev-session",
+        "assistant",
+        "hermesreuse appended",
+        1_700_000_002.0,
+    );
+    drop(conn);
+    assert_eq!(index_hermes_sources(home, &hermes_home, "changed"), (2, 1));
+
+    let archive = SqliteStorage::open_readonly(&home.join("cass-data/agent_search.db")).unwrap();
+    let mut contents = BTreeSet::new();
+    for conversation in archive.list_conversations(10, 0).unwrap() {
+        if conversation.agent_slug == "hermes" {
+            for message in archive.fetch_messages(conversation.id.unwrap()).unwrap() {
+                contents.insert(message.content);
+            }
+        }
+    }
+    assert_eq!(
+        contents,
+        BTreeSet::from(
+            [
+                "hermesreuse root",
+                "hermesreuse dev",
+                "hermesreuse appended",
+                "hermesreuse work",
+            ]
+            .map(String::from)
+        )
+    );
+}
+
+/// #618: each Hermes store is one source boundary, so an indexer's ledger can
+/// skip an unchanged store instead of re-reading every store on every run.
+mod source_boundaries {
+    use super::*;
+    use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+
+    fn three_store_home(temp: &Path) -> PathBuf {
+        let home = temp.join("hermes-home");
+        write_store(&home, "root-session", "root history");
+        write_store(&home.join("profiles/dev"), "dev-session", "dev history");
+        write_store(&home.join("profiles/work"), "work-session", "work history");
+        home
+    }
+
+    /// One source-boundary scan: `admit` decides each store and `deliver`
+    /// receives each conversation. Returns the scan result and completions.
+    fn boundary_scan(
+        ctx: &ScanContext,
+        admit: &mut dyn FnMut(&DiscoveredSourceFile) -> bool,
+        deliver: &mut dyn FnMut(&NormalizedConversation) -> anyhow::Result<()>,
+    ) -> (anyhow::Result<()>, Vec<SourceCompletion>) {
+        let connector = runtime_connector();
+        let mut completions = Vec::new();
+        let mut complete = |completion: &SourceCompletion| {
+            completions.push(completion.clone());
+            Ok(())
+        };
+        let mut hooks = SourceScanHooks {
+            should_scan_source: Some(admit),
+            on_source_complete: Some(&mut complete),
+        };
+        let result = connector.scan_with_source_boundaries(ctx, &mut hooks, &mut |conversation| {
+            deliver(&conversation)
+        });
+        (result, completions)
+    }
+
+    #[test]
+    fn hermes_completes_each_store_and_reads_only_admitted_stores() {
+        let temp = TempDir::new().unwrap();
+        let home = three_store_home(temp.path());
+        let ctx = explicit_context(&temp.path().join("cass-data"), &[&home]);
+        assert!(runtime_connector().supports_source_boundaries());
+
+        let mut contents = BTreeSet::new();
+        let (result, completions) = boundary_scan(&ctx, &mut |_| true, &mut |conversation| {
+            contents.insert(conversation.messages[0].content.clone());
+            Ok(())
+        });
+        result.expect("first boundary scan");
+        assert_eq!(
+            contents,
+            BTreeSet::from(["root history", "dev history", "work history"].map(String::from))
+        );
+        assert_eq!(
+            completions.len(),
+            3,
+            "one completion per store: {completions:?}"
+        );
+        let discovered = runtime_connector().discover_source_files(&ctx).unwrap();
+        for completion in &completions {
+            assert_eq!(completion.conversations_emitted, 1, "{completion:?}");
+            assert_eq!(completion.source.role, DiscoveredSourceRole::SqliteDatabase);
+            assert!(
+                discovered.contains(&completion.source),
+                "a completion must name the store exactly as discovery does: {completion:?}"
+            );
+            assert!(
+                completion
+                    .required_sidecars
+                    .iter()
+                    .all(|sidecar| sidecar.required_for_reconstruction),
+                "{completion:?}"
+            );
+        }
+
+        // A ledger holding every store admits none, and nothing is read.
+        let held: BTreeSet<PathBuf> = completions
+            .iter()
+            .map(|completion| completion.source.source_path.clone())
+            .collect();
+        let mut delivered = 0_usize;
+        let (result, again) = boundary_scan(
+            &ctx,
+            &mut |source| !held.contains(&source.source_path),
+            &mut |_| {
+                delivered += 1;
+                Ok(())
+            },
+        );
+        result.expect("fully reused scan");
+        assert_eq!((delivered, again.len()), (0, 0));
+
+        // Admitting one store reads and completes only that store.
+        let mut contents = Vec::new();
+        let (result, only) = boundary_scan(
+            &ctx,
+            &mut |source| source.source_path.ends_with("profiles/dev/state.db"),
+            &mut |conversation| {
+                contents.push(conversation.messages[0].content.clone());
+                Ok(())
+            },
+        );
+        result.expect("one admitted store");
+        assert_eq!(contents, ["dev history"]);
+        assert_eq!(only.len(), 1, "{only:?}");
+        assert!(
+            only[0]
+                .source
+                .source_path
+                .ends_with("profiles/dev/state.db")
+        );
+    }
+
+    #[test]
+    fn hermes_store_written_while_read_is_not_completed() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("hermes-home");
+        let database = write_store(&home, "root-session", "root history");
+        let ctx = explicit_context(&temp.path().join("cass-data"), &[&home]);
+
+        let mut written = false;
+        let (result, completions) = boundary_scan(&ctx, &mut |_| true, &mut |_| {
+            if !written {
+                let conn = Connection::open(database.to_string_lossy().as_ref())
+                    .expect("reopen Hermes db");
+                insert_message(
+                    &conn,
+                    "root-session",
+                    "assistant",
+                    "written mid-read",
+                    1_700_000_002.0,
+                );
+                drop(conn);
+                written = true;
+            }
+            Ok(())
+        });
+        result.expect("scan during a write");
+        assert!(written);
+        assert!(
+            completions.is_empty(),
+            "a store written during its read must stay eligible for the next scan: {completions:?}"
+        );
+
+        // Unchanged since, the next read is certified and includes the write.
+        let mut messages = 0_usize;
+        let (result, completions) = boundary_scan(&ctx, &mut |_| true, &mut |conversation| {
+            messages += conversation.messages.len();
+            Ok(())
+        });
+        result.expect("rescan");
+        assert_eq!(messages, 2);
+        assert_eq!(completions.len(), 1, "{completions:?}");
+    }
+
+    #[test]
+    fn hermes_store_is_not_completed_when_delivery_fails() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join("hermes-home");
+        write_store(&home, "root-session", "root history");
+        let ctx = explicit_context(&temp.path().join("cass-data"), &[&home]);
+
+        let (result, completions) = boundary_scan(&ctx, &mut |_| true, &mut |_| {
+            anyhow::bail!("delivery refused")
+        });
+        assert!(result.is_err());
+        assert!(completions.is_empty(), "{completions:?}");
+    }
+}
