@@ -4,7 +4,7 @@
 //! registration, rather than teaching the indexer a list of provider names.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub(crate) mod observation;
@@ -27,11 +27,16 @@ pub(crate) enum SourceDependencyPolicy {
     /// SQLite stores can acquire a previously absent WAL. Keep the directory
     /// guard for every format other than the explicitly self-contained one.
     SelfContainedJsonl,
+    /// SQLite stores whose parse reads only the database plus its named
+    /// sidecars. The parent directory is irrelevant, but presence and absence
+    /// of `-wal`, `-shm` and `-journal` must be recorded explicitly so a later
+    /// sidecar appearance (or a vanished one) invalidates the receipt.
+    SqliteBundle,
 }
 
 impl SourceDependencyPolicy {
     pub(crate) fn observes_parent_directory(self) -> bool {
-        self != Self::SelfContained
+        matches!(self, Self::ObserveParentDirectory | Self::SelfContainedJsonl)
     }
 
     pub(crate) fn observes_parent_directory_for_path(self, path: &Path) -> bool {
@@ -42,6 +47,35 @@ impl SourceDependencyPolicy {
                     .and_then(|extension| extension.to_str())
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl")))
     }
+
+    /// Capture explicit dependency evidence for paths that discovery does not
+    /// list (notably absent SQLite sidecars). Unlike self-contained policies,
+    /// these still need the discovery-time snapshot.
+    pub(crate) fn requires_dependency_capture(self) -> bool {
+        self.observes_parent_directory() || self == Self::SqliteBundle
+    }
+
+    /// Explicit files whose presence/absence is part of a source's parse
+    /// contract, independent of whether the file currently exists.
+    pub(crate) fn explicit_dependency_paths(self, source_path: &Path) -> Vec<PathBuf> {
+        if self != Self::SqliteBundle {
+            return Vec::new();
+        }
+        ["-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|suffix| {
+                let mut path = source_path.as_os_str().to_os_string();
+                path.push(suffix);
+                PathBuf::from(path)
+            })
+            .collect()
+    }
+}
+
+/// Dependencies declared by the registered source slug, for both receipt
+/// construction and pre-scan capture. Unknown slugs return no extra paths.
+pub(crate) fn dependency_paths_for(provider_slug: &str, source_path: &Path) -> Vec<PathBuf> {
+    source_dependency_policy(provider_slug).explicit_dependency_paths(source_path)
 }
 
 /// Explicit opt-in owned by the concrete connector adapter.
@@ -91,6 +125,17 @@ impl SourceDependencyCapability for super::omp::OmpConnector {
 impl SourceDependencyCapability for super::codebuff::CodebuffConnector {
     const SOURCE_DEPENDENCIES: SourceDependencyPolicy =
         SourceDependencyPolicy::ObserveParentDirectory;
+    const WHOLE_SOURCE_EXCLUSIONS: bool = true;
+}
+
+// Hermes stores are SQLite databases plus fixed-name sidecars. Reading one
+// never consults sibling stores or unrelated files, so reuse must not depend on
+// the containing directory's mtime; instead the explicit `-wal`, `-shm` and
+// `-journal` paths are observed, including when absent.
+impl SourceDependencyCapability for super::hermes::HermesConnector {
+    const SOURCE_DEPENDENCIES: SourceDependencyPolicy = SourceDependencyPolicy::SqliteBundle;
+    // Exclusions are applied to the store and all of its sidecars before the
+    // scanner opens or queries the database.
     const WHOLE_SOURCE_EXCLUSIONS: bool = true;
 }
 
@@ -194,11 +239,17 @@ mod tests {
         for registration in super::super::get_connector_registrations() {
             if !matches!(
                 registration.source_slug,
-                "claude_code" | "codex" | "pi_agent" | "omp"
+                "claude_code" | "codex" | "pi_agent" | "omp" | "hermes"
             ) {
                 assert_eq!(
                     registration.source_dependencies,
                     SourceDependencyPolicy::ObserveParentDirectory
+                );
+            }
+            if registration.source_slug == "hermes" {
+                assert_eq!(
+                    registration.source_dependencies,
+                    SourceDependencyPolicy::SqliteBundle
                 );
             }
             assert_eq!(
@@ -239,6 +290,7 @@ mod tests {
             ("codebuff", "codebuff"),
             ("pi_agent", "pi_agent"),
             ("omp", "omp"),
+            ("hermes", "hermes"),
         ] {
             assert!(can_reuse_with_path_exclusions(registration, source));
             assert!(!can_reuse_with_path_exclusions("unknown", source));
@@ -251,11 +303,39 @@ mod tests {
             );
             if !matches!(
                 registration.source_slug,
-                "claude_code" | "codex" | "codebuff" | "pi_agent" | "omp"
+                "claude_code" | "codex" | "codebuff" | "pi_agent" | "omp" | "hermes"
             ) {
                 assert!(!registration.whole_source_exclusions);
             }
         }
+    }
+
+    #[test]
+    fn hermes_sqlite_bundle_declares_explicit_sidecar_paths() {
+        let policy = source_dependency_policy("hermes");
+        assert_eq!(policy, SourceDependencyPolicy::SqliteBundle);
+        assert!(!policy.observes_parent_directory());
+        assert!(policy.requires_dependency_capture());
+        assert_eq!(
+            source_dependency_policy("unknown"),
+            SourceDependencyPolicy::ObserveParentDirectory
+        );
+        assert_eq!(
+            source_dependency_policy("unknown").explicit_dependency_paths(Path::new(
+                "/stores/state.db"
+            )),
+            Vec::<PathBuf>::new()
+        );
+        let paths = dependency_paths_for("hermes", Path::new("/stores/state.db"));
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/stores/state.db-wal"),
+                PathBuf::from("/stores/state.db-shm"),
+                PathBuf::from("/stores/state.db-journal"),
+            ]
+        );
+        assert!(dependency_paths_for("unknown", Path::new("/stores/state.db")).is_empty());
     }
 
     #[test]

@@ -242,17 +242,22 @@ impl WatchSourceLedger {
         let dependencies = if !crate::connectors::source_dependencies::source_dependency_policy(
             connector_name,
         )
-        .observes_parent_directory()
+        .requires_dependency_capture()
         {
             Default::default()
         } else {
             let mut path_bytes = 0usize;
+            let discovered = connector.discover_source_files(&ctx)?;
+            let probe_paths = discovered.into_iter().flat_map(|source| {
+                let extra = crate::connectors::source_dependencies::dependency_paths_for(
+                    &source.provider_slug,
+                    &source.source_path,
+                );
+                std::iter::once(source.source_path).chain(extra)
+            });
             crate::connectors::source_dependencies::observation::DependencyObservations::capture(
-                connector
-                    .discover_source_files(&ctx)?
-                    .into_iter()
+                probe_paths
                     .take(MAX_RECEIPT_ENTRIES)
-                    .map(|source| source.source_path)
                     .take_while(|path| {
                         path_bytes = path_bytes.saturating_add(path.as_os_str().len());
                         path_bytes <= MAX_REUSED_PATH_BYTES

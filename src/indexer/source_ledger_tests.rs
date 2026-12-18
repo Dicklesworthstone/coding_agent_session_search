@@ -43,6 +43,355 @@ fn codex_prefix_fixture(temp: &TempDir) -> Result<(PathBuf, ScanContext, Streami
     Ok((path, ctx, diagnostic_ledger_config(data_dir)))
 }
 
+fn hermes_ledger_fixture(temp: &TempDir) -> Result<(PathBuf, PathBuf, ScanContext, StreamingProducerConfig)> {
+    use crate::franken_sync::compat::ConnectionExt;
+    use crate::franken_sync::{Connection, params};
+    let home = temp.path().join("hermes-home");
+    fs::create_dir_all(&home)?;
+    let db = home.join("state.db");
+    let conn = Connection::open(db.to_string_lossy().as_ref())?;
+    conn.execute(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            source TEXT,
+            model TEXT,
+            title TEXT,
+            parent_session_id TEXT,
+            started_at REAL,
+            ended_at REAL,
+            end_reason TEXT,
+            message_count INTEGER,
+            tool_call_count INTEGER,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            transcript_revision INTEGER NOT NULL DEFAULT 0
+        )",
+    )?;
+    conn.execute(
+        "CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT,
+            role TEXT,
+            content TEXT,
+            tool_calls TEXT,
+            tool_name TEXT,
+            tool_call_id TEXT,
+            reasoning TEXT,
+            timestamp REAL
+        )",
+    )?;
+    conn.execute("PRAGMA journal_mode=DELETE")?;
+    conn.execute_compat(
+        "INSERT INTO sessions
+            (id, source, model, title, parent_session_id, started_at, ended_at,
+             end_reason, message_count, tool_call_count, input_tokens, output_tokens)
+         VALUES (?1, 'cli', 'fixture-model', 'Hermes ledger fixture', NULL,
+                 1700000000.0, 1700000002.0, NULL, 2, 0, 5, 7)",
+        params!["sess-1"],
+    )?;
+    conn.execute_compat(
+        "INSERT INTO messages
+            (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+         VALUES (?1, 'user', 'first hermes message', NULL, NULL, NULL, NULL, 1700000000.0)",
+        params!["sess-1"],
+    )?;
+    conn.execute_compat(
+        "INSERT INTO messages
+            (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+         VALUES (?1, 'assistant', 'first hermes answer', NULL, NULL, NULL, NULL, 1700000002.0)",
+        params!["sess-1"],
+    )?;
+    drop(conn);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_suffix_path(&db, suffix);
+        if sidecar.exists() {
+            fs::remove_file(&sidecar)?;
+        }
+    }
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let ctx = ScanContext::with_roots(
+        data_dir.clone(),
+        vec![ScanRoot::local(home.clone())],
+        None,
+    );
+    Ok((home, db, ctx, diagnostic_ledger_config(data_dir)))
+}
+
+fn hermes_primary_source(
+    connector: &crate::connectors::hermes::HermesConnector,
+    ctx: &ScanContext,
+) -> DiscoveredSourceFile {
+    connector
+        .discover_source_files(ctx)
+        .expect("discover hermes sources")
+        .into_iter()
+        .find(|source| source.role == crate::connectors::DiscoveredSourceRole::SqliteDatabase)
+        .expect("Hermes primary store source")
+}
+
+fn sidecar_suffix_path(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+#[test]
+#[serial_test::serial]
+fn hermes_unchanged_store_reuses_receipt_and_skips_second_index() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (_home, db, ctx, mut config) = hermes_ledger_fixture(&temp)?;
+    let connector = crate::connectors::hermes::HermesConnector::new();
+    let primary = hermes_primary_source(&connector, &ctx);
+    let canonical_db = dunce::canonicalize(&db)?;
+
+    let (first, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    assert_eq!(first.len(), 1, "first index must emit the Hermes conversation");
+    assert_eq!(entries.len(), 1, "first index must persist one source receipt");
+    let entry = entries.pop().expect("hermes source receipt");
+    assert!(source_ledger_matches(&entry.observation, &primary));
+    let saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    let dependencies = saved["dependencies"]
+        .as_array()
+        .expect("dependencies array");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let path = sidecar_suffix_path(&canonical_db, suffix);
+        let encoded = path.to_string_lossy().into_owned();
+        assert!(
+            dependencies.iter().any(|dependency| {
+                dependency["path"].as_str() == Some(encoded.as_str())
+                    && dependency["absent"] == true
+            }),
+            "receipt must observe absent {suffix} sidecar: {saved}"
+        );
+    }
+    assert!(
+        !dependencies.iter().any(|dependency| {
+            dependency["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path) == canonical_db.parent().unwrap())
+        }),
+        "Hermes bundle reuse must not depend on the parent directory: {saved}"
+    );
+
+    config.source_ledger = Arc::new(HashMap::from([(
+        entry.key.clone(),
+        entry.observation.clone(),
+    )]));
+    let (second, entries_after) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    assert!(
+        second.is_empty(),
+        "unchanged Hermes store must be skipped without emitting conversations"
+    );
+    assert!(
+        entries_after.is_empty(),
+        "skipped store emits no replacement completion"
+    );
+    assert!(
+        source_ledger_matches(&entry.observation, &primary),
+        "saved receipt remains valid after the skipped index"
+    );
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn hermes_changed_store_parses_only_changed_session() -> Result<()> {
+    use crate::franken_sync::compat::ConnectionExt;
+    use crate::franken_sync::{Connection, params};
+    let temp = TempDir::new()?;
+    let (_home, db, ctx, mut config) = hermes_ledger_fixture(&temp)?;
+    {
+        let conn = Connection::open(db.to_string_lossy().as_ref())?;
+        conn.execute("PRAGMA journal_mode=DELETE")?;
+        for session in ["sess-2", "sess-3"] {
+            conn.execute_compat(
+                "INSERT INTO sessions (id, source, model, title) VALUES (?1, 'cli', 'fixture-model', ?1)",
+                params![session],
+            )?;
+            conn.execute_compat(
+                "INSERT INTO messages
+                    (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+                 VALUES (?1, 'user', 'seed message', NULL, NULL, NULL, NULL, 1700000001.0)",
+                params![session],
+            )?;
+        }
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = sidecar_suffix_path(&db, suffix);
+        if sidecar.exists() {
+            fs::remove_file(&sidecar)?;
+        }
+    }
+    let connector = crate::connectors::hermes::HermesConnector::new();
+    let (first, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    assert_eq!(first.len(), 3, "first index must emit all three sessions");
+    let entry = entries.pop().expect("first Hermes receipt");
+    let saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    assert_eq!(
+        saved["hermes_session_fingerprints"]
+            .as_object()
+            .map(|map| map.len()),
+        Some(3),
+        "receipt must persist one fingerprint per Hermes session: {saved}"
+    );
+
+    {
+        let conn = Connection::open(db.to_string_lossy().as_ref())?;
+        conn.execute("PRAGMA journal_mode=DELETE")?;
+        // Append to sess-2 and bump its transcript revision; add sess-4.
+        conn.execute_compat(
+            "INSERT INTO messages
+                (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+             VALUES (?1, 'assistant', 'second message', NULL, NULL, NULL, NULL, 1700000002.0)",
+            params!["sess-2"],
+        )?;
+        conn.execute_compat(
+            "UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = ?1",
+            params!["sess-2"],
+        )?;
+        conn.execute_compat(
+            "INSERT INTO sessions (id, source, model, title) VALUES (?1, 'cli', 'fixture-model', 'new session')",
+            params!["sess-4"],
+        )?;
+        conn.execute_compat(
+            "INSERT INTO messages
+                (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+             VALUES (?1, 'user', 'new session message', NULL, NULL, NULL, NULL, 1700000003.0)",
+            params!["sess-4"],
+        )?;
+    }
+    config.source_ledger = Arc::new(HashMap::from([(
+        entry.key.clone(),
+        entry.observation.clone(),
+    )]));
+    let (second, entries_after) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    let mut ids = second
+        .iter()
+        .filter_map(|conversation| conversation.external_id.clone())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec!["sess-2".to_string(), "sess-4".to_string()],
+        "only the changed and new sessions may be parsed; unchanged sessions are skipped"
+    );
+    assert_eq!(entries_after.len(), 1);
+    let saved_after: serde_json::Value =
+        serde_json::from_str(&entries_after[0].observation)?;
+    assert_eq!(
+        saved_after["hermes_session_fingerprints"]
+            .as_object()
+            .map(|map| map.len()),
+        Some(4),
+        "replacement receipt must cover all sessions: {saved_after}"
+    );
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn hermes_wal_appearance_and_absence_invalidate_receipt() -> Result<()> {
+    use crate::franken_sync::compat::ConnectionExt;
+    use crate::franken_sync::{Connection, params};
+    let temp = TempDir::new()?;
+    let (_home, db, ctx, mut config) = hermes_ledger_fixture(&temp)?;
+    let connector = crate::connectors::hermes::HermesConnector::new();
+    let primary = hermes_primary_source(&connector, &ctx);
+    let canonical_db = dunce::canonicalize(&db)?;
+    let wal = sidecar_suffix_path(&canonical_db, "-wal");
+
+    let (first, mut entries) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    assert_eq!(first.len(), 1);
+    let entry = entries.pop().expect("hermes source receipt");
+    assert!(source_ledger_matches(&entry.observation, &primary));
+    assert!(!wal.exists());
+
+    // WAL appearance: a receipt recorded while -wal was absent must stop
+    // matching as soon as any file appears at that path.
+    fs::write(&wal, b"appearing sidecar")?;
+    assert!(
+        !source_ledger_matches(&entry.observation, &primary),
+        "a later -wal appearance must invalidate the receipt"
+    );
+    fs::remove_file(&wal)?;
+    assert!(source_ledger_matches(&entry.observation, &primary));
+
+    // Real WAL write: keep a writer open so committed messages remain only in
+    // -wal while the next index scans and records its presence.
+    let writer = Connection::open(db.to_string_lossy().as_ref())?;
+    writer.execute("PRAGMA journal_mode=WAL;")?;
+    writer.execute("PRAGMA wal_autocheckpoint=0;")?;
+    writer.execute_compat(
+        "INSERT INTO messages
+            (session_id, role, content, tool_calls, tool_name, tool_call_id, reasoning, timestamp)
+         VALUES (?1, 'user', 'message appended in WAL', NULL, NULL, NULL, NULL, 1700000003.0)",
+        params!["sess-1"],
+    )?;
+    assert!(wal.is_file(), "writer must leave a WAL sidecar");
+
+    config.source_ledger = Arc::new(HashMap::from([(
+        entry.key.clone(),
+        entry.observation.clone(),
+    )]));
+    let (second, mut entries_after) = collect_ledger_scan(&connector, &ctx, &config, "hermes")?;
+    assert_eq!(second.len(), 1, "changed store must rescan");
+    assert_eq!(second[0].messages.len(), 3, "WAL-only message must be parsed");
+    let entry_with_wal = entries_after.pop().expect("replacement receipt");
+    let saved_with_wal: serde_json::Value =
+        serde_json::from_str(&entry_with_wal.observation)?;
+    let wal_encoded = wal.to_string_lossy().into_owned();
+    let wal_dependency = saved_with_wal["dependencies"]
+        .as_array()
+        .and_then(|dependencies| {
+            dependencies
+                .iter()
+                .find(|dependency| dependency["path"].as_str() == Some(wal_encoded.as_str()))
+        })
+        .expect("receipt must observe the WAL path");
+    assert_ne!(
+        wal_dependency["absent"],
+        serde_json::json!(true),
+        "WAL presence must be fingerprinted: {saved_with_wal}"
+    );
+    let primary_now = hermes_primary_source(&connector, &ctx);
+    assert!(source_ledger_matches(
+        &entry_with_wal.observation,
+        &primary_now
+    ));
+
+    // WAL absence: keep the saved receipt's WAL-present fingerprint but update
+    // the primary and unrelated sidecars to their current state; removing the
+    // WAL alone must still invalidate the receipt.
+    drop(writer);
+    if wal.exists() {
+        fs::remove_file(&wal)?;
+    }
+    let mut saved_after_absence: serde_json::Value = saved_with_wal.clone();
+    saved_after_absence["primary"] =
+        source_file_observation(&primary_now.source_path).expect("current primary observation");
+    for dependency in saved_after_absence["dependencies"]
+        .as_array_mut()
+        .expect("dependencies array")
+    {
+        if dependency["path"].as_str() == Some(wal_encoded.as_str()) {
+            continue;
+        }
+        if let Some(path) = dependency["path"].as_str() {
+            if let Some(current) =
+                source_file_observation(Path::new(path))
+            {
+                *dependency = current;
+            }
+        }
+    }
+    assert!(
+        !source_ledger_matches(&saved_after_absence.to_string(), &primary_now),
+        "a vanished -wal must invalidate a receipt that observed it present"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]

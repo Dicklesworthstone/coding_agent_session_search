@@ -15930,6 +15930,20 @@ fn source_observations_after_scan(
         return None;
     }
     let mut dependencies = Vec::new();
+    let explicit_paths = crate::connectors::source_dependencies::dependency_paths_for(
+        &source.provider_slug,
+        &source.source_path,
+    );
+    for path in &explicit_paths {
+        if source.fs_metadata_changed() {
+            return None;
+        }
+        let observation = source_file_observation(path)?;
+        if dependencies_before.get(path) != Some(&observation) {
+            return None;
+        }
+        dependencies.push(observation);
+    }
     if source_folder_is_dependency(source) {
         let parent = source_parent_observation(source)?;
         if Some(&parent) != parent_before {
@@ -15945,7 +15959,9 @@ fn source_observations_after_scan(
         if dependencies_before.get(&sidecar.source_path) != Some(&observation) {
             return None;
         }
-        dependencies.push(observation);
+        if !explicit_paths.contains(&sidecar.source_path) {
+            dependencies.push(observation);
+        }
     }
     Some((primary, dependencies))
 }
@@ -16341,6 +16357,7 @@ fn scan_with_durable_source_boundaries(
 ) -> Result<()> {
     let (producer_contract, source_reuse_enabled) =
         source_ledger_producer_contract(sender.connector_name)?;
+    crate::connectors::hermes::clear_session_fingerprint_cache();
     if !connector.supports_source_boundaries() {
         return connector.scan_with_callback(ctx, &mut |conversation| {
             if let Some(conversation) = prepare(conversation)? {
@@ -16372,13 +16389,22 @@ fn scan_with_durable_source_boundaries(
     let dependencies_before = if crate::connectors::source_dependencies::source_dependency_policy(
         sender.borrow().connector_name,
     )
-    .observes_parent_directory()
+    .requires_dependency_capture()
     {
+        let discovered = connector.discover_source_files(&ctx)?;
+        let probe_paths = discovered
+            .iter()
+            .flat_map(|source| {
+                std::iter::once(source.source_path.clone()).chain(
+                    crate::connectors::source_dependencies::dependency_paths_for(
+                        &source.provider_slug,
+                        &source.source_path,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
         crate::connectors::source_dependencies::observation::DependencyObservations::capture(
-            connector
-                .discover_source_files(&ctx)?
-                .into_iter()
-                .map(|source| source.source_path),
+            probe_paths,
         )
     } else {
         Default::default()
@@ -16443,6 +16469,12 @@ fn scan_with_durable_source_boundaries(
         *primary_before.borrow_mut() = source_file_observation(&source.source_path);
         let key = source_ledger_key(source, &ctx);
         let saved = key.as_ref().and_then(|key| config.source_ledger.get(key));
+        if let Some(observation) = saved {
+            crate::connectors::hermes::register_saved_session_fingerprints(
+                &source.source_path,
+                observation,
+            );
+        }
         let skip = source_reuse_enabled
             && env!("CASS_SOURCE_INGEST_REUSE") == "true"
             && !filtered.get()
@@ -16566,6 +16598,12 @@ fn scan_with_durable_source_boundaries(
             serde_json::json!({"primary": primary, "dependencies": dependencies,
                 "producer_contract": producer_contract})
         };
+        if let Some(fingerprints) = crate::connectors::hermes::computed_session_fingerprints(
+            &completion.source.source_path,
+        ) && let Some(observation) = observation.as_object_mut()
+        {
+            observation.insert("hermes_session_fingerprints".to_string(), fingerprints);
+        }
         // Preserve the parser's overlap proof, including for unchanged prefix
         // sources. A successful archive commit alone cannot certify raw capture.
         if std::iter::once(&completion.source)
@@ -16647,7 +16685,9 @@ fn scan_with_durable_source_boundaries(
             .store(true, Ordering::Relaxed);
     }
     let result = flush_error.into_inner().map_or(result, Err);
-    source_failures.into_inner().finish(result)
+    let result = source_failures.into_inner().finish(result);
+    crate::connectors::hermes::clear_session_fingerprint_cache();
+    result
 }
 
 impl<'a> StreamingBatchSender<'a> {

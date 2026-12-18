@@ -447,7 +447,8 @@ pub(crate) fn get_connector_registrations() -> Vec<source_dependencies::Connecto
                 "grok_bot" => ConnectorRegistration::new(name, grok_bot_connector_factory),
                 "copilot" => ConnectorRegistration::new(name, copilot_connector_factory),
                 "antigravity" => ConnectorRegistration::new(name, antigravity_connector_factory),
-                "hermes" => ConnectorRegistration::new(name, hermes_connector_factory),
+                "hermes" => ConnectorRegistration::new(name, hermes_connector_factory)
+                    .with_source_capability::<hermes::HermesConnector>("hermes"),
                 _ => ConnectorRegistration::new(name, factory),
             };
             registration.factory = openclaw::with_wal_freshness(name, registration.factory);

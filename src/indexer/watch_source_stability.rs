@@ -39,6 +39,16 @@ pub(super) fn observed_source_changed(
     {
         return true;
     }
+    let declared = crate::connectors::source_dependencies::source_dependency_policy(
+        &source.provider_slug,
+    )
+    .explicit_dependency_paths(&source.source_path);
+    if declared
+        .iter()
+        .any(|path| observation_changed(path, dependencies_before.get(path)))
+    {
+        return true;
+    }
     // Explicit sidecars remain dependencies even for a normally self-contained
     // provider. An unobserved sidecar with no metadata does not prove mutation.
     sidecars.iter().any(|sidecar| {
