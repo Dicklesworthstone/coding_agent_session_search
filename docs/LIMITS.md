@@ -92,6 +92,24 @@ verified. Invalid values are errors. This controls input bytes, not process RSS.
 Larger inactive JSONL files without prior prefix receipts retain the existing
 parser path. JSON/desktop-sidecar formats keep their existing admission rules.
 
+## Pi and Oh My Pi JSONL Sessions
+
+Pi (`pi_agent`) and Oh My Pi (`omp`) JSONL sessions are admitted up to
+**104857600 bytes (100 MiB)** by default. A long-lived session can pass that;
+it is then reported as `source-over-read-budget` with its path, and `cass index`
+exits 9 until the budget admits it. Set `CASS_PI_MAX_SOURCE_BYTES` to a decimal
+byte count from **1 through 1073741824 (1 GiB)** to raise the bound for both,
+for example:
+
+```bash
+CASS_PI_MAX_SOURCE_BYTES=268435456 cass index --json
+```
+
+The next run retries the refused session; no `--full` is needed. Invalid values
+are errors. The Pi parser reads a whole session into memory, so a larger budget
+raises peak memory by about the session's size. SQLite Pi sessions are read
+through their own path and are not governed by this setting.
+
 ## Memory Usage
 
 | Operation | Expected Memory | Notes |
@@ -173,6 +191,7 @@ parser path. JSON/desktop-sidecar formats keep their existing admission rules.
 | `CASS_STREAMING_INDEX` | true | Enable streaming indexer |
 | `CASS_CODEX_MAX_SOURCE_BYTES` | 104857600 | Modern Codex JSONL source-byte admission; 1..1073741824, legacy JSON at most 100 MiB |
 | `CASS_CLAUDE_MAX_SOURCE_BYTES` | 104857600 | Claude Code live JSONL prefix admission; 1..1073741824, preserves prior prefix proof when raised |
+| `CASS_PI_MAX_SOURCE_BYTES` | 104857600 | Pi and Oh My Pi JSONL session admission and parser read; 1..1073741824 |
 
 ## Tested Configurations
 

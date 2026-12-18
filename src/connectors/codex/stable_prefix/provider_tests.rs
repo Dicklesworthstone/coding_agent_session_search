@@ -108,3 +108,31 @@ fn claude_admission_does_not_expand_codex_or_sidecar_eligibility() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn pi_family_source_budget_configuration_rejects_unbounded_or_malformed_values() {
+    for (value, expected) in [
+        ("1", 1),
+        (" 512 ", 512),
+        ("1073741824", PI_FAMILY_MAX_CONFIGURED_SOURCE_BYTES),
+    ] {
+        assert_eq!(parse_pi_family_source_read_budget(value).unwrap(), expected);
+    }
+    for value in [
+        "",
+        " ",
+        "0",
+        "-1",
+        "+1",
+        "1.5",
+        "100MiB",
+        "1073741825",
+        "18446744073709551616",
+    ] {
+        let error = parse_pi_family_source_read_budget(value)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(PI_FAMILY_SOURCE_LIMIT_ENV));
+        assert!(error.contains("1 through 1073741824"));
+    }
+}

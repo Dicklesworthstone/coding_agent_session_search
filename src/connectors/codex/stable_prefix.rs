@@ -111,13 +111,49 @@ impl StablePrefixProvider {
         match self {
             Self::Codex => super::source_read_budget(path),
             Self::ClaudeCode => crate::connectors::claude_code::source_read_budget(),
-            // The pinned pi_wire parser uses this same 100 MiB read cap.
-            Self::PiAgent | Self::Omp => Ok(PI_FAMILY_MAX_SOURCE_BYTES),
+            Self::PiAgent | Self::Omp => pi_family_source_read_budget(),
         }
     }
 }
 
-pub(crate) const PI_FAMILY_MAX_SOURCE_BYTES: u64 = 100 * 1024 * 1024;
+const PI_FAMILY_SOURCE_LIMIT_ENV: &str = "CASS_PI_MAX_SOURCE_BYTES";
+const PI_FAMILY_DEFAULT_SOURCE_BYTES: u64 = 100 * 1024 * 1024;
+const PI_FAMILY_MAX_CONFIGURED_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn invalid_pi_family_source_budget() -> anyhow::Error {
+    anyhow::anyhow!(
+        "{PI_FAMILY_SOURCE_LIMIT_ENV} must be a decimal byte count from 1 through {PI_FAMILY_MAX_CONFIGURED_SOURCE_BYTES}; unset it for the 100 MiB default"
+    )
+}
+
+fn parse_pi_family_source_read_budget(value: &str) -> Result<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid_pi_family_source_budget());
+    }
+    let bytes = value
+        .parse::<u64>()
+        .map_err(|_| invalid_pi_family_source_budget())?;
+    if !(1..=PI_FAMILY_MAX_CONFIGURED_SOURCE_BYTES).contains(&bytes) {
+        return Err(invalid_pi_family_source_budget());
+    }
+    Ok(bytes)
+}
+
+/// GH #621: the Pi and Oh My Pi JSONL admission budget, 100 MiB unless
+/// `CASS_PI_MAX_SOURCE_BYTES` raises it (up to 1 GiB). The pinned pi_wire
+/// parser reads a whole session into memory; the Pi-family scan hands it this
+/// same budget, so it bounds input bytes and that read, not process RSS.
+pub(crate) fn pi_family_source_read_budget() -> Result<u64> {
+    match dotenvy::var(PI_FAMILY_SOURCE_LIMIT_ENV) {
+        Ok(value) => parse_pi_family_source_read_budget(&value),
+        Err(dotenvy::Error::EnvVar(std::env::VarError::NotPresent)) => {
+            Ok(PI_FAMILY_DEFAULT_SOURCE_BYTES)
+        }
+        // Invalid/non-Unicode configuration is never echoed or silently reset.
+        Err(_) => Err(invalid_pi_family_source_budget()),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

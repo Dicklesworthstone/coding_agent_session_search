@@ -236,6 +236,15 @@ pub struct ConnectorIngestDiagnostic {
     pub safe_next_action: String,
 }
 
+/// The setting that raises a provider's per-source read budget.
+fn source_budget_setting(provider: &str) -> &'static str {
+    match provider {
+        "claude" | "claude_code" => "Claude Code: CASS_CLAUDE_MAX_SOURCE_BYTES",
+        "pi_agent" | "pi_agent_rust" | "omp" => "Pi and Oh My Pi: CASS_PI_MAX_SOURCE_BYTES",
+        _ => "Codex: CASS_CODEX_MAX_SOURCE_BYTES",
+    }
+}
+
 /// The classification of a failure kind for a provider: severity, retryability,
 /// the disposition it implies, and the safe next action. Pure.
 fn classify_kind(
@@ -360,8 +369,8 @@ fn classify_kind(
             SourceIngestDisposition::Skipped,
             format!(
                 "{provider} session file is larger than the per-source read budget and was not \
-                 indexed; raise the budget (Codex: CASS_CODEX_MAX_SOURCE_BYTES, up to 1073741824 \
-                 bytes), then re-index"
+                 indexed; raise the budget ({}, up to 1073741824 bytes), then re-index",
+                source_budget_setting(provider)
             ),
         ),
         IngestFailureKind::DiagnosticBudgetExhausted => (
@@ -973,7 +982,11 @@ impl ConnectorIngestRun {
         // GH #559: the first cause cannot classify an aggregate containing
         // moving, missing, malformed and oversized rollouts. Each sample has
         // its own typed cause and original path; never parse its Display text.
-        if matches!(self.provider.as_str(), "codex" | "claude" | "claude_code")
+        let typed_source_failures = matches!(
+            self.provider.as_str(),
+            "codex" | "claude" | "claude_code" | "pi_agent" | "omp"
+        );
+        if typed_source_failures
             && crate::connectors::codex::for_each_source_failure(error, |path, reason| {
                 use crate::connectors::codex::SourceFailureReason;
                 let kind = match reason {

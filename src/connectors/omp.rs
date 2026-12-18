@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
 
 use super::codex::stable_prefix::{
-    self, PI_FAMILY_MAX_SOURCE_BYTES, PrefixDeliveryGuard, StablePrefixProvider,
-    StablePrefixSnapshot,
+    self, PrefixDeliveryGuard, StablePrefixProvider, StablePrefixSnapshot,
+    pi_family_source_read_budget,
 };
 use super::{
     Connector, DetectionResult, DiscoveredSourceFile, DiscoveredSourceRole, NormalizedConversation,
@@ -30,13 +30,21 @@ pub(crate) fn can_attempt_active_jsonl_source(provider: &str, path: &Path) -> bo
         matches!(
             provider,
             StablePrefixProvider::PiAgent | StablePrefixProvider::Omp
-        ) && stable_prefix::can_attempt_for(provider, path, PI_FAMILY_MAX_SOURCE_BYTES)
+        ) && pi_family_source_read_budget()
+            .is_ok_and(|limit| stable_prefix::can_attempt_for(provider, path, limit))
     })
 }
 
 pub(crate) fn guarded_active_jsonl_source(path: &Path) -> bool {
     stable_prefix::guarded_prefix_delivery_for(StablePrefixProvider::PiAgent, path)
         || stable_prefix::guarded_prefix_delivery_for(StablePrefixProvider::Omp, path)
+}
+
+/// A JSONL transcript as the pinned pi-family parser selects one; SQLite
+/// sessions are read through their own path, not the whole-file budget.
+fn is_jsonl_session(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
 }
 
 /// Consume the same pinned Pi-family parser through a verified immutable view.
@@ -47,6 +55,7 @@ fn scan_prefix_source(
     ctx: &ScanContext,
     source: &DiscoveredSourceFile,
     provider: StablePrefixProvider,
+    limit: u64,
     on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     on_complete: &mut dyn FnMut(&SourceCompletion) -> Result<()>,
 ) -> Result<bool> {
@@ -65,7 +74,7 @@ fn scan_prefix_source(
     let Some(snapshot) = StablePrefixSnapshot::capture_for(
         provider,
         &source.source_path,
-        PI_FAMILY_MAX_SOURCE_BYTES,
+        limit,
         previous.as_ref(),
         ctx.progress_tick.as_deref(),
     )?
@@ -335,6 +344,11 @@ impl PiFamilyOwnership {
                 )
             })
             .context("unsupported Pi-family prefix provider")?;
+        // GH #621: one budget for admission, prefix capture and the pinned
+        // parser's whole-session read. Invalid configuration fails the scan
+        // before any source callback, as the Codex and Claude budgets do.
+        let limit = pi_family_source_read_budget()?;
+        franken_agent_detection::connectors::pi_wire::set_pi_family_source_byte_budget(limit);
         let should_scan_source = &mut hooks.should_scan_source;
         let on_source_complete = &mut hooks.on_source_complete;
         let consumer_failed = Cell::new(false);
@@ -376,10 +390,28 @@ impl PiFamilyOwnership {
                 stable_prefix::clear_previous_prefix_receipt();
                 return false;
             }
+            // The parser would skip an over-budget session without completing
+            // it. Record a typed refusal that names the setting admitting it,
+            // so the scan reports why it is incomplete, not merely that it is.
+            if is_jsonl_session(&source.source_path)
+                && fs::metadata(&source.source_path).is_ok_and(|metadata| metadata.len() > limit)
+            {
+                stable_prefix::clear_previous_prefix_receipt();
+                failures.borrow_mut().record(
+                    source,
+                    std::io::Error::new(
+                        std::io::ErrorKind::FileTooLarge,
+                        "Pi-family session exceeds its admitted byte budget; raise CASS_PI_MAX_SOURCE_BYTES within the 1 GiB ceiling",
+                    )
+                    .into(),
+                );
+                return false;
+            }
             match scan_prefix_source(
                 ctx,
                 source,
                 provider,
+                limit,
                 &mut |conversation| (prepare.borrow_mut())(conversation),
                 &mut |completion| (complete.borrow_mut())(completion),
             ) {
