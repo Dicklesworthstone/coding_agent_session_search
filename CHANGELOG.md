@@ -94,6 +94,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   v0.12.0 every failure to write an export had the error kind `file-write`,
   including a missing or unwritable directory. `file-write` now means that the
   destination was opened and writing to it failed, as documented.
+- **A held trace file no longer breaks robot errors.** When another cass
+  process held the `--trace-file`, a robot command that failed printed
+  `trace-file open error` ahead of its JSON error envelope. Trace failures of
+  a robot command are now reported after it succeeds, as auto-correction notes
+  already were; a failed command prints only its envelope.
 - **A failed export prints only its error on stderr.** `cass export` and
   `cass export-html` printed the `note: export privacy: ...` line before
   writing the file, so when the write failed the note came before the JSON

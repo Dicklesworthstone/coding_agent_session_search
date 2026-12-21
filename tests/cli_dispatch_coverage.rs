@@ -2424,6 +2424,63 @@ fn gh519_export_output_failure_exits_cleanly_after_opencode_read() {
     }
 }
 
+/// Another process (a running watch, say) can hold the trace file. The robot
+/// caller still gets one JSON envelope on stderr when the command fails, and is
+/// still told about the trace when the command succeeds.
+#[test]
+fn held_trace_file_never_precedes_a_robot_error_envelope() {
+    let tmp = TempDir::new().unwrap();
+    let trace = tmp.path().join("trace.jsonl");
+    let holder = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&trace)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&holder).unwrap();
+    let command = |args: &[&str]| {
+        let mut command = base_cmd(tmp.path());
+        command
+            .arg("--trace-file")
+            .arg(&trace)
+            .args(args)
+            .timeout(Duration::from_secs(60));
+        command
+    };
+    let run = |args: &[&str]| command(args).output().unwrap();
+
+    let missing = tmp.path().join("no-such-session.jsonl");
+    let missing = missing.to_str().unwrap();
+    // `export` has no JSON output of its own; its errors still are envelopes
+    // once the environment asks for robot output.
+    let by_environment = command(&["export", missing])
+        .env("CASS_OUTPUT_FORMAT", "json")
+        .output()
+        .unwrap();
+    for failed in [run(&["view", missing, "--json"]), by_environment] {
+        assert!(!failed.status.success(), "{failed:?}");
+        let envelope: Value = serde_json::from_slice(&failed.stderr)
+            .unwrap_or_else(|error| panic!("stderr is not one JSON envelope: {error}: {failed:?}"));
+        assert!(envelope["error"]["kind"].is_string(), "{envelope:#}");
+    }
+
+    // A person still sees the trace failure at once, whatever the outcome.
+    let human = run(&["export", missing]);
+    assert!(!human.status.success(), "{human:?}");
+    assert!(
+        String::from_utf8_lossy(&human.stderr).contains("trace-file open error"),
+        "{human:?}"
+    );
+
+    let succeeded = run(&["capabilities", "--json"]);
+    assert!(succeeded.status.success(), "{succeeded:?}");
+    serde_json::from_slice::<Value>(&succeeded.stdout).expect("capabilities JSON");
+    let stderr = String::from_utf8_lossy(&succeeded.stderr);
+    assert!(
+        stderr.contains("trace artifact already has an active writer"),
+        "a trace that was not written must be reported: {stderr}"
+    );
+}
+
 #[test]
 fn gh519_export_missing_session_does_not_use_another_opencode_store() {
     let tmp = TempDir::new().unwrap();

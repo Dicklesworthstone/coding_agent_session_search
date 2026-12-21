@@ -8114,6 +8114,7 @@ pub async fn run_with_parsed(parsed: ParsedCli) -> CliResult<()> {
         progress_resolved,
         stdout_is_tty,
         stderr_is_tty,
+        is_robot_mode,
     )
     .await;
 
@@ -8133,9 +8134,10 @@ pub async fn run_with_parsed(parsed: ParsedCli) -> CliResult<()> {
             exit_code,
             result.as_ref().err(),
         ) {
-            eprintln!("trace-write error: {trace_err}");
+            report_trace_failure(format!("trace-write error: {trace_err}"), is_robot_mode);
         }
     }
+    flush_deferred_trace_failures(result.is_ok());
 
     result
 }
@@ -8255,19 +8257,24 @@ pub fn try_run_with_parsed_fast(parsed: ParsedCli) -> Result<CliResult<()>, Box<
             exit_code,
             result.as_ref().err(),
         ) {
-            eprintln!("trace-write error: {trace_err}");
+            report_trace_failure(format!("trace-write error: {trace_err}"), is_robot_mode);
         }
     }
+    flush_deferred_trace_failures(result.is_ok());
 
     Ok(result)
 }
 
+/// `robot_errors`: a failure is reported as a JSON envelope. That holds for any
+/// command once robot output is requested, also for those that have none of
+/// their own, where [`is_robot_mode`] is false.
 async fn execute_cli(
     cli: &Cli,
     wrap: WrapConfig,
     progress: ProgressResolved,
     stdout_is_tty: bool,
     stderr_is_tty: bool,
+    robot_errors: bool,
 ) -> CliResult<()> {
     let command = cli.command.clone().unwrap_or_else(|| {
         if cli.robot_format.is_some() || robot_format_from_env().is_some() {
@@ -8498,6 +8505,7 @@ async fn execute_cli(
                 cli.trace_file.as_deref(),
                 matches!(cli.color, ColorPref::Always)
                     || (matches!(cli.color, ColorPref::Auto) && stderr_is_tty),
+                robot_errors,
             );
 
             match command {
@@ -9610,6 +9618,7 @@ async fn execute_cli(
                 cli.trace_file.as_deref(),
                 matches!(cli.color, ColorPref::Always)
                     || (matches!(cli.color, ColorPref::Auto) && stderr_is_tty),
+                robot_errors,
             );
 
             match command {
@@ -29457,7 +29466,10 @@ impl BoundedTraceMakeWriter {
             Self {
                 state: Arc::clone(&state),
             },
-            CliTraceGuard { state },
+            CliTraceGuard {
+                state,
+                robot_mode: false,
+            },
         ))
     }
 }
@@ -29507,21 +29519,60 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BoundedTraceMakeWriter {
     }
 }
 
+/// Failures of the `--trace-file` sink in a robot-mode run, held back until the
+/// command's outcome is known.
+static DEFERRED_TRACE_FAILURES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Report a failure of the optional trace sink. A robot-mode run defers it, as
+/// it does correction notes: when the command fails, stderr must be exactly one
+/// structured error envelope, not plaintext followed by JSON.
+fn report_trace_failure(message: String, robot_mode: bool) {
+    if !robot_mode {
+        eprintln!("{message}");
+        return;
+    }
+    let mut deferred = DEFERRED_TRACE_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !deferred.contains(&message) {
+        deferred.push(message);
+    }
+}
+
+/// Print the held-back trace failures of a robot-mode run that succeeded. After
+/// a failed command the error envelope is the only thing on stderr.
+fn flush_deferred_trace_failures(command_succeeded: bool) {
+    let deferred = std::mem::take(
+        &mut *DEFERRED_TRACE_FAILURES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if command_succeeded {
+        for message in deferred {
+            eprintln!("{message}");
+        }
+    }
+}
+
 struct CliTraceGuard {
     state: Arc<Mutex<BoundedTraceState>>,
+    robot_mode: bool,
 }
 
 impl Drop for CliTraceGuard {
     fn drop(&mut self) {
         let Ok(mut state) = self.state.lock() else {
-            eprintln!("trace-write error: trace state lock poisoned");
+            report_trace_failure(
+                "trace-write error: trace state lock poisoned".to_string(),
+                self.robot_mode,
+            );
             return;
         };
         if let Err(error) = state.finalize() {
             state.last_error.get_or_insert_with(|| error.to_string());
         }
         if let Some(error) = state.last_error.take() {
-            eprintln!("trace-write error: {error}");
+            report_trace_failure(format!("trace-write error: {error}"), self.robot_mode);
         }
     }
 }
@@ -29542,6 +29593,7 @@ fn init_cli_tracing(
     filter: EnvFilter,
     trace_file: Option<&Path>,
     ansi: bool,
+    robot_mode: bool,
 ) -> Option<CliTraceGuard> {
     use tracing_subscriber::Layer;
 
@@ -29558,7 +29610,7 @@ fn init_cli_tracing(
             trace_file_max_bytes(),
             trace_file_max_events(),
         ) {
-            Ok((writer, guard)) => {
+            Ok((writer, mut guard)) => {
                 let layer = if let Some(filter) = trace_file_log_filter_override() {
                     tracing_subscriber::fmt::layer()
                         .json()
@@ -29592,10 +29644,14 @@ fn init_cli_tracing(
                         .with_filter(filter)
                         .boxed()
                 };
+                guard.robot_mode = robot_mode;
                 (Some(layer), Some(guard))
             }
             Err(e) => {
-                eprintln!("trace-file open error ({}): {e}", path.display());
+                report_trace_failure(
+                    format!("trace-file open error ({}): {e}", path.display()),
+                    robot_mode,
+                );
                 (None, None)
             }
         },
