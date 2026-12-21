@@ -1257,14 +1257,11 @@ fn gh538_watch_absent_source_recovery_preserves_debt_until_commit() -> Result<()
         failed_state.0, published.0,
         "failed final commit is not completion"
     );
-    // Pinned Quill upsert publishes a bounded replacement itself. A later
-    // caller-commit error must retain debt even when that content is visible;
-    // it cannot promise whole-callback atomicity or an unchanged MANIFEST.
-    assert_ne!(failed_state.1, published.1);
-    assert_eq!(
-        search_ids(&fixture, "missingretrypublicationgh538")?.len(),
-        1
-    );
+    // Quill stages an upsert's replacement manifest and publishes it from the
+    // caller's commit, so a refused commit leaves readers on the old generation
+    // and the debt records what still has to be published.
+    assert_eq!(failed_state.1, published.1);
+    assert!(search_ids(&fixture, "missingretrypublicationgh538")?.is_empty());
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
 
     // An active changed sibling keeps the census incomplete. Do not clear the
@@ -1954,7 +1951,8 @@ fn dispatch_source_retry(
     pending: &mut BTreeSet<PathBuf>,
 ) -> Result<WatchReindexOutcome> {
     let observed = std::cell::RefCell::new(None);
-    assert!(dispatch_watch_callback(
+    let failure = std::cell::RefCell::new(None);
+    let completed = dispatch_watch_callback(
         pending,
         &fixture.roots(),
         false,
@@ -1972,14 +1970,64 @@ fn dispatch_source_retry(
                 force_full,
                 None,
                 &filter,
-            )?;
+            )
+            .inspect_err(|error| {
+                failure.replace(Some(format!("{error:#}")));
+            })?;
             assert!(filter.take_deferred_sources().is_empty());
             let retries = outcome.retry_sources.clone();
             observed.replace(Some(outcome));
             Ok(retries)
         },
-    ));
+    );
+    assert!(completed, "watch callback failed: {failure:?}");
     observed.into_inner().context("watch callback must run")
+}
+
+/// One watch cycle over a source whose admitted prefix no longer exists. The
+/// cycle fails by name after its healthy siblings have published and, like the
+/// live loop, queues the refused file beside the paths that drove the attempt.
+fn dispatch_truncated_source(
+    fixture: &Fixture,
+    handles: &Handles,
+    pending: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    let refusal = std::cell::RefCell::new(None);
+    let completed = dispatch_watch_callback(
+        pending,
+        &fixture.roots(),
+        false,
+        &|paths, roots, force_full| {
+            assert!(!force_full);
+            let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+            let error = reindex_paths_with_semantic_delta(
+                &fixture.options,
+                paths,
+                roots,
+                &handles.state,
+                &handles.storage,
+                &handles.index,
+                &fixture.index_path,
+                force_full,
+                None,
+                &filter,
+            )
+            .err()
+            .context("a truncated source must be refused")?;
+            assert!(
+                error.downcast_ref::<ConnectorScanFailure>().is_some(),
+                "{error:#}"
+            );
+            refusal.replace(Some(format!("{error:#}")));
+            finish_watch_callback(Err(error), filter.take_deferred_sources())
+        },
+    );
+    assert!(!completed, "a refused source must not consume its event");
+    let refusal = refusal
+        .into_inner()
+        .context("watch callback must refuse the source")?;
+    assert!(refusal.contains("was truncated or replaced"), "{refusal}");
+    Ok(())
 }
 
 fn zero_emission_source_preserves_recovery(
@@ -2003,9 +2051,10 @@ fn zero_emission_source_preserves_recovery(
     let published = published_state(&fixture, &handles)?;
     let watch_state = load_watch_state(&fixture.options.data_dir);
 
-    // Codex and Claude omit source completion when an existing transcript
-    // yields no messages. Preserve the original input outside discovery, then
-    // model a producer that truncated its transcript before recovery.
+    // A truncated transcript yields no messages and no longer holds the prefix
+    // already archived from it, so the source is refused. Preserve the original
+    // input outside discovery, then model a producer that truncated its
+    // transcript before recovery.
     let retained = fixture._temp.path().join("retained-nonempty-source");
     fs::rename(&source, &retained)?;
     fs::write(&source, b"")?;
@@ -2013,8 +2062,7 @@ fn zero_emission_source_preserves_recovery(
         fixture.append(&sibling, "sibling", "zeroemissionsiblingappendgh538")?;
     }
     let mut pending = BTreeSet::from([source.clone()]);
-    let blocked = dispatch_source_retry(&fixture, &handles, &mut pending)?;
-    assert_eq!(blocked.published_conversations, usize::from(change_sibling));
+    dispatch_truncated_source(&fixture, &handles, &mut pending)?;
     assert!(search_ids(&fixture, "zeroemissionpublicationgh538")?.is_empty());
     assert_eq!(search_ids(&fixture, "zeroemissionbaselinegh538")?, old_ids);
     assert_eq!(
@@ -2031,7 +2079,7 @@ fn zero_emission_source_preserves_recovery(
         );
     }
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
-    assert_eq!(pending, BTreeSet::from([fixture.root.path.clone()]));
+    assert_eq!(pending, BTreeSet::from([source.clone()]));
     assert_eq!(published_state(&fixture, &handles)?.0, published.0);
     assert_eq!(load_watch_state(&fixture.options.data_dir), watch_state);
     assert_eq!(*handles.state.lock().unwrap(), watch_state);
@@ -2041,9 +2089,8 @@ fn zero_emission_source_preserves_recovery(
     // source withholds root completion. Repeated recovery must not republish
     // that healthy history merely to keep the unresolved obligation alive.
     let partial = published_state(&fixture, &handles)?;
-    let noop = dispatch_source_retry(&fixture, &handles, &mut pending)?;
-    assert_eq!(noop.published_conversations, 0);
-    assert_eq!(pending, BTreeSet::from([fixture.root.path.clone()]));
+    dispatch_truncated_source(&fixture, &handles, &mut pending)?;
+    assert_eq!(pending, BTreeSet::from([source.clone()]));
     assert_eq!(published_state(&fixture, &handles)?, partial);
     assert_eq!(canonical_rows(&handles)?, after_sibling);
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
@@ -2053,11 +2100,11 @@ fn zero_emission_source_preserves_recovery(
     let mut pending =
         watch_lexical_replay_sources(&handles.storage.lock().unwrap(), &fixture.roots())?;
     assert_eq!(pending, BTreeSet::from([fixture.root.path.clone()]));
+    dispatch_truncated_source(&fixture, &handles, &mut pending)?;
     assert_eq!(
-        dispatch_source_retry(&fixture, &handles, &mut pending)?.published_conversations,
-        0
+        pending,
+        BTreeSet::from([fixture.root.path.clone(), source.clone()])
     );
-    assert_eq!(pending, BTreeSet::from([fixture.root.path.clone()]));
     assert_eq!(published_state(&fixture, &handles)?, partial);
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
 
@@ -2252,13 +2299,13 @@ fn gh538_watch_absent_root_recovery_requires_commit_before_debt_clearance() -> R
         failed_state.0, published.0,
         "failed final commit is not completion"
     );
-    assert_ne!(
+    assert_eq!(
         failed_state.1, published.1,
-        "bounded Quill upsert already published"
+        "a refused commit must leave the published generation in place"
     );
     assert_eq!(canonical_rows(&handles)?, rows);
     assert_eq!(load_watch_state(&fixture.options.data_dir), watch_state);
-    assert_eq!(search_ids(&fixture, "absentrootpublicationgh538")?.len(), 1);
+    assert!(search_ids(&fixture, "absentrootpublicationgh538")?.is_empty());
     assert!(!load_watch_lexical_replay_debt(&handles.storage.lock().unwrap())?.is_empty());
     assert_eq!(
         fixture

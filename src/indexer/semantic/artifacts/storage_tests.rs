@@ -221,8 +221,18 @@ fn capped_storage_rollover_reuses_vectors_retires_prior_checkpoints_and_preserve
     let artifact = saved.quality_tier.as_ref().unwrap();
     assert!(artifact.ready);
     assert_eq!(artifact.doc_count, 5);
-    assert_eq!(data.join(&artifact.index_path), done.index_path);
-    let reader = VectorIndex::open_read_only(&done.index_path)?;
+    // Search opens a sealed copy that the coverage certificate names. The next
+    // build is free to change the working copy.
+    let served = data.join(&artifact.index_path);
+    assert_ne!(served, done.index_path);
+    assert!(
+        saved
+            .coverage
+            .values()
+            .any(|certificate| certificate.artifact_path == artifact.index_path)
+    );
+    assert_eq!(vectors(&served)?, actual);
+    let reader = VectorIndex::open_read_only(&served)?;
     assert_eq!(reader.search_top_k(&query, 10, None)?.len(), 5);
     Ok(())
 }

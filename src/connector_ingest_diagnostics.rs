@@ -3049,18 +3049,19 @@ mod tests {
                     Ok(())
                 },
             )
-            .expect_err("moving and invalid inputs must leave incomplete coverage")
+            .expect_err("missing and invalid inputs must leave incomplete coverage")
             .context("outer caller context");
         verify!(appended.load(Ordering::SeqCst));
         run.observe_connector_scan_error(&sessions, &error);
         let report = run.finish();
-        verify_eq!(report.summary.indexed, 1);
-        verify_eq!(report.summary.skipped, 3);
+        // The growing source is indexed up to the records it held when it was
+        // opened, so only the two unusable files are failures.
+        verify_eq!(report.summary.indexed, 2);
+        verify_eq!(report.summary.skipped, 2);
         verify_eq!(report.summary.discovered, 0);
         verify_eq!(report.summary.total(), 4);
-        verify_eq!(report.diagnostics.len(), 3);
+        verify_eq!(report.diagnostics.len(), 2);
         for (path, kind, retryable) in [
-            (&moving, IngestFailureKind::SourceChanged, true),
             (&invalid, IngestFailureKind::UnparseableSource, false),
             (&missing, IngestFailureKind::SourceMissing, true),
         ] {

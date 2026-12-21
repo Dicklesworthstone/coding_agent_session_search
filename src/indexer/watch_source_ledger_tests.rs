@@ -127,18 +127,18 @@ fn prefix_watch_advisory_lock_defers_without_discarding_overlap() -> Result<()> 
             lease.unlock()?;
             drop(lease);
 
-            // Neither an in-place edit with restored metadata nor a replaced
-            // inode may become admissible merely because it was deferred
-            // while locked. The exact saved overlap remains authoritative.
+            // Neither an in-place edit with restored metadata nor different
+            // bytes on a new inode may become admissible merely because it was
+            // deferred while locked. The exact saved overlap remains
+            // authoritative (GH #614 accepts a new inode only when it repeats
+            // that overlap).
+            let changed = original.replace("first", "other");
+            assert_ne!(changed, original);
+            assert_eq!(changed.len(), original.len());
             if replace_object {
                 fs::rename(&path, temp.path().join("retained-original-source"))?;
-                fs::write(&path, &original)?;
-            } else {
-                let changed = original.replace("first", "other");
-                assert_ne!(changed, original);
-                assert_eq!(changed.len(), original.len());
-                fs::write(&path, changed)?;
             }
+            fs::write(&path, changed)?;
             File::options()
                 .write(true)
                 .open(&path)?

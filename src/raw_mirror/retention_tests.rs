@@ -89,6 +89,18 @@ fn transcript(round: usize, size: usize) -> Vec<u8> {
     }
     result
 }
+/// Text that compression cannot shrink away, so that snapshot bytes rather than
+/// manifests make up the mirror's usage.
+fn varied_transcript(round: usize, size: usize) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut line = 0;
+    while result.len() < size {
+        let text = blake3::hash(format!("{round}:{line}").as_bytes()).to_hex();
+        result.extend(format!("{{\"line\":{line},\"text\":\"{text}\"}}\n").as_bytes());
+        line += 1;
+    }
+    result
+}
 
 #[test]
 fn eighty_index_intervals_have_bounded_growth_and_readable_latest_snapshots() {
@@ -371,18 +383,21 @@ fn active_index_lease_prevents_automatic_retention() {
 #[test]
 fn pre_index_reclamation_unpauses_a_mirror_that_was_over_its_budget() {
     let fixture = Fixture::new();
-    let mut bytes = transcript(0, 400 * 1024);
-    for round in 0..12 {
-        bytes.extend(transcript(round, 4 * 1024));
-        fixture.record(&bytes, round as i64 + 1);
+    let mut bytes = varied_transcript(0, 400 * 1024);
+    for round in 1..=12 {
+        bytes.extend(varied_transcript(round, 4 * 1024));
+        fixture.record(&bytes, round as i64);
     }
     let before = measured_usage(&raw_mirror_root(&fixture.data)).unwrap();
     let mut policy = fixture.policy();
     policy.capture.max_bytes = before / 2;
     let report = maintain(&fixture.data, &policy, 10_000).unwrap();
-    assert!(report.used_bytes_after < policy.capture.max_bytes);
+    assert!(
+        report.used_bytes_after < policy.capture.max_bytes,
+        "{before} -> {report:?}"
+    );
     assert!(!report.capture_paused);
-    bytes.extend(transcript(12, 4 * 1024));
+    bytes.extend(varied_transcript(13, 4 * 1024));
     fs::write(&fixture.source, &bytes).unwrap();
     let record = capture(
         RawMirrorCaptureInput {

@@ -2320,8 +2320,8 @@ mod tests {
         };
         assert_eq!(non_file_readiness_context, non_file_serving_context);
         assert!(
-            non_file_readiness_context.contains("open semantic FSVI"),
-            "non-file selection must reach the exact-artifact opener: {non_file_readiness_context}"
+            non_file_readiness_context.contains("semantic FSVI artifact must be a regular file"),
+            "a directory at the selected path must be named as the fault: {non_file_readiness_context}"
         );
         assert!(non_file_serving.context.is_none());
     }

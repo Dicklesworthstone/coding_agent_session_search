@@ -55100,8 +55100,14 @@ mod tests {
         let mut maintenance = WatchSemanticMaintenance::new(3);
         let source = temp.path().join("watch-edited.jsonl");
         maintenance.record_ingest(1, [source.clone()]);
-        let held_index = index_path.with_extension("held-for-retry");
-        fs::rename(&index_path, &held_index)?;
+        // The base is the sealed copy the manifest names, not the working file.
+        let base = SemanticManifest::load_or_default(temp.path())?
+            .fast_tier
+            .context("fast tier")?
+            .index_path;
+        let base = temp.path().join(base);
+        let held_index = base.with_extension("held-for-retry");
+        fs::rename(&base, &held_index)?;
         let error = maintenance
             .reconcile_if_due("hash", temp.path(), &storage, Duration::ZERO, None)
             .unwrap_err();
@@ -55115,7 +55121,7 @@ mod tests {
                 .get_last_embedded_message_id("fnv1a-384")?,
             Some(3)
         );
-        fs::rename(&held_index, &index_path)?;
+        fs::rename(&held_index, &base)?;
         let stats = maintenance
             .reconcile_if_due("hash", temp.path(), &storage, Duration::ZERO, None)?
             .context("retry publication")?;
@@ -65801,13 +65807,13 @@ mod tests {
         let plan_error = plan_quarantine_retry(&data_dir, &config)
             .expect_err("retry planning must surface a malformed checkpoint");
         anyhow::ensure!(
-            format!("{plan_error:#}").contains("invalid quarantine state"),
+            format!("{plan_error:#}").contains("cannot read quarantine state"),
             "unexpected retry-plan error: {plan_error:#}"
         );
         let apply_error = run_quarantine_retry(&data_dir, &config, true)
             .expect_err("retry apply must surface a malformed checkpoint");
         anyhow::ensure!(
-            format!("{apply_error:#}").contains("invalid quarantine state"),
+            format!("{apply_error:#}").contains("cannot read quarantine state"),
             "unexpected retry-apply error: {apply_error:#}"
         );
         anyhow::ensure!(
@@ -69241,6 +69247,58 @@ mod tests {
             "resumed initialization must persist a read-only-openable canonical archive"
         );
         reopened.close_without_checkpoint().unwrap();
+    }
+
+    /// The engine leaves its identity record behind when an archive is moved
+    /// and refuses to create a database beside it, so setting a failed seed
+    /// aside used to leave a path no later index run could open.
+    #[test]
+    fn a_quarantined_seed_path_can_start_a_new_archive() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("agent_search.db");
+        FrankenStorage::open(&db_path).unwrap().close().unwrap();
+        let retained = std::fs::read(&db_path).unwrap();
+
+        let backup = quarantine_failed_seed_bundle(&db_path)
+            .unwrap()
+            .expect("the seed bundle is set aside");
+        crate::storage::sqlite::reserve_path_for_new_archive(&db_path).unwrap();
+        FrankenStorage::open(&db_path).unwrap().close().unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), retained);
+
+        // Reserving never touches an archive that is already there.
+        let current = std::fs::read(&db_path).unwrap();
+        crate::storage::sqlite::reserve_path_for_new_archive(&db_path).unwrap();
+        assert_eq!(std::fs::read(&db_path).unwrap(), current);
+        let (storage, _, _) = open_storage_for_index(&db_path, false).unwrap();
+        storage.close().unwrap();
+    }
+
+    #[test]
+    fn a_missing_archive_is_explained_and_never_replaced_by_an_empty_one() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("agent_search.db");
+        FrankenStorage::open(&db_path).unwrap().close().unwrap();
+        std::fs::rename(&db_path, tmp.path().join("moved-by-hand.db")).unwrap();
+
+        let err = match open_storage_for_index(&db_path, true) {
+            Ok(_) => panic!("a missing archive must not be replaced"),
+            Err(err) => format!("{err:#}"),
+        };
+        let record = database_path_with_suffix(&db_path, "-fsqlite-ns-use");
+        assert!(err.contains("is missing, but"), "{err}");
+        assert!(err.contains(&record.display().to_string()), "{err}");
+        assert!(!db_path.exists());
+
+        // Following the message's last instruction starts a new archive.
+        std::fs::rename(&record, tmp.path().join("moved-record")).unwrap();
+        let wal = database_path_with_suffix(&db_path, "-wal");
+        if wal.exists() {
+            std::fs::rename(&wal, tmp.path().join("moved-wal")).unwrap();
+        }
+        let (storage, _, fresh) = open_storage_for_index(&db_path, true).unwrap();
+        assert!(fresh);
+        storage.close().unwrap();
     }
 
     #[test]
@@ -82836,7 +82894,7 @@ c.close()
             },
             canonical_before[0].2 as u64,
         );
-        for (attempt, fail) in [true, false, false].into_iter().enumerate() {
+        for fail in [true, false, false] {
             let fault = fail
                 .then(|| WatchLexicalFaultGuard::set(WatchLexicalTestFault::PublicationAfter(0)));
             let indexed = reindex_paths(
@@ -82851,7 +82909,9 @@ c.close()
             )
             .unwrap();
             drop(fault);
-            assert_eq!(indexed, [1, 1, 0][attempt]);
+            // An explicit selection is always read again (GH #543), so the last
+            // attempt counts its unchanged session without adding anything.
+            assert_eq!(indexed, 1);
             assert_eq!(
                 watch_lexical_canonical_rows(&storage.lock().unwrap()),
                 canonical_before
@@ -84097,6 +84157,14 @@ c.close()
             ),
         )
         .unwrap();
+        // A transcript written this recently counts as still growing and
+        // keeps its own replay debt, so date it outside that window.
+        File::options()
+            .write(true)
+            .open(&claude_file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
         let mut opts = watch_lexical_options(&data_dir);
         opts.watch_once_paths = Some(vec![selected.clone()]);
         let root = ScanRoot::local(selected.clone());
@@ -89091,16 +89159,17 @@ c.close()
         fs::create_dir_all(&shared_index_path).unwrap();
         let shared_state = LexicalRebuildState::new(checkpoint_db_state, LEXICAL_REBUILD_PAGE_SIZE);
         persist_lexical_rebuild_state(&shared_index_path, &shared_state).unwrap();
-        assert!(
-            nonresumable_pending_lexical_rebuild_status_without_fingerprint(
-                &shared_index_path,
-                &db_path,
-                400,
-            )
-            .unwrap()
-            .is_none(),
-            "shared-writer checkpoints still require the exact fingerprint path"
-        );
+        // A shared-writer rebuild also restarts from zero after an
+        // interruption, so an exact fingerprint would buy nothing.
+        let shared_status = nonresumable_pending_lexical_rebuild_status_without_fingerprint(
+            &shared_index_path,
+            &db_path,
+            400,
+        )
+        .unwrap()
+        .expect("shared-writer checkpoints restart without an exact fingerprint");
+        assert!(shared_status.has_pending_resume);
+        assert!(!shared_status.has_completed_checkpoint);
 
         let legacy_index_path = tmp.path().join("legacy-index");
         fs::create_dir_all(&legacy_index_path).unwrap();

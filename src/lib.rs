@@ -97242,18 +97242,17 @@ mod cli_read_db_tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn state_meta_json_uses_latest_lock_heartbeat_when_asset_inspection_fails() {
         let (temp, db_path) = seed_cli_db();
-        let index_path = crate::search::tantivy::index_dir(temp.path()).expect("index dir");
-        std::fs::create_dir_all(&index_path).expect("create index dir");
-        std::fs::write(
-            index_path.join(crate::search::quill_bridge::QUILL_INDEX_MARKER),
-            b"{}",
-        )
-        .expect("write quill manifest");
-        std::fs::create_dir_all(index_path.join(".lexical-rebuild-state.json"))
-            .expect("create unreadable rebuild state path");
+        // A plain file where the index directory belongs makes the rebuild
+        // checkpoint impossible to inspect, for root as well. A malformed or
+        // non-regular checkpoint is only ignored, so it cannot stand in here.
+        let index_path = crate::search::tantivy::expected_index_dir(temp.path());
+        std::fs::create_dir_all(index_path.parent().expect("index parent"))
+            .expect("create index parent");
+        std::fs::write(&index_path, b"not a directory").expect("occupy the index path");
 
         let lock_path = temp.path().join("index-run.lock");
         let mut lock_file = std::fs::OpenOptions::new()

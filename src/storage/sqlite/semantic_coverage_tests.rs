@@ -60,6 +60,17 @@ impl Fixture {
         }
     }
 
+    /// Continue as the next process would: on the closed archive, with none of
+    /// the engine's per-process state. Reopening the same path is not enough,
+    /// because one process never hands out a message id twice.
+    fn continue_in_new_process(&mut self) -> Result<()> {
+        self.storage.close_best_effort_in_place();
+        let copy = self._directory.path().join("next-process/archive.db");
+        copy_database_bundle(&self._directory.path().join("archive.db"), &copy)?;
+        self.storage = FrankenStorage::open(&copy)?;
+        Ok(())
+    }
+
     fn append(&mut self) -> Result<()> {
         let next = i64::try_from(self.conversation.messages.len())?;
         self.conversation.messages.push(Self::message(next));
@@ -181,6 +192,8 @@ fn gh458_forget_and_reused_ids_keep_durable_invalidation() -> Result<()> {
             .storage
             .set_last_embedded_message_id_if_unchanged("fast", 2, &before)?
     );
+    // The next process allocates from the table and reuses the freed top.
+    fixture.continue_in_new_process()?;
     let mut replacement = fixture.conversation.clone();
     replacement.external_id = Some("replacement".to_owned());
     replacement.source_path = PathBuf::from("/fixture/replacement.jsonl");

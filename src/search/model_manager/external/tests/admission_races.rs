@@ -768,24 +768,18 @@ fn certified_external_completed_forget_epoch_fences_inflight_results() -> AnyRes
         context.roles,
     )?;
     // Admission uses only public preflight inputs. Count query inference after
-    // that explicit reload so its fresh cache must prove cold and warm serving.
+    // that explicit reload.
     fixture.endpoint.seen.lock().unwrap().clear();
-    let (cold_hits, _) = search_external_query(&retained, PRIVATE_QUERY)?;
-    let (cached_hits, _) = search_external_query(&retained, PRIVATE_QUERY)?;
-    assert_eq!(
-        cold_hits.len(),
-        2,
-        "an explicit reload admits the new epoch"
-    );
-    assert_eq!(
-        cached_hits.len(),
-        2,
-        "the newly admitted cache remains usable"
-    );
+    for _ in 0..2 {
+        let (hits, _) = search_external_query(&retained, PRIVATE_QUERY)?;
+        assert_eq!(hits.len(), 2, "an explicit reload admits the new epoch");
+    }
+    // An external provider declares no immutable embedding identity, so its
+    // query vectors are never cached (docs/EXTERNAL_EMBEDDINGS.md): each search
+    // sends its own query, and none reuses a vector from before the forget.
     assert_eq!(
         *fixture.endpoint.seen.lock().unwrap(),
-        vec![vec![PRIVATE_QUERY.to_owned()]],
-        "a fresh context must embed once before reusing its own query cache"
+        vec![vec![PRIVATE_QUERY.to_owned()]; 2]
     );
     Ok(())
 }

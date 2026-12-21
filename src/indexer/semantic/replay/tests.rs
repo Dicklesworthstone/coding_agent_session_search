@@ -831,19 +831,21 @@ fn direct_semantic_streaming_late_replay_error_preserves_published_generation() 
     )?);
     let path = crate::search::vector_index::vector_index_path(temp.path(), indexer.embedder_id());
     let before = std::fs::read(&path)?;
-    // The corrupt page follows enough valid rows to produce a real embedding
-    // batch. A fallible replay cannot turn that earlier prefix into a publish.
-    storage
-        .raw()
-        .execute("UPDATE messages SET role = X'00' WHERE idx = 512")?;
+    // Another writer appends once a whole batch is embedded. The build cannot
+    // turn that earlier prefix into a publish.
+    let writer = FrankenStorage::open(&temp.path().join("archive.db"))?;
     let mut embedded_prefix = false;
     let error = indexer
         .build_and_save_index_from_storage_with_progress(
             &storage,
             temp.path(),
             |phase, current, total| {
-                if phase == SemanticStorageBuildPhase::Embedding && current > 0 && current == total
+                if phase == SemanticStorageBuildPhase::Embedding
+                    && current > 0
+                    && current == total
+                    && !embedded_prefix
                 {
+                    append_concurrent_message(&writer, 1);
                     embedded_prefix = true;
                 }
             },
@@ -853,12 +855,43 @@ fn direct_semantic_streaming_late_replay_error_preserves_published_generation() 
         embedded_prefix,
         "the failure must follow useful embedded work"
     );
-    assert!(error.downcast_ref::<FrankenError>().is_some());
+    assert_archive_change_refused(&error);
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(storage.get_last_embedded_message_id("fnv1a-384")?, Some(11));
+    assert!(!storage.raw().as_async().in_transaction());
+
+    // Neither can a build that meets a corrupt row.
+    writer
+        .raw()
+        .execute("UPDATE messages SET role = X'00' WHERE idx = 512")?;
+    writer.close()?;
+    let error = indexer
+        .build_and_save_index_from_storage_with_progress(&storage, temp.path(), |_, _, _| {})
+        .unwrap_err();
+    assert!(error.downcast_ref::<FrankenError>().is_some(), "{error:#}");
     assert_eq!(std::fs::read(&path)?, before);
     assert_eq!(storage.get_last_embedded_message_id("fnv1a-384")?, Some(11));
     assert!(!storage.raw().as_async().in_transaction());
     storage.close()?;
     Ok(())
+}
+
+fn append_concurrent_message(writer: &FrankenStorage, conversation_id: i64) {
+    writer
+        .raw()
+        .execute(&format!(
+            "INSERT INTO messages(conversation_id, idx, role, content, created_at) VALUES ({conversation_id}, 999, 'user', 'later concurrent archive evidence', 1700000000100)"
+        ))
+        .expect("concurrent canonical append");
+}
+
+fn assert_archive_change_refused(error: &anyhow::Error) {
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("canonical archive changed during semantic build")
+            || text.contains("canonical semantic build boundary changed"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -869,30 +902,39 @@ fn direct_semantic_streaming_build_and_watermark_share_one_snapshot() -> Result<
     let storage = database(temp.path(), 2, 3)?;
     let writer = FrankenStorage::open(&temp.path().join("archive.db"))?;
     let indexer = SemanticIndexer::new("hash", None)?;
-    let before = temp.path().join("before");
-    let inputs = engine::packet_embedding_inputs_from_storage(&storage)?;
-    drop(indexer.build_and_save_index(indexer.embed_messages(&inputs)?, &before)?);
     let mut changed = false;
     let streaming = temp.path().join("streaming");
+    let error = indexer
+        .build_and_save_index_from_storage_with_progress(&storage, &streaming, |phase, _, _| {
+            if phase == SemanticStorageBuildPhase::Replay && !changed {
+                append_concurrent_message(&writer, 2);
+                changed = true;
+            }
+        })
+        .unwrap_err();
+    assert!(changed);
+    assert_archive_change_refused(&error);
+    assert!(
+        !crate::search::vector_index::vector_index_path(&streaming, indexer.embedder_id()).exists(),
+        "a build overtaken by an append must publish nothing"
+    );
+    assert!(!storage.raw().as_async().in_transaction());
+
+    // The retry covers the append, and its watermark names the same snapshot.
     let outcome = indexer.build_and_save_index_from_storage_with_progress(
         &storage,
         &streaming,
-        |phase, _, _| {
-            if phase == SemanticStorageBuildPhase::Replay && !changed {
-                writer.raw().execute(
-                    "INSERT INTO messages(conversation_id, idx, role, content, created_at) VALUES (2, 99, 'user', 'later concurrent archive evidence', 1700000000100)",
-                ).expect("concurrent canonical append");
-                changed = true;
-            }
-        },
+        |_, _, _| {},
     )?;
-    assert!(changed);
-    assert_eq!(outcome.embedded_docs, 6);
-    assert_eq!(outcome.last_message_id, Some(6));
+    assert_eq!(outcome.embedded_docs, 7);
+    assert_eq!(outcome.last_message_id, Some(7));
     assert_eq!(storage.max_message_id()?, Some(7));
+    let whole = temp.path().join("whole");
+    let inputs = engine::packet_embedding_inputs_from_storage(&storage)?;
+    drop(indexer.build_and_save_index(indexer.embed_messages(&inputs)?, &whole)?);
     assert_eq!(
         stored_semantic_rows(&streaming, &indexer)?,
-        stored_semantic_rows(&before, &indexer)?
+        stored_semantic_rows(&whole, &indexer)?
     );
     assert!(!storage.raw().as_async().in_transaction());
     writer.close()?;

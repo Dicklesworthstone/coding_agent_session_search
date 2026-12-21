@@ -246,8 +246,27 @@ mod tests {
         let path = temp.path().join("archive.db");
         write_messages(&path, 1)?;
         let old = witness(&path)?;
-        let snapshot = temp.path().join("snapshot.db");
-        fs::copy(&path, &snapshot)?;
+        // The engine can keep a WAL and its certificate sidecars after the last
+        // close, so a snapshot is the whole bundle: a main file restored beside
+        // newer sidecars is not the earlier database.
+        let bundle = || -> Result<Vec<(std::path::PathBuf, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for suffix in ["", "-wal", "-wal-cert", "-wal-cert-head", "-shm"] {
+                let file = crate::storage::sqlite::database_sidecar_path(&path, suffix);
+                if file.exists() {
+                    let bytes = fs::read(&file)?;
+                    files.push((file, bytes));
+                }
+            }
+            Ok(files)
+        };
+        let names = |files: &[(std::path::PathBuf, Vec<u8>)]| {
+            files
+                .iter()
+                .map(|(file, _)| file.clone())
+                .collect::<Vec<_>>()
+        };
+        let snapshot = bundle()?;
         write_messages(&path, 2)?;
         let completed = witness(&path)?;
         assert!(completed.mutation_seq > old.mutation_seq);
@@ -255,9 +274,16 @@ mod tests {
         let mut journal = SyncIndexJournal::acquire(temp.path())?;
         journal.clear_sources_for_archive([&source], Some(&completed))?;
 
-        // Overwrite the existing inode after closing/checkpointing every owner.
+        // Overwrite the existing inodes after closing/checkpointing every owner.
         // The native identity and archive UUID survive; the sequence regresses.
-        fs::copy(&snapshot, &path)?;
+        assert_eq!(
+            names(&bundle()?),
+            names(&snapshot),
+            "every close leaves the same bundle files"
+        );
+        for (file, bytes) in &snapshot {
+            fs::write(file, bytes)?;
+        }
         let restored = witness(&path)?;
         assert_eq!(restored.context, completed.context);
         assert_eq!(restored.mutation_seq, old.mutation_seq);

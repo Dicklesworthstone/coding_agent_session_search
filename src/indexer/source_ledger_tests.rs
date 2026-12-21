@@ -236,9 +236,11 @@ fn codex_prefix_startup_refused_proof_does_not_starve_later_siblings() -> Result
             match refusal {
                 "mutation" => fs::write(&refused, original.replace("first", "other"))?,
                 "truncation" => fs::write(&refused, b"{")?,
+                // A replacement file is accepted only when it repeats the
+                // certified bytes (GH #614); this one does not.
                 "replacement" => {
                     fs::rename(&refused, refused.with_extension("retained"))?;
-                    fs::write(&refused, &original)?;
+                    fs::write(&refused, original.replace("first", "other"))?;
                 }
                 "malformed" => {
                     entry.observation = serde_json::json!({
@@ -1436,6 +1438,9 @@ fn gh512_real_connectors_complete_during_growth_without_redundant_discovery() ->
             )
         };
         fs::write(&source_path, transcript)?;
+        // The directory grows during this test, not the transcript. Only a
+        // settled transcript earns whole-source reuse.
+        File::open(&source_path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
         let data_dir = temp.path().join("data");
         fs::create_dir(&data_dir)?;
         let ctx = ScanContext::with_roots(
@@ -1570,45 +1575,35 @@ fn gh512_real_connectors_complete_during_growth_without_redundant_discovery() ->
                 _ => panic!("unexpected producer message"),
             }
         }
-        // Make the primary differ from the saved row, then mutate it again
-        // after parsing: only an ordinary batch may cross this boundary.
-        // Codex also fails the scan, so the run reports the source and keeps
-        // its watermark (snapshot.rs:
+        // Make the primary differ from the saved row, then rewrite its text
+        // after parsing: nothing may cross this boundary, and the run reports
+        // the source and keeps its watermark (snapshot.rs:
         // sink_mutation_returns_failure_without_certifying_completion).
-        fs::write(&source_path, format!("{transcript}\n"))?;
-        let mutated = scan_with_durable_source_boundaries(
+        // Appending here would only be growth past the bytes already proven.
+        let grown = format!("{transcript}\n");
+        fs::write(&source_path, &grown)?;
+        let error = scan_with_durable_source_boundaries(
             &connector,
             &ctx,
             &config,
             &mut sender,
             |conversation| {
-                fs::write(&source_path, format!("{transcript}\n\n"))?;
+                fs::write(&source_path, grown.replace("retained", "replaced"))?;
                 Ok(Some(conversation))
             },
+        )
+        .expect_err("a source rewritten after delivery fails the scan");
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)),
+            "{name}: {error:#}"
         );
-        if name == "codex" {
-            let error = mutated.expect_err("codex: a source changed after delivery fails the scan");
-            assert!(
-                error.chain().any(|cause| cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::Interrupted)),
-                "{error:#}"
-            );
-        } else {
-            mutated?;
-        }
         sender.flush()?;
-        let IndexMessage::Batch {
-            conversations,
-            byte_reservation,
-            ..
-        } = rx.try_recv()?
-        else {
-            panic!("{name}: changing primary bytes must never certify a completion");
-        };
-        drop(conversations);
-        limiter.release(byte_reservation);
-        assert!(rx.try_recv().is_err());
+        assert!(
+            rx.try_recv().is_err(),
+            "{name}: rewritten primary bytes must never be published or certified"
+        );
 
         // Whole-source exclusion capability never certifies a projection that
         // the host actually filtered. A later unfiltered attempt must still run.
@@ -2210,6 +2205,8 @@ fn gh555_real_source_reuse_skips_repeated_jsonl_diagnostics() -> Result<()> {
         "\"message\":{\"role\":\"user\",\"content\":\"retained transcript\"}}\n",
     );
     fs::write(&path, transcript)?;
+    // Only a settled file earns whole-source reuse; a fresh one is a live prefix.
+    File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
     let data_dir = temp.path().join("data");
     fs::create_dir(&data_dir)?;
     let ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(path.clone())], None);
@@ -2308,12 +2305,14 @@ fn gh555_primary_changed_after_capture_still_receives_diagnostics() -> Result<()
             .collect(),
     );
 
-    let changed = format!("not-json\n{transcript}");
+    // An append keeps the certified prefix, so the source is read again and its
+    // new malformed line is reported.
+    let changed = format!("{transcript}not-json\n");
     let next = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || {
         fs::write(&path, &changed)?;
         Ok(())
     })?;
-    assert!(next.scan_error.is_none());
+    assert!(next.scan_error.is_none(), "{:#?}", next.scan_error);
     assert!(next.reused_sources.is_empty());
     assert_eq!(next.conversations.len(), 1);
     assert_eq!(next.entries.len(), 1);
@@ -2327,8 +2326,25 @@ fn gh555_primary_changed_after_capture_still_receives_diagnostics() -> Result<()
         next.report.diagnostics[0].failure_kind,
         IngestFailureKind::MalformedJsonLine
     );
-    assert_eq!(next.report.diagnostics[0].line_or_row, Some(1));
-    assert_eq!(fs::read_to_string(path)?, changed);
+    assert_eq!(next.report.diagnostics[0].line_or_row, Some(2));
+    assert_eq!(fs::read_to_string(&path)?, changed);
+
+    // Rewriting bytes that were already certified is refused, and the refusal
+    // names the source instead of passing for a clean scan.
+    let rewritten = format!("not-json\n{transcript}");
+    let refused = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || {
+        fs::write(&path, &rewritten)?;
+        Ok(())
+    })?;
+    assert!(refused.scan_error.is_some());
+    assert!(refused.reused_sources.is_empty());
+    assert!(refused.conversations.is_empty());
+    assert!(refused.entries.is_empty());
+    assert!(refused.report.diagnostics.iter().any(|diagnostic| {
+        diagnostic.source_path == path.display().to_string()
+            && diagnostic.failure_kind == IngestFailureKind::SourceChanged
+    }));
+    assert_eq!(fs::read_to_string(path)?, rewritten);
     Ok(())
 }
 

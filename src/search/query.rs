@@ -24817,17 +24817,6 @@ public: sibling' WHERE id = 13;"#,
             fixture
                 .client
                 .browse_by_date(SearchFilters::default(), 5, 0, true, FieldMask::FULL),
-            fixture
-                .client
-                .search_semantic(
-                    "semantic fixture query",
-                    SearchFilters::default(),
-                    5,
-                    0,
-                    FieldMask::FULL,
-                    false,
-                )
-                .map(|(hits, _)| hits),
         ];
         for outcome in outcomes {
             let error = outcome.expect_err("a disappeared configured archive must remain an error");
@@ -24839,6 +24828,26 @@ public: sibling' WHERE id = 13;"#,
             );
             assert!(error.chain().count() > 1, "the storage cause must survive");
         }
+        // A semantic reader is bound to the archive path it was admitted with,
+        // so it refuses before opening storage.
+        let error = fixture
+            .client
+            .search_semantic(
+                "semantic fixture query",
+                SearchFilters::default(),
+                5,
+                0,
+                FieldMask::FULL,
+                false,
+            )
+            .expect_err("a disappeared configured archive must remain an error");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::search::privacy::PrivacyError>(),
+                Some(crate::search::privacy::PrivacyError::SnapshotInvalidated { .. })
+            ),
+            "{error:#}"
+        );
         assert!(
             !db_path.exists(),
             "search must not recreate the missing archive"

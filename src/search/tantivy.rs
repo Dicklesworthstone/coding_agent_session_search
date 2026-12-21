@@ -4526,10 +4526,15 @@ mod tests {
             started_at: Some(100),
             ended_at: None,
             metadata: Value::Null,
+            // A commit rewrites any segment more than 20% tombstoned, so one
+            // edit must stay a smaller share than that.
             messages: vec![
                 message(0, 100, "window early"),
                 message(1, 500, "window middle"),
                 message(2, 900, "window late"),
+                message(3, 110, "window earlier one"),
+                message(4, 120, "window earlier two"),
+                message(5, 130, "window earlier three"),
             ],
         };
         let index_dir = dir.path().join("index");
