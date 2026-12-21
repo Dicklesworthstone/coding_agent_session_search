@@ -202,7 +202,9 @@ mod tests {
         let path = temp.path().join("archive.db");
         write_messages(&path, 1)?;
         let before = witness(&path)?;
-        fs::rename(&path, temp.path().join("retained-archive.db"))?;
+        let retained = temp.path().join("retained-archive.db");
+        crate::storage::sqlite::move_database_bundle(&path, &retained)?;
+        crate::storage::sqlite::reserve_path_for_new_archive(&path)?;
         FrankenStorage::open(&path)?.close()?;
         let after = witness(&path)?;
         assert_ne!(before.context, after.context);

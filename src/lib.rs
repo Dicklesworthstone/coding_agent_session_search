@@ -101713,13 +101713,32 @@ pub(crate) fn run_doctor_impl(
                         can_rebuild = false;
                     }
                 }
+                // The checks above authorized a rebuild from sources, so this
+                // path may start a new archive.
+                if can_rebuild
+                    && let Err(e) = crate::storage::sqlite::reserve_path_for_new_archive(&db_path)
+                {
+                    checks.push(Check {
+                        name: "database_backup".to_string(),
+                        status: "fail".to_string(),
+                        message: format!(
+                            "Failed to reserve {} for a new archive: {e}",
+                            db_path.display()
+                        ),
+                        fix_available: true,
+                        fix_applied: false,
+                    });
+                    can_rebuild = false;
+                }
             }
 
             if !can_rebuild {
                 checks.push(Check {
                     name: "rebuild".to_string(),
                     status: "fail".to_string(),
-                    message: "Index rebuild skipped because database backup failed".to_string(),
+                    message:
+                        "Index rebuild skipped because the old database could not be set aside"
+                            .to_string(),
                     fix_available: true,
                     fix_applied: false,
                 });

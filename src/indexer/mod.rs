@@ -26884,6 +26884,13 @@ fn maybe_seed_empty_canonical_from_historical_bundle(
                             backup_path = %path.display(),
                             "moved failed baseline seed bundle aside before incremental salvage fallback"
                         );
+                        crate::storage::sqlite::reserve_path_for_new_archive(db_path)
+                            .with_context(|| {
+                                format!(
+                                    "reserving {} for a fresh archive after a failed baseline seed",
+                                    db_path.display()
+                                )
+                            })?;
                     }
                     let reopened = FrankenStorage::open(db_path).with_context(|| {
                         format!(

@@ -2651,6 +2651,38 @@ fn bundle_path_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The engine's identity record beside `path`, when the database it names is
+/// gone from there.
+///
+/// fsqlite never unlinks this record, and refuses to create a database next to
+/// one: a missing archive must not quietly become an empty one.
+fn record_of_missing_database(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if bundle_path_exists(path)? {
+        return Ok(None);
+    }
+    let record = database_sidecar_path(path, "-fsqlite-ns-use");
+    match fs::metadata(&record) {
+        Ok(metadata) => Ok((metadata.len() > 0).then_some(record)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Let a new archive be created at `path` after cass has set the old one aside.
+///
+/// The empty file is what tells a deliberate replacement from a lost archive.
+/// The next writable open proves the leftover record has no live owner and
+/// rebinds it to this file. It never replaces a file that is already there.
+pub(crate) fn reserve_path_for_new_archive(path: &Path) -> std::io::Result<()> {
+    if record_of_missing_database(path)?.is_some() {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+    }
+    Ok(())
+}
+
 fn copy_database_bundle(source_root: &Path, destination_root: &Path) -> Result<()> {
     if let Some(parent) = destination_root.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -5711,6 +5743,20 @@ impl FrankenStorage {
                 format!("opening existing frankensqlite db at {}", path.display())
             })?
         } else {
+            if let Some(record) = record_of_missing_database(path)
+                .with_context(|| format!("inspecting {}", path.display()))?
+            {
+                bail!(
+                    "the cass archive {} is missing, but {} shows there was one. cass will not \
+                     start an empty archive in its place. If you moved the archive, put it back \
+                     together with its -wal file. 'cass doctor backups list --json' lists backups \
+                     to restore. To start a new archive on purpose, move {} and any -wal file \
+                     beside it elsewhere, then run cass again.",
+                    path.display(),
+                    record.display(),
+                    record.display()
+                );
+            }
             FrankenConnection::open(path.to_str().context("non-UTF-8 archive path")?)
                 .with_context(|| format!("creating frankensqlite db at {}", path.display()))?
         };

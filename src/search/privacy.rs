@@ -36,7 +36,7 @@ pub enum PrivacyError {
     )]
     RedactionPending { path: PathBuf },
     #[error(
-        "privacy-snapshot-invalidated: archive privacy changed; reopen or reload this reader before reading {}",
+        "privacy-snapshot-invalidated: the archive was moved, replaced or had history forgotten after this reader opened; reopen or reload the reader; fence: {}",
         path.display()
     )]
     SnapshotInvalidated { path: PathBuf },
