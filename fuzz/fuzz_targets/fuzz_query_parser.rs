@@ -27,6 +27,7 @@ struct QueryInput {
     source_filter: String,
     created_from: Option<i64>,
     created_to: Option<i64>,
+    root_prompts_only: bool,
 }
 
 fn bounded_string(mut value: String, max_bytes: usize) -> String {
@@ -59,6 +60,7 @@ fuzz_target!(|input: QueryInput| {
         created_to: input.created_to,
         source_filter: SourceFilter::parse(&bounded_string(input.source_filter, MAX_FILTER_BYTES)),
         session_paths: bounded_set(input.session_paths),
+        root_prompts_only: input.root_prompts_only,
     };
 
     let explanation = QueryExplanation::analyze(&query, &filters);
