@@ -645,6 +645,10 @@ mod gh472 {
         }
 
         fn run(&self, args: &[&str], overrides: &[(&str, &str)]) -> Run {
+            self.attempt(args, overrides, true)
+        }
+
+        fn attempt(&self, args: &[&str], overrides: &[(&str, &str)], succeeds: bool) -> Run {
             let number = self.invocation.get();
             self.invocation.set(number + 1);
             let trace = self.home.join("traces").join(format!("run-{number}.jsonl"));
@@ -704,8 +708,9 @@ mod gh472 {
                 command.env(key, value);
             }
             let output = command.output().expect("run actual GH472 cass child");
-            assert!(
+            assert_eq!(
                 output.status.success(),
+                succeeds,
                 "args={args:?} overrides={overrides:?}\nstdout:\n{}\nstderr:\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
@@ -743,7 +748,39 @@ mod gh472 {
         }
 
         fn nightly(&self, overrides: &[(&str, &str)]) -> Run {
-            let mut run = self.run(
+            let run = self.nightly_step(overrides, true);
+            assert_eq!(run.report["success"], true, "{}", run.report);
+            assert_eq!(run.report["full"], true, "{}", run.report);
+            run
+        }
+
+        /// A nightly run that meets a rewritten transcript keeps the canonical
+        /// history, defers that one source for reconciliation and exits 9, so
+        /// the next run retries it (f9d7a0a80).
+        fn nightly_deferring(&self, source: &Path) -> Run {
+            let run = self.nightly_step(&[], false);
+            let report = &run.report;
+            assert_eq!(report["partial"], true, "{report}");
+            assert_eq!(report["deferred_reconciliation_sources"], 1, "{report}");
+            let codex = report["indexing_stats"]["connectors"]
+                .as_array()
+                .expect("connector statistics")
+                .iter()
+                .find(|connector| connector["name"] == "codex")
+                .expect("codex statistics");
+            let sample = codex["deferred_reconciliation_sample"].as_array();
+            assert_eq!(sample.map(Vec::len), Some(1), "{codex}");
+            let deferred = Path::new(sample.unwrap()[0].as_str().expect("deferred path"));
+            assert_eq!(
+                deferred.canonicalize().unwrap(),
+                source.canonicalize().unwrap(),
+                "{codex}"
+            );
+            run
+        }
+
+        fn nightly_step(&self, overrides: &[(&str, &str)], succeeds: bool) -> Run {
+            let mut run = self.attempt(
                 &[
                     "schedule",
                     "run",
@@ -754,8 +791,9 @@ mod gh472 {
                     "--json",
                 ],
                 overrides,
+                succeeds,
             );
-            assert_eq!(run.report["ok"], true, "{}", run.report);
+            assert_eq!(run.report["ok"], succeeds, "{}", run.report);
             let index_steps = run.report["steps"]
                 .as_array()
                 .expect("schedule steps")
@@ -768,8 +806,8 @@ mod gh472 {
                 .collect::<Vec<_>>();
             assert_eq!(index_steps.len(), 1, "{}", run.report);
             let step = index_steps[0];
-            assert_eq!(step["ok"], true, "{step}");
-            assert_eq!(step["exit_code"], 0, "{step}");
+            assert_eq!(step["ok"], succeeds, "{step}");
+            assert_eq!(step["exit_code"], if succeeds { 0 } else { 9 }, "{step}");
             assert!(
                 step["argv"]
                     .as_array()
@@ -778,10 +816,7 @@ mod gh472 {
                     .any(|arg| arg == "--full"),
                 "nightly must retain full source census: {step}"
             );
-            let result = step["result"].clone();
-            assert_eq!(result["success"], true, "{result}");
-            assert_eq!(result["full"], true, "{result}");
-            run.report = result;
+            run.report = step["result"].clone();
             run
         }
 
@@ -794,7 +829,9 @@ mod gh472 {
                 needle,
                 1_732_118_400_000,
             );
-            self.home.join(".codex/sessions").join(day).join(filename)
+            let path = self.home.join(".codex/sessions").join(day).join(filename);
+            age_closed_session(&path);
+            path
         }
 
         fn archive(&self) -> Archive {
@@ -865,14 +902,29 @@ mod gh472 {
             archive
         }
 
-        fn receipts(&self) -> Vec<Vec<u8>> {
-            [
-                ".lexical-rebuild-equivalence.json",
-                ".lexical-refresh-ledger.json",
-            ]
-            .map(|name| fs::read(self.index().join(name)).expect("authoritative publish receipt"))
-            .into_iter()
-            .collect()
+        /// The completed checkpoint without the two fields that the read-only
+        /// content audit after each run renews (bb3b6568): the archive epoch it
+        /// checked and when. A run that indexes nothing changes nothing else.
+        fn checkpoint_apart_from_audit(&self) -> Value {
+            let mut checkpoint = self.checkpoint();
+            let fields = checkpoint.as_object_mut().expect("checkpoint object");
+            assert!(fields.remove("completed_source_epoch").is_some());
+            assert!(fields.remove("updated_at_ms").is_some());
+            checkpoint
+        }
+
+        /// Written only when a rebuild is published, with its start and end times.
+        fn rebuild_ledger(&self) -> Vec<u8> {
+            fs::read(self.index().join(".lexical-refresh-ledger.json"))
+                .expect("authoritative publish receipt")
+        }
+
+        /// What the published documents were last proven equal to. An inline
+        /// append changes it: the audit then covers the new documents as well.
+        fn equivalence(&self) -> Value {
+            let bytes = fs::read(self.index().join(".lexical-rebuild-equivalence.json"))
+                .expect("lexical equivalence evidence");
+            serde_json::from_slice(&bytes).expect("equivalence evidence JSON")
         }
 
         fn assert_search(&self, needle: &str, archive: &Archive) {
@@ -970,8 +1022,8 @@ mod gh472 {
             fs::rename(self.index(), &backup).expect("retain original real generation");
             fs::rename(donor.index(), self.index()).expect("install real three-document donor");
             // This is the original archive's completed state, not the donor's
-            // unrelated checkpoint. Thus the sparse planner is admitted with
-            // expected=4/observed=3, above the separate 50% hollow threshold.
+            // unrelated checkpoint: it promises 4 documents over an index that
+            // holds 3, which is above the separate 50% hollow threshold.
             fs::copy(
                 backup.join(".lexical-rebuild-state.json"),
                 self.checkpoint_path(),
@@ -1024,14 +1076,17 @@ mod gh472 {
         for streaming in ["0", "1"] {
             let fixture = Fixture::new("healthy", streaming);
             let original = fixture.baseline();
-            let receipts = fixture.receipts();
-            let checkpoint = fs::read(fixture.checkpoint_path()).unwrap();
+            let rebuild_ledger = fixture.rebuild_ledger();
+            let equivalence = fixture.equivalence();
+            let checkpoint = fixture.checkpoint_apart_from_audit();
             let noop = fixture.nightly(&[]);
             noop.assert_inline();
             noop.assert_totals(2, 4);
             noop.assert_codex_observations(2, 0);
             assert_eq!(fixture.archive(), original);
-            assert_eq!(fs::read(fixture.checkpoint_path()).unwrap(), checkpoint);
+            assert_eq!(fixture.checkpoint_apart_from_audit(), checkpoint);
+            assert_eq!(fixture.rebuild_ledger(), rebuild_ledger);
+            assert_eq!(fixture.equivalence(), equivalence);
 
             let new_source = fixture.seed("2024/11/23", "third", "gh472thirdanchorz");
             let appended = fixture.nightly(&[]);
@@ -1041,7 +1096,8 @@ mod gh472 {
             assert_retained(&original, &archive);
             assert_eq!(archive.len(), 3);
             assert_codex_pair(&archive, &new_source, "gh472thirdanchorz");
-            assert_eq!(fixture.receipts(), receipts);
+            assert_eq!(fixture.rebuild_ledger(), rebuild_ledger);
+            assert_eq!(fixture.equivalence()["document_count"], 6);
             for needle in [
                 "gh472firstanchorz",
                 "gh472secondanchorz",
@@ -1053,6 +1109,7 @@ mod gh472 {
             // Growing a known source must preserve its old row IDs as well.
             let first = original.keys().next().unwrap();
             append_codex_session(first, "gh472tailanchorz", 1_732_118_500_000);
+            age_closed_session(first);
             let grown = fixture.nightly(&[]);
             grown.assert_inline();
             grown.assert_codex_observations(2, 1);
@@ -1079,7 +1136,8 @@ mod gh472 {
             final_noop.assert_totals(3, 8);
             final_noop.assert_codex_observations(3, 0);
             assert_eq!(fixture.archive(), after_growth);
-            assert_eq!(fixture.receipts(), receipts);
+            assert_eq!(fixture.rebuild_ledger(), rebuild_ledger);
+            assert_eq!(fixture.equivalence()["document_count"], 8);
         }
     }
 
@@ -1100,20 +1158,23 @@ mod gh472 {
                 let new_source =
                     add_source.then(|| fixture.seed("2024/11/23", "third", "gh472thirdanchorz"));
                 let repaired = fixture.nightly(&[]);
+                // One rebuild from the canonical archive, on the ordinary full
+                // path. A completed checkpoint admits the nightly inline path
+                // only while it matches the live index's fingerprint and
+                // document count (9a5f6b06), and a sparse index matches neither.
                 assert_eq!(repaired.rebuild_entries(), 1, "{:?}", repaired.events);
-                let repair = &repaired.report["indexing_stats"]["lexical_repair"];
                 assert_eq!(
-                    repair["kind"], "authoritative_canonical_db_rebuild",
-                    "{repair}"
+                    repaired.report["indexing_stats"]["lexical_strategy"],
+                    "deferred_authoritative_db_rebuild",
+                    "{}",
+                    repaired.report
                 );
                 assert_eq!(
-                    repair["reason"],
-                    "incremental_index_repairs_sparse_tantivy_from_authoritative_canonical_db_before_scan",
-                    "{repair}"
+                    repaired.report["indexing_stats"]["lexical_strategy_reason"],
+                    "full_refresh_defers_inline_lexical_writes_to_authoritative_db_rebuild",
+                    "{}",
+                    repaired.report
                 );
-                assert_eq!(repair["canonical_conversations"], 2);
-                assert_eq!(repair["canonical_messages"], 4);
-                assert_eq!(repair["observed_tantivy_docs"], 3);
                 repaired.assert_codex_observations(2, usize::from(add_source));
                 let conversations = 2 + usize::from(add_source);
                 let messages = 4 + 2 * usize::from(add_source);
@@ -1369,6 +1430,7 @@ mod gh472 {
             let original = fixture.baseline();
             let source = original.keys().next().unwrap();
             append_codex_session(source, "gh472retainedtailz", 1_732_118_500_000);
+            age_closed_session(source);
             fixture.nightly(&[]).assert_inline();
             let grown = fixture.archive();
             assert_eq!(grown[source]["id"], original[source]["id"]);
@@ -1381,7 +1443,8 @@ mod gh472 {
                 grown[source]["messages"][3]["content"],
                 "gh472retainedtailz_response"
             );
-            let receipts = fixture.receipts();
+            let rebuild_ledger = fixture.rebuild_ledger();
+            let equivalence = fixture.equivalence();
             // Retain the original raw bytes outside discovery; truncating an
             // append-oriented log must not delete already-canonical history.
             let raw = fs::read_to_string(source).unwrap();
@@ -1397,10 +1460,11 @@ mod gh472 {
                         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100)),
                 )
                 .unwrap();
-            let truncated = fixture.nightly(&[]);
-            truncated.assert_inline();
-            truncated.assert_codex_observations(1, 1);
-            truncated.assert_totals(2, 6);
+            // The shorter file is not a prefix of what was delivered: admission
+            // refuses it before parsing and the run defers it. The unchanged
+            // sibling is reused by the census.
+            let truncated = fixture.nightly_deferring(source);
+            truncated.assert_codex_observations(1, 0);
             assert_eq!(fixture.archive(), grown);
             fixture.assert_search("gh472retainedtailz", &grown);
 
@@ -1412,7 +1476,8 @@ mod gh472 {
             absent.assert_codex_observations(1, 0);
             absent.assert_totals(2, 6);
             assert_eq!(fixture.archive(), grown);
-            assert_eq!(fixture.receipts(), receipts);
+            assert_eq!(fixture.rebuild_ledger(), rebuild_ledger);
+            assert_eq!(fixture.equivalence(), equivalence);
             fixture.assert_search("gh472retainedtailz", &grown);
             fixture.assert_search("gh472firstanchorz", &grown);
         }

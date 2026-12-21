@@ -8194,6 +8194,27 @@ fn persist_lexical_rebuild_generation_artifacts(
         processed_conversations,
         "lexical rebuild authoritative equivalence evidence"
     );
+    persist_lexical_generation_artifacts(
+        generation_dir,
+        source_db_fingerprint,
+        total_conversations,
+        final_observed_messages,
+        indexed_docs,
+        equivalence_evidence,
+    )
+}
+
+/// Write a generation's evidence and manifest without reporting a rebuild. The
+/// read-only audit that re-certifies an already published generation uses this
+/// directly: it rebuilds nothing, and its trace must not claim that it did.
+fn persist_lexical_generation_artifacts(
+    generation_dir: &Path,
+    source_db_fingerprint: &str,
+    total_conversations: usize,
+    final_observed_messages: usize,
+    indexed_docs: usize,
+    equivalence_evidence: &LexicalRebuildEquivalenceEvidence,
+) -> Result<lexical_generation::LexicalGenerationManifest> {
     persist_lexical_rebuild_equivalence_evidence(generation_dir, equivalence_evidence)?;
 
     let generation_manifest = build_lexical_rebuild_generation_manifest(

@@ -740,14 +740,20 @@ fn revalidate_completed_inner(
         evidence.document_count == indexed_docs as u64,
         "completed lexical verification evidence omits canonical documents"
     );
+    tracing::info!(
+        document_count = evidence.document_count,
+        manifest_fingerprint = evidence.manifest_fingerprint.as_str(),
+        total_conversations,
+        total_messages,
+        "completed lexical content audit matched the canonical archive"
+    );
     // GH457: generation metadata and its paired evidence must be durable
     // before a completed checkpoint certifies them. This also repairs legacy
     // missing sidecars and refreshes counts after verified inline growth,
     // without rewriting any native index artifact or inventing build timings.
-    let manifest = super::persist_lexical_rebuild_generation_artifacts(
+    let manifest = super::persist_lexical_generation_artifacts(
         index_path,
         &db_state.storage_fingerprint,
-        total_conversations,
         total_conversations,
         total_messages,
         indexed_docs,
