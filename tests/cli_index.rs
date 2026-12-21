@@ -939,6 +939,19 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
             1
         );
     };
+    // A certified generation stays admitted while it catches up (c72b890f), and
+    // each candidate is checked against its canonical row. This session has
+    // moved to another workspace, so no search may return its old vector.
+    let assert_old_vector_withheld = || {
+        for workspace in [None, Some(correct.as_path()), Some(wrong.as_path())] {
+            let payload = search_payload("semantic", workspace);
+            assert_eq!(payload["hits"], json!([]), "{workspace:?}: {payload}");
+            assert_eq!(
+                payload["_meta"]["semantic_coverage"]["status"], "partial",
+                "{workspace:?}: {payload}"
+            );
+        }
+    };
     run_index(true, true);
     assert_eq!(analytics_snapshot(Some(workspace_id)), original_analytics);
     assert_hash_ready();
@@ -1009,17 +1022,13 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
         } else {
             assert_eq!(debts, trusted_debts);
         }
-        let setup = load_hash_semantic_context_strict(&data_dir, &db_path);
-        assert!(setup.context.is_none());
-        assert!(
-            setup.availability.is_index_stale(),
-            "old workspace vectors must not remain admitted: {:?}",
-            setup.availability
+        assert_old_vector_withheld();
+        let hybrid = search_payload("hybrid", Some(&correct));
+        assert_eq!(hybrid["hits"].as_array().unwrap().len(), 1, "{hybrid}");
+        assert_eq!(
+            hybrid["_meta"]["semantic_coverage"]["status"], "partial",
+            "a lagging semantic half must be reported: {hybrid}"
         );
-        let fallback = search_payload("hybrid", Some(&correct));
-        assert_eq!(fallback["hits"].as_array().unwrap().len(), 1);
-        assert_eq!(fallback["_meta"]["search_mode"], "lexical");
-        assert_eq!(fallback["_meta"]["semantic_refinement"], false);
     }
     run_index(false, true);
     assert_hash_ready();
@@ -1091,9 +1100,7 @@ fn gh459_full_scan_repairs_cursor_workspace_without_reinserting_messages() {
         } else {
             assert_eq!(debts, unresolved_debts);
         }
-        let setup = load_hash_semantic_context_strict(&data_dir, &db_path);
-        assert!(setup.context.is_none());
-        assert!(setup.availability.is_index_stale());
+        assert_old_vector_withheld();
     }
     run_index(false, true);
     assert_hash_ready();
@@ -1579,6 +1586,7 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
         "rollout-trace-ingest.jsonl",
         "trace_ingest_probe",
     );
+    age_closed_session(&session);
 
     let mut seed = base_cmd(home);
     seed.args([
@@ -1654,6 +1662,7 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
         })
     )?;
     drop(session_file);
+    age_closed_session(&session);
     let traced_output = traced.output()?;
     let stdout = String::from_utf8_lossy(&traced_output.stdout);
     let stderr = String::from_utf8_lossy(&traced_output.stderr);
@@ -1834,6 +1843,19 @@ fn index_handles_existing_schema_13_db() {
     let payload: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("index --json should emit valid JSON");
     assert_eq!(payload.get("success").and_then(|v| v.as_bool()), Some(true));
+}
+
+/// Gives a finished fixture session the mtime of a closed one.
+///
+/// A transcript written within the active-session window (120 s by default)
+/// counts as still being written (f9d7a0a80, 90e68ceac): its source is read
+/// again on every run and the scan watermark is held back.
+fn age_closed_session(path: &std::path::Path) {
+    fs::File::open(path)
+        .and_then(|file| {
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7_200))
+        })
+        .unwrap();
 }
 
 /// Creates a Codex session file with the modern envelope format.
@@ -2221,10 +2243,12 @@ fn unicode_lexical_schema_upgrade_rebuilds_from_canonical_archive() {
     assert_eq!(refused.status.code(), Some(5), "{refused:?}");
     let error: serde_json::Value = serde_json::from_slice(&refused.stderr).unwrap();
     assert_eq!(error["error"]["kind"], "maintenance-required");
+    // GH #596: the tokenizer changed, not the database schema, so the hint
+    // names the version change and the rebuild instead of `status --json`.
     let hint = error["error"]["hint"].as_str().unwrap();
-    assert!(hint.contains("status --json"));
-    assert!(hint.contains("database.schema"));
-    assert!(hint.contains(data_dir.to_str().unwrap()));
+    assert!(hint.contains("different cass version"), "{hint}");
+    assert!(hint.contains("index --full"), "{hint}");
+    assert!(hint.contains(data_dir.to_str().unwrap()), "{hint}");
     assert_eq!(fs::read(&db_path).unwrap(), before_refusal);
     assert!(validated_searchable_index_summary(&index_path).is_err());
 
@@ -2392,11 +2416,9 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
             );
             let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(state["healthy"], true, "{stage} {surface}: {state}");
-            assert_eq!(
-                state["index"]["status"], "ready",
-                "{stage} {surface}: {state}"
-            );
-            assert_eq!(state["index"]["fresh"], true, "{stage} {surface}: {state}");
+            let index = index_block(surface, &state);
+            assert_eq!(index["status"], "ready", "{stage} {surface}: {state}");
+            assert_eq!(index["fresh"], true, "{stage} {surface}: {state}");
         }
         let keyword = if stage == "full" {
             "freshlexicalinitial"
@@ -2444,7 +2466,11 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(state["index"]["status"], "unverified", "{state}");
+    assert_eq!(
+        index_block("health", &state)["status"],
+        "unverified",
+        "{state}"
+    );
 
     // An explicit full index remains able to certify the same archive even
     // when automatic incremental auditing is disabled.
@@ -2463,8 +2489,8 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(state["index"]["status"], "ready", "{state}");
-    assert_eq!(state["index"]["fresh"], true, "{state}");
+    assert_eq!(index_block("health", &state)["status"], "ready", "{state}");
+    assert_eq!(index_block("health", &state)["fresh"], true, "{state}");
 
     // A same-count canonical edit outside indexing must still invalidate the
     // published proof. Fixing the successful journey must not certify by counts
@@ -2493,8 +2519,18 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
         );
         let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(state["healthy"], false, "{surface}: {state}");
-        assert_eq!(state["index"]["status"], "unverified", "{surface}: {state}");
-        assert_eq!(state["index"]["fresh"], false, "{surface}: {state}");
+        let index = index_block(surface, &state);
+        assert_eq!(index["status"], "unverified", "{surface}: {state}");
+        assert_eq!(index["fresh"], false, "{surface}: {state}");
+    }
+}
+
+/// The index readiness block: `health` nests the blocks that `status` reports
+/// at the top level.
+fn index_block<'a>(surface: &str, state: &'a serde_json::Value) -> &'a serde_json::Value {
+    match surface {
+        "health" => &state["state"]["index"],
+        _ => &state["index"],
     }
 }
 
@@ -3022,23 +3058,29 @@ fn repeat_full_json_preserves_exact_totals_when_noop_scan_underreports() {
         .get("messages")
         .and_then(|value| value.as_i64())
         .expect("initial message count");
-    // Bead cxhqb: capture the checkpoint file's BYTES instead of its
-    // filesystem mtime. Comparing mtimes is fragile on filesystems
-    // with coarse (≥2s) granularity — the previous approach paired a
-    // 5ms sleep with a "same mtime" assertion, which was always a
-    // happy-path-only signal. The checkpoint JSON's own content (plus
-    // embedded updated_at_ms field) changes ONLY when cass rewrites
-    // the file, independent of filesystem mtime resolution, so a
-    // byte-for-byte comparison is both tighter and portable.
-    let checkpoint_path = coding_agent_search::search::tantivy::index_dir(&data_dir)
-        .unwrap()
-        .join(".lexical-rebuild-state.json");
-    let checkpoint_bytes_before =
-        fs::read(&checkpoint_path).expect("initial lexical checkpoint must be readable");
-    assert!(
-        !checkpoint_bytes_before.is_empty(),
-        "precondition: initial checkpoint must be non-empty"
-    );
+    // Bead cxhqb: compare file CONTENT, never filesystem mtimes, which are
+    // fragile on filesystems with coarse (≥2s) granularity. The read-only
+    // content audit after each run renews two checkpoint fields (bb3b6568):
+    // the archive epoch it checked and when. Everything else, including the
+    // published generation's fingerprint, must survive a no-op run, and the
+    // refresh ledger (written only by a rebuild, with its start and end times)
+    // must keep its exact bytes.
+    let index_path = coding_agent_search::search::tantivy::index_dir(&data_dir).unwrap();
+    let preserved = || {
+        let bytes = fs::read(index_path.join(".lexical-rebuild-state.json"))
+            .expect("lexical checkpoint must be readable");
+        let mut checkpoint: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("lexical checkpoint JSON");
+        assert_eq!(checkpoint["completed"], true, "{checkpoint}");
+        assert!(checkpoint["committed_meta_fingerprint"].is_string());
+        let fields = checkpoint.as_object_mut().expect("checkpoint object");
+        assert!(fields.remove("completed_source_epoch").is_some());
+        assert!(fields.remove("updated_at_ms").is_some());
+        let ledger = fs::read(index_path.join(".lexical-refresh-ledger.json"))
+            .expect("lexical refresh ledger must be readable");
+        (checkpoint, ledger)
+    };
+    let preserved_before = preserved();
 
     fs::rename(&codex_home, home.join(".codex_hidden")).unwrap();
 
@@ -3082,13 +3124,11 @@ fn repeat_full_json_preserves_exact_totals_when_noop_scan_underreports() {
         stats.get("total_messages").and_then(|value| value.as_i64()),
         Some(expected_messages)
     );
-    let checkpoint_bytes_after =
-        fs::read(&checkpoint_path).expect("preserved lexical checkpoint must be readable");
     assert_eq!(
-        checkpoint_bytes_after, checkpoint_bytes_before,
-        "repeat no-op full runs should preserve the matching lexical checkpoint instead \
-         of deleting and recreating it (content byte-for-byte identical; file mtime is \
-         fragile on coarse-granularity filesystems, content is not)"
+        preserved(),
+        preserved_before,
+        "repeat no-op full runs should keep the matching lexical checkpoint and must not \
+         rebuild the index"
     );
 }
 
@@ -6638,6 +6678,7 @@ fn background_index_keeps_an_existing_semantic_index_current() {
             })
         )
         .unwrap();
+        age_closed_session(&session);
     };
     let cass = |data_dir: &std::path::Path, args: &[&str]| {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("cass"));
@@ -6716,12 +6757,13 @@ fn background_index_keeps_an_existing_semantic_index_current() {
 
     append(2, "zzbgomega appended after the semantic index was built");
     // Foreground incremental run: unchanged, so the semantic index now lags
-    // the archive and semantic search refuses it.
+    // the archive. Its certified vectors stay served (c72b890f), without the
+    // appended message.
     index(&data_dir, &["index", "--embedder", "hash", "--json"]);
-    assert_eq!(
-        semantic_top(&data_dir, "zzbgomega"),
-        Err(Some(15)),
-        "a foreground run must not extend the semantic index"
+    let lagging = semantic_top(&data_dir, "zzbgomega").expect("certified vectors stay served");
+    assert!(
+        !lagging.contains("zzbgomega"),
+        "a foreground run must not extend the semantic index: {lagging}"
     );
 
     // Background run (what auto-refresh, the scheduler and the daemon spawn):
@@ -6797,10 +6839,10 @@ fn background_index_keeps_an_existing_semantic_index_current() {
 
     append(3, "zzbgdelta appended after the backfill published");
     index(&backfilled, &["index", "--embedder", "hash", "--json"]);
-    assert_eq!(
-        semantic_top(&backfilled, "zzbgdelta"),
-        Err(Some(15)),
-        "a foreground run must not extend the backfilled tier"
+    let lagging = semantic_top(&backfilled, "zzbgdelta").expect("certified vectors stay served");
+    assert!(
+        !lagging.contains("zzbgdelta"),
+        "a foreground run must not extend the backfilled tier: {lagging}"
     );
     index(
         &backfilled,
@@ -6981,6 +7023,14 @@ fn background_semantic_backlog_resumes_under_append_budget() {
         let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(payload["hits"][0]["content"].as_str(), Some(query.as_str()));
     }
+}
+
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() == b"0")
 }
 
 #[cfg(unix)]
@@ -7299,8 +7349,11 @@ fn gh596_schema_mismatch_and_moved_path_refusals_give_actionable_upgrade_hints()
     // 2. On a read-only dir without `--no-maintenance`, default search exits 5
     //    with `lexical-rebuild` and actionable read-only + version hint, and
     //    `cass status --json` recommends rebuilding on a writable copy (not doctor).
+    //    Root ignores directory permissions, so it cannot stage this section.
     #[cfg(unix)]
-    {
+    if running_as_root() {
+        eprintln!("skipping the read-only section: root can write a 0555 directory");
+    } else {
         let _ro_guard = ReadOnlyTreeGuard::lock_tree(&data_dir);
         let ro_search = base_cmd(home)
             .env("CASS_AUTO_REFRESH", "0")

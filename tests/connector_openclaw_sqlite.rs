@@ -189,13 +189,25 @@ fn incremental_native_scan_uses_source_freshness_without_activity_filtering() ->
         .open(&path)?
         .set_modified(UNIX_EPOCH + Duration::from_millis((cutoff + 10_000) as u64))?;
     let before = (snapshot(&path)?, snapshot(&legacy)?);
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
     let connector = OpenClawConnector::new();
     let mut previous = None;
     for root in [path.as_path(), temp.path()] {
         let ctx = context(root, Some(cutoff));
         let sources = connector.discover_source_files(&ctx)?;
-        assert_eq!(sources.len(), 1, "unchanged JSONL sources remain filtered");
+        assert!(
+            sources.iter().all(|source| source.source_path != legacy),
+            "unchanged JSONL sources remain filtered"
+        );
         assert_eq!(sources[0].source_path, path);
+        // Closing the database can leave its WAL file, which is part of the
+        // source and is declared beside it (9b50f9dc). Nothing else is.
+        assert_eq!(sources.len(), 1 + usize::from(wal.is_file()));
+        assert!(sources[1..].iter().all(|source| {
+            source.source_path == wal && source.role == DiscoveredSourceRole::MetadataSidecar
+        }));
         let conversations = connector.scan(&ctx)?;
         let ids = by_id(&conversations);
         assert_eq!(ids.len(), 2, "changed stores retain historical sessions");
@@ -228,10 +240,14 @@ fn incremental_native_scan_uses_source_freshness_without_activity_filtering() ->
     }
 
     // Preserve the filesystem gate: no changed database or WAL means no parse.
-    fs::File::options()
-        .write(true)
-        .open(&path)?
-        .set_modified(UNIX_EPOCH + Duration::from_millis(OLD as u64))?;
+    // A WAL newer than the cutoff is a committed WAL-only update (9b50f9dc),
+    // so the one left by closing the database is dated with it.
+    for file in std::iter::once(&path).chain(wal.is_file().then_some(&wal)) {
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(UNIX_EPOCH + Duration::from_millis(OLD as u64))?;
+    }
     let unchanged = (snapshot(&path)?, snapshot(&legacy)?);
     for root in [path.as_path(), temp.path()] {
         let ctx = context(root, Some(cutoff));
