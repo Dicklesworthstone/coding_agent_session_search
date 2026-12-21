@@ -1339,6 +1339,9 @@ pub fn run_setup(opts: &SetupOptions) -> Result<SetupResult, SetupError> {
             }
 
             if !opts.json {
+                for (host, reason) in &preview.sources_skipped {
+                    println!("│ {} Skipped {host}: {reason}", "!".yellow());
+                }
                 print_phase_done(&format!("Added {} sources to configuration", added));
             }
         }

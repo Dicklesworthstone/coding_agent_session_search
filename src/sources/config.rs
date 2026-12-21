@@ -1164,6 +1164,21 @@ pub enum SkipReason {
     UserDeselected,
 }
 
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyConfigured => f.write_str("already configured"),
+            Self::GeneratedNameConflict(name) => {
+                write!(f, "conflicts with generated source name '{name}'")
+            }
+            Self::InvalidSourceDefinition(reason) | Self::ProbeFailure(reason) => {
+                f.write_str(reason)
+            }
+            Self::UserDeselected => f.write_str("not selected"),
+        }
+    }
+}
+
 /// Information about a backup created before config modification.
 #[derive(Debug, Clone)]
 pub struct BackupInfo {
@@ -1220,22 +1235,7 @@ impl ConfigPreview {
         if !self.sources_skipped.is_empty() {
             println!("  {}:", "Skipped".dimmed());
             for (name, reason) in &self.sources_skipped {
-                let reason_str = match reason {
-                    SkipReason::AlreadyConfigured => "already configured",
-                    SkipReason::GeneratedNameConflict(source_name) => {
-                        println!(
-                            "    {} - {}",
-                            name.dimmed(),
-                            format!("conflicts with generated source name '{source_name}'")
-                                .dimmed()
-                        );
-                        continue;
-                    }
-                    SkipReason::InvalidSourceDefinition(e) => e.as_str(),
-                    SkipReason::ProbeFailure(e) => e.as_str(),
-                    SkipReason::UserDeselected => "not selected",
-                };
-                println!("    {} - {}", name.dimmed(), reason_str.dimmed());
+                println!("    {} - {}", name.dimmed(), reason.to_string().dimmed());
             }
         }
     }
@@ -1424,6 +1424,28 @@ impl SourceConfigGenerator {
                 preview.sources_skipped.push((
                     host_name.to_string(),
                     SkipReason::InvalidSourceDefinition(err.to_string()),
+                ));
+                continue;
+            }
+            // Agent data was detected, but no path names a session store that
+            // may be copied. Such a source would sync nothing and still claim
+            // its name ahead of a later usable host.
+            if source.paths.is_empty() && !probe.detected_agents.is_empty() {
+                let reason = probe
+                    .detected_agents
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, agent)| source_path_entry_error(index, &agent.path))
+                    .unwrap_or_else(|| {
+                        "no detected agent path is a session directory that can be synced; \
+                         run setup again to probe this host afresh"
+                            .to_string()
+                    });
+                preview.sources_skipped.push((
+                    host_name.to_string(),
+                    SkipReason::InvalidSourceDefinition(
+                        ConfigError::Validation(reason).to_string(),
+                    ),
                 ));
                 continue;
             }
@@ -3133,6 +3155,34 @@ Host production !legacy-prod
             SkipReason::InvalidSourceDefinition(message)
                 if message.contains("paths[0] cannot contain control characters")
         ));
+    }
+
+    /// `~/.claude` is a provider home, not a session store, so nothing under it
+    /// is synced. Such a host used to be added with no paths at all.
+    #[test]
+    fn test_generate_preview_skips_a_host_with_no_syncable_path() {
+        let probe_for = |path: &str| {
+            make_test_probe(
+                true,
+                vec![make_test_agent("claude", path)],
+                Some(make_test_sys_info("linux", "/home/user")),
+            )
+        };
+        let stale = probe_for("~/.claude");
+        let valid = probe_for("~/.claude/projects");
+        let probes: Vec<(&str, &HostProbeResult)> = vec![("Laptop", &stale), ("laptop", &valid)];
+        let preview = SourceConfigGenerator::new().generate_preview(&probes, &HashSet::new());
+
+        assert_eq!(preview.sources_to_add.len(), 1);
+        assert_eq!(preview.sources_to_add[0].host.as_deref(), Some("laptop"));
+        assert_eq!(preview.sources_to_add[0].paths, ["~/.claude/projects"]);
+        assert_eq!(preview.sources_skipped.len(), 1);
+        let (name, reason) = &preview.sources_skipped[0];
+        assert_eq!(name, "Laptop");
+        assert!(
+            reason.to_string().contains("run setup again"),
+            "the reason must say what to do: {reason}"
+        );
     }
 
     #[test]
