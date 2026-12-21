@@ -9,8 +9,7 @@ use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 
 use coding_agent_search::pages::encrypt::{
-    Argon2Params, DecryptionEngine, EncryptionConfig, KdfAlgorithm, KeySlot, PayloadMeta,
-    SlotType,
+    Argon2Params, DecryptionEngine, EncryptionConfig, KdfAlgorithm, KeySlot, PayloadMeta, SlotType,
 };
 
 /// Fuzzer input representing arbitrary decryption parameters.

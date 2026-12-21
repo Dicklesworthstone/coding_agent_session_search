@@ -74,9 +74,9 @@ fuzz_target!(|raw: &str| {
     for ch in transpiled.chars() {
         match ch {
             '(' => {
-                depth = depth.checked_add(1).expect(
-                    "transpiled paren depth overflowed u32 — pathological input",
-                );
+                depth = depth
+                    .checked_add(1)
+                    .expect("transpiled paren depth overflowed u32 — pathological input");
             }
             ')' => {
                 depth = depth.checked_sub(1).unwrap_or_else(|| {

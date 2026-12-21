@@ -24,9 +24,27 @@ use libfuzzer_sys::fuzz_target;
 // A small, bounded vocabulary of real subcommand names, including
 // aliases recognized by normalize_args.
 const SUBCOMMANDS: &[&str] = &[
-    "search", "find", "query", "q", "stats", "ls", "list", "index", "diag", "status",
-    "doctor", "daemon", "analytics", "robot-docs", "introspect", "api-version", "models",
-    "detect", "pages", "bakeoff", "setup",
+    "search",
+    "find",
+    "query",
+    "q",
+    "stats",
+    "ls",
+    "list",
+    "index",
+    "diag",
+    "status",
+    "doctor",
+    "daemon",
+    "analytics",
+    "robot-docs",
+    "introspect",
+    "api-version",
+    "models",
+    "detect",
+    "pages",
+    "bakeoff",
+    "setup",
 ];
 
 // Known long flags (from normalize_args' KNOWN_LONG_FLAGS). The fuzzer

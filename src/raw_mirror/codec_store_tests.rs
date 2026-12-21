@@ -175,7 +175,10 @@ fn gh562_legacy_whole_blobs_use_file_backed_seekable_readers() -> Result<()> {
     reader.read_to_end(&mut tail)?;
     assert_eq!(tail, source[7..]);
     assert_eq!(read_source_bytes(&data, &manifest.manifest_id)?, source);
-    assert_eq!(verify_source_capture(&data, &manifest.manifest_id)?.stored_blob_count, 1);
+    assert_eq!(
+        verify_source_capture(&data, &manifest.manifest_id)?.stored_blob_count,
+        1
+    );
     Ok(())
 }
 
@@ -209,14 +212,18 @@ fn gh562_mixed_encoded_chunks_verify_logical_content_and_unique_physical_storage
     assert_eq!(verified.storage_kind, RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
     assert_eq!(verified.chunk_count, 3);
     assert_eq!(verified.stored_blob_count, 3);
-    assert_eq!(verified.stored_bytes, manifest.blob_size_bytes + physical_bytes);
+    assert_eq!(
+        verified.stored_bytes,
+        manifest.blob_size_bytes + physical_bytes
+    );
     assert_eq!(verified.source_size_bytes, source.len() as u64);
     cached_raw_mirror_blob_record_is_verified(&root, &codec_fixture_cache_record(&manifest))?;
     Ok(())
 }
 
 #[test]
-fn gh562_valid_stored_hash_cannot_hide_wrong_decoded_content_from_read_cache_or_prune() -> Result<()> {
+fn gh562_valid_stored_hash_cannot_hide_wrong_decoded_content_from_read_cache_or_prune() -> Result<()>
+{
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");
     let root = raw_mirror_root(&data);
@@ -229,24 +236,31 @@ fn gh562_valid_stored_hash_cannot_hide_wrong_decoded_content_from_read_cache_or_
         verify_existing_blob_reference(&root, reference)?;
     }
     let error = read_source_bytes(&data, &manifest.manifest_id).unwrap_err();
-    assert!(error.to_string().contains("content verification"), "{error:#}");
+    assert!(
+        error.to_string().contains("content verification"),
+        "{error:#}"
+    );
     assert!(verify_source_capture(&data, &manifest.manifest_id).is_err());
-    assert!(cached_raw_mirror_blob_record_is_verified(
-        &root,
-        &codec_fixture_cache_record(&manifest),
-    )
-    .is_err());
-    assert!(prune(
-        &data,
-        RawMirrorPruneOptions {
-            older_than_ms: Some(0),
-            safety_hold_down_ms: 0,
-            apply: true,
-            ..RawMirrorPruneOptions::default()
-        },
-    )
-    .is_err());
-    assert!(root.join(raw_mirror_manifest_relative_path(&manifest.manifest_id)).is_file());
+    assert!(
+        cached_raw_mirror_blob_record_is_verified(&root, &codec_fixture_cache_record(&manifest),)
+            .is_err()
+    );
+    assert!(
+        prune(
+            &data,
+            RawMirrorPruneOptions {
+                older_than_ms: Some(0),
+                safety_hold_down_ms: 0,
+                apply: true,
+                ..RawMirrorPruneOptions::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        root.join(raw_mirror_manifest_relative_path(&manifest.manifest_id))
+            .is_file()
+    );
     for reference in references {
         assert!(root.join(reference.blob_relative_path).is_file());
     }
@@ -267,11 +281,10 @@ fn gh562_corrupt_physical_bytes_fail_readback_even_with_valid_manifest_metadata(
     fs::write(&path, bytes)?;
     assert!(read_source_bytes(&data, &manifest.manifest_id).is_err());
     assert!(verify_source_capture(&data, &manifest.manifest_id).is_err());
-    assert!(cached_raw_mirror_blob_record_is_verified(
-        &root,
-        &codec_fixture_cache_record(&manifest),
-    )
-    .is_err());
+    assert!(
+        cached_raw_mirror_blob_record_is_verified(&root, &codec_fixture_cache_record(&manifest),)
+            .is_err()
+    );
     Ok(())
 }
 
@@ -355,10 +368,9 @@ fn gh562_valid_stored_hash_cannot_hide_wrong_decoded_length() -> Result<()> {
     }
     assert!(read_source_bytes(&data, &manifest.manifest_id).is_err());
     assert!(verify_source_capture(&data, &manifest.manifest_id).is_err());
-    assert!(cached_raw_mirror_blob_record_is_verified(
-        &root,
-        &codec_fixture_cache_record(&manifest),
-    )
-    .is_err());
+    assert!(
+        cached_raw_mirror_blob_record_is_verified(&root, &codec_fixture_cache_record(&manifest),)
+            .is_err()
+    );
     Ok(())
 }

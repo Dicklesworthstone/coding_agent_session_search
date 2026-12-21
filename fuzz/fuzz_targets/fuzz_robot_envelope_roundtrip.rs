@@ -76,12 +76,9 @@ fuzz_target!(|input: EnvelopeInput| {
             // exposed a real schema-stability regression.
             panic!("envelope serialization failed: {envelope:#}");
         };
-        let parsed: serde_json::Value = serde_json::from_str(&text)
-            .unwrap_or_else(|err| {
-                panic!(
-                    "round-trip parse failed for envelope: serialized={text:?}, err={err}"
-                )
-            });
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|err| {
+            panic!("round-trip parse failed for envelope: serialized={text:?}, err={err}")
+        });
         assert_eq!(
             parsed, envelope,
             "round-trip equality violated: serialize→parse produced different value.\n\

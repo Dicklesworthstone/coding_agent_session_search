@@ -8,17 +8,41 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
-        Self { data: temp.path().join("data"), source: temp.path().join("session.jsonl"), _temp: temp }
+        Self {
+            data: temp.path().join("data"),
+            source: temp.path().join("session.jsonl"),
+            _temp: temp,
+        }
     }
     fn record(&self, contents: &[u8], time: i64) -> RawMirrorCaptureRecord {
         self.origin_record(contents, time, "local", &[])
     }
-    fn origin_record(&self, contents: &[u8], time: i64, source_id: &str, links: &[RawMirrorDbLink]) -> RawMirrorCaptureRecord {
+    fn origin_record(
+        &self,
+        contents: &[u8],
+        time: i64,
+        source_id: &str,
+        links: &[RawMirrorDbLink],
+    ) -> RawMirrorCaptureRecord {
         fs::write(&self.source, contents).unwrap();
-        let record = capture(RawMirrorCaptureInput {
-            data_dir: &self.data, provider: "codex", source_id, origin_kind: "local",
-            origin_host: None, source_path: &self.source, db_links: links,
-        }, 256 * 1024, 256 * 1024, RawMirrorRetentionPolicy { max_bytes: 32 * 1024 * 1024, min_free_bytes: 0 }).unwrap();
+        let record = capture(
+            RawMirrorCaptureInput {
+                data_dir: &self.data,
+                provider: "codex",
+                source_id,
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &self.source,
+                db_links: links,
+            },
+            256 * 1024,
+            256 * 1024,
+            RawMirrorRetentionPolicy {
+                max_bytes: 32 * 1024 * 1024,
+                min_free_bytes: 0,
+            },
+        )
+        .unwrap();
         self.edit(&record, |manifest| manifest.captured_at_ms = time);
         record
     }
@@ -27,16 +51,27 @@ impl Fixture {
         let mut manifest = read_validated_raw_mirror_manifest(&root, &record.manifest_id).unwrap();
         edit(&mut manifest);
         manifest.manifest_blake3 = Some(raw_mirror_manifest_blake3(&manifest));
-        fs::write(root.join(&record.manifest_relative_path), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        fs::write(
+            root.join(&record.manifest_relative_path),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
     }
     fn policy(&self) -> RawMirrorAutomaticRetention {
         RawMirrorAutomaticRetention {
-            capture: RawMirrorRetentionPolicy { max_bytes: 2 * 1024 * 1024, min_free_bytes: 0 },
-            keep_latest: 2, safety_hold_down_ms: 0, keep_tags: Vec::new(),
+            capture: RawMirrorRetentionPolicy {
+                max_bytes: 2 * 1024 * 1024,
+                min_free_bytes: 0,
+            },
+            keep_latest: 2,
+            safety_hold_down_ms: 0,
+            keep_tags: Vec::new(),
         }
     }
     fn exists(&self, record: &RawMirrorCaptureRecord) -> bool {
-        raw_mirror_root(&self.data).join(&record.manifest_relative_path).exists()
+        raw_mirror_root(&self.data)
+            .join(&record.manifest_relative_path)
+            .exists()
     }
     fn bytes(&self, record: &RawMirrorCaptureRecord) -> Vec<u8> {
         read_source_bytes(&self.data, &record.manifest_id).unwrap()
@@ -46,7 +81,10 @@ fn transcript(round: usize, size: usize) -> Vec<u8> {
     let mut result = Vec::new();
     let mut line = 0;
     while result.len() < size {
-        result.extend(format!("{{\"round\":{round},\"line\":{line},\"text\":\"retention regression\"}}\n").as_bytes());
+        result.extend(
+            format!("{{\"round\":{round},\"line\":{line},\"text\":\"retention regression\"}}\n")
+                .as_bytes(),
+        );
         line += 1;
     }
     result
@@ -69,7 +107,12 @@ fn eighty_index_intervals_have_bounded_growth_and_readable_latest_snapshots() {
     }
     let final_report = maintain(&fixture.data, &fixture.policy(), 10_000).unwrap();
     assert_eq!(retired + final_report.retired_manifests, 78);
-    assert_eq!(collect_prune_manifests(&raw_mirror_root(&fixture.data)).unwrap().len(), 2);
+    assert_eq!(
+        collect_prune_manifests(&raw_mirror_root(&fixture.data))
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(fixture.bytes(records.last().unwrap()), bytes);
     assert!(fixture.exists(&records[78]));
     assert!(!fixture.exists(&records[0]));
@@ -178,7 +221,11 @@ fn gh562_corrupt_compressed_successor_aborts_before_retiring_legacy_evidence() {
 #[test]
 fn hold_down_blocks_retirement_even_when_the_cap_is_exceeded() {
     let fixture = Fixture::new();
-    let records = [fixture.record(b"one\n", 100), fixture.record(b"one\ntwo\n", 200), fixture.record(b"one\ntwo\nthree\n", 300)];
+    let records = [
+        fixture.record(b"one\n", 100),
+        fixture.record(b"one\ntwo\n", 200),
+        fixture.record(b"one\ntwo\nthree\n", 300),
+    ];
     let mut policy = fixture.policy();
     policy.capture.max_bytes = 1;
     policy.safety_hold_down_ms = 1000;
@@ -186,7 +233,12 @@ fn hold_down_blocks_retirement_even_when_the_cap_is_exceeded() {
     assert_eq!(held.retired_manifests, 0);
     assert!(held.capture_paused);
     assert!(records.iter().all(|record| fixture.exists(record)));
-    assert_eq!(maintain(&fixture.data, &policy, 2000).unwrap().retired_manifests, 1);
+    assert_eq!(
+        maintain(&fixture.data, &policy, 2000)
+            .unwrap()
+            .retired_manifests,
+        1
+    );
     assert!(fixture.exists(&records[1]) && fixture.exists(&records[2]));
 }
 
@@ -200,7 +252,9 @@ fn truncations_rewrites_and_missing_upstream_sources_keep_unique_evidence() {
     fs::rename(&fixture.source, fixture.source.with_extension("moved")).unwrap();
     let report = maintain(&fixture.data, &fixture.policy(), 10_000).unwrap();
     assert_eq!(report.retired_manifests, 0);
-    for record in [&first, &rewritten, &truncated, &latest] { assert!(fixture.exists(record)); }
+    for record in [&first, &rewritten, &truncated, &latest] {
+        assert!(fixture.exists(record));
+    }
     assert_eq!(fixture.bytes(&first), b"original evidence\n");
 }
 
@@ -212,7 +266,12 @@ fn identical_paths_from_different_origins_are_not_successors() {
     fixture.origin_record(b"shared prefix\nother addition\n", 3, "remote-b", &[]);
     let mut policy = fixture.policy();
     policy.keep_latest = 1;
-    assert_eq!(maintain(&fixture.data, &policy, 1000).unwrap().retired_manifests, 0);
+    assert_eq!(
+        maintain(&fixture.data, &policy, 1000)
+            .unwrap()
+            .retired_manifests,
+        0
+    );
     assert!(fixture.exists(&local));
 }
 
@@ -223,7 +282,11 @@ fn corruption_of_a_retained_successor_aborts_before_any_delete_or_audit() {
     fixture.record(b"old\nnew\n", 2);
     let latest = fixture.record(b"old\nnew\nlatest\n", 3);
     let root = raw_mirror_root(&fixture.data);
-    fs::write(root.join(&latest.blob_relative_path), b"corrupt replacement!").unwrap();
+    fs::write(
+        root.join(&latest.blob_relative_path),
+        b"corrupt replacement!",
+    )
+    .unwrap();
     assert!(maintain(&fixture.data, &fixture.policy(), 1000).is_err());
     assert!(fixture.exists(&old));
     assert!(fixture.exists(&latest));
@@ -234,7 +297,9 @@ fn corruption_of_a_retained_successor_aborts_before_any_delete_or_audit() {
 fn recovery_verification_records_and_orphan_blobs_are_never_auto_deleted() {
     let fixture = Fixture::new();
     let evidence = fixture.record(b"preserve\n", 1);
-    fixture.edit(&evidence, |m| { m.verification.status = "recovery_evidence".to_string(); });
+    fixture.edit(&evidence, |m| {
+        m.verification.status = "recovery_evidence".to_string();
+    });
     fixture.record(b"preserve\nnext\n", 2);
     fixture.record(b"preserve\nnext\nlatest\n", 3);
     let root = raw_mirror_root(&fixture.data);
@@ -243,7 +308,12 @@ fn recovery_verification_records_and_orphan_blobs_are_never_auto_deleted() {
     let path = root.join(raw_mirror_blob_relative_path(&hash).unwrap());
     ensure_private_dir_descendant(&root, path.parent().unwrap()).unwrap();
     fs::write(&path, orphan_bytes).unwrap();
-    assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 0);
+    assert_eq!(
+        maintain(&fixture.data, &fixture.policy(), 1000)
+            .unwrap()
+            .retired_manifests,
+        0
+    );
     assert!(fixture.exists(&evidence));
     assert_eq!(fs::read(path).unwrap(), orphan_bytes);
 }
@@ -254,10 +324,25 @@ fn no_op_maintenance_is_idempotent_and_does_not_grow_the_audit() {
     fixture.record(b"one\n", 1);
     fixture.record(b"one\ntwo\n", 2);
     fixture.record(b"one\ntwo\nthree\n", 3);
-    assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 1);
+    assert_eq!(
+        maintain(&fixture.data, &fixture.policy(), 1000)
+            .unwrap()
+            .retired_manifests,
+        1
+    );
     let used = measured_usage(&raw_mirror_root(&fixture.data)).unwrap();
-    for _ in 0..10 { assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 0); }
-    assert_eq!(measured_usage(&raw_mirror_root(&fixture.data)).unwrap(), used);
+    for _ in 0..10 {
+        assert_eq!(
+            maintain(&fixture.data, &fixture.policy(), 1000)
+                .unwrap()
+                .retired_manifests,
+            0
+        );
+    }
+    assert_eq!(
+        measured_usage(&raw_mirror_root(&fixture.data)).unwrap(),
+        used
+    );
 }
 
 #[test]
@@ -268,9 +353,19 @@ fn active_index_lease_prevents_automatic_retention() {
     fixture.record(b"one\ntwo\nthree\n", 3);
     let lease = try_acquire_index_run_lock_for_prune(&fixture.data).unwrap();
     assert!(maintain(&fixture.data, &fixture.policy(), 1000).is_err());
-    assert_eq!(collect_prune_manifests(&raw_mirror_root(&fixture.data)).unwrap().len(), 3);
+    assert_eq!(
+        collect_prune_manifests(&raw_mirror_root(&fixture.data))
+            .unwrap()
+            .len(),
+        3
+    );
     drop(lease);
-    assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 1);
+    assert_eq!(
+        maintain(&fixture.data, &fixture.policy(), 1000)
+            .unwrap()
+            .retired_manifests,
+        1
+    );
 }
 
 #[test]
@@ -289,22 +384,42 @@ fn pre_index_reclamation_unpauses_a_mirror_that_was_over_its_budget() {
     assert!(!report.capture_paused);
     bytes.extend(transcript(12, 4 * 1024));
     fs::write(&fixture.source, &bytes).unwrap();
-    let record = capture(RawMirrorCaptureInput {
-        data_dir: &fixture.data, provider: "codex", source_id: "local", origin_kind: "local",
-        origin_host: None, source_path: &fixture.source, db_links: &[],
-    }, 256 * 1024, 256 * 1024, policy.capture).unwrap();
+    let record = capture(
+        RawMirrorCaptureInput {
+            data_dir: &fixture.data,
+            provider: "codex",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &fixture.source,
+            db_links: &[],
+        },
+        256 * 1024,
+        256 * 1024,
+        policy.capture,
+    )
+    .unwrap();
     assert_eq!(fixture.bytes(&record), bytes);
 }
 
 #[test]
 fn retirement_preserves_links_and_uses_a_durable_intent_result_audit() {
     let fixture = Fixture::new();
-    let link = RawMirrorDbLink { conversation_id: Some(42), message_count: Some(1),
-        source_path: None, started_at_ms: Some(1) };
+    let link = RawMirrorDbLink {
+        conversation_id: Some(42),
+        message_count: Some(1),
+        source_path: None,
+        started_at_ms: Some(1),
+    };
     let old = fixture.origin_record(b"one\n", 1, "local", std::slice::from_ref(&link));
     fixture.record(b"one\ntwo\n", 2);
     let newest = fixture.record(b"one\ntwo\nthree\n", 3);
-    assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 1);
+    assert_eq!(
+        maintain(&fixture.data, &fixture.policy(), 1000)
+            .unwrap()
+            .retired_manifests,
+        1
+    );
     let root = raw_mirror_root(&fixture.data);
     let manifest = read_validated_raw_mirror_manifest(&root, &newest.manifest_id).unwrap();
     assert!(manifest.db_links.contains(&link));
@@ -320,17 +435,31 @@ fn retirement_preserves_links_and_uses_a_durable_intent_result_audit() {
 #[test]
 fn tagged_old_snapshot_stays_pinned_under_pressure() {
     let fixture = Fixture::new();
-    let link = RawMirrorDbLink { conversation_id: Some(42), message_count: Some(1),
-        source_path: None, started_at_ms: Some(1) };
+    let link = RawMirrorDbLink {
+        conversation_id: Some(42),
+        message_count: Some(1),
+        source_path: None,
+        started_at_ms: Some(1),
+    };
     let old = fixture.origin_record(b"one\n", 1, "local", &[link]);
     fixture.record(b"one\ntwo\n", 2);
     fixture.record(b"one\ntwo\nthree\n", 3);
     let mut conn = crate::franken_sync::Connection::open(
-        fixture.data.join("agent_search.db").to_string_lossy().as_ref()).unwrap();
-    conn.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
-    conn.execute("CREATE TABLE conversation_tags (conversation_id INTEGER, tag_id INTEGER)").unwrap();
-    conn.execute("INSERT INTO tags VALUES (1, 'pinned')").unwrap();
-    conn.execute("INSERT INTO conversation_tags VALUES (42, 1)").unwrap();
+        fixture
+            .data
+            .join("agent_search.db")
+            .to_string_lossy()
+            .as_ref(),
+    )
+    .unwrap();
+    conn.execute("CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE conversation_tags (conversation_id INTEGER, tag_id INTEGER)")
+        .unwrap();
+    conn.execute("INSERT INTO tags VALUES (1, 'pinned')")
+        .unwrap();
+    conn.execute("INSERT INTO conversation_tags VALUES (42, 1)")
+        .unwrap();
     conn.close_in_place().unwrap();
     let mut policy = fixture.policy();
     policy.keep_tags = vec!["pinned".to_string()];
@@ -353,7 +482,12 @@ fn legacy_whole_blob_prefix_can_retire_without_a_format_migration() {
     let newest = fixture.record(&bytes, 3);
     assert_eq!(old.storage_kind, "whole_blob_v1");
     assert_eq!(newest.storage_kind, RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
-    assert_eq!(maintain(&fixture.data, &fixture.policy(), 1000).unwrap().retired_manifests, 1);
+    assert_eq!(
+        maintain(&fixture.data, &fixture.policy(), 1000)
+            .unwrap()
+            .retired_manifests,
+        1
+    );
     assert!(!fixture.exists(&old));
     assert!(fixture.bytes(&newest).starts_with(&original));
 }
