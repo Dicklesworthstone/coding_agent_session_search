@@ -1277,11 +1277,14 @@ fn messages_only_export_keeps_prose_and_source_identity_without_mutating_history
                 role,
                 author: None,
                 created_at: Some(1767225600000_i64 + index as i64),
-                content: if index == 2 {
-                    "Ordinary reply before\n[Tool: Read] PRIVATE_TOOL_ARGUMENT\nOrdinary reply after".into()
-                } else {
-                    record["content"].as_str().unwrap_or("PRIVATE_FLATTENED_TOOL").into()
-                },
+                // The canonical text a connector stores for the row. The
+                // default export returns it, and messages-only must not.
+                content: match index {
+                    2 => "Ordinary reply before\n[Tool: Read] PRIVATE_TOOL_ARGUMENT\nOrdinary reply after",
+                    7 => "PRIVATE_ANALYSIS_MESSAGE",
+                    _ => record["content"].as_str().unwrap_or("PRIVATE_FLATTENED_TOOL"),
+                }
+                .into(),
                 extra_json: record.clone(),
                 snippets: Vec::new(),
             }).collect(),

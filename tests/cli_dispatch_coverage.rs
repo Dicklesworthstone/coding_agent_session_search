@@ -2407,6 +2407,10 @@ fn gh519_export_output_failure_exits_cleanly_after_opencode_read() {
         .unwrap();
     gh519_assert_error(&output, "file-create");
     assert!(!destination.exists());
+    // Nothing was exported, so no note about the export precedes the error:
+    // a robot caller parses the whole of stderr as the envelope.
+    serde_json::from_slice::<Value>(&output.stderr)
+        .unwrap_or_else(|error| panic!("stderr is not one JSON envelope: {error}: {output:?}"));
 
     #[cfg(target_os = "linux")]
     {

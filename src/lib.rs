@@ -121922,17 +121922,21 @@ fn run_export(
         }
     }
 
-    privacy.announce();
-    if let Some(projection) = &projection {
-        eprintln!("note: export projection: {projection}");
-    }
+    // The notes describe an export that exists. A failed write reports only
+    // its error, which robot callers read from stderr as one JSON envelope.
+    let announce = || {
+        privacy.announce();
+        if let Some(projection) = &projection {
+            eprintln!("note: export projection: {projection}");
+        }
+    };
     let formatted = match format {
         ConvExportFormat::Markdown => {
             format_as_markdown(&messages, &session_title, session_start, include_tools)
         }
         ConvExportFormat::Text => format_as_text(&messages, include_tools),
         ConvExportFormat::Json => {
-            if let Some(projection) = projection {
+            if let Some(projection) = &projection {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "projection": projection,
                     "messages": messages,
@@ -121964,8 +121968,12 @@ fn run_export(
             hint: None,
             retryable: false,
         })?;
+        announce();
         println!("Exported to: {}", out_path.display());
-    } else if clipboard {
+        return Ok(());
+    }
+    announce();
+    if clipboard {
         match copy_to_system_clipboard(&formatted) {
             Ok(tool) => {
                 let bytes = formatted.len();
@@ -122879,11 +122887,6 @@ fn run_export_html(
         show_tool_calls: include_tools,
     };
 
-    privacy.announce();
-    if let Some(projection) = &projection {
-        eprintln!("note: export projection: {projection}");
-    }
-
     // --- Export ---
     let exporter = HtmlExporter::with_options(export_options);
     let title = session_title.as_deref().unwrap_or("Conversation Export");
@@ -122960,6 +122963,13 @@ fn run_export_html(
         emit_structured_error(&err);
         err
     })?;
+
+    // Announced once the file exists: a failure above is reported on stderr as
+    // one JSON envelope, which a note must not precede.
+    privacy.announce();
+    if let Some(projection) = &projection {
+        eprintln!("note: export projection: {projection}");
+    }
 
     let file_size = html.len();
 

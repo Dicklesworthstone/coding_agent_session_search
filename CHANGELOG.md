@@ -94,6 +94,10 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   v0.12.0 every failure to write an export had the error kind `file-write`,
   including a missing or unwritable directory. `file-write` now means that the
   destination was opened and writing to it failed, as documented.
+- **A failed export prints only its error on stderr.** `cass export` and
+  `cass export-html` printed the `note: export privacy: ...` line before
+  writing the file, so when the write failed the note came before the JSON
+  error envelope that robot callers parse. The note now follows the export.
 - **`cass introspect` describes every field these commands emit.** The cursor
   manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
   memory block that `cass health` reports, were missing or had no type.
