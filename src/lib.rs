@@ -121543,11 +121543,29 @@ fn run_resume(
 
 /// Publish a regular export atomically without replacing its transcript, a
 /// provider database containing the virtual session, or CASS's archive.
+///
+/// A failure is `file-create` until the destination accepts bytes (missing or
+/// unwritable directory, refused path) and `file-write` from then on (full
+/// device), so a script can tell a wrong path from a failed write.
 fn write_conversation_export(
     output: &Path,
     database: &Path,
     local_session: Option<&Path>,
     contents: &[u8],
+) -> Result<(), (CliErrorKind, io::Error)> {
+    let mut stage = CliErrorKind::FileCreate;
+    publish_conversation_export(output, database, local_session, |file| {
+        stage = CliErrorKind::FileWrite;
+        file.write_all(contents)
+    })
+    .map_err(|error| (stage, error))
+}
+
+fn publish_conversation_export(
+    output: &Path,
+    database: &Path,
+    local_session: Option<&Path>,
+    write_contents: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
     let output_name = output
         .file_name()
@@ -121623,12 +121641,10 @@ fn write_conversation_export(
             return Err(io::Error::other("export destination changed file type"));
         }
         if !metadata.is_file() {
-            return writable.write_all(contents);
+            return write_contents(&mut writable);
         }
     }
-    publish_file_snapshot(&destination, existing.is_some(), |file| {
-        file.write_all(contents)
-    })
+    publish_file_snapshot(&destination, existing.is_some(), write_contents)
 }
 
 /// Export a conversation to markdown or other formats
@@ -121920,9 +121936,9 @@ fn run_export(
             allow_direct_file.then_some(path),
             formatted.as_bytes(),
         )
-        .map_err(|error| CliError {
+        .map_err(|(kind, error)| CliError {
             code: 9,
-            kind: CliErrorKind::FileWrite.kind_str(),
+            kind: kind.kind_str(),
             message: format!(
                 "Failed to publish export at {}: {error}",
                 out_path.display()
