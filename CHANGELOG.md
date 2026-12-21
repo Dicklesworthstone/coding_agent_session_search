@@ -54,6 +54,57 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   Aider was still writing keeps its archived text. The connector scan
   contract `aider` `chat-markers-v2` rescans idle histories once.
 
+### Scheduled indexing
+
+- **The nightly job no longer parses every session again (#472).** Since
+  v0.12.0 every `cass index --full` reread every source, including the
+  nightly job's source census, so each night parsed the whole history. The
+  census again reuses a source whose ingest receipt still matches, and its
+  report still gives the archive's totals. An explicit `cass index --full`
+  still rereads every source.
+
+### Remote sources (SSH)
+
+- **`cass sources setup` no longer adds a host it cannot sync.** A host whose
+  detected agent paths were all outside a session directory (for example only
+  `~/.claude`) was added with no paths: it synced nothing, and it kept its name
+  from a later usable host that differs only in letter case. Setup now skips
+  such a host, and prints every host it skipped with the reason.
+
+### Storage (FrankenSQLite)
+
+- **A new archive can be created where cass set an old one aside.** The engine
+  leaves an identity record beside a moved archive and refuses to create a
+  database next to it, so after `cass doctor --fix` moved a corrupt archive, or
+  a failed baseline seed was quarantined, every later open failed with "unable
+  to open database file". cass now marks the path as deliberately replaced.
+- **A missing archive is explained.** If the archive was moved or lost, cass
+  still refuses to start an empty one in its place, and now says so, names the
+  record it found, and says how to restore a backup or start over on purpose.
+- **Repairs after `forget` and analytics rebuilds seek each page.** The engine
+  seeks a parameterized rowid range only when nothing else is in the WHERE
+  clause, so each 128-row page of these repairs scanned its table from the
+  first row. The conversation and cutoff filters are now applied by cass.
+  Finding each conversation's token rows, and counting the conversations in
+  each matched file, read a whole index every time; both now seek.
+
+### Command line and robot output
+
+- **`cass export` reports a bad destination as `file-create` again.** Since
+  v0.12.0 every failure to write an export had the error kind `file-write`,
+  including a missing or unwritable directory. `file-write` now means that the
+  destination was opened and writing to it failed, as documented.
+- **`cass introspect` describes every field these commands emit.** The cursor
+  manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
+  memory block that `cass health` reports, were missing or had no type.
+
+### Dependencies
+
+- serde_json 1.0.157, serde 1.0.230 and pin-project-lite 0.2.19 replace
+  versions that were yanked or have advisories. cass does not enable or use the
+  affected serde_json features. The fuzz crate now builds against the same
+  versions that cass ships.
+
 ## [v0.12.0] -- 2026-12-07
 
 Changes on main after the v0.11.0 tag, through bc2ae912f (2026-12-06): 562
