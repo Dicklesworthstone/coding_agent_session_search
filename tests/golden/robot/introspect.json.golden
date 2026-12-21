@@ -30766,6 +30766,48 @@
               "type": "object",
               "additionalProperties": true
             },
+            "memory": {
+              "type": "object",
+              "description": "Latest resident-memory observation. Absent until the memory sampler has run in this process, and when the governor is disabled.",
+              "properties": {
+                "capacity_pct": {
+                  "type": "integer"
+                },
+                "inflight_byte_limit": {
+                  "type": "integer"
+                },
+                "target_resident_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "resident_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "available_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "effective_total_bytes": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "healthy_streak": {
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                }
+              }
+            },
             "recent_decisions": {
               "type": "array",
               "description": "Ring buffer of capacity changes and pressure events, oldest → newest.",
@@ -33683,7 +33725,16 @@
                         "type": "string"
                       }
                     },
-                    "resolved": {},
+                    "resolved": {
+                      "type": [
+                        "array",
+                        "string"
+                      ],
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The emitted field names, or the string `all`."
+                    },
                     "projection": {
                       "type": "string"
                     }
@@ -33744,10 +33795,147 @@
                         "null"
                       ]
                     },
-                    "freshness": {},
+                    "freshness": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "exists": {
+                          "type": "boolean"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "fresh": {
+                          "type": "boolean"
+                        },
+                        "partial": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "partial_reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "last_indexed_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "age_seconds": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "stale": {
+                          "type": "boolean"
+                        },
+                        "stale_threshold_seconds": {
+                          "type": "integer"
+                        },
+                        "engine_incompatible": {
+                          "type": "boolean"
+                        },
+                        "manifest_source": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "enum": [
+                            "current",
+                            "previous_after_missing_current",
+                            "previous_after_corrupt_current",
+                            null
+                          ]
+                        },
+                        "rebuilding": {
+                          "type": "boolean"
+                        },
+                        "pending_sessions": {
+                          "type": "integer"
+                        },
+                        "auto_refresh": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "description": "Present when a stale/partial/behind index triggered stale-on-read catch-up evaluation (indexer::background_refresh). `outcome` is one of spawned | disabled | index_run_active | cooldown | guard_busy | spawn_failed.",
+                          "properties": {
+                            "outcome": {
+                              "type": "string"
+                            },
+                            "trigger": {
+                              "type": "string"
+                            },
+                            "pid": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "reason": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "remaining_secs": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "error": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "consecutive_failures": {
+                              "type": [
+                                "integer",
+                                "null"
+                              ]
+                            },
+                            "detail": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
                     "stale": {
                       "type": [
                         "boolean",
+                        "null"
+                      ]
+                    },
+                    "partial": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ],
+                      "description": "True when an aborted full index left conversations out of these results."
+                    },
+                    "partial_reason": {
+                      "type": [
+                        "string",
                         "null"
                       ]
                     },

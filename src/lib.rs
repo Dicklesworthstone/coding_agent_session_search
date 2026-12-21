@@ -109253,6 +109253,9 @@ fn response_schema_query_plan() -> serde_json::Value {
 }
 
 fn response_schema_cursor_manifest() -> serde_json::Value {
+    // The same block as `_meta.index_freshness`, null when it was not read.
+    let mut index_freshness = response_schema_index_freshness();
+    index_freshness["type"] = serde_json::json!(["object", "null"]);
     serde_json::json!({
         "type": "object",
         "description": "Durable cursor contract for large robot search pages, including count precision, field projection, generation hints, and continuation safety.",
@@ -109276,7 +109279,7 @@ fn response_schema_cursor_manifest() -> serde_json::Value {
                 "type": "object",
                 "properties": {
                     "requested": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "resolved": {},
+                    "resolved": { "type": ["array", "string"], "items": { "type": "string" }, "description": "The emitted field names, or the string `all`." },
                     "projection": { "type": "string" }
                 }
             },
@@ -109303,8 +109306,10 @@ fn response_schema_cursor_manifest() -> serde_json::Value {
                 "type": "object",
                 "properties": {
                     "lexical_shard_generation": { "type": ["string", "null"] },
-                    "freshness": {},
+                    "freshness": index_freshness,
                     "stale": { "type": ["boolean", "null"] },
+                    "partial": { "type": ["boolean", "null"], "description": "True when an aborted full index left conversations out of these results." },
+                    "partial_reason": { "type": ["string", "null"] },
                     "rebuilding": { "type": "boolean" },
                     "pending_sessions": { "type": ["integer", "null"] }
                 }
@@ -110916,6 +110921,20 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                         },
                         "last_reason": { "type": ["string", "null"], "description": "One of: disabled, severe, pressured, pressured_floor_hold, healthy_hold, healthy_grow, healthy_ceiling_hold." },
                         "calibration": response_schema_opaque_object(),
+                        "memory": {
+                            "type": "object",
+                            "description": "Latest resident-memory observation. Absent until the memory sampler has run in this process, and when the governor is disabled.",
+                            "properties": {
+                                "capacity_pct": { "type": "integer" },
+                                "inflight_byte_limit": { "type": "integer" },
+                                "target_resident_bytes": { "type": ["integer", "null"] },
+                                "resident_bytes": { "type": ["integer", "null"] },
+                                "available_bytes": { "type": ["integer", "null"] },
+                                "effective_total_bytes": { "type": ["integer", "null"] },
+                                "healthy_streak": { "type": "integer" },
+                                "reason": { "type": "string" }
+                            }
+                        },
                         "recent_decisions": {
                             "type": "array",
                             "description": "Ring buffer of capacity changes and pressure events, oldest → newest.",

@@ -3034,6 +3034,15 @@ schemas: (auto-generated from contract)
       - last_snapshot: ?
         - load_per_core: ?
         - psi_cpu_some_avg10: ?
+      - memory: object
+        - available_bytes: ?
+        - capacity_pct: integer
+        - effective_total_bytes: ?
+        - healthy_streak: integer
+        - inflight_byte_limit: integer
+        - reason: string
+        - resident_bytes: ?
+        - target_resident_bytes: ?
       - recent_decisions: array
       - resource_policy: object
       - shrink_count: integer
