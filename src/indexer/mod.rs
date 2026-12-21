@@ -2123,6 +2123,17 @@ pub fn set_background_semantic_delta_enabled(enabled: bool) -> bool {
     BACKGROUND_SEMANTIC_DELTA_ENABLED.swap(enabled, Ordering::Relaxed)
 }
 
+/// Whether this run is the scheduler's nightly source census (GH #472).
+///
+/// The nightly job runs `index --full` so that every source is discovered
+/// again: a timestamp watermark misses files restored with old modification
+/// times. A source whose ingest receipt still matches it does not need to be
+/// parsed again for that, so the census reuses it. An explicit
+/// `cass index --full` still rereads every source (#574).
+fn nightly_source_census(opts: &IndexOptions) -> bool {
+    opts.full && !opts.force_rebuild && dotenvy_truthy("CASS_NIGHTLY_RECONCILIATION")
+}
+
 /// Maintain an established local tier through its certified tail, bounded
 /// canonical repair, or owned upgrade checkpoint. A legacy tier without a
 /// checkpoint still needs the current contract and its own trailing watermark.
@@ -18577,7 +18588,7 @@ where
     let (tx, rx) = bounded::<IndexMessage>(STREAMING_CHANNEL_SIZE);
     let mut source_ledger = storage.source_ingest_ledger_entries()?;
     if source_reuse == SourceReuse::Disabled
-        || opts.full
+        || (opts.full && !nightly_source_census(opts))
         || opts.force_rebuild
         || matches!(
             lexical_strategy,
@@ -22759,6 +22770,20 @@ fn run_index_with_storage_ownership(
         // already-exact shortcut". A new reader added after this point must not
         // assume the flag still describes what the rebuild did.
         exact_completed_lexical_checkpoint = false;
+    }
+    // GH #472: the nightly census reuses every source whose ingest receipt
+    // still matches it, so its scan observes only what changed. Unless a
+    // rebuild already counted the archive, count it here: the report and the
+    // final checkpoint need its totals, not the few sessions the scan read.
+    if nightly_source_census(&opts)
+        && performed_scan
+        && exact_total_counts_from_progress(opts.progress.as_ref()).is_none()
+    {
+        record_exact_total_counts_in_progress(
+            opts.progress.as_ref(),
+            count_total_conversations_exact(&storage)?,
+            count_total_messages_exact(&storage)?,
+        );
     }
     let exact_total_counts = exact_total_counts_from_progress(opts.progress.as_ref());
     if exact_completed_lexical_checkpoint && exact_total_counts.is_some() {

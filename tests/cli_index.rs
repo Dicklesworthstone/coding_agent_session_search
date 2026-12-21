@@ -1608,9 +1608,22 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
             "--data-dir",
         ])
         .arg(&data_dir);
-    // The source ledger reuses an unchanged completed file even during a full
-    // lexical rebuild. That run must not invent an ingestion trace.
-    let unchanged_output = traced.output()?;
+    // The scheduler's nightly census reuses an unchanged completed file
+    // (GH #472) and must not invent an ingestion trace. An explicit --full,
+    // used below, rereads every source.
+    let mut census = base_cmd(home);
+    census
+        .env("CASS_NIGHTLY_RECONCILIATION", "1")
+        .args([
+            "index",
+            "--full",
+            "--json",
+            "--no-progress-events",
+            "--robot-trace-ingest",
+            "--data-dir",
+        ])
+        .arg(&data_dir);
+    let unchanged_output = census.output()?;
     assert!(
         unchanged_output.status.success(),
         "unchanged index should succeed: {}",
@@ -1623,7 +1636,8 @@ fn index_robot_trace_ingest_emits_batch_ndjson_with_lookup_counters()
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .any(|line| line["event"] == "ingest_batch"),
-        "unchanged source must not fabricate an ingest batch"
+        "unchanged source must not fabricate an ingest batch: {}",
+        String::from_utf8_lossy(&unchanged_output.stderr)
     );
     let mut session_file = OpenOptions::new().append(true).open(&session)?;
     writeln!(
