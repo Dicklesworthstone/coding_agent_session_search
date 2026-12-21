@@ -25460,28 +25460,86 @@ const TOKEN_DAILY_STATS_REBUILD_CURSOR_KEY: &str = "token_daily_stats_rebuild_cu
 /// Same-row ledger revisions must invalidate both resumed and active rebuilds.
 const TOKEN_USAGE_REVISION_GENERATION_META_KEY: &str = "token_usage_revision_generation";
 
-/// Seek the conversation index once for scalar bounds and cardinality. A
-/// fresh unbounded rowid scan otherwise visits the archive for every
-/// conversation, even when the returned page is tiny. Cardinality limits the
-/// final page to the remaining matches, so its LIMIT stops at the last row
-/// without depending on an upper-bound predicate becoming a range exit.
-const FORGET_TOKEN_USAGE_BOUNDS_SQL: &str =
-    "SELECT MIN(id), MAX(id), COUNT(*) FROM token_usage INDEXED BY idx_token_usage_conv
-     WHERE conversation_id = ?1";
+/// Seek the conversation index once for the bounds and cardinality of one
+/// conversation's rows. A fresh unbounded rowid scan otherwise visits the
+/// archive for every conversation, even when the returned page is tiny.
+/// Cardinality limits the final page to the remaining matches, so its LIMIT
+/// stops at the last row without depending on an upper-bound predicate
+/// becoming a range exit.
+///
+/// The bounds are folded by the caller because the pinned engine does not seek
+/// for `MIN`/`MAX`/`COUNT` here: with an `INDEXED BY` hint an aggregate walks
+/// the whole index, and without one a parameter that matches nothing falls
+/// back to scanning the table.
+const FORGET_TOKEN_USAGE_IDS_SQL: &str =
+    "SELECT id FROM token_usage INDEXED BY idx_token_usage_conv WHERE conversation_id = ?1";
+
+/// The lowest id, highest id and number of one conversation's rows.
+fn forget_token_usage_bounds(
+    ids: &FrankenPreparedStatement<'_>,
+    conversation_id: i64,
+) -> Result<Option<(i64, i64, i64)>> {
+    let mut bounds = None;
+    ids.query_with_params_for_each(&[SqliteValue::Integer(conversation_id)], |row| {
+        let id = row.get_typed::<i64>(0)?;
+        let (lower, upper, count) = bounds.unwrap_or((id, id, 0_i64));
+        bounds = Some((lower.min(id), upper.max(id), count + 1));
+        Ok(())
+    })?;
+    Ok(bounds)
+}
 const FORGET_TOKEN_USAGE_PAGE_SIZE: usize = 128;
 
 /// The pinned engine cannot stream ORDER BY id from the conversation index's
 /// implicit rowid suffix. Keep the ordered rowid lane inside the indexed
-/// bounds, with an early LIMIT and no sorter (GH #565). Interleaved ledger
-/// IDs can still require reading unrelated rows within that span; these
-/// bounds remove unrelated prefixes and tails, not every intervening row.
+/// bounds, with an early LIMIT and no sorter (GH #565). The engine seeks a
+/// parameterized rowid range only when it is the whole WHERE clause: with a
+/// `conversation_id` term beside it, every page scanned the archive from its
+/// first row. The page therefore returns each row's conversation and the
+/// caller drops the interleaved siblings, which bounds one page's rows and
+/// reads nothing outside the conversation's own span.
 const FORGET_TOKEN_USAGE_PAGE_SQL: &str =
-    "SELECT id, day_id, role, COALESCE(model_family, 'unknown'),
+    "SELECT id, conversation_id, day_id, role, COALESCE(model_family, 'unknown'),
             input_tokens, output_tokens, cache_read_tokens,
             cache_creation_tokens, thinking_tokens,
             has_tool_calls, tool_call_count, content_chars, estimated_cost_usd
      FROM token_usage NOT INDEXED
-     WHERE conversation_id = ?1 AND id >= ?2 AND id <= ?3 ORDER BY id LIMIT ?4";
+     WHERE id >= ?1 AND id <= ?2 ORDER BY id LIMIT ?3";
+
+/// Rows one derived reset transaction deletes.
+const DERIVED_RESET_PAGE_ROWS: usize = 128;
+/// Rows a scoped derived reset reads per query while looking for that page.
+const DERIVED_RESET_SCAN_ROWS: usize = 1024;
+
+/// Rolled-up analytics tables, each with the ordered page a reset reads (bare
+/// rowid range, so every page seeks; see [`FORGET_TOKEN_USAGE_PAGE_SQL`]), its
+/// DELETE prefix, and whether its scope column is an hour instead of a day.
+const ANALYTICS_RESET_PAGES: [(&str, &str, bool); 4] = [
+    (
+        "SELECT rowid, day_id FROM message_metrics NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+        "DELETE FROM message_metrics WHERE rowid IN",
+        false,
+    ),
+    (
+        "SELECT rowid, hour_id FROM usage_hourly NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+        "DELETE FROM usage_hourly WHERE rowid IN",
+        true,
+    ),
+    (
+        "SELECT rowid, day_id FROM usage_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+        "DELETE FROM usage_daily WHERE rowid IN",
+        false,
+    ),
+    (
+        "SELECT rowid, day_id FROM usage_models_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2",
+        "DELETE FROM usage_models_daily WHERE rowid IN",
+        false,
+    ),
+];
+const TOKEN_DAILY_STATS_RESET_PAGE_SQL: &str =
+    "SELECT rowid FROM token_daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2";
+const DAILY_STATS_RESET_PAGE_SQL: &str =
+    "SELECT rowid FROM daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT ?2";
 
 /// Same upsert as the live-table writer, addressed to `table` — which must be
 /// one of the two compile-time table-name constants above (never caller
@@ -26239,14 +26297,14 @@ impl FrankenStorage {
             fparams![TOKEN_DAILY_STATS_REBUILD_CURSOR_KEY],
         )?;
         self.delete_derived_rows_in_pages(
-            "SELECT rowid FROM token_daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+            TOKEN_DAILY_STATS_RESET_PAGE_SQL,
             "DELETE FROM token_daily_stats WHERE rowid IN",
-            fparams![],
+            None,
             heartbeat,
             control,
         )?;
 
-        let usage_bounds_statement = self.conn.prepare(FORGET_TOKEN_USAGE_BOUNDS_SQL)?;
+        let usage_ids_statement = self.conn.prepare(FORGET_TOKEN_USAGE_IDS_SQL)?;
         let mut next_conversation_id = Some(i64::MIN);
         let mut processed_conversations = 0_usize;
         let mut processed_usage_rows = 0_usize;
@@ -26277,71 +26335,72 @@ impl FrankenStorage {
                 if let Some(control) = control {
                     control()?;
                 }
-                let bounds = usage_bounds_statement
-                    .query_row_with_params(&[SqliteValue::Integer(conversation_id)])?;
-                let (mut next_usage_id, upper_usage_id, mut remaining_usage_rows) = match (
-                    bounds.get_typed::<Option<i64>>(0)?,
-                    bounds.get_typed::<Option<i64>>(1)?,
-                    bounds.get_typed::<i64>(2)?,
-                ) {
-                    (Some(lower), Some(upper), count) if lower <= upper && count > 0 => {
-                        (Some(lower), upper, count)
-                    }
-                    (None, None, 0) => (None, i64::MIN, 0),
-                    _ => {
-                        bail!("inconsistent token_usage bounds for conversation {conversation_id}")
-                    }
-                };
+                let (mut next_usage_id, upper_usage_id, mut remaining_usage_rows) =
+                    match forget_token_usage_bounds(&usage_ids_statement, conversation_id)? {
+                        Some((lower, upper, count)) => (Some(lower), upper, count),
+                        None => (None, i64::MIN, 0),
+                    };
                 let mut session_model_family = String::from("unknown");
                 while let Some(lower) = next_usage_id {
                     if let Some(control) = control {
                         control()?;
                     }
-                    let requested_rows =
-                        remaining_usage_rows.min(FORGET_TOKEN_USAGE_PAGE_SIZE as i64);
-                    let usage_rows = self.conn.query_map_collect(
+                    let page = self.conn.query_map_collect(
                         FORGET_TOKEN_USAGE_PAGE_SQL,
-                        fparams![conversation_id, lower, upper_usage_id, requested_rows],
+                        fparams![lower, upper_usage_id, FORGET_TOKEN_USAGE_PAGE_SIZE as i64],
                         |row| {
+                            let usage_id = row.get_typed::<i64>(0)?;
+                            if row.get_typed::<i64>(1)? != conversation_id {
+                                return Ok((usage_id, None));
+                            }
                             Ok((
-                                row.get_typed::<i64>(0)?,
-                                row.get_typed::<i64>(1)?,
-                                row.get_typed::<String>(2)?,
-                                row.get_typed::<String>(3)?,
-                                row.get_typed::<Option<i64>>(4)?,
-                                row.get_typed::<Option<i64>>(5)?,
-                                row.get_typed::<Option<i64>>(6)?,
-                                row.get_typed::<Option<i64>>(7)?,
-                                row.get_typed::<Option<i64>>(8)?,
-                                row.get_typed::<i64>(9)?,
-                                row.get_typed::<i64>(10)?,
-                                row.get_typed::<i64>(11)?,
-                                row.get_typed::<Option<f64>>(12)?,
+                                usage_id,
+                                Some((
+                                    row.get_typed::<i64>(2)?,
+                                    row.get_typed::<String>(3)?,
+                                    row.get_typed::<String>(4)?,
+                                    row.get_typed::<Option<i64>>(5)?,
+                                    row.get_typed::<Option<i64>>(6)?,
+                                    row.get_typed::<Option<i64>>(7)?,
+                                    row.get_typed::<Option<i64>>(8)?,
+                                    row.get_typed::<Option<i64>>(9)?,
+                                    row.get_typed::<i64>(10)?,
+                                    row.get_typed::<i64>(11)?,
+                                    row.get_typed::<i64>(12)?,
+                                    row.get_typed::<Option<f64>>(13)?,
+                                )),
                             ))
                         },
                     )?;
+                    let last_id = page.last().map(|(usage_id, _)| *usage_id).with_context(|| {
+                        format!(
+                            "token_usage ended before its indexed row count for conversation {conversation_id}"
+                        )
+                    })?;
                     anyhow::ensure!(
-                        usage_rows.len() == usize::try_from(requested_rows)?,
-                        "token_usage changed during bounded forget repair for conversation {conversation_id}: expected {requested_rows} rows, got {}",
-                        usage_rows.len()
-                    );
-                    let last = usage_rows
-                        .last()
-                        .context("missing bounded token_usage page")?;
-                    anyhow::ensure!(
-                        last.0 >= lower && last.0 <= upper_usage_id,
+                        last_id >= lower && last_id <= upper_usage_id,
                         "token_usage page left its indexed bounds for conversation {conversation_id}"
                     );
-                    remaining_usage_rows -= requested_rows;
+                    let last_own_id = page
+                        .iter()
+                        .rev()
+                        .find_map(|(usage_id, usage)| usage.is_some().then_some(*usage_id));
+                    let usage_rows: Vec<_> =
+                        page.into_iter().filter_map(|(_, usage)| usage).collect();
+                    remaining_usage_rows -= i64::try_from(usage_rows.len())?;
+                    anyhow::ensure!(
+                        remaining_usage_rows >= 0,
+                        "token_usage changed during bounded forget repair for conversation {conversation_id}: more rows than its indexed count"
+                    );
                     next_usage_id = if remaining_usage_rows == 0 {
                         anyhow::ensure!(
-                            last.0 == upper_usage_id,
+                            last_own_id == Some(upper_usage_id),
                             "token_usage ended before its indexed maximum for conversation {conversation_id}"
                         );
                         None
                     } else {
                         Some(
-                            last.0
+                            last_id
                                 .checked_add(1)
                                 .filter(|next| *next <= upper_usage_id)
                                 .context("token_usage ended before its indexed row count")?,
@@ -26353,7 +26412,6 @@ impl FrankenStorage {
                     // many days/model families without growing this map.
                     let mut aggregate = TokenStatsAggregator::new();
                     for (
-                        _,
                         day_id,
                         role,
                         model_family,
@@ -26779,7 +26837,10 @@ impl FrankenStorage {
     }
 
     /// Delete only the next fixed page of derived rowids in each transaction.
-    /// The select must use `rowid >= ?1 ORDER BY rowid LIMIT 128`; deleting by explicit
+    /// The select must be `rowid >= ?1 ORDER BY rowid LIMIT ?2`, with nothing
+    /// else in its WHERE clause, or the engine scans the table from its first
+    /// row for every page. A scoped reset keeps rows whose second column is
+    /// below `scope_floor`; that test is applied here. Deleting by explicit
     /// rowids avoids the engine's whole-table mutation materialization path.
     /// The local keyset includes negative and maximum ids and never revisits
     /// an out-of-scope prefix. Retrying starts from the first remaining row.
@@ -26787,26 +26848,51 @@ impl FrankenStorage {
         &self,
         select_sql: &'static str,
         delete_prefix: &'static str,
-        parameters: &[ParamValue],
+        scope_floor: Option<i64>,
         heartbeat: Option<&dyn Fn()>,
         control: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<()> {
+        let scan_rows = if scope_floor.is_some() {
+            DERIVED_RESET_SCAN_ROWS
+        } else {
+            DERIVED_RESET_PAGE_ROWS
+        };
         let mut next_id = Some(i64::MIN);
-        while let Some(lower) = next_id {
+        while next_id.is_some() {
             if let Some(control) = control {
                 control()?;
             }
             let mut tx = self.conn.transaction()?;
-            let mut page_parameters = vec![ParamValue::from(lower)];
-            page_parameters.extend_from_slice(parameters);
-            let ids: Vec<i64> =
-                tx.query_map_collect(select_sql, &page_parameters, |row| row.get_typed(0))?;
-            anyhow::ensure!(ids.len() <= 128, "derived reset exceeded its row budget");
+            let mut ids = Vec::with_capacity(DERIVED_RESET_PAGE_ROWS);
+            while ids.len() < DERIVED_RESET_PAGE_ROWS
+                && let Some(lower) = next_id
+            {
+                if let Some(control) = control {
+                    control()?;
+                }
+                let page: Vec<(i64, bool)> =
+                    tx.query_map_collect(select_sql, fparams![lower, scan_rows as i64], |row| {
+                        let selected = match scope_floor {
+                            Some(floor) => row
+                                .get_typed::<Option<i64>>(1)?
+                                .is_some_and(|value| value >= floor),
+                            None => true,
+                        };
+                        Ok((row.get_typed(0)?, selected))
+                    })?;
+                next_id = page.last().and_then(|(id, _)| id.checked_add(1));
+                for (id, _) in page.into_iter().filter(|(_, selected)| *selected) {
+                    ids.push(id);
+                    if ids.len() == DERIVED_RESET_PAGE_ROWS {
+                        next_id = id.checked_add(1);
+                        break;
+                    }
+                }
+            }
             if ids.is_empty() {
                 tx.rollback()?;
                 break;
             }
-            next_id = ids.last().and_then(|id| id.checked_add(1));
             let deleted = delete_rows_by_i64_chunks(&tx, delete_prefix, &ids)?;
             anyhow::ensure!(deleted == ids.len(), "derived reset lost selected rows");
             if let Some(control) = control {
@@ -26842,49 +26928,14 @@ impl FrankenStorage {
         )?;
         tx.commit()?;
 
-        for (whole_table, recent_rows, delete_prefix, hourly) in [
-            (
-                "SELECT rowid FROM message_metrics NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
-                "SELECT rowid FROM message_metrics NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
-                "DELETE FROM message_metrics WHERE rowid IN",
-                false,
-            ),
-            (
-                "SELECT rowid FROM usage_hourly NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
-                "SELECT rowid FROM usage_hourly NOT INDEXED WHERE rowid >= ?1 AND hour_id >= ?2 ORDER BY rowid LIMIT 128",
-                "DELETE FROM usage_hourly WHERE rowid IN",
-                true,
-            ),
-            (
-                "SELECT rowid FROM usage_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
-                "SELECT rowid FROM usage_daily NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
-                "DELETE FROM usage_daily WHERE rowid IN",
-                false,
-            ),
-            (
-                "SELECT rowid FROM usage_models_daily NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
-                "SELECT rowid FROM usage_models_daily NOT INDEXED WHERE rowid >= ?1 AND day_id >= ?2 ORDER BY rowid LIMIT 128",
-                "DELETE FROM usage_models_daily WHERE rowid IN",
-                false,
-            ),
-        ] {
-            if let Some((day, hour)) = cutoff {
-                self.delete_derived_rows_in_pages(
-                    recent_rows,
-                    delete_prefix,
-                    fparams![if hourly { hour } else { day }],
-                    heartbeat,
-                    control,
-                )?;
-            } else {
-                self.delete_derived_rows_in_pages(
-                    whole_table,
-                    delete_prefix,
-                    fparams![],
-                    heartbeat,
-                    control,
-                )?;
-            }
+        for (select_sql, delete_prefix, hourly) in ANALYTICS_RESET_PAGES {
+            self.delete_derived_rows_in_pages(
+                select_sql,
+                delete_prefix,
+                cutoff.map(|(day, hour)| if hourly { hour } else { day }),
+                heartbeat,
+                control,
+            )?;
         }
         Ok(())
     }
@@ -27749,9 +27800,9 @@ impl FrankenStorage {
                 fparams![DAILY_STATS_HEALTH_GENERATION_META_KEY],
             )?;
             self.delete_derived_rows_in_pages(
-                "SELECT rowid FROM daily_stats NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid LIMIT 128",
+                DAILY_STATS_RESET_PAGE_SQL,
                 "DELETE FROM daily_stats WHERE rowid IN",
-                fparams![],
+                None,
                 heartbeat,
                 control,
             )?;
@@ -29740,6 +29791,11 @@ fn forget_conversation_payload_bytes(
     u64::try_from(bytes).context("invalid forget conversation payload size")
 }
 
+/// No `INDEXED BY` here: the pinned engine then walks the whole index for an
+/// aggregate instead of seeking it (see [`FORGET_TOKEN_USAGE_IDS_SQL`]).
+const FORGET_SOURCE_CONVERSATIONS_SQL: &str =
+    "SELECT COUNT(*) FROM conversations WHERE source_path = ?1";
+
 fn classify_forget_source(
     tx: &FrankenTransaction<'_>,
     message_statistics: &ForgetMessageStatisticsReader<'_>,
@@ -29747,12 +29803,9 @@ fn classify_forget_source(
     selection: &CompiledForgetSelection<'_>,
     has_session_tombstones: bool,
 ) -> Result<ForgetSourceSelection> {
-    let total: i64 = tx.query_row_map(
-        "SELECT COUNT(*) FROM conversations INDEXED BY idx_conversations_source_path
-         WHERE source_path = ?1",
-        fparams![path],
-        |row| row.get_typed(0),
-    )?;
+    let total: i64 = tx.query_row_map(FORGET_SOURCE_CONVERSATIONS_SQL, fparams![path], |row| {
+        row.get_typed(0)
+    })?;
     anyhow::ensure!(total > 0, "matched source lost its conversation count");
     let previously_shared = has_session_tombstones
         && !tx
@@ -35803,8 +35856,8 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                 .iter()
                 .find_map(|(_, op, p1, p2, _)| (op == "OpenRead" && *p2 == root).then_some(*p1))
         };
-        let starts_at_lower_bound = |program: &[Opcode]| {
-            let Some(cursor) = cursor_for(program, rootpage) else {
+        let seeks_first_parameter = |program: &[Opcode], root: i64| {
+            let Some(cursor) = cursor_for(program, root) else {
                 return false;
             };
             !program
@@ -35814,10 +35867,11 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
                     op == "SeekGE"
                         && *p1 == cursor
                         && program.iter().any(|(_, op, parameter, register, _)| {
-                            op == "Variable" && *parameter == 2 && register == p3
+                            op == "Variable" && *parameter == 1 && register == p3
                         })
                 })
         };
+        let starts_at_lower_bound = |program: &[Opcode]| seeks_first_parameter(program, rootpage);
         let stops_at_counted_limit = |program: &[Opcode]| {
             let Some(cursor) = cursor_for(program, rootpage) else {
                 return false;
@@ -35825,7 +35879,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             program.iter().any(|(address, op, register, exit, _)| {
                 op == "DecrJumpZero"
                     && program.iter().any(|(_, op, parameter, target, _)| {
-                        op == "Variable" && *parameter == 4 && target == register
+                        op == "Variable" && *parameter == 3 && target == register
                     })
                     && program.iter().any(|(next_address, op, p1, _, _)| {
                         op == "Next"
@@ -35837,7 +35891,7 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         };
         let page = explain(
             FORGET_TOKEN_USAGE_PAGE_SQL,
-            fparams![42_i64, -1_000_i64, 1_000_i64, 7_i64],
+            fparams![-1_000_i64, 1_000_i64, 7_i64],
         )?;
         assert!(
             starts_at_lower_bound(&page),
@@ -35845,9 +35899,30 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
         );
         assert!(
             stops_at_counted_limit(&page),
-            "the remaining-row LIMIT must exit before advancing into an unrelated tail: {page:?}"
+            "the page LIMIT must exit before advancing into an unrelated tail: {page:?}"
         );
         assert!(page.iter().any(|(_, op, _, _, _)| op == "ResultRow"));
+
+        // Every other derived reset pages the same way, scoped or not.
+        for (table, reset_page) in [
+            ("message_metrics", ANALYTICS_RESET_PAGES[0].0),
+            ("usage_hourly", ANALYTICS_RESET_PAGES[1].0),
+            ("usage_daily", ANALYTICS_RESET_PAGES[2].0),
+            ("usage_models_daily", ANALYTICS_RESET_PAGES[3].0),
+            ("token_daily_stats", TOKEN_DAILY_STATS_RESET_PAGE_SQL),
+            ("daily_stats", DAILY_STATS_RESET_PAGE_SQL),
+        ] {
+            let root: i64 = storage.raw().query_row_map(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                fparams![table],
+                |row| row.get_typed(0),
+            )?;
+            let program = explain(reset_page, fparams![-1_000_i64, 7_i64])?;
+            assert!(
+                seeks_first_parameter(&program, root),
+                "{table} reset pages must seek past the rows already visited: {program:?}"
+            );
+        }
 
         let unbounded_prefix = explain(
             "SELECT id FROM token_usage NOT INDEXED
@@ -35858,32 +35933,51 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             !starts_at_lower_bound(&unbounded_prefix),
             "the unbounded-prefix control must fail the same seek check"
         );
-        let old_page = explain(
-            "SELECT id FROM token_usage NOT INDEXED
-             WHERE conversation_id = ?1 AND id >= ?2 ORDER BY id LIMIT 128",
-            fparams![42_i64, i64::MIN],
+        let fixed_limit = explain(
+            "SELECT id FROM token_usage NOT INDEXED WHERE id >= ?1 ORDER BY id LIMIT 128",
+            fparams![i64::MIN],
         )?;
         assert!(
-            !stops_at_counted_limit(&old_page),
-            "the former fixed LIMIT cannot certify the short final page's stop"
+            !stops_at_counted_limit(&fixed_limit),
+            "a fixed LIMIT must fail the counted-limit check"
         );
 
-        let bounds = explain(FORGET_TOKEN_USAGE_BOUNDS_SQL, fparams![42_i64])?;
-        let index_root: i64 = storage.raw().query_row_map(
-            "SELECT rootpage FROM sqlite_master WHERE name = 'idx_token_usage_conv'",
-            fparams![],
-            |row| row.get_typed(0),
-        )?;
-        let cursor = cursor_for(&bounds, index_root)
-            .expect("scalar token bounds must use the conversation index");
-        assert!(
-            bounds
+        let seeks_index = |program: &[Opcode], index: &str| -> Result<bool> {
+            let root: i64 = storage.raw().query_row_map(
+                "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+                fparams![index],
+                |row| row.get_typed(0),
+            )?;
+            // A plan that never opens the index does not seek it either. The
+            // hinted aggregate below scans the table that way.
+            let Some(cursor) = cursor_for(program, root) else {
+                return Ok(false);
+            };
+            Ok(program
                 .iter()
                 .any(|(_, op, p1, _, _)| op == "SeekGE" && *p1 == cursor)
-                && !bounds.iter().any(|(_, op, p1, _, _)| {
+                && !program.iter().any(|(_, op, p1, _, _)| {
                     matches!(op.as_str(), "Rewind" | "Last") && *p1 == cursor
-                }),
-            "scalar token bounds must seek the selected conversation: {bounds:?}"
+                }))
+        };
+        let bounds = explain(FORGET_TOKEN_USAGE_IDS_SQL, fparams![42_i64])?;
+        assert!(
+            seeks_index(&bounds, "idx_token_usage_conv")?,
+            "token bounds must seek the selected conversation: {bounds:?}"
+        );
+        let siblings = explain(FORGET_SOURCE_CONVERSATIONS_SQL, fparams!["/one/path"])?;
+        assert!(
+            seeks_index(&siblings, "idx_conversations_source_path")?,
+            "a matched source must be counted from its own index entries: {siblings:?}"
+        );
+        let hinted_aggregate = explain(
+            "SELECT COUNT(*) FROM token_usage INDEXED BY idx_token_usage_conv
+             WHERE conversation_id = ?1",
+            fparams![42_i64],
+        )?;
+        assert!(
+            !seeks_index(&hinted_aggregate, "idx_token_usage_conv")?,
+            "the engine now seeks for a hinted aggregate; the workarounds can go"
         );
         for program in [&page, &bounds] {
             assert!(
@@ -35980,18 +36074,18 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             )?;
         }
         for (conversation_id, expected) in [
-            (1_i64, (Some(i64::MIN), Some(0_i64), 3_i64)),
-            (2, (Some(-10), Some(50), 2)),
-            (3, (Some(100), Some(2_000), 3)),
-            (4, (Some(i64::MAX - 1), Some(i64::MAX), 2)),
-            (5, (None, None, 0)),
+            (1_i64, Some((i64::MIN, 0_i64, 3_i64))),
+            (2, Some((-10, 50, 2))),
+            (3, Some((100, 2_000, 3))),
+            (4, Some((i64::MAX - 1, i64::MAX, 2))),
+            (5, None),
         ] {
-            let bounds: (Option<i64>, Option<i64>, i64) = storage.raw().query_row_map(
-                FORGET_TOKEN_USAGE_BOUNDS_SQL,
-                fparams![conversation_id],
-                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
-            )?;
-            assert_eq!(bounds, expected);
+            let ids = storage.raw().prepare(FORGET_TOKEN_USAGE_IDS_SQL)?;
+            assert_eq!(
+                forget_token_usage_bounds(&ids, conversation_id)?,
+                expected,
+                "conversation {conversation_id}"
+            );
         }
         let canonical = canonical_snapshot(&storage)?;
         crate::search::privacy::begin_forget(&path)?;
@@ -36025,6 +36119,78 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             }
             assert_eq!(canonical_snapshot(&storage)?, canonical);
             assert!(crate::search::privacy::repair_pending(&path)?);
+        }
+        Ok(())
+    }
+
+    /// A page is a bare rowid range, so it also returns the rows of sessions
+    /// interleaved with the one being repaired. Here one page of the first
+    /// session's span holds none of its own rows.
+    #[test]
+    fn forget_token_rollups_skip_interleaved_sessions_across_pages() -> Result<()> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("forget-token-interleaved.db");
+        let storage = FrankenStorage::open(&path)?;
+        let agent = gh423_agent(&storage);
+        let start = 1_700_000_000_000_i64;
+        let day = |conversation: i64| start + conversation * 86_400_000;
+        for conversation in 1_i64..=2 {
+            storage.raw().execute_compat(
+                "INSERT INTO conversations(id, agent_id, source_path, started_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                fparams![
+                    conversation,
+                    agent,
+                    format!("/fixture/forget-interleaved-{conversation}.json"),
+                    day(conversation)
+                ],
+            )?;
+        }
+        let mut counts = [0_i64; 2];
+        let mut tx = storage.raw().transaction()?;
+        for id in 1_i64..=600 {
+            let first = id == 1 || (id > 300 && id % 2 == 0);
+            let (conversation, input) = if first { (1_i64, 1_i64) } else { (2, 1_000) };
+            let idx = &mut counts[usize::from(!first)];
+            tx.execute_compat(
+                "INSERT INTO messages(id, conversation_id, idx, role, content, created_at)
+                 VALUES(?1, ?2, ?3, 'assistant', 'retained', ?4)",
+                fparams![id, conversation, *idx, day(conversation)],
+            )?;
+            tx.execute_compat(
+                "INSERT INTO token_usage(id, message_id, conversation_id, agent_id,
+                     timestamp_ms, day_id, role, content_chars, model_family,
+                     input_tokens, output_tokens, total_tokens)
+                 VALUES(?1, ?1, ?2, ?3, ?4, ?5, 'assistant', 8, 'fixture', ?6, 0, ?6)",
+                fparams![
+                    id,
+                    conversation,
+                    agent,
+                    day(conversation),
+                    FrankenStorage::day_id_from_millis(day(conversation)),
+                    input
+                ],
+            )?;
+            *idx += 1;
+        }
+        tx.commit()?;
+        drop(tx);
+        assert_eq!(counts, [151, 449]);
+        const { assert!(300 > 2 * FORGET_TOKEN_USAGE_PAGE_SIZE) };
+
+        crate::search::privacy::begin_forget(&path)?;
+        storage.rebuild_token_daily_stats_after_forget()?;
+        for (conversation, expected) in [(1_i64, (151_i64, 151_i64, 1_i64)), (2, (449, 449_000, 1))]
+        {
+            let totals: (i64, i64, i64) = storage.raw().query_row_map(
+                "SELECT SUM(api_call_count), SUM(grand_total_tokens), SUM(session_count)
+                 FROM token_daily_stats
+                 WHERE day_id = ?1 AND agent_slug = 'all' AND source_id = 'all'
+                   AND model_family = 'all'",
+                fparams![FrankenStorage::day_id_from_millis(day(conversation))],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+            )?;
+            assert_eq!(totals, expected, "conversation {conversation}");
         }
         Ok(())
     }
