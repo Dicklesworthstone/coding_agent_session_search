@@ -8691,6 +8691,73 @@ fn semantic_embed_watermark_key(embedder_id: &str) -> String {
     format!("{SEMANTIC_EMBED_WATERMARK_KEY_PREFIX}{embedder_id}")
 }
 
+/// The ingest records of the sources these conversations came from. Their keys
+/// also include scan-root/provenance information, so match what was observed
+/// and leave unrelated sources' reuse evidence alone. Shared stores expose
+/// logical database/session handles; the ledger instead observes the physical
+/// database, possibly through an alias.
+fn source_records_for_paths(
+    tx: &FrankenTransaction<'_>,
+    affected_paths: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut replay_paths: HashSet<PathBuf> = affected_paths.iter().map(PathBuf::from).collect();
+    for path in affected_paths {
+        if let Some(source) = Path::new(path).ancestors().find(|path| path.is_file()) {
+            replay_paths.insert(source.to_path_buf());
+        }
+    }
+    let canonical_paths: HashSet<_> = replay_paths
+        .iter()
+        .filter_map(|path| dunce::canonicalize(path).ok())
+        .collect();
+    let affected = |path: &str| {
+        replay_paths.contains(Path::new(path))
+            || dunce::canonicalize(path)
+                .ok()
+                .is_some_and(|path| canonical_paths.contains(&path))
+    };
+    // A missing store can still be identified by its recorded primary.
+    // Never apply ancestor matching to dependencies: directory observations
+    // are shared with unrelated siblings and are not physical sources.
+    let primary_ancestors: HashSet<_> = affected_paths
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors().skip(1))
+        .filter(|path| !path.is_dir())
+        .collect();
+    let mut keys = Vec::new();
+    let mut cursor = "source_ingest_v1:".to_owned();
+    loop {
+        let page: Vec<(String, String)> = tx.query_map_collect(
+            "SELECT key, value FROM meta WHERE key > ?1 AND key < 'source_ingest_v1;'
+             ORDER BY key LIMIT 256",
+            fparams![cursor.as_str()],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?;
+        let Some(last) = page.last() else { break };
+        cursor = last.0.clone();
+        for (key, observation) in page {
+            let Ok(observation) = serde_json::from_str::<serde_json::Value>(&observation) else {
+                // Malformed evidence cannot suppress a source scan.
+                continue;
+            };
+            if observation["primary"]["path"]
+                .as_str()
+                .is_some_and(|path| affected(path) || primary_ancestors.contains(Path::new(path)))
+                || observation["dependencies"]
+                    .as_array()
+                    .is_some_and(|dependencies| {
+                        dependencies
+                            .iter()
+                            .any(|dependency| dependency["path"].as_str().is_some_and(affected))
+                    })
+            {
+                keys.push(key);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 /// Delete one duplicate conversation and its children inside `tx`. Messages,
 /// snippets, conversation_tags, token_usage, etc. carry `ON DELETE CASCADE`;
 /// the two external-lookup tables do not, so they go first (mirrors
@@ -13708,12 +13775,35 @@ impl FrankenStorage {
         let mut tx = self.conn.transaction()?;
         let mut purge = AgentArchivePurgeResult::default();
         let mut deleted_agent_ids = HashSet::new();
+        let mut purged_paths = BTreeSet::new();
+        let mut purged_agents_and_sources = BTreeSet::new();
         for &agent_id in agent_ids {
-            let deleted_conversation_ids: Vec<i64> = tx.query_map_collect(
-                "SELECT id FROM conversations WHERE agent_id = ?1 ORDER BY id",
+            let agent_slug: Option<String> = tx
+                .query_row_map(
+                    "SELECT slug FROM agents WHERE id = ?1",
+                    fparams![agent_id],
+                    |row| row.get_typed(0),
+                )
+                .optional()?;
+            let mut deleted_conversation_ids: Vec<i64> = Vec::new();
+            for (id, source_path, source_id) in tx.query_map_collect(
+                "SELECT id, source_path, source_id FROM conversations
+                 WHERE agent_id = ?1 ORDER BY id",
                 fparams![agent_id],
-                |row| row.get_typed(0),
-            )?;
+                |row| {
+                    Ok((
+                        row.get_typed::<i64>(0)?,
+                        row.get_typed::<String>(1)?,
+                        row.get_typed::<String>(2)?,
+                    ))
+                },
+            )? {
+                deleted_conversation_ids.push(id);
+                purged_paths.insert(source_path);
+                if let Some(agent_slug) = &agent_slug {
+                    purged_agents_and_sources.insert((agent_slug.clone(), source_id));
+                }
+            }
             if deleted_conversation_ids.is_empty() {
                 continue;
             }
@@ -13761,6 +13851,18 @@ impl FrankenStorage {
         }
         if purge.conversations_deleted > 0 {
             clear_semantic_embed_watermark_after_deletion(&tx)?;
+            // An agent can be included again. Its unchanged sources would
+            // otherwise look already indexed, and never come back.
+            for key in source_records_for_paths(&tx, &purged_paths)? {
+                tx.execute_compat("DELETE FROM meta WHERE key = ?1", fparams![key.as_str()])?;
+            }
+            Self::rewind_scans(
+                &tx,
+                purged_agents_and_sources
+                    .iter()
+                    .map(|(agent, source_id)| (agent.as_str(), source_id.as_str())),
+                false,
+            )?;
         }
         tx.commit()?;
         if !deleted_agent_ids.is_empty() {
@@ -13974,10 +14076,6 @@ impl FrankenStorage {
             tx.rollback()?;
             return Ok(result);
         }
-        // Completion keys also include scan-root/provenance information. Match
-        // the saved observations, retaining unrelated sources' reuse evidence.
-        // Shared stores expose logical database/session handles; the ledger
-        // instead observes the physical database, possibly through an alias.
         let affected_paths: BTreeSet<_> = listed
             .exclusions
             .iter()
@@ -13989,61 +14087,7 @@ impl FrankenStorage {
                     .map(|record| record.source_path.clone()),
             )
             .collect();
-        let mut replay_paths: HashSet<PathBuf> = affected_paths.iter().map(PathBuf::from).collect();
-        for path in &affected_paths {
-            if let Some(source) = Path::new(path).ancestors().find(|path| path.is_file()) {
-                replay_paths.insert(source.to_path_buf());
-            }
-        }
-        let canonical_paths: HashSet<_> = replay_paths
-            .iter()
-            .filter_map(|path| dunce::canonicalize(path).ok())
-            .collect();
-        let affected = |path: &str| {
-            replay_paths.contains(Path::new(path))
-                || dunce::canonicalize(path)
-                    .ok()
-                    .is_some_and(|path| canonical_paths.contains(&path))
-        };
-        // A missing store can still be identified by its recorded primary.
-        // Never apply ancestor matching to dependencies: directory observations
-        // are shared with unrelated siblings and are not physical sources.
-        let primary_ancestors: HashSet<_> = affected_paths
-            .iter()
-            .flat_map(|path| Path::new(path).ancestors().skip(1))
-            .filter(|path| !path.is_dir())
-            .collect();
-        let mut completion_keys = Vec::new();
-        let mut cursor = "source_ingest_v1:".to_owned();
-        loop {
-            let page: Vec<(String, String)> = tx.query_map_collect(
-                "SELECT key, value FROM meta WHERE key > ?1 AND key < 'source_ingest_v1;'
-                 ORDER BY key LIMIT 256",
-                fparams![cursor.as_str()],
-                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
-            )?;
-            let Some(last) = page.last() else { break };
-            cursor = last.0.clone();
-            for (key, observation) in page {
-                let Ok(observation) = serde_json::from_str::<serde_json::Value>(&observation)
-                else {
-                    // Malformed evidence cannot suppress a source scan.
-                    continue;
-                };
-                if observation["primary"]["path"].as_str().is_some_and(|path| {
-                    affected(path) || primary_ancestors.contains(Path::new(path))
-                }) || observation["dependencies"]
-                    .as_array()
-                    .is_some_and(|dependencies| {
-                        dependencies
-                            .iter()
-                            .any(|dependency| dependency["path"].as_str().is_some_and(affected))
-                    })
-                {
-                    completion_keys.push(key);
-                }
-            }
-        }
+        let completion_keys = source_records_for_paths(&tx, &affected_paths)?;
         result.source_observations_matched = completion_keys.len();
         if dry_run {
             tx.rollback()?;
@@ -14083,16 +14127,37 @@ impl FrankenStorage {
         // Reset affected connectors atomically with the release. Source stamps
         // predate provider metadata, so those require one full rediscovery.
         let all_connectors = !listed.legacy_sources.is_empty();
-        let session_agents: HashSet<_> = listed
-            .exclusions
-            .iter()
-            .map(|record| record.key.agent_slug.trim().to_ascii_lowercase())
-            .collect();
-        let source_ids: HashSet<_> = listed
-            .exclusions
-            .iter()
-            .map(|record| record.key.source_id.as_str())
-            .collect();
+        Self::rewind_scans(
+            &tx,
+            listed.exclusions.iter().map(|record| {
+                (
+                    record.key.agent_slug.as_str(),
+                    record.key.source_id.as_str(),
+                )
+            }),
+            all_connectors,
+        )?;
+        tx.commit()?;
+        result.exclusions_removed = listed.exclusions.len();
+        result.legacy_sources_removed = listed.legacy_sources.len();
+        Ok(result)
+    }
+
+    /// Make the next scan of these (agent, source) pairs look at their whole
+    /// history again, or every connector's with `all_connectors`.
+    fn rewind_scans<'a>(
+        tx: &FrankenTransaction<'_>,
+        agents_and_sources: impl Iterator<Item = (&'a str, &'a str)>,
+        all_connectors: bool,
+    ) -> Result<()> {
+        let (agents, source_ids): (HashSet<String>, HashSet<&str>) = agents_and_sources
+            .map(|(agent, source_id)| {
+                // OpenClaw archives a named agent as `openclaw/<directory>`,
+                // under its one connector's watermark.
+                let connector = agent.split('/').next().unwrap_or(agent);
+                (connector.trim().to_ascii_lowercase(), source_id)
+            })
+            .unzip();
         let metadata_keys: Vec<String> = tx.query_map_collect(
             "SELECT key FROM meta WHERE
                 (key >= 'last_scan_ts:connector:' AND key < 'last_scan_ts:connector;')
@@ -14107,7 +14172,7 @@ impl FrankenStorage {
                 if all_connectors
                     || Self::connector_agent_slug_candidates(connector)
                         .iter()
-                        .any(|agent| session_agents.contains(agent))
+                        .any(|agent| agents.contains(agent))
                 {
                     connector_keys.insert(key);
                 }
@@ -14117,7 +14182,7 @@ impl FrankenStorage {
                 mirror_keys.push(key);
             }
         }
-        for agent in &session_agents {
+        for agent in &agents {
             // Absence falls back to the global scan watermark. A present zero
             // also covers a connector with no previous dedicated watermark.
             connector_keys.insert(Self::connector_last_scan_ts_meta_key(agent));
@@ -14139,10 +14204,7 @@ impl FrankenStorage {
         for key in mirror_keys {
             tx.execute_compat("DELETE FROM meta WHERE key = ?1", fparams![key.as_str()])?;
         }
-        tx.commit()?;
-        result.exclusions_removed = listed.exclusions.len();
-        result.legacy_sources_removed = listed.legacy_sources.len();
-        Ok(result)
+        Ok(())
     }
 
     /// Session tombstones survive changes to unrelated sessions in the same
@@ -20653,10 +20715,12 @@ impl FrankenStorage {
         )?.into_iter().collect())
     }
 
-    /// Record a fully observed source whose final batch was intentionally
-    /// excluded by workspace policy or explicit forget tombstones. This is
-    /// separate from canonical batch completion: an arbitrary empty/failed
-    /// parser batch must still never advance a source's observation ledger.
+    /// Record a fully observed source with no conversations to write: its
+    /// final batch was intentionally excluded by workspace policy or explicit
+    /// forget tombstones, or its record already covers every session in it.
+    /// This is separate from canonical batch completion: an arbitrary
+    /// empty/failed parser batch must still never advance a source's
+    /// observation ledger.
     pub(crate) fn record_filtered_source_completion(
         &self,
         completion: &SourceIngestLedgerEntry,
@@ -54488,6 +54552,43 @@ sys.exit('stock writer does not own WAL_WRITE_LOCK')
             Some(empty_id),
             "an agent which was not deleted must retain its cache entry"
         );
+        Ok(())
+    }
+
+    /// `cass sources agents include` can bring a purged agent back, which only
+    /// works if the next scan reads its unchanged sources again.
+    #[test]
+    fn purge_agent_archive_data_lets_the_next_scan_read_its_sources_again() -> Result<()> {
+        let dir = TempDir::new()?;
+        let storage = FrankenStorage::open(&dir.path().join("agent_search.db"))?;
+        storage.set_last_scan_ts(1_700_000_000_000)?;
+        for agent in ["shelley", "codex"] {
+            seed_agent_purge_conversation(&storage, agent, "session");
+            storage.set_connector_last_scan_ts(agent, 1_700_000_000_000)?;
+            storage.record_filtered_source_completion(&SourceIngestLedgerEntry {
+                key: format!("source_ingest_v1:{agent}"),
+                observation: serde_json::json!({
+                    "primary": {"path": format!("/tmp/{agent}-session.jsonl")},
+                    "dependencies": [],
+                })
+                .to_string(),
+            })?;
+        }
+
+        let purge = storage.purge_agent_archive_data("shelley")?;
+        assert_eq!(purge.conversations_deleted, 1);
+        let records = storage.source_ingest_ledger_entries()?;
+        assert_eq!(
+            records.keys().collect::<Vec<_>>(),
+            ["source_ingest_v1:codex"],
+            "only the purged agent's sources are owed a read"
+        );
+        assert_eq!(storage.get_connector_last_scan_ts("shelley")?, Some(0));
+        assert_eq!(
+            storage.get_connector_last_scan_ts("codex")?,
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(storage.get_last_scan_ts()?, Some(1_700_000_000_000));
         Ok(())
     }
 

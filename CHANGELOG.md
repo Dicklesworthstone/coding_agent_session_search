@@ -37,6 +37,17 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Connectors
 
+- **An active Hermes profile no longer rereads its whole history (#618).** A
+  Hermes `state.db` that changed since the last run was parsed in full, however
+  little had changed. CASS now records a digest for each session in the store
+  and parses only the sessions that are new or changed; a store where no
+  session changed is just recorded again. A session deleted from Hermes stays
+  in the archive. An explicit `cass index --full`, `--force-rebuild`, and a
+  store whose schema lacks `transcript_revision` still read everything.
+- **Including a purged agent again restores its history (#618).** Purging an
+  agent's archived sessions left its sources marked as read, so after the agent
+  was included again, sources that had not changed since were skipped.
+
 - **Aider prompts are stored as the user and Aider's own output as system
   messages (k05sp).** The reader had Aider's markers reversed: it stored the
   `>` lines Aider writes for its launch banner, file additions, applied edits

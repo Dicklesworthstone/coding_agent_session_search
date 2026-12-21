@@ -21,6 +21,86 @@ fn codex_watch_prefix_fixture(temp: &TempDir) -> Result<(PathBuf, ScanContext)> 
     Ok((path, ctx))
 }
 
+/// A Hermes store in use is written while cass reads it. Its sessions still
+/// count as read, or an active store would be parsed in full on every cycle.
+#[test]
+fn gh618_store_written_while_read_keeps_its_delivered_sessions() -> Result<()> {
+    use crate::connectors::hermes::{change_test_store, write_test_store};
+
+    if env!("CASS_SOURCE_INGEST_REUSE") != "true" {
+        return Ok(());
+    }
+    let temp = TempDir::new()?;
+    let home = temp.path().join("hermes");
+    let store = home.join("state.db");
+    write_test_store(&store, &["alpha", "beta", "gamma"])?;
+    let ctx = ScanContext::with_roots(temp.path().join("data"), vec![ScanRoot::local(home)], None);
+    let connector = crate::connectors::hermes::HermesConnector::new();
+    let filter = ActiveSessionSourceFilter::with_recent_write_window_for_test(None);
+    let scan = |saved: &HashMap<String, String>,
+                on_session: &mut dyn FnMut() -> Result<()>|
+     -> Result<(Vec<String>, WatchSourceLedger)> {
+        let mut ledger = WatchSourceLedger::default();
+        let mut sessions = Vec::new();
+        ledger.scan(
+            &connector,
+            "hermes",
+            &ctx,
+            saved,
+            true,
+            false,
+            &filter,
+            None,
+            &mut |conversation| {
+                sessions.extend(conversation.external_id);
+                on_session()?;
+                Ok(true)
+            },
+        )?;
+        Ok((sessions, ledger))
+    };
+    let only_completion = |ledger: &WatchSourceLedger| -> Result<(HashMap<String, String>, bool)> {
+        assert_eq!(ledger.completions.len(), 1);
+        let completion = ledger.completions.values().next().context("completion")?;
+        assert!(completion.certified);
+        Ok((
+            HashMap::from([(
+                completion.entry.key.clone(),
+                completion.entry.observation.clone(),
+            )]),
+            completion.partial,
+        ))
+    };
+
+    let mut appended = false;
+    let (sessions, ledger) = scan(&HashMap::new(), &mut || {
+        if !std::mem::replace(&mut appended, true) {
+            change_test_store(
+                &store,
+                "INSERT INTO messages (session_id, role, content, timestamp)
+                 VALUES ('beta', 'assistant', 'beta written during the read', 1700000002.0)",
+            )?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(sessions, ["alpha", "beta", "gamma"]);
+    assert!(ledger.unstable_sources, "the store is still owed a read");
+    let (saved, partial) = only_completion(&ledger)?;
+    assert!(partial);
+
+    let (sessions, ledger) = scan(&saved, &mut || Ok(()))?;
+    assert_eq!(sessions, ["beta"], "only what was written since is owed");
+    assert!(!ledger.unstable_sources);
+    let (saved, partial) = only_completion(&ledger)?;
+    assert!(!partial);
+
+    let (sessions, ledger) = scan(&saved, &mut || Ok(()))?;
+    assert!(sessions.is_empty());
+    assert!(ledger.completions.is_empty());
+    assert_eq!(ledger.reused_sources.len(), 1);
+    Ok(())
+}
+
 #[cfg(unix)]
 fn claude_watch_prefix_line(role: &str, content: &str) -> String {
     format!(

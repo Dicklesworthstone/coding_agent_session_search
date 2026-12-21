@@ -24,6 +24,7 @@ impl Fixture {
         let root = ScanRoot::local(temp.path().join(match kind {
             ConnectorKind::Codex => ".codex/sessions",
             ConnectorKind::Claude => ".claude/projects/receipt-project",
+            ConnectorKind::Hermes => ".hermes",
             other => anyhow::bail!("unsupported watch fixture connector: {other:?}"),
         }));
         fs::create_dir_all(&root.path)?;
@@ -203,6 +204,74 @@ fn search_ids_for_query(fixture: &Fixture, query: &Query) -> Result<BTreeSet<Str
     assert_eq!(ids.len(), page.hits.len(), "duplicate lexical identities");
     assert_eq!(page.total_count, Some(ids.len()), "truncated search proof");
     Ok(ids)
+}
+
+/// GH #618: a cycle reads only the Hermes sessions that changed, and leaves a
+/// record that serves the next one, also after a restart.
+#[test]
+#[serial]
+fn gh618_watch_rereads_only_the_changed_hermes_sessions() -> Result<()> {
+    use crate::connectors::hermes::{change_test_store, write_test_store};
+
+    // A build with a local connector never reuses a record: it reads the lot.
+    let read = |changed: usize| {
+        if env!("CASS_SOURCE_INGEST_REUSE") == "true" {
+            changed
+        } else {
+            3
+        }
+    };
+    let fixture = Fixture::new(ConnectorKind::Hermes)?;
+    let store = fixture.root.path.join("state.db");
+    write_test_store(&store, &["alpha", "beta", "gamma"])?;
+    let cycle = |handles: &Handles, force_full| -> Result<(usize, usize)> {
+        let (outcome, deferred) = handles.scan(&fixture, force_full)?;
+        assert!(deferred.is_empty(), "{deferred:?}");
+        assert!(
+            outcome.retry_sources.is_empty(),
+            "{:?}",
+            outcome.retry_sources
+        );
+        Ok((outcome.indexed, outcome.published_conversations))
+    };
+    let records = |handles: &Handles| {
+        handles
+            .storage
+            .lock()
+            .unwrap()
+            .source_ingest_ledger_entries()
+    };
+
+    let handles = Handles::open(&fixture)?;
+    assert_eq!(cycle(&handles, true)?, (3, 3));
+    assert_eq!(cycle(&handles, false)?, (read(0), 0));
+
+    change_test_store(
+        &store,
+        "INSERT INTO messages (session_id, role, content, timestamp)
+         VALUES ('beta', 'assistant', 'betaappendedgh618', 1700000002.0)",
+    )?;
+    assert_eq!(cycle(&handles, false)?, (read(1), 1));
+    assert_eq!(search_ids(&fixture, "betaappendedgh618")?.len(), 1);
+    assert_eq!(canonical_rows(&handles)?.len(), 4);
+
+    // Nothing to publish, but the store's record must follow it.
+    let before = records(&handles)?;
+    change_test_store(&store, "CREATE TABLE unrelated (value TEXT)")?;
+    assert_eq!(cycle(&handles, false)?, (read(0), 0));
+    let after = records(&handles)?;
+    if read(0) == 0 {
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 1);
+        assert_ne!(before, after);
+    }
+    handles.close()?;
+    let handles = Handles::open(&fixture)?;
+    assert_eq!(cycle(&handles, false)?, (read(0), 0));
+    assert_eq!(records(&handles)?, after);
+    assert_eq!(canonical_rows(&handles)?.len(), 4);
+    handles.close()?;
+    Ok(())
 }
 
 #[test]

@@ -1225,15 +1225,14 @@ fn hermes_cli_indexes_and_searches_same_id_profiles_without_replay_duplicates() 
     );
 }
 
-/// Run `cass index` once and count this run's Hermes source decisions as
-/// `(skipped, parsed)`.
-fn index_hermes_sources(home: &Path, hermes_home: &Path, step: &str) -> (usize, usize) {
+/// Run `cass index` once and return its trace events.
+fn index_hermes(home: &Path, hermes_home: &Path, step: &str, args: &[&str]) -> Vec<Value> {
     let trace = home.join(format!("{step}.trace.jsonl"));
     let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_cass")), home, hermes_home);
     command
         .env(
             "CASS_TRACE_FILTER",
-            "warn,coding_agent_search::indexer=debug",
+            "warn,coding_agent_search::indexer=debug,coding_agent_search::connectors::hermes=info",
         )
         .arg("--trace-file")
         .arg(&trace)
@@ -1243,7 +1242,8 @@ fn index_hermes_sources(home: &Path, hermes_home: &Path, step: &str) -> (usize, 
             "index",
             "--json",
             "--no-progress-events",
-        ]);
+        ])
+        .args(args);
     let output = assert_cmd::Command::from_std(command)
         .timeout(Duration::from_secs(180))
         .output()
@@ -1256,10 +1256,42 @@ fn index_hermes_sources(home: &Path, hermes_home: &Path, step: &str) -> (usize, 
         "{report}"
     );
     let log = fs::read_to_string(&trace).expect("index trace");
+    log.lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).expect("trace event");
+            assert_ne!(event["event"], "trace_truncated", "{log}");
+            event
+        })
+        .collect()
+}
+
+/// Index once and list the sessions `(parsed, reused)` in each store read.
+fn index_hermes_sessions(
+    home: &Path,
+    hermes_home: &Path,
+    step: &str,
+    args: &[&str],
+) -> Vec<(u64, u64)> {
+    let mut stores: Vec<_> = index_hermes(home, hermes_home, step, args)
+        .iter()
+        .map(|event| &event["fields"])
+        .filter(|fields| fields["message"] == "hermes_store_read")
+        .map(|fields| {
+            (
+                fields["parsed"].as_u64().expect("parsed count"),
+                fields["reused"].as_u64().expect("reused count"),
+            )
+        })
+        .collect();
+    stores.sort_unstable();
+    stores
+}
+
+/// Index once and count this run's Hermes source decisions as
+/// `(skipped, parsed)`.
+fn index_hermes_sources(home: &Path, hermes_home: &Path, step: &str) -> (usize, usize) {
     let (mut skipped, mut parsed) = (0, 0);
-    for line in log.lines() {
-        let event: Value = serde_json::from_str(line).expect("trace event");
-        assert_ne!(event["event"], "trace_truncated", "{log}");
+    for event in index_hermes(home, hermes_home, step, &[]) {
         if event["fields"]["message"] == "source_ingest_observation"
             && event["fields"]["connector"] == "hermes"
         {
@@ -1325,6 +1357,214 @@ fn hermes_cli_reuses_unchanged_stores_and_rereads_only_a_changed_one() {
             ]
             .map(String::from)
         )
+    );
+}
+
+/// A store as current Hermes writes it: message rows have ids, and rewriting
+/// one advances its session's revision. One user message per session.
+fn write_revisioned_store(home: &Path, sessions: &[(&str, &str)]) -> PathBuf {
+    fs::create_dir_all(home).expect("create Hermes home");
+    let path = home.join("state.db");
+    let conn = Connection::open(path.to_string_lossy().as_ref()).expect("open hermes db");
+    conn.execute_batch(
+        "CREATE TABLE sessions (
+            id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+            parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT,
+            message_count INTEGER, tool_call_count INTEGER,
+            input_tokens INTEGER, output_tokens INTEGER,
+            transcript_revision INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT,
+            content TEXT, tool_calls TEXT, tool_name TEXT, tool_call_id TEXT,
+            reasoning TEXT, timestamp REAL
+        );
+        CREATE TABLE gateway_state (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TRIGGER messages_transcript_revision_update
+        AFTER UPDATE OF role, content, tool_calls, tool_call_id, tool_name, reasoning
+        ON messages
+        BEGIN
+            UPDATE sessions SET transcript_revision = transcript_revision + 1
+            WHERE id = new.session_id;
+        END;",
+    )
+    .expect("create Hermes schema");
+    for (id, content) in sessions {
+        insert_session(
+            &conn,
+            id,
+            Some("cli"),
+            Some("fixture-model"),
+            Some(content),
+            Some(1_700_000_000.0),
+            None,
+            1,
+            0,
+            0,
+        );
+        insert_message(&conn, id, "user", content, 1_700_000_001.0);
+    }
+    drop(conn);
+    path
+}
+
+fn archived_hermes_contents(home: &Path) -> Vec<String> {
+    let archive = SqliteStorage::open_readonly(&home.join("cass-data/agent_search.db")).unwrap();
+    let mut contents = Vec::new();
+    for conversation in archive.list_conversations(20, 0).unwrap() {
+        if conversation.agent_slug == "hermes" {
+            for message in archive.fetch_messages(conversation.id.unwrap()).unwrap() {
+                contents.push(message.content);
+            }
+        }
+    }
+    contents.sort_unstable();
+    contents
+}
+
+/// #618: a store in active use changes on nearly every run. Only the sessions
+/// that changed are read again.
+#[test]
+fn hermes_cli_rereads_only_the_changed_sessions_of_an_active_store() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom-hermes");
+    write_revisioned_store(&hermes_home, &[("quiet", "hermesactive quiet")]);
+    let active = write_revisioned_store(
+        &hermes_home.join("profiles/dev"),
+        &[
+            ("one", "hermesactive one"),
+            ("two", "hermesactive two"),
+            ("three", "hermesactive three"),
+        ],
+    );
+    let change = |sql: &str| {
+        let conn = Connection::open(active.to_string_lossy().as_ref()).expect("reopen store");
+        conn.execute_batch(sql).expect("change the active store");
+    };
+    let sessions = |step: &str| index_hermes_sessions(home, &hermes_home, step, &[]);
+
+    let unread: [(u64, u64); 0] = [];
+
+    assert_eq!(sessions("first"), [(1, 0), (3, 0)]);
+    assert_eq!(sessions("unchanged"), unread);
+
+    change(
+        "INSERT INTO messages (session_id, role, content, timestamp)
+         VALUES ('two', 'assistant', 'hermesactive appendedneedle', 1700000002.0)",
+    );
+    assert_eq!(sessions("appended"), [(1, 2)]);
+    let search = cli_json(
+        home,
+        &hermes_home,
+        &[
+            "search",
+            "appendedneedle",
+            "--agent",
+            "hermes",
+            "--mode",
+            "lexical",
+            "--json",
+            "--no-maintenance",
+        ],
+    );
+    assert_eq!(search["hits"].as_array().map(Vec::len), Some(1), "{search}");
+    assert_eq!(
+        archived_hermes_contents(home),
+        [
+            "hermesactive appendedneedle",
+            "hermesactive one",
+            "hermesactive quiet",
+            "hermesactive three",
+            "hermesactive two",
+        ]
+    );
+
+    // A write outside every session leaves nothing to read, and the store is
+    // recorded as it now stands.
+    change("INSERT INTO gateway_state VALUES ('heartbeat', '1')");
+    assert_eq!(sessions("unrelated"), [(0, 3)]);
+    assert_eq!(sessions("after-unrelated"), unread);
+
+    change("UPDATE messages SET content = 'hermesactive rewritten' WHERE session_id = 'one'");
+    assert_eq!(sessions("rewritten"), [(1, 2)]);
+
+    // The archive keeps a session its store no longer has.
+    change(
+        "DELETE FROM messages WHERE session_id = 'three';
+         DELETE FROM sessions WHERE id = 'three';",
+    );
+    assert_eq!(sessions("deleted"), [(0, 2)]);
+    assert_eq!(sessions("after-deleted"), unread);
+    assert!(archived_hermes_contents(home).contains(&"hermesactive three".to_owned()));
+
+    assert_eq!(
+        index_hermes_sessions(home, &hermes_home, "full", &["--full"]),
+        [(1, 0), (2, 0)],
+        "a full index must read every session"
+    );
+}
+
+/// A store from before Hermes counted revisions cannot show that a message was
+/// rewritten in place, so a change to it still means reading all of it.
+#[test]
+fn hermes_cli_rereads_a_changed_store_without_revisions_in_full() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom-hermes");
+    let database = write_store(&hermes_home, "one", "hermesold one");
+    let change = |id: &str, content: &str| {
+        let conn = Connection::open(database.to_string_lossy().as_ref()).expect("reopen store");
+        insert_session(
+            &conn,
+            id,
+            None,
+            None,
+            None,
+            Some(1_700_000_000.0),
+            None,
+            1,
+            0,
+            0,
+        );
+        insert_message(&conn, id, "user", content, 1_700_000_001.0);
+    };
+    change("two", "hermesold two");
+    let sessions = |step: &str| index_hermes_sessions(home, &hermes_home, step, &[]);
+    assert_eq!(sessions("first"), [(2, 0)]);
+    assert!(sessions("unchanged").is_empty());
+    change("three", "hermesold three");
+    assert_eq!(sessions("changed"), [(3, 0)]);
+}
+
+/// Excluding an agent purges its history. Including it again must bring back
+/// what its store still holds, though the store never changed.
+#[test]
+fn hermes_cli_restores_a_purged_agent_whose_store_is_unchanged() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let hermes_home = home.join("custom-hermes");
+    write_revisioned_store(
+        &hermes_home,
+        &[("one", "hermespurge one"), ("two", "hermespurge two")],
+    );
+    let sessions = |step: &str| index_hermes_sessions(home, &hermes_home, step, &[]);
+    assert_eq!(sessions("first"), [(2, 0)]);
+    for action in ["exclude", "include"] {
+        let mut command =
+            isolated_command(Path::new(env!("CARGO_BIN_EXE_cass")), home, &hermes_home);
+        command.args(["sources", "agents", action, "hermes"]);
+        let output = assert_cmd::Command::from_std(command)
+            .timeout(Duration::from_secs(180))
+            .output()
+            .expect("run CASS against an isolated Hermes store");
+        assert!(output.status.success(), "{action} failed: {output:?}");
+        assert_eq!(archived_hermes_contents(home), Vec::<String>::new());
+    }
+    assert_eq!(sessions("included-again"), [(2, 0)]);
+    assert_eq!(
+        archived_hermes_contents(home),
+        ["hermespurge one", "hermespurge two"]
     );
 }
 
@@ -1482,6 +1722,33 @@ mod source_boundaries {
         result.expect("rescan");
         assert_eq!(messages, 2);
         assert_eq!(completions.len(), 1, "{completions:?}");
+    }
+
+    #[test]
+    fn hermes_store_that_cannot_be_read_is_not_completed() {
+        let temp = TempDir::new().unwrap();
+        let home = three_store_home(temp.path());
+        let corrupt = home.join("profiles/dev/state.db");
+        fs::write(&corrupt, b"corrupt Hermes database").unwrap();
+        let ctx = explicit_context(&temp.path().join("cass-data"), &[&home]);
+
+        let mut contents = BTreeSet::new();
+        let (result, completions) = boundary_scan(&ctx, &mut |_| true, &mut |conversation| {
+            contents.insert(conversation.messages[0].content.clone());
+            Ok(())
+        });
+        result.expect("a corrupt store must not stop the others");
+        assert_eq!(
+            contents,
+            BTreeSet::from(["root history", "work history"].map(String::from))
+        );
+        assert_eq!(completions.len(), 2, "{completions:?}");
+        assert!(
+            completions
+                .iter()
+                .all(|completion| !completion.source.source_path.ends_with("dev/state.db")),
+            "{completions:?}"
+        );
     }
 
     #[test]

@@ -15187,6 +15187,12 @@ pub enum IndexMessage {
         completion: crate::storage::sqlite::SourceIngestLedgerEntry,
         byte_reservation: usize,
     },
+    /// A changed source whose every session is already archived (#618). Only
+    /// its record needs writing.
+    SourceUnchanged {
+        connector_name: &'static str,
+        completion: crate::storage::sqlite::SourceIngestLedgerEntry,
+    },
     /// A batch of conversations from a connector scan.
     Batch {
         /// Connector name (e.g., "claude", "codex")
@@ -16381,11 +16387,13 @@ fn scan_with_durable_source_boundaries(
             Ok(())
         });
     }
-    let mirror_provider = crate::connectors::archive_provider_slug(sender.connector_name);
+    let connector_name = sender.connector_name;
+    let mirror_provider = crate::connectors::archive_provider_slug(connector_name);
     let mut ctx = ctx.clone();
     ctx.since_ts = None;
     sender.retain_final = true;
     let sender = std::cell::RefCell::new(sender);
+    let sessions = std::cell::RefCell::new(crate::connectors::hermes::SessionReuse::default());
     let filtered = std::cell::Cell::new(false);
     let before = std::cell::RefCell::new(None);
     let primary_before = std::cell::RefCell::new(None);
@@ -16475,12 +16483,18 @@ fn scan_with_durable_source_boundaries(
         *primary_before.borrow_mut() = source_file_observation(&source.source_path);
         let key = source_ledger_key(source, &ctx);
         let saved = key.as_ref().and_then(|key| config.source_ledger.get(key));
-        let skip = source_reuse_enabled
-            && env!("CASS_SOURCE_INGEST_REUSE") == "true"
-            && !filtered.get()
+        let reuse_allowed =
+            source_reuse_enabled && env!("CASS_SOURCE_INGEST_REUSE") == "true" && !filtered.get();
+        let skip = reuse_allowed
             && saved.is_some_and(|saved| {
                 source_ledger_matches_with_contract(saved, source, &producer_contract)
             });
+        if !skip && connector_name == "hermes" {
+            sessions.borrow_mut().offer(
+                saved.filter(|_| reuse_allowed).map(String::as_str),
+                &producer_contract,
+            );
+        }
         if !skip && defer_advisory_locked_source(&config.active_source_filter, source) {
             sender.borrow_mut().partial_sources_observed = true;
             return false;
@@ -16535,6 +16549,7 @@ fn scan_with_durable_source_boundaries(
         !skip
     };
     let mut complete = |completion: &franken_agent_detection::connectors::SourceCompletion| {
+        let sessions = sessions.borrow();
         let prefix_observation =
             source_prefix_ledger_observation(&completion.source, &producer_contract, false)?;
         let partial =
@@ -16550,7 +16565,7 @@ fn scan_with_durable_source_boundaries(
                 .active_source_filter
                 .defer_source(&completion.source.source_path);
         }
-        if completion.source.origin.is_remote() && !partial {
+        if completion.source.origin.is_remote() && !partial && !sessions.store_moved() {
             uncompleted_remote_sources
                 .borrow_mut()
                 .remove(&completion_key(&completion.source));
@@ -16568,36 +16583,48 @@ fn scan_with_durable_source_boundaries(
                 sender.pending_prefix_source = None;
             }
         }
+        // A source can deliver nothing because it holds nothing, or because
+        // the ledger already covers every session in it.
+        let unchanged = completion.conversations_emitted == 0 && sessions.reused_any();
         if !source_reuse_enabled
             || filtered.get()
-            || completion.conversations_emitted == 0
+            || (completion.conversations_emitted == 0 && !unchanged)
+        {
+            return flush_source();
+        }
+        let changed_during_scan = sessions.store_moved()
             || (prefix_observation.is_none() && completion.source.fs_metadata_changed())
             || completion
                 .required_sidecars
                 .iter()
-                .any(DiscoveredSourceFile::fs_metadata_changed)
-        {
-            return flush_source();
-        }
-        let mut observation = if let Some(observation) = prefix_observation {
+                .any(DiscoveredSourceFile::fs_metadata_changed);
+        let certified = if changed_during_scan {
+            None
+        } else if let Some(observation) = prefix_observation {
             anyhow::ensure!(
                 completion.required_sidecars.is_empty(),
                 "prefix receipt cannot certify unobserved sidecars"
             );
-            observation
+            Some(observation)
         } else {
-            let Some((primary, dependencies)) = source_observations_after_scan(
+            source_observations_after_scan(
                 &completion.source,
                 &completion.required_sidecars,
                 primary_before.borrow().as_ref(),
                 before.borrow().as_ref(),
                 &dependencies_before.files,
-            ) else {
-                return flush_source();
-            };
-            serde_json::json!({"primary": primary, "dependencies": dependencies,
-                "producer_contract": producer_contract})
+            )
+            .map(|(primary, dependencies)| {
+                serde_json::json!({"primary": primary, "dependencies": dependencies,
+                    "producer_contract": producer_contract})
+            })
         };
+        let Some(mut observation) = certified.or_else(|| {
+            sessions.uncertified_record(&completion.source.source_path, &producer_contract)
+        }) else {
+            return flush_source();
+        };
+        sessions.record_in(&mut observation);
         // Preserve the parser's overlap proof, including for unchanged prefix
         // sources. A successful archive commit alone cannot certify raw capture.
         if std::iter::once(&completion.source)
@@ -16635,13 +16662,21 @@ fn scan_with_durable_source_boundaries(
             key,
             observation: observation.to_string(),
         };
-        sender.borrow_mut().complete_source(entry)
+        let mut sender = sender.borrow_mut();
+        if unchanged {
+            sender
+                .reused_sources
+                .push(completion.source.source_path.clone());
+            sender.record_unchanged_source(entry)
+        } else {
+            sender.complete_source(entry)
+        }
     };
     let mut hooks = franken_agent_detection::connectors::SourceScanHooks {
         should_scan_source: Some(&mut should_scan),
         on_source_complete: Some(&mut complete),
     };
-    let result = connector.scan_with_source_boundaries(&ctx, &mut hooks, &mut |conversation| {
+    let mut deliver = |conversation: NormalizedConversation| {
         if config
             .progress
             .as_ref()
@@ -16664,7 +16699,15 @@ fn scan_with_durable_source_boundaries(
                 Ok(())
             }
         }
-    });
+    };
+    let result = crate::connectors::hermes::scan_with_session_reuse(
+        connector,
+        connector_name,
+        &ctx,
+        &sessions,
+        &mut hooks,
+        &mut deliver,
+    );
     let result = if sender.borrow().pending_prefix_source.is_some() {
         flush_source().and(result)
     } else {
@@ -16833,6 +16876,26 @@ impl<'a> StreamingBatchSender<'a> {
         }
         self.next_batch_is_discovered = false;
         Ok(())
+    }
+
+    /// Record a source that changed without changing any archived session.
+    fn record_unchanged_source(
+        &mut self,
+        completion: crate::storage::sqlite::SourceIngestLedgerEntry,
+    ) -> Result<()> {
+        // Everything pending belongs to an earlier source, whose record must
+        // not depend on this one.
+        self.flush()?;
+        self.tx
+            .send(IndexMessage::SourceUnchanged {
+                connector_name: self.connector_name,
+                completion,
+            })
+            .map_err(|_| {
+                anyhow::Error::new(StreamingConsumerDisconnected {
+                    connector_name: self.connector_name,
+                })
+            })
     }
 }
 
@@ -18234,6 +18297,19 @@ fn run_streaming_consumer(
                     {
                         progress.request_stop();
                     }
+                }
+            }
+            Ok(IndexMessage::SourceUnchanged {
+                connector_name,
+                completion,
+            }) => {
+                if !failed_ingest_connectors.contains(connector_name) {
+                    persist::with_ephemeral_writer(
+                        storage,
+                        defer_streaming_checkpoints,
+                        "recording a changed source with no changed sessions",
+                        |writer| writer.record_filtered_source_completion(&completion),
+                    )?;
                 }
             }
             Ok(IndexMessage::DeferredReconciliation {
@@ -39270,6 +39346,12 @@ fn reindex_paths_with_semantic_delta(
         convs
             .entries
             .retain(|entry| source_ledger.may_publish_source(&entry.key.source_path));
+        if kind == ConnectorKind::Hermes {
+            let storage = storage
+                .lock()
+                .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
+            source_ledger.settle_hermes_stores(&storage, &opts.data_dir, &root.origin.source_id)?;
+        }
         drop(saved_source_ledger);
         if let Some(progress) = &opts.progress {
             progress.check_stop()?;

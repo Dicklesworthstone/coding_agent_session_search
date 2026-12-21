@@ -204,9 +204,10 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#601 inspects OpenCode SQLite schemas before choosing a transcript
         // layout, so a 1.x store whose session_message has no seq column indexes.
         // GH#621 lets CASS raise the Pi/OMP JSONL session read budget.
+        // GH#618 reads only the Hermes sessions whose digest changed.
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "2738d9756604ddd8358d9bb5827411a406703b81",
+        expected_rev: "0d729960d4e57a11db1b8b1e5bc7a894b876a60f",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.

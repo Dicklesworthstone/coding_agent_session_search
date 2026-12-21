@@ -180,7 +180,7 @@ frankensearch = { version = "=0.7.1", git = "https://github.com/Dicklesworthston
 # k05sp reads Aider prompts from "#### " lines and its status from "> " lines.
 # GH#601 inspects OpenCode SQLite schemas before choosing a transcript layout.
 # GH#621 lets CASS raise the Pi/OMP JSONL session read budget past 100 MiB.
-franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "2738d9756604ddd8358d9bb5827411a406703b81", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
+franken-agent-detection = { version = "=0.3.10", git = "https://github.com/Dicklesworthstone/franken_agent_detection", rev = "0d729960d4e57a11db1b8b1e5bc7a894b876a60f", features = ["connectors", "cursor", "chatgpt", "opencode", "crush", "goose", "hermes", "devin", "shelley", "grok-bot", "openclaw-sqlite", "copilot-vscdb", "codebuff", "codex-zstd", "pi-durable", "pi-sqlite", "zcode"] }
 wide = "1.4.0"  # Portable SIMD for P0 Opt 2: SIMD dot product
 arrayvec = "0.7.6"  # Stack-based arrays for P1 Opt 1.4: Edge N-gram optimization
 bloomfilter = "3.0.1"  # Probabilistic membership testing for P2 Opt 3.3: Workspace Cache

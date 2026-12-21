@@ -4,13 +4,17 @@
 //! indexing, raw-source capture and watch/retry scans, and gives named profiles
 //! store-qualified identities before they reach the archive's uniqueness key.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use base64::prelude::*;
+use franken_agent_detection::HermesSessionDigest;
 use franken_agent_detection::connectors::{SourceCompletion, SourceScanHooks};
+use serde_json::Value;
 
 use super::codex::path_policy::ScanExclusions;
 use super::{
@@ -26,6 +30,115 @@ struct HermesStore {
     database: PathBuf,
     physical_database: PathBuf,
     profile: Option<String>,
+}
+
+/// The ingest record's field for the sessions it covers.
+const SESSIONS_FIELD: &str = "hermes_sessions";
+
+/// A record holds 22 bytes a session, and the watch ledger refuses one over
+/// 256 KiB. A larger store is still skipped while unchanged, and read in full
+/// when it changes.
+const MAX_RECORDED_SESSIONS: usize = 8_192;
+
+/// What the ingest ledger and one scan tell each other about the sessions in
+/// the store being read (#618).
+///
+/// The scan's caller owns this. On admitting a store the ledger offers the
+/// sessions its record covers; the scan reads only the others, and leaves
+/// what it found here for the completion hook to record.
+#[derive(Default)]
+pub(crate) struct SessionReuse {
+    known: HashSet<HermesSessionDigest>,
+    found: Option<FoundSessions>,
+}
+
+struct FoundSessions {
+    digests: Option<Vec<HermesSessionDigest>>,
+    reused: usize,
+    /// The store was written while it was read. Its sessions were delivered
+    /// at least as new as their digests, so those stand; the store itself
+    /// cannot be certified.
+    store_moved: bool,
+}
+
+impl SessionReuse {
+    /// Offer the sessions `record` covers, or none: every session is then
+    /// read. A record made by another parser covers nothing, and one still
+    /// owed a raw capture has its store read in full again.
+    pub(crate) fn offer(&mut self, record: Option<&str>, producer_contract: &str) {
+        self.found = None;
+        self.known = record
+            .and_then(|record| serde_json::from_str::<Value>(record).ok())
+            .filter(|record| {
+                record["producer_contract"].as_str() == Some(producer_contract)
+                    && record["raw_capture_pending"] != true
+            })
+            .and_then(|record| decode_digests(record[SESSIONS_FIELD].as_str()?))
+            .unwrap_or_default();
+    }
+
+    /// Whether the store just read holds sessions the ledger already covers.
+    /// With nothing delivered, that is a complete read of an unchanged set of
+    /// sessions; without any, it is an empty store and certifies nothing.
+    pub(crate) fn reused_any(&self) -> bool {
+        self.found.as_ref().is_some_and(|found| found.reused > 0)
+    }
+
+    pub(crate) fn store_moved(&self) -> bool {
+        self.found.as_ref().is_some_and(|found| found.store_moved)
+    }
+
+    /// Add the sessions just read to their store's record.
+    pub(crate) fn record_in(&self, record: &mut Value) {
+        if let Some(digests) = self
+            .found
+            .as_ref()
+            .and_then(|found| found.digests.as_ref())
+            .filter(|digests| digests.len() <= MAX_RECORDED_SESSIONS)
+        {
+            record[SESSIONS_FIELD] = BASE64_STANDARD_NO_PAD.encode(digests.concat()).into();
+        }
+    }
+
+    /// A record of the sessions just read, for when their store changed
+    /// meanwhile and cannot be certified. No store ever matches it, but it
+    /// names its own: `forget --reinclude` finds a source's records by path.
+    pub(crate) fn uncertified_record(
+        &self,
+        database: &Path,
+        producer_contract: &str,
+    ) -> Option<Value> {
+        let mut record = serde_json::json!({
+            "primary": {"path": database.to_str()?, "changed": true},
+            "dependencies": [],
+            "producer_contract": producer_contract,
+        });
+        self.record_in(&mut record);
+        record.get(SESSIONS_FIELD).is_some().then_some(record)
+    }
+}
+
+fn decode_digests(encoded: &str) -> Option<HashSet<HermesSessionDigest>> {
+    let bytes = BASE64_STANDARD_NO_PAD.decode(encoded).ok()?;
+    let (digests, rest) = bytes.as_chunks::<{ size_of::<HermesSessionDigest>() }>();
+    rest.is_empty().then(|| digests.iter().copied().collect())
+}
+
+/// Scan with source boundaries. A Hermes scan also gets the ledger's view of
+/// the sessions in each store.
+pub(crate) fn scan_with_session_reuse(
+    connector: &dyn Connector,
+    connector_name: &str,
+    ctx: &ScanContext,
+    sessions: &RefCell<SessionReuse>,
+    hooks: &mut SourceScanHooks<'_>,
+    on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+) -> Result<()> {
+    if connector_name == "hermes" {
+        HermesConnector::scan_stores(ctx, Some(sessions), hooks, on_conversation)
+    } else {
+        connector.scan_with_source_boundaries(ctx, hooks, on_conversation)
+    }
 }
 
 impl HermesConnector {
@@ -89,6 +202,105 @@ impl HermesConnector {
             }
         }
         Ok(stores)
+    }
+
+    /// One source per store: the host's ledger can skip a store whose
+    /// database, WAL and directory are unchanged before any query, and a store
+    /// is certified complete only if none of them changed while it was read.
+    /// Given `sessions`, a store that did change is read only for the sessions
+    /// the ledger does not cover, and one written during its read completes
+    /// too: `sessions` then says that only its sessions can be recorded.
+    fn scan_stores(
+        ctx: &ScanContext,
+        sessions: Option<&RefCell<SessionReuse>>,
+        hooks: &mut SourceScanHooks<'_>,
+        on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
+    ) -> Result<()> {
+        let exclusions = ScanExclusions::from_env();
+        for store in Self::stores(ctx, &exclusions)? {
+            if let Some(tick) = &ctx.progress_tick {
+                tick();
+            }
+            let (database, sidecars) = store_sources(&store)?;
+            if !hooks.should_scan(&database) {
+                continue;
+            }
+            let required_sidecars: Vec<_> = sidecars
+                .into_iter()
+                .filter(|sidecar| sidecar.required_for_reconstruction)
+                .collect();
+            let directory_before = directory_modified(&store.physical_database);
+            let known = sessions
+                .map(|sessions| std::mem::take(&mut sessions.borrow_mut().known))
+                .unwrap_or_default();
+            // This reads every session, whatever its age. A newly discovered
+            // profile can hold history older than CASS's global watermark, and
+            // session start/end times do not advance on every WAL commit.
+            let read =
+                match franken_agent_detection::HermesConnector::read_store(&store.database, &known)
+                {
+                    Ok(read) => read,
+                    Err(error) => {
+                        // The other stores can still be read. This one is not
+                        // completed, so the next scan tries it again.
+                        tracing::warn!(
+                            database = %store.database.display(),
+                            "could not read a Hermes store: {error:#}"
+                        );
+                        continue;
+                    }
+                };
+            // A conversation dropped below means this read did not cover the
+            // store as observed; never certify it.
+            let mut dropped = false;
+            let mut conversations_emitted = 0_usize;
+            for mut conversation in read.conversations {
+                if exclusions.excludes(&conversation.source_path) {
+                    dropped = true;
+                    continue;
+                }
+                conversation.metadata["profile"] =
+                    serde_json::json!(store.profile.as_deref().unwrap_or("default"));
+                if store.profile.is_some()
+                    && let Some(session_id) = conversation.external_id.as_deref()
+                {
+                    // CASS keys by (source, agent, external_id), not by path.
+                    // A physical-store namespace also separates equal profile
+                    // names in separately configured homes. Keep the native ID
+                    // in metadata and in the logical database source handle.
+                    conversation.external_id =
+                        Some(qualified_profile_id(&store.physical_database, session_id));
+                }
+                on_conversation(conversation)?;
+                conversations_emitted += 1;
+            }
+            tracing::info!(
+                database = %store.database.display(),
+                parsed = conversations_emitted,
+                reused = read.reused,
+                "hermes_store_read"
+            );
+            if hooks.on_source_complete.is_none() || dropped {
+                continue;
+            }
+            let store_moved =
+                !store_unchanged(&store, &database, &required_sidecars, directory_before)?;
+            if let Some(sessions) = sessions {
+                sessions.borrow_mut().found = Some(FoundSessions {
+                    digests: read.digests,
+                    reused: read.reused,
+                    store_moved,
+                });
+            } else if store_moved {
+                continue;
+            }
+            hooks.complete(&SourceCompletion {
+                source: database,
+                required_sidecars,
+                conversations_emitted,
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -232,7 +444,7 @@ fn qualified_profile_id(physical_database: &Path, session_id: &str) -> String {
     format!("hermes:profile:{namespace}/{session_id}")
 }
 
-fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(database: &Path, suffix: &str) -> PathBuf {
     let mut path = database.as_os_str().to_os_string();
     path.push(suffix);
     PathBuf::from(path)
@@ -379,94 +591,60 @@ impl Connector for HermesConnector {
         self.scan_with_source_boundaries(ctx, &mut SourceScanHooks::default(), on_conversation)
     }
 
-    /// One source per store: the host's ledger can skip a store whose
-    /// database, WAL and directory are unchanged before any query, and a store
-    /// is certified complete only if none of them changed while it was read.
     fn scan_with_source_boundaries(
         &self,
         ctx: &ScanContext,
         hooks: &mut SourceScanHooks<'_>,
         on_conversation: &mut dyn FnMut(NormalizedConversation) -> Result<()>,
     ) -> Result<()> {
-        let exclusions = ScanExclusions::from_env();
-        let inner = franken_agent_detection::HermesConnector::new();
-        for store in Self::stores(ctx, &exclusions)? {
-            if let Some(tick) = &ctx.progress_tick {
-                tick();
-            }
-            let (database, sidecars) = store_sources(&store)?;
-            if !hooks.should_scan(&database) {
-                continue;
-            }
-            let required_sidecars: Vec<_> = sidecars
-                .into_iter()
-                .filter(|sidecar| sidecar.required_for_reconstruction)
-                .collect();
-            let directory_before = directory_modified(&store.physical_database);
-            let mut conversations_emitted = 0_usize;
-            let mut selected = ctx.clone();
-            selected.data_dir.clone_from(&store.database);
-            selected.scan_roots = vec![store.root.with_path(store.database.clone())];
-            if store
-                .database
-                .extension()
-                .is_none_or(|extension| extension != "db")
-            {
-                // Only the matching, existing HERMES_SQLITE_DB override can
-                // admit a non-.db file above. The pinned FAD parser exposes
-                // that filename through its default resolver, not file roots.
-                anyhow::ensure!(
-                    nonempty_env_path("HERMES_SQLITE_DB").as_ref() == Some(&store.database),
-                    "Hermes database override changed during discovery"
-                );
-                selected.data_dir = PathBuf::new();
-                selected.scan_roots.clear();
-            }
-            // A newly discovered profile can hold history older than CASS's
-            // global watermark. Session start/end times also do not advance on
-            // every WAL commit. Reconcile complete selected stores; exact
-            // DB/sidecar watch events still read only their owning store.
-            selected.since_ts = None;
-            // A conversation dropped below means this read did not cover the
-            // store as observed; never certify it.
-            let mut dropped = false;
-            for mut conversation in inner.scan(&selected)? {
-                // Retain exact scope if an environment-selected file vanishes
-                // while FAD resolves its historical default fallback.
-                if conversation.source_path.parent() != Some(store.database.as_path()) {
-                    dropped = true;
-                    continue;
-                }
-                if exclusions.excludes(&conversation.source_path) {
-                    dropped = true;
-                    continue;
-                }
-                conversation.metadata["profile"] =
-                    serde_json::json!(store.profile.as_deref().unwrap_or("default"));
-                if store.profile.is_some()
-                    && let Some(session_id) = conversation.external_id.as_deref()
-                {
-                    // CASS keys by (source, agent, external_id), not by path.
-                    // A physical-store namespace also separates equal profile
-                    // names in separately configured homes. Keep the native ID
-                    // in metadata and in the logical database source handle.
-                    conversation.external_id =
-                        Some(qualified_profile_id(&store.physical_database, session_id));
-                }
-                on_conversation(conversation)?;
-                conversations_emitted += 1;
-            }
-            if hooks.on_source_complete.is_some()
-                && !dropped
-                && store_unchanged(&store, &database, &required_sidecars, directory_before)?
-            {
-                hooks.complete(&SourceCompletion {
-                    source: database,
-                    required_sidecars,
-                    conversations_emitted,
-                })?;
-            }
-        }
-        Ok(())
+        Self::scan_stores(ctx, None, hooks, on_conversation)
     }
+}
+
+/// A store as current Hermes writes it: message rows have ids, and rewriting
+/// one advances its session's revision. One user message per session.
+#[cfg(test)]
+pub(crate) fn write_test_store(database: &Path, sessions: &[&str]) -> Result<()> {
+    fs::create_dir_all(database.parent().context("store directory")?)?;
+    change_test_store(
+        database,
+        "CREATE TABLE sessions (
+             id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+             parent_session_id TEXT, started_at REAL, ended_at REAL, end_reason TEXT,
+             message_count INTEGER, tool_call_count INTEGER,
+             input_tokens INTEGER, output_tokens INTEGER,
+             transcript_revision INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE messages (
+             id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT,
+             content TEXT, tool_calls TEXT, tool_name TEXT, tool_call_id TEXT,
+             reasoning TEXT, timestamp REAL
+         );
+         CREATE TRIGGER messages_transcript_revision_update
+         AFTER UPDATE OF role, content, tool_calls, tool_call_id, tool_name, reasoning
+         ON messages
+         BEGIN
+             UPDATE sessions SET transcript_revision = transcript_revision + 1
+             WHERE id = new.session_id;
+         END;",
+    )?;
+    for session in sessions {
+        change_test_store(
+            database,
+            &format!(
+                "INSERT INTO sessions (id, title, started_at) VALUES ('{session}', '{session}', 1700000000.0);
+                 INSERT INTO messages (session_id, role, content, timestamp)
+                 VALUES ('{session}', 'user', '{session} first', 1700000001.0);"
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn change_test_store(database: &Path, sql: &str) -> Result<()> {
+    let store = crate::franken_sync::Connection::open(database.to_string_lossy())?;
+    store.execute_batch(sql)?;
+    store.close()?;
+    Ok(())
 }

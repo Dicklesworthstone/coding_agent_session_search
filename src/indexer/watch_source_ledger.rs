@@ -37,9 +37,24 @@ struct Completion {
     budget_bytes: usize,
 }
 
+impl Completion {
+    fn published_observation(&self) -> Result<Cow<'_, str>> {
+        if !self.capture_pending {
+            return Ok(Cow::Borrowed(&self.entry.observation));
+        }
+        let mut value: serde_json::Value = serde_json::from_str(&self.entry.observation)?;
+        value["raw_capture_pending"] = serde_json::Value::Bool(true);
+        Ok(Cow::Owned(serde_json::to_string(&value)?))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WatchSourceLedger {
     completions: HashMap<PathBuf, Completion>,
+    /// Hermes files a conversation under `<database>/<session>`, while its
+    /// store completes under the physical database path: the first to the
+    /// second.
+    session_stores: HashMap<PathBuf, PathBuf>,
     completion_bytes: usize,
     admitted_keys: BTreeSet<String>,
     prefix_invalidations: HashMap<String, String>,
@@ -67,6 +82,24 @@ impl WatchSourceLedger {
                 self.may_publish_source(path) && completion.certified && !completion.partial
             })
             .map(|(path, _)| path)
+    }
+
+    /// The source whose completion covers a conversation filed under `path`.
+    fn completing_source(&self, path: &Path) -> PathBuf {
+        path.parent()
+            .and_then(|store| self.session_stores.get(store))
+            .map_or(path, PathBuf::as_path)
+            .to_path_buf()
+    }
+
+    fn note_reused_source(&mut self, path: &Path) {
+        let path_bytes = path.as_os_str().len();
+        if self.reused_sources.len() < MAX_RECEIPT_ENTRIES
+            && self.reused_path_bytes.saturating_add(path_bytes) <= MAX_REUSED_PATH_BYTES
+        {
+            self.reused_path_bytes += path_bytes;
+            self.reused_sources.push(path.to_path_buf());
+        }
     }
 
     /// Typed prefix packets enter the spool provisionally. A missing final
@@ -262,6 +295,7 @@ impl WatchSourceLedger {
         let primary_before = RefCell::new(None);
         let parent_before = RefCell::new(None);
         let current_source = RefCell::new(None::<DiscoveredSourceFile>);
+        let sessions = RefCell::new(crate::connectors::hermes::SessionReuse::default());
         let filtered = Cell::new(false);
         let ledger = RefCell::new(self);
         let terminal_admission_error = RefCell::new(None);
@@ -351,10 +385,11 @@ impl WatchSourceLedger {
                 }
             }
             let saved_observation = saved_observation.as_deref();
-            let reusable = source_reuse_enabled
+            let reuse_allowed = source_reuse_enabled
                 && allow_reuse
                 && env!("CASS_SOURCE_INGEST_REUSE") == "true"
-                && !filtered.get()
+                && !filtered.get();
+            let reusable = reuse_allowed
                 && saved_observation.is_some_and(|observation| {
                     (!replay_canonical || observation_has_watch_publication(observation))
                         && source_ledger_matches_with_contract(
@@ -364,15 +399,15 @@ impl WatchSourceLedger {
                         )
                 });
             if reusable {
-                let mut ledger = ledger.borrow_mut();
-                let path_bytes = source.source_path.as_os_str().len();
-                if ledger.reused_sources.len() < MAX_RECEIPT_ENTRIES
-                    && ledger.reused_path_bytes.saturating_add(path_bytes) <= MAX_REUSED_PATH_BYTES
-                {
-                    ledger.reused_path_bytes += path_bytes;
-                    ledger.reused_sources.push(source.source_path.clone());
-                }
+                ledger.borrow_mut().note_reused_source(&source.source_path);
                 return false;
+            }
+            if connector_name == "hermes" {
+                // A replay must deliver every session it is to publish again.
+                sessions.borrow_mut().offer(
+                    saved_observation.filter(|_| reuse_allowed && !replay_canonical),
+                    &producer_contract,
+                );
             }
             // A local writer's lock is a retry condition, not evidence that
             // the saved prefix is corrupt. Leave its durable proof untouched
@@ -479,6 +514,7 @@ impl WatchSourceLedger {
             if let Some(progress) = progress {
                 progress.check_stop()?;
             }
+            let sessions = sessions.borrow();
             let prefix_observation =
                 source_prefix_ledger_observation(&completion.source, &producer_contract, true)?;
             let partial =
@@ -492,6 +528,9 @@ impl WatchSourceLedger {
                 ledger.borrow_mut().unstable_sources = true;
                 active_filter.defer_source(&completion.source.source_path);
             }
+            // A source can deliver nothing because it holds nothing, or because
+            // the ledger already covers every session in it.
+            let unchanged = completion.conversations_emitted == 0 && sessions.reused_any();
             // The packet's typed prefix proof is checked again by canonical
             // preflight. Retain its certified completion even if the producer
             // contract forbids caching: removing the provisional entry here
@@ -499,45 +538,62 @@ impl WatchSourceLedger {
             // Uncacheable partial prefixes retain their existing deferral.
             if (!source_reuse_enabled && (partial || prefix_observation.is_none()))
                 || filtered.get()
-                || completion.conversations_emitted == 0
+                || (completion.conversations_emitted == 0 && !unchanged)
             {
                 return Ok(());
             }
             let Some(key) = source_ledger_key(&completion.source, &ctx) else {
                 return Ok(());
             };
-            let value = if let Some(observation) = prefix_observation {
+            let mut store_moved = sessions.store_moved();
+            let mut value = if let Some(observation) = prefix_observation {
                 anyhow::ensure!(
                     completion.required_sidecars.is_empty(),
                     "prefix receipt cannot certify unobserved sidecars"
                 );
                 observation
-            } else {
-                let Some((primary, dependencies)) = source_observations_after_scan(
+            } else if !store_moved
+                && let Some((primary, dependencies)) = source_observations_after_scan(
                     &completion.source,
                     &completion.required_sidecars,
                     primary_before.borrow().as_ref(),
                     parent_before.borrow().as_ref(),
                     &dependencies.files,
-                ) else {
-                    if super::watch_source_stability::observed_source_changed(
+                )
+            {
+                let mut value = serde_json::json!({
+                    "primary": primary,
+                    "dependencies": dependencies,
+                    "producer_contract": producer_contract,
+                });
+                // A replay reads this to skip a source. It accounts for each
+                // canonical conversation by path, and a Hermes session's is
+                // not its store's: replays read those stores in full.
+                if connector_name != "hermes" {
+                    value["watch_published"] = serde_json::Value::Bool(true);
+                }
+                value
+            } else {
+                if store_moved
+                    || super::watch_source_stability::observed_source_changed(
                         &completion.source,
                         &completion.required_sidecars,
                         primary_before.borrow().as_ref(),
                         parent_before.borrow().as_ref(),
                         &dependencies.files,
-                    ) {
-                        ledger.borrow_mut().unstable_sources = true;
-                    }
+                    )
+                {
+                    ledger.borrow_mut().unstable_sources = true;
+                }
+                let Some(value) =
+                    sessions.uncertified_record(&completion.source.source_path, &producer_contract)
+                else {
                     return Ok(());
                 };
-                serde_json::json!({
-                    "primary": primary,
-                    "dependencies": dependencies,
-                    "producer_contract": producer_contract,
-                    "watch_published": true,
-                })
+                store_moved = true;
+                value
             };
+            sessions.record_in(&mut value);
             let mut observation = ReceiptBuffer::default();
             if serde_json::to_writer(&mut observation, &value).is_err() {
                 return Ok(());
@@ -562,13 +618,16 @@ impl WatchSourceLedger {
                 // The canonical and lexical batches still publish normally.
                 return Ok(());
             }
+            if unchanged {
+                ledger.note_reused_source(&completion.source.source_path);
+            }
             ledger.completion_bytes = retained + bytes;
             ledger.completions.insert(
                 completion.source.source_path.clone(),
                 Completion {
                     remaining: completion.conversations_emitted,
                     entry,
-                    partial,
+                    partial: partial || store_moved,
                     certified: true,
                     can_publish_receipt: source_reuse_enabled,
                     capture_pending: false,
@@ -577,8 +636,11 @@ impl WatchSourceLedger {
             );
             Ok(())
         };
-        let result = connector.scan_with_source_boundaries(
+        let result = crate::connectors::hermes::scan_with_session_reuse(
+            connector,
+            connector_name,
             &ctx,
+            &sessions,
             &mut franken_agent_detection::connectors::SourceScanHooks {
                 should_scan_source: Some(&mut should_scan),
                 on_source_complete: Some(&mut complete),
@@ -586,6 +648,17 @@ impl WatchSourceLedger {
             &mut |conversation| {
                 if let Some(progress) = progress {
                     progress.check_stop()?;
+                }
+                if connector_name == "hermes"
+                    && let Some(store) = conversation.source_path.parent()
+                    && let Some(source) = current_source.borrow().as_ref()
+                {
+                    let mut ledger = ledger.borrow_mut();
+                    if !ledger.session_stores.contains_key(store) {
+                        ledger
+                            .session_stores
+                            .insert(store.to_path_buf(), source.source_path.clone());
+                    }
                 }
                 if crate::connectors::codex::current_prefix_receipt(&conversation.source_path)
                     .is_some()
@@ -762,6 +835,50 @@ impl WatchSourceLedger {
         }
     }
 
+    /// Settle a Hermes scan before its publication. Its stores were captured
+    /// before they were read: the sessions themselves have no file to capture.
+    /// A store that changed without changing a session delivers nothing, so
+    /// no batch would write its record.
+    pub(super) fn settle_hermes_stores(
+        &mut self,
+        storage: &FrankenStorage,
+        data_dir: &Path,
+        source_id: &str,
+    ) -> Result<()> {
+        let mut unchanged = Vec::new();
+        for (database, completion) in &mut self.completions {
+            completion.capture_pending |= [
+                database.clone(),
+                crate::connectors::hermes::sidecar_path(database, "-wal"),
+            ]
+            .iter()
+            .any(|path| {
+                crate::raw_mirror::capture_refused_for_source(data_dir, "hermes", source_id, path)
+            });
+            if completion.certified && completion.remaining == 0 {
+                unchanged.push(database.clone());
+            }
+        }
+        for database in unchanged {
+            let Some(completion) = self.completions.remove(&database) else {
+                continue;
+            };
+            let entry = SourceIngestLedgerEntry {
+                observation: completion.published_observation()?.into_owned(),
+                key: completion.entry.key,
+            };
+            persist::with_ephemeral_writer(
+                storage,
+                false,
+                "recording a changed Hermes store with no changed sessions",
+                |writer| writer.record_filtered_source_completion(&entry),
+            )?;
+            // The publication of a sibling must not invalidate this record.
+            self.admitted_keys.remove(&entry.key);
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_batch(
         &mut self,
         storage: &FrankenStorage,
@@ -773,12 +890,13 @@ impl WatchSourceLedger {
             if !self.may_publish_source(&conversation.source_path) {
                 continue;
             }
-            if let Some(completion) = self.completions.get_mut(&conversation.source_path)
+            let source = self.completing_source(&conversation.source_path);
+            if let Some(completion) = self.completions.get_mut(&source)
                 && completion.certified
             {
                 completion.remaining = completion.remaining.saturating_sub(1);
                 if completion.remaining == 0 {
-                    ready.push(conversation.source_path.clone());
+                    ready.push(source);
                 }
             }
         }
@@ -814,14 +932,7 @@ impl WatchSourceLedger {
                         // but cannot authorize source reuse under this policy.
                         continue;
                     }
-                    let observation = if completion.capture_pending {
-                        let mut value: serde_json::Value =
-                            serde_json::from_str(&completion.entry.observation)?;
-                        value["raw_capture_pending"] = serde_json::Value::Bool(true);
-                        Cow::Owned(serde_json::to_string(&value)?)
-                    } else {
-                        Cow::Borrowed(completion.entry.observation.as_str())
-                    };
+                    let observation = completion.published_observation()?;
                     tx.execute_compat(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
                         &[

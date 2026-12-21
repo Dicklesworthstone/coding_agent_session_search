@@ -3089,3 +3089,126 @@ fn codex_canonical_refusal_classification_is_typed_and_source_exclusive() -> Res
     assert_eq!(historical_error.to_string(), "ordinary write failure");
     Ok(())
 }
+
+/// The sessions one `cass index` scan of a Hermes store delivers, and the
+/// record it sends for the store.
+fn hermes_index_scan(
+    ctx: &ScanContext,
+    config: &StreamingProducerConfig,
+    mut on_session: impl FnMut() -> Result<()>,
+) -> Result<(
+    Vec<String>,
+    Option<crate::storage::sqlite::SourceIngestLedgerEntry>,
+)> {
+    let limiter = Arc::clone(&config.flow_limiter);
+    let (tx, rx) = bounded(8);
+    let mut sender = StreamingBatchSender::new(&tx, Arc::clone(&limiter), "hermes", true);
+    let mut sessions = Vec::new();
+    scan_with_durable_source_boundaries(
+        &crate::connectors::hermes::HermesConnector::new(),
+        ctx,
+        config,
+        &mut sender,
+        |conversation| {
+            sessions.extend(conversation.external_id.clone());
+            on_session()?;
+            Ok(Some(conversation))
+        },
+    )?;
+    sender.flush()?;
+    let mut record = None;
+    for message in rx.try_iter() {
+        match message {
+            IndexMessage::Batch {
+                byte_reservation, ..
+            } => limiter.release(byte_reservation),
+            IndexMessage::SourceComplete {
+                completion,
+                byte_reservation,
+                ..
+            } => {
+                limiter.release(byte_reservation);
+                assert!(record.replace(completion).is_none());
+            }
+            IndexMessage::SourceUnchanged { completion, .. } => {
+                assert!(sessions.is_empty());
+                assert!(record.replace(completion).is_none());
+            }
+            _ => panic!("unexpected producer message"),
+        }
+    }
+    Ok((sessions, record))
+}
+
+/// A Hermes store in use is written while cass reads it. Its sessions still
+/// count as read, or an active store would be parsed in full on every run.
+#[test]
+fn gh618_store_written_while_read_keeps_its_delivered_sessions() -> Result<()> {
+    use crate::connectors::hermes::{change_test_store, write_test_store};
+
+    if env!("CASS_SOURCE_INGEST_REUSE") != "true" {
+        return Ok(());
+    }
+    let temp = TempDir::new()?;
+    let home = temp.path().join("hermes");
+    let store = home.join("state.db");
+    write_test_store(&store, &["alpha", "beta", "gamma"])?;
+    let data_dir = temp.path().join("data");
+    fs::create_dir(&data_dir)?;
+    let ctx = ScanContext::with_roots(data_dir.clone(), vec![ScanRoot::local(home)], None);
+    let mut config = diagnostic_ledger_config(data_dir);
+    let remember = |config: &mut StreamingProducerConfig,
+                    record: Option<crate::storage::sqlite::SourceIngestLedgerEntry>|
+     -> Result<serde_json::Value> {
+        let record = record.context("the store must be recorded")?;
+        let observation = serde_json::from_str(&record.observation)?;
+        config.source_ledger = Arc::new(HashMap::from([(record.key, record.observation)]));
+        Ok(observation)
+    };
+
+    let mut appended = false;
+    let (sessions, record) = hermes_index_scan(&ctx, &config, || {
+        if !std::mem::replace(&mut appended, true) {
+            change_test_store(
+                &store,
+                "INSERT INTO messages (session_id, role, content, timestamp)
+                 VALUES ('beta', 'assistant', 'beta written during the read', 1700000002.0)",
+            )?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(sessions, ["alpha", "beta", "gamma"]);
+    let moved = remember(&mut config, record)?;
+    assert_eq!(moved["primary"]["changed"], true, "{moved}");
+
+    // Only what was written during the read is still owed.
+    let (sessions, record) = hermes_index_scan(&ctx, &config, || Ok(()))?;
+    assert_eq!(sessions, ["beta"]);
+    let settled = remember(&mut config, record)?;
+    assert!(settled["primary"]["size"].is_u64(), "{settled}");
+    let (sessions, record) = hermes_index_scan(&ctx, &config, || Ok(()))?;
+    assert!(sessions.is_empty());
+    assert!(record.is_none(), "an unchanged store is not even opened");
+
+    // Another parser's record covers nothing, nor does one whose raw capture
+    // is still owed.
+    let sound = Arc::clone(&config.source_ledger);
+    change_test_store(&store, "CREATE TABLE unrelated (value TEXT)")?;
+    for (field, value, expected) in [
+        ("raw_capture_pending", serde_json::json!(false), 0),
+        ("raw_capture_pending", serde_json::json!(true), 3),
+        ("producer_contract", serde_json::json!("another parser"), 3),
+    ] {
+        let mut ledger = (*sound).clone();
+        for observation in ledger.values_mut() {
+            let mut saved: serde_json::Value = serde_json::from_str(observation)?;
+            saved[field] = value.clone();
+            *observation = saved.to_string();
+        }
+        config.source_ledger = Arc::new(ledger);
+        let (sessions, record) = hermes_index_scan(&ctx, &config, || Ok(()))?;
+        assert_eq!(sessions.len(), expected, "{field}={value}");
+        assert!(record.is_some(), "{field}={value}");
+    }
+    Ok(())
+}
