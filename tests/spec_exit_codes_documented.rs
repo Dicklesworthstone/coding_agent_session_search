@@ -114,9 +114,11 @@ fn emitted_cli_error_codes(src: &str) -> BTreeSet<i32> {
 }
 
 /// Every literal `process::exit(N)`: exits that bypass `CliError` entirely
-/// (the index-stall abort, an interrupted sources setup).
+/// (an interrupted sources setup). The index-stall abort exits through a
+/// helper, which Windows needs to end with the documented code.
 fn emitted_process_exit_codes(src: &str) -> BTreeSet<i32> {
     src.match_indices("process::exit(")
+        .chain(src.match_indices("exit_without_this_threads_tls_destructors("))
         .filter_map(|(start, needle)| {
             let rest = &src[start + needle.len()..];
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
