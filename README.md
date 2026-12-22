@@ -136,6 +136,12 @@ before including a long message in an agent prompt.
 - `cass introspect --json`'s `response_schemas` block enumerates every schema in a stable alphabetical order (`BTreeMap`-backed — see bead coding_agent_session_search-8sl73).
 - Error envelopes (`{error: {code, kind, message, hint, retryable}}`) have a fixed shape. `kind` values are kebab-case; branch on `err.kind`, not on the numeric code, for codes ≥ 10 (see the Error Handling section below).
 
+### Companion skill
+
+The [cass skill](https://jeffreys-skills.md/skills/cass?utm_source=github&utm_campaign=coding_agent_session_search) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to search their past sessions for prompts, decisions and patterns.
+It needs a paid subscription; cass works without it.
+
 ## 📬 Agent Mail Fallback (When MCP Tools Are Not Exposed)
 
 If your runtime does not expose built-in `mcp-agent-mail` tools (for example, `list_mcp_resources` is empty), you can still coordinate via direct MCP HTTP calls.
