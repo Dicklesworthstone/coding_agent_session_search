@@ -443,8 +443,8 @@ const WORKSPACE_EXCLUSION_SCAN_PREFIX: &str = "workspace_exclusions:connector:";
 
 // A Claude source indexed with redaction disabled must be revisited when
 // protection is restored, even if its mtime and complete byte digest match.
-// Keep the default contract unchanged. No other connector may infer permission
-// to revise a historical projection from this policy change.
+// Keep the default contract unchanged. Other sources are not read again for
+// this; their rows follow the policy the next time they are (masked_rows.rs).
 fn claude_plaintext_ingest(connector: &str) -> bool {
     matches!(connector, "claude" | "claude_code") && !redact_secrets::redaction_enabled()
 }
@@ -19965,11 +19965,11 @@ pub(crate) fn preview_source_reconciliation(
                 prepare_conversation_metadata_for_ingest(name, origin, root, &mut conv);
                 let batch = std::slice::from_ref(&conv);
                 let keep = persist::preflight_conversation_retention(&storage, batch)?;
-                if keep.first() == Some(&true)
-                    && let Some(preview) =
-                        storage.preview_source_reconciliation(&persist::map_to_internal(&conv))?
-                {
-                    sources.push(preview);
+                if keep.first() == Some(&true) {
+                    let internal = persist::map_to_internal(&conv);
+                    // Rows that only show an older redaction lose no text.
+                    let _outdated = storage.preview_masked_rows(&conv, &internal)?;
+                    sources.extend(storage.preview_source_reconciliation(&internal)?);
                 }
                 Ok(())
             })?;
@@ -44252,7 +44252,7 @@ pub mod persist {
     };
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::ops::Range;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::AtomicI64;
     use std::time::Duration;
@@ -44274,7 +44274,9 @@ pub mod persist {
     use crate::search::tantivy::TantivyIndex;
     #[cfg(test)]
     use crate::sources::provenance::{Source, SourceKind};
-    use crate::storage::sqlite::{FrankenStorage, IndexingCache, InsertOutcome, SourceFileStamp};
+    use crate::storage::sqlite::{
+        FrankenStorage, IndexingCache, InsertOutcome, MaskedRowApproval, SourceFileStamp,
+    };
 
     /// Indexed-text bytes read per step when a whole canonical conversation is
     /// replayed inline, so a conversation with gigabytes of history never has
@@ -46399,9 +46401,10 @@ pub mod persist {
         tracing::info!(agent = %conv.agent_slug, messages = conv.messages.len(), "persist_conversation");
         prepare_cursor_workspace_repair(storage, None, std::slice::from_ref(conv))?;
         let internal_conv = map_to_internal(conv);
-        prepare_native_canonical_repair(
+        let _repair = prepare_native_canonical_repair(
             storage,
-            Some(t_index.path()),
+            || Ok(Some(t_index.path().to_path_buf())),
+            std::slice::from_ref(conv),
             std::slice::from_ref(&internal_conv),
         )?;
         let InsertOutcome {
@@ -46467,9 +46470,10 @@ pub mod persist {
         let db_started = Instant::now();
         prepare_cursor_workspace_repair(storage, None, std::slice::from_ref(conv))?;
         let internal_conv = map_to_internal(conv);
-        prepare_native_canonical_repair(
+        let _repair = prepare_native_canonical_repair(
             storage,
-            Some(t_index.path()),
+            || Ok(Some(t_index.path().to_path_buf())),
+            std::slice::from_ref(conv),
             std::slice::from_ref(&internal_conv),
         )?;
         let InsertOutcome {
@@ -46654,29 +46658,32 @@ pub mod persist {
         Ok(())
     }
 
+    /// What has to stay in force until a packet is written.
+    struct CanonicalRepair {
+        approvals: Vec<MaskedRowApproval>,
+        /// Where this packet announced a repair, if it alone did so and only
+        /// to put back text that an older redaction policy had hidden.
+        own_checkpoint: Option<PathBuf>,
+    }
+
     fn prepare_native_canonical_repair(
         storage: &FrankenStorage,
-        index_path: Option<&Path>,
+        index_path: impl FnOnce() -> Result<Option<PathBuf>>,
+        raw: &[NormalizedConversation],
         convs: &[Conversation],
-    ) -> Result<()> {
-        // A workspace repair earlier in this batch must not short-circuit a
-        // later privacy transition. Only the latter revokes retained readers.
+    ) -> Result<CanonicalRepair> {
+        // Every check below then sees these rows as they are about to be.
+        let approvals = storage.approve_masked_rows(raw, convs)?;
+        // Only a stored secret revokes retained readers.
+        let redaction = approvals.iter().any(MaskedRowApproval::exposed);
         let mut needs_checkpoint = false;
-        let mut redaction = false;
         let reconcile_authorized =
             crate::storage::sqlite::source_prefix_reconciliation_authorized();
         for conv in convs {
-            if needs_checkpoint && conv.agent_slug != "claude_code" {
-                continue;
+            if needs_checkpoint {
+                break;
             }
             let revision_needed = match conv.agent_slug.as_str() {
-                "claude_code" => {
-                    if storage.claude_redaction_repair_needed(conv)? {
-                        redaction = true;
-                        break;
-                    }
-                    reconcile_authorized && storage.source_prefix_reconciliation_needed(conv)?
-                }
                 "codebuff" => storage.codebuff_message_revisions_needed(conv)?,
                 // Re-segmentation replaces message rows (k05sp); their
                 // documents must not outlive them in the lexical index.
@@ -46687,7 +46694,7 @@ pub mod persist {
                         || (reconcile_authorized
                             && storage.source_prefix_reconciliation_needed(conv)?)
                 }
-                "omp" | "pi_agent" => {
+                "claude_code" | "omp" | "pi_agent" => {
                     reconcile_authorized && storage.source_prefix_reconciliation_needed(conv)?
                 }
                 "chatgpt" | "opencode" => storage.snapshot_message_revisions_needed(conv)?,
@@ -46704,12 +46711,21 @@ pub mod persist {
                 )?
                 && (reconcile_authorized
                     || !storage.source_prefix_has_reconcilable_conflict(conv)?);
-            needs_checkpoint = needs_checkpoint || revision_needed || workspace_repair;
+            needs_checkpoint = revision_needed || workspace_repair;
         }
-        if needs_checkpoint || redaction {
-            let index_path = index_path.context(
+        let mut own_checkpoint = None;
+        if needs_checkpoint || !approvals.is_empty() {
+            let index_path = index_path()?.context(
                 "Native message revision or workspace change requires the canonical index directory",
             )?;
+            let index_path = index_path.as_path();
+            if !needs_checkpoint
+                && !redaction
+                && !super::load_lexical_rebuild_state(index_path)?
+                    .is_some_and(|state| state.is_incomplete())
+            {
+                own_checkpoint = Some(index_path.to_path_buf());
+            }
             let db_path = storage.database_path()?;
             // An in-place revision or a run-state workspace change leaves
             // COUNT/MAX unchanged. Revoke lexical authority before committing
@@ -46727,7 +46743,58 @@ pub mod persist {
                 crate::search::privacy::begin_redaction(&db_path, index_path)?;
             }
         }
-        Ok(())
+        Ok(CanonicalRepair {
+            approvals,
+            own_checkpoint,
+        })
+    }
+
+    /// The rows of this packet already hold the text that was put back, and
+    /// the index already has their documents. Publish them and withdraw the
+    /// repair this packet announced, so that one restored message does not
+    /// cost a rebuild of the whole search index. After a failure the
+    /// announcement stays, and the next run rebuilds.
+    fn settle_restored_text(
+        storage: &FrankenStorage,
+        t_index: Option<&mut TantivyIndex>,
+        lexical_strategy: LexicalPopulationStrategy,
+        outcome: &PersistBatchOutcome,
+        repair: &CanonicalRepair,
+    ) {
+        if lexical_strategy != LexicalPopulationStrategy::IncrementalInline
+            || outcome.lexical_update_deferred
+            || defer_lexical_updates_enabled()
+        {
+            return;
+        }
+        let (Some(index), Some(checkpoint)) = (t_index, &repair.own_checkpoint) else {
+            return;
+        };
+        let settled = (|| -> Result<()> {
+            index.commit()?;
+            let mut retitled = false;
+            for approval in &repair.approvals {
+                if approval.changes_title() {
+                    // Every document of a conversation repeats its title.
+                    replay_watch_canonical_conversation(
+                        storage,
+                        index,
+                        approval.conversation_id(),
+                    )?;
+                    retitled = true;
+                }
+            }
+            if retitled {
+                index.commit()?;
+            }
+            super::clear_lexical_rebuild_state(checkpoint)
+        })();
+        if let Err(error) = settled {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "restored message text is stored; the next index run rebuilds the search index"
+            );
+        }
     }
 
     /// Apply explicit archive exclusions before any canonical/derived writes.
@@ -47006,7 +47073,13 @@ pub mod persist {
                 let (calls, largest) = observed.get();
                 observed.set((calls + 1, largest.max(internal.messages.len())));
             });
-            let refusal = storage.codex_canonical_preflight_refusal(&internal)?;
+            let refusal = {
+                let _approved = storage.approve_masked_rows(
+                    std::slice::from_ref(input),
+                    std::slice::from_ref(&internal),
+                )?;
+                storage.codex_canonical_preflight_refusal(&internal)?
+            };
             heartbeat.tick();
             if let Some(progress) = heartbeat.progress {
                 progress.check_stop()?;
@@ -47186,6 +47259,10 @@ pub mod persist {
                         Some(&mut redactor),
                         heartbeat,
                     );
+                    let _approved = storage.approve_masked_rows(
+                        std::slice::from_ref(&probe_slice),
+                        std::slice::from_ref(&internal),
+                    )?;
                     if storage.source_prefix_has_reconcilable_conflict(&internal)? {
                         late_conflict = true;
                         break;
@@ -47368,30 +47445,17 @@ pub mod persist {
         // Map once on the rayon pool, outside the writer lock. Preflight,
         // serial writes and concurrent retries all use these exact bytes.
         let internal_convs = map_batch_to_internal(convs, heartbeat);
-        if convs.iter().any(|conv| {
-            matches!(
-                conv.agent_slug.as_str(),
-                "codebuff"
-                    | "chatgpt"
-                    | "opencode"
-                    | "codex"
-                    | "aider"
-                    | "claude_code"
-                    | "omp"
-                    | "pi_agent"
-            )
-        }) {
-            let canonical_index_path = raw_mirror_data_dir
-                .map(crate::search::tantivy::index_dir)
-                .transpose()?;
-            prepare_native_canonical_repair(
-                storage,
-                canonical_index_path
-                    .as_deref()
-                    .or_else(|| t_index.as_deref().map(TantivyIndex::path)),
-                &internal_convs,
-            )?;
-        }
+        let repair = prepare_native_canonical_repair(
+            storage,
+            || {
+                Ok(raw_mirror_data_dir
+                    .map(crate::search::tantivy::index_dir)
+                    .transpose()?
+                    .or_else(|| t_index.as_deref().map(|index| index.path().to_path_buf())))
+            },
+            convs,
+            &internal_convs,
+        )?;
         if lexical_population_strategy_requires_inline_tantivy(lexical_strategy)
             && t_index.is_none()
         {
@@ -47419,10 +47483,10 @@ pub mod persist {
                 conversations = convs.len(),
                 "using begin-concurrent write path for indexing"
             );
-            return persist_conversations_batched_begin_concurrent(
+            let outcome = persist_conversations_batched_begin_concurrent(
                 storage,
                 &db_path,
-                t_index,
+                t_index.as_deref_mut(),
                 convs,
                 &internal_convs,
                 lexical_strategy,
@@ -47430,7 +47494,9 @@ pub mod persist {
                 capture_semantic_delta,
                 link_data_dir,
                 heartbeat,
-            );
+            )?;
+            settle_restored_text(storage, t_index, lexical_strategy, &outcome, &repair);
+            return Ok(outcome);
         }
 
         if duplicate_keys_present {
@@ -47676,6 +47742,17 @@ pub mod persist {
             }
         }
 
+        // A compression handoff that found this repair announced has not
+        // published its documents and depends on the rebuild.
+        if !compressed {
+            settle_restored_text(
+                storage,
+                t_index.as_deref_mut(),
+                lexical_strategy,
+                &batch_outcome,
+                &repair,
+            );
+        }
         if !republished.is_empty() && !batch_outcome.lexical_update_deferred {
             // The ordinary final refresh will bind the successor generation.
             // Never restore a completed checkpoint for the retired paths.
@@ -49193,7 +49270,7 @@ pub mod persist {
                         LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
                         false,
                         false,
-                        None,
+                        Some(dir.path()),
                         PersistHeartbeat::NONE,
                         None,
                         limits,
@@ -49225,9 +49302,32 @@ pub mod persist {
                 persist(copy);
                 assert_eq!(stored(), expected, "{agent}: replay");
 
-                // A shorter exact copy adds nothing.
+                // A shorter exact copy adds nothing, also when the original
+                // still shows what an older policy had hidden (GH #622).
                 persist(session("mirror", 5, 0));
                 assert_eq!(stored(), expected, "{agent}: mirror");
+                let shared_turns = || -> i64 {
+                    storage
+                        .raw()
+                        .query_row_map(
+                            "SELECT COUNT(*) FROM messages WHERE content = 'shared turn 1'",
+                            &[],
+                            |row| row.get_typed(0),
+                        )
+                        .unwrap()
+                };
+                storage
+                    .raw()
+                    .execute(
+                        "UPDATE messages SET content = '[REDACTED]'
+                         WHERE content = 'shared turn 1' AND conversation_id =
+                             (SELECT MIN(id) FROM conversations)",
+                    )
+                    .unwrap();
+                assert_eq!(shared_turns(), 1, "{agent}");
+                persist(session("mirror", 5, 0));
+                assert_eq!(stored(), expected, "{agent}: mirror of a masked original");
+                assert_eq!(shared_turns(), 2, "{agent}: restored");
 
                 // The file moved and went on: still the same conversation.
                 std::fs::rename(&alpha, dir.path().join("set-aside")).unwrap();

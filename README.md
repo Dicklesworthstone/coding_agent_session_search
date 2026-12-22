@@ -1878,13 +1878,26 @@ cass index --watch-once "$HOME/.claude/projects/example/session.jsonl" --reconci
 
 Each entry in `sources` includes the connector, source path, conversation ID,
 archived and parsed row counts, and proof kind. `unmatched_archived_messages`
-counts archived rows whose exact text is missing from the parsed messages.
-Moving a message preserves a match. Two identical archived messages need two
-parsed copies. The preview omits message text and conversations without a
+counts archived rows whose exact text is missing from the parsed messages. A row
+that differs only by what an older version had hidden counts as a match if its
+message is still at the same position. Moving a message whose text is unchanged
+preserves a match. Two identical archived messages need two parsed copies. The preview omits message text and conversations without a
 projection conflict. Replacement needs proof that the whole file was read: a
 complete `stable_prefix` receipt, or `codex_compressed_rollout` for a
 `.jsonl.zst` rollout whose plain file is gone. Check `would_reconcile` before
 removing `--dry-run`. The actual run checks the current files again.
+
+A message that differs only because an older cass version hid more or less of it
+needs none of this. The next run that reads its session replaces the message in
+place, and `cass index --full` reads every session. The session file must still
+contain what the archived message shows.
+
+A session that is still being written is left out of the replacement, and until
+it is replaced, ordinary runs keep deferring it and exit 9. If a session stays
+open for days, run `--watch-once` with its file and `--reconcile-sources` during
+a pause. The file must have been quiet for
+`CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS` (default 120 seconds), which you
+can lower for that one command.
 
 When `health --json` or `status --json` reports `index.status: "hollow"`, the
 live Quill generation serves fewer than half the documents certified by its

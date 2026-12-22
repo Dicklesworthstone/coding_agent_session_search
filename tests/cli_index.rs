@@ -506,6 +506,140 @@ fn claude_prefix_redaction_change_revisits_an_unchanged_source() -> anyhow::Resu
     Ok(())
 }
 
+/// GH #622: the released policy replaced a whole message by its mask when it
+/// held JSON that was cut off. Such a session was refused as rewritten from
+/// then on. It is stored again when it grows, the text comes back in the same
+/// row and can be found, and no rebuild of the search index is left to do.
+#[test]
+fn text_hidden_by_an_older_policy_returns_when_its_session_grows() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use frankensqlite::compat::RowExt;
+    use serde_json::{Value, json};
+
+    let root = TempDir::new()?;
+    let home = root.path();
+    let data = home.join("data");
+    let folder = home.join(".codex/sessions/2026/10/30");
+    fs::create_dir_all(&folder)?;
+    fs::create_dir_all(&data)?;
+    let path =
+        folder.join("rollout-2026-10-30T12-00-00-0a1b2c3d-0000-4000-8000-000000000622.jsonl");
+    let cut_off = r#"returncontrol: {"status": "ok", "items": ["alpha", "be"#;
+    let record = |second: usize, role: &str, text: &str| {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        json!({
+            "timestamp": format!("2026-10-30T12:00:{second:02}.000Z"),
+            "type": "response_item",
+            "payload": {
+                "type": "message", "role": role,
+                "content": [{"type": kind, "text": text}],
+            },
+        })
+    };
+    let mut lines = vec![
+        json!({
+            "timestamp": "2026-10-30T12:00:00.000Z", "type": "session_meta",
+            "payload": {
+                "id": "0a1b2c3d-0000-4000-8000-000000000622", "cwd": "/work/cass",
+                "timestamp": "2026-10-30T12:00:00.000Z",
+            },
+        }),
+        record(1, "user", "A plain question"),
+        record(2, "assistant", cut_off),
+    ];
+    let write = |lines: &[Value], age: u64| -> anyhow::Result<()> {
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&path, text)?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))?;
+        Ok(())
+    };
+    let run = |args: &[&str]| -> anyhow::Result<Value> {
+        let output = Command::new(util::cass_bin())
+            .env_clear()
+            .current_dir(home)
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home.join("share"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("CODEX_HOME", home.join(".codex"))
+            .env("CASS_DATA_DIR", &data)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CASS_SKIP_UPDATE", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{args:?}: {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let stored = || -> anyhow::Result<Vec<(i64, String)>> {
+        let storage = SqliteStorage::open(&data.join("agent_search.db"))?;
+        Ok(storage.raw().query_map_collect(
+            "SELECT id, content FROM messages ORDER BY idx",
+            &[],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?)
+    };
+
+    write(&lines, 7200)?;
+    run(&["index", "--full", "--json"])?;
+    let first = stored()?;
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[1].1, cut_off);
+    let storage = SqliteStorage::open(&data.join("agent_search.db"))?;
+    storage.raw().execute_compat(
+        "UPDATE messages SET content = '[REDACTED]' WHERE id = ?1",
+        coding_agent_search::franken_sync::params![first[1].0],
+    )?;
+    drop(storage);
+
+    lines.push(record(3, "user", "growthcontrol"));
+    write(&lines, 3600)?;
+    for round in ["grown", "unchanged"] {
+        run(&["index", "--json"]).context(round)?;
+        let rows = stored()?;
+        assert_eq!(rows.len(), 3, "{round}");
+        assert_eq!(rows[..2], first[..], "{round}");
+        assert_eq!(rows[2].1, "growthcontrol", "{round}");
+        let state = coding_agent_search::search::tantivy::expected_index_dir(&data)
+            .join(".lexical-rebuild-state.json");
+        if state.exists() {
+            let state: Value = serde_json::from_slice(&fs::read(&state)?)?;
+            assert_eq!(state["completed"], true, "{round}: a rebuild is left to do");
+        }
+        for (query, line) in [("returncontrol", 2), ("growthcontrol", 3)] {
+            let found = run(&[
+                "search",
+                query,
+                "--mode",
+                "lexical",
+                "--no-maintenance",
+                "--json",
+            ])?;
+            let hits = found["hits"].as_array().context("hits")?;
+            assert_eq!(hits.len(), 1, "{round}: {query}");
+            assert!(
+                hits[0]["snippet"].to_string().contains(query)
+                    || hits[0]["content"].to_string().contains(query),
+                "{round}: message {line}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn cdzcl_index_idempotency_rejects_invalid_cached_payloads() {
     use coding_agent_search::franken_sync::compat::ConnectionExt;

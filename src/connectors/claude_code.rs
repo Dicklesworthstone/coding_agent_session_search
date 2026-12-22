@@ -102,47 +102,6 @@ impl ClaudeCodeConnector {
     }
 }
 
-/// Reconstruct the previous redaction policy only on a disputed archive.
-/// Use the pinned parser directly on the private, byte-verified file. Neither
-/// the stored metadata nor an already masked body can stand in for its input.
-pub(crate) fn matches_v012_archive(
-    receipt: &super::codex::StablePrefixReceipt,
-    archived_digest: &str,
-    incoming: &[crate::model::types::Message],
-) -> Result<bool> {
-    use super::codex::stable_prefix::messages_digest;
-    use crate::indexer::redact_secrets::{project_v012_for_archive_proof, redact_content};
-
-    let view = receipt.capture_view()?;
-    let ctx = ScanContext::with_roots(
-        view.path().parent().unwrap_or(view.path()).to_path_buf(),
-        vec![super::ScanRoot::local(view.path().to_path_buf())],
-        None,
-    );
-    let mut parsed = ClaudeCodeConnector::new().inner.scan(&ctx)?;
-    view.validate(None)?;
-    let [conversation] = parsed.as_mut_slice() else {
-        return Ok(false);
-    };
-    if conversation.agent_slug != "claude_code"
-        || conversation.source_path != view.path()
-        || conversation.messages.len() != receipt.message_count
-        || incoming.len() != receipt.message_count
-        || messages_digest(&conversation.messages)? != receipt.messages_blake3
-    {
-        return Ok(false);
-    }
-    // Derive both projections independently. A v0.12.0 mask may have
-    // swallowed a YAML header that the current policy keeps intact.
-    for (message, current) in conversation.messages.iter_mut().zip(incoming) {
-        if redact_content(&message.content) != current.content {
-            return Ok(false);
-        }
-        project_v012_for_archive_proof(&mut message.content);
-    }
-    Ok(messages_digest(&conversation.messages)? == archived_digest)
-}
-
 impl Connector for ClaudeCodeConnector {
     fn supports_source_boundaries(&self) -> bool {
         self.inner.supports_source_boundaries()

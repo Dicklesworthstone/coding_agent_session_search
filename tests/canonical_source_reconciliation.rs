@@ -823,6 +823,35 @@ fn gh593_watch_once_reconcile_and_negative_controls_fail_closed() {
     assert_eq!(search_hits(home, "gh593_active_partial_turn0"), 0);
 }
 
+/// The preview tells a message that follows a changed redaction policy from
+/// one that the current file no longer has (GH #622).
+#[test]
+fn gh622_preview_does_not_count_messages_that_differ_only_by_an_older_mask() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = home.join(".codex/sessions/2026/08/01/rollout-masked.jsonl");
+    let sid = "codex-masked-622";
+    write_codex(&path, sid, &["was hidden", "kept", "old text"]);
+    let (code, initial) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "{initial}");
+    let storage = SqliteStorage::open(&home.join("data/agent_search.db")).unwrap();
+    let hidden = storage
+        .raw()
+        .execute("UPDATE messages SET content = '[REDACTED]' WHERE content = 'was hidden'")
+        .unwrap();
+    assert_eq!(hidden, 1);
+    drop(storage);
+
+    write_codex(&path, sid, &["was hidden", "kept", "new text"]);
+    let args = ["--full", "--reconcile-sources", "--dry-run"];
+    let (code, preview) = index_json(home, &args);
+    assert_eq!(code, Some(0), "{preview}");
+    let row = &preview["sources"][0];
+    assert_eq!(row["archived_rows"], 3, "{preview}");
+    assert_eq!(row["unmatched_archived_messages"], 1, "{preview}");
+    assert_eq!(row["would_reconcile"], true);
+}
+
 #[test]
 fn gh593_preview_counts_shifted_duplicates_and_compressed_rollouts_reconcile() {
     let temp = tempfile::tempdir().unwrap();

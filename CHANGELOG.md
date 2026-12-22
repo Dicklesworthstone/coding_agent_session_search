@@ -189,6 +189,27 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   Finding each conversation's token rows, and counting the conversations in
   each matched file, read a whole index every time; both now seek.
 
+### Security and redaction
+
+- **A message with cut-off JSON is no longer blanked (#622).** v0.12.0 stored
+  `[REDACTED]` in place of a whole message when it held JSON that does not
+  parse, such as the first lines of a JSON file or shortened tool output, even
+  if there was no credential in it. cass now hides the values of credential
+  fields and recognized tokens in such text and keeps the rest. Where a damaged
+  value ends is a guess, so it hides more rather than less. A credential whose
+  field name was itself cut away can only be recognized if the cut is marked.
+- **Credentials in JSON that is shown rather than stored are hidden (#622).** In
+  a file displayed with line numbers, search output, a diff or a part of a file,
+  `"password": "..."` was not recognized as a field, so v0.12.0 stored the
+  password readable unless its form gave it away.
+- **Stored messages follow a changed redaction policy (#622).** A message
+  stored under an older policy is compared with the same message in its session
+  file. If everything it still shows is there, in the same order, it is
+  replaced in place: hidden text comes back, and a credential the older policy
+  missed is hidden. cass does this when it reads a session again, because the
+  session changed or with `cass index --full`. Messages whose session file is
+  gone stay as they are.
+
 ### Command line and robot output
 
 - **`cass export` reports a bad destination as `file-create` again.** Since

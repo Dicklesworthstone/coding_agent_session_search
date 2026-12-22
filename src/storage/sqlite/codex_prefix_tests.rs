@@ -9,6 +9,8 @@ struct Fixture {
     _directory: tempfile::TempDir,
     storage: FrankenStorage,
     agent: i64,
+    /// What the connector read, before redaction.
+    raw: crate::connectors::NormalizedConversation,
     conversation: Conversation,
 }
 
@@ -123,7 +125,8 @@ impl Fixture {
             StablePrefixProvider::Omp => crate::connectors::omp::OmpConnector::new().scan(&ctx)?,
         };
         assert_eq!(normalized.len(), 1);
-        let conversation = crate::indexer::persist::map_to_internal(&normalized.remove(0));
+        let raw = normalized.remove(0);
+        let conversation = crate::indexer::persist::map_to_internal(&raw);
         assert_eq!(conversation.messages.len(), count);
         assert!(source_prefix_packet(&conversation));
         let storage = FrankenStorage::open(&directory.path().join("archive.db"))?;
@@ -138,8 +141,18 @@ impl Fixture {
             _directory: directory,
             storage,
             agent,
+            raw,
             conversation,
         })
+    }
+
+    /// The indexer asks before every write and holds the answer until the
+    /// packet is stored.
+    fn approve(&self, incoming: &Conversation) -> Result<Vec<MaskedRowApproval>> {
+        let mut raw = self.raw.clone();
+        raw.messages.truncate(incoming.messages.len());
+        self.storage
+            .approve_masked_rows(std::slice::from_ref(&raw), std::slice::from_ref(incoming))
     }
 
     fn legacy(&self, count: usize) -> Conversation {
@@ -246,9 +259,11 @@ fn claude_prefix_redaction_preserves_ids_metadata_and_repeat_admission() -> Resu
         let source = fs::read(&incoming.source_path)?;
         assert!(incoming.messages[0].content.contains("[REDACTED]"));
         assert!(incoming.messages[0].content.contains("public: visible"));
-        assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+        let approvals = fixture.approve(incoming)?;
+        assert!(matches!(approvals.as_slice(), [one] if one.exposed() && one.changes_title()));
         assert_eq!(fixture.storage.fetch_messages(id)?[0].content, raw);
         let outcome = fixture.ingest(incoming, batched)?;
+        drop(approvals);
         assert_eq!(outcome.conversation_id, id);
         assert!(!outcome.conversation_inserted);
         assert!(outcome.inserted_indices.is_empty());
@@ -276,7 +291,7 @@ fn claude_prefix_redaction_preserves_ids_metadata_and_repeat_admission() -> Resu
             usize::from(batched)
         );
         let rows = fixture.rows(id)?;
-        assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+        assert!(fixture.approve(incoming)?.is_empty());
         let repeat = fixture.ingest(incoming, batched)?;
         assert!(repeat.updated_indices.is_empty() && repeat.inserted_indices.is_empty());
         assert_eq!(fixture.rows(id)?, rows);
@@ -286,7 +301,7 @@ fn claude_prefix_redaction_preserves_ids_metadata_and_repeat_admission() -> Resu
 }
 
 #[test]
-fn claude_prefix_redaction_verifies_the_whole_v012_archive_before_repair() -> Result<()> {
+fn claude_prefix_redaction_replaces_v012_projections() -> Result<()> {
     let scalar = "password: |-\n  second-opaque-value";
     let assignment = "DB_PASSWORD=first-opaque-value";
     for (raw, batched) in [
@@ -302,9 +317,11 @@ fn claude_prefix_redaction_verifies_the_whole_v012_archive_before_repair() -> Re
         legacy.metadata_json = incoming.metadata_json.clone();
         let id = fixture.seed(&legacy)?;
         let before = fixture.storage.fetch_messages(id)?;
-        assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+        let approvals = fixture.approve(incoming)?;
+        assert!(matches!(approvals.as_slice(), [one] if one.exposed()));
         assert_eq!(fixture.storage.fetch_messages(id)?[0].content, archived);
         let outcome = fixture.ingest(incoming, batched)?;
+        drop(approvals);
         assert_eq!(outcome.conversation_id, id);
         assert_eq!(outcome.updated_indices, [0]);
         assert!(outcome.inserted_indices.is_empty());
@@ -318,7 +335,7 @@ fn claude_prefix_redaction_verifies_the_whole_v012_archive_before_repair() -> Re
         assert_eq!(after[1].id, before[1].id);
         assert_eq!(after[1].content, before[1].content);
         let rows = fixture.rows(id)?;
-        assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+        assert!(fixture.approve(incoming)?.is_empty());
         let repeat = fixture.ingest(incoming, batched)?;
         assert!(repeat.updated_indices.is_empty() && repeat.inserted_indices.is_empty());
         assert_eq!(fixture.rows(id)?, rows);
@@ -336,21 +353,30 @@ fn claude_prefix_redaction_recovers_masked_yaml_headers_only_from_verified_sourc
     legacy.messages[0].extra_json["message"]["content"] = archived.into();
     let id = fixture.seed(&legacy)?;
     let before = fixture.rows(id)?;
-    let mut edited = incoming.clone();
+    let mut edited = fixture.raw.clone();
     edited.messages[0].content.push_str(" extra");
-    assert!(!fixture.storage.claude_redaction_repair_needed(&edited)?);
-    assert!(fixture.ingest(&edited, true).is_err());
+    let edited = [edited];
+    let changed = [crate::indexer::persist::map_to_internal(&edited[0])];
+    assert!(
+        fixture
+            .storage
+            .approve_masked_rows(&edited, &changed)?
+            .is_empty()
+    );
+    assert!(fixture.ingest(&changed[0], true).is_err());
     assert_eq!(fixture.rows(id)?, before);
     assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
-    assert!(fixture.storage.claude_redaction_repair_needed(incoming)?);
+    let approvals = fixture.approve(incoming)?;
+    assert_eq!(approvals.len(), 1);
     assert_eq!(fixture.ingest(incoming, true)?.updated_indices, [0]);
+    drop(approvals);
     let after = fixture.storage.fetch_messages(id)?;
     assert_eq!(
         after[0].content,
         "password: &credential |-\n  [REDACTED]\npublic: visible"
     );
     assert!(!after[0].extra_json.to_string().contains("opaque-value"));
-    assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+    assert!(fixture.approve(incoming)?.is_empty());
     Ok(())
 }
 
@@ -367,7 +393,7 @@ fn claude_prefix_redaction_refuses_v012_edits_with_the_same_current_mask() -> Re
     let id = fixture.seed(&legacy)?;
     let rows = fixture.rows(id)?;
     let metadata = fixture.metadata_columns(id)?;
-    assert!(!fixture.storage.claude_redaction_repair_needed(incoming)?);
+    assert!(fixture.approve(incoming)?.is_empty());
     let error = fixture
         .ingest(incoming, true)
         .err()
@@ -380,28 +406,18 @@ fn claude_prefix_redaction_refuses_v012_edits_with_the_same_current_mask() -> Re
 }
 
 #[test]
-fn claude_prefix_redaction_requires_complete_source_and_exact_original_projection() -> Result<()> {
+fn claude_prefix_redaction_refuses_text_the_source_does_not_have() -> Result<()> {
     for case in [
-        "missing",
-        "digest",
         "same mask",
         "sibling",
         "role",
         "order",
         "author",
         "timestamp",
-        "partial",
-        "slice",
-        "append",
     ] {
         let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
-        let mut incoming = fixture.conversation.clone();
+        let incoming = &fixture.conversation;
         match case {
-            "missing" => legacy.metadata_json = serde_json::json!({}),
-            "digest" => {
-                legacy.metadata_json["cass"]["raw_mirror"]["source_content_blake3"] =
-                    serde_json::json!("0".repeat(64));
-            }
             "same mask" => {
                 legacy.messages[0].content = CLAUDE_ASSIGNMENT.replace("first", "other");
                 assert_eq!(
@@ -418,28 +434,15 @@ fn claude_prefix_redaction_requires_complete_source_and_exact_original_projectio
             }
             "author" => legacy.messages[1].author = Some("another writer".to_string()),
             "timestamp" => legacy.messages[0].created_at = Some(0),
-            "partial" => {
-                incoming.metadata_json["cass"]["claude_stable_prefix"]["partial"] = true.into();
-            }
-            "slice" => incoming.messages.truncate(1),
-            "append" => {
-                use std::io::Write;
-                fs::OpenOptions::new()
-                    .append(true)
-                    .open(&incoming.source_path)?
-                    .write_all(b"{}\n")?;
-            }
             _ => unreachable!(),
         }
         let id = fixture.seed(&legacy)?;
         let rows = fixture.rows(id)?;
         let metadata = fixture.metadata_columns(id)?;
-        assert!(
-            !fixture.storage.claude_redaction_repair_needed(&incoming)?,
-            "{case}"
-        );
+        let approvals = fixture.approve(incoming)?;
+        assert!(approvals.is_empty(), "{case}");
         let error = fixture
-            .ingest(&incoming, true)
+            .ingest(incoming, true)
             .err()
             .context("unproven repair")?;
         assert!(
@@ -453,29 +456,117 @@ fn claude_prefix_redaction_requires_complete_source_and_exact_original_projectio
     Ok(())
 }
 
+/// GH #622: a session that has grown, is still open or arrives in slices has
+/// no digest of its archived state to compare with. Its rows can still be
+/// compared with the text at their positions.
 #[test]
-fn claude_prefix_redaction_checks_each_proof_and_preserves_benign_assignments() -> Result<()> {
-    let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
-    legacy.metadata_json = fixture.conversation.metadata_json.clone();
-    let id = fixture.seed(&legacy)?;
-    let outcome = fixture.ingest(&fixture.conversation, true)?;
-    assert_eq!(outcome.conversation_id, id);
-    assert_eq!(outcome.updated_indices, [0]);
-
-    let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+fn claude_prefix_redaction_is_proven_row_by_row() -> Result<()> {
     let key = StablePrefixProvider::ClaudeCode.metadata_key();
-    legacy.metadata_json["cass"][key] = fixture.conversation.metadata_json["cass"][key].clone();
-    legacy.metadata_json["cass"][key]["messages_blake3"] = serde_json::json!("0".repeat(64));
+    for case in [
+        "same receipt",
+        "older receipt",
+        "no metadata",
+        "partial",
+        "slice",
+        "append",
+    ] {
+        let (fixture, mut legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
+        let mut incoming = fixture.conversation.clone();
+        match case {
+            "same receipt" => legacy.metadata_json = incoming.metadata_json.clone(),
+            "older receipt" => {
+                legacy.metadata_json["cass"][key] = incoming.metadata_json["cass"][key].clone();
+                legacy.metadata_json["cass"][key]["messages_blake3"] =
+                    serde_json::json!("0".repeat(64));
+            }
+            "no metadata" => legacy.metadata_json = serde_json::json!({}),
+            "partial" => incoming.metadata_json["cass"][key]["partial"] = true.into(),
+            "slice" => incoming.messages.truncate(1),
+            "append" => {
+                use std::io::Write;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&incoming.source_path)?
+                    .write_all(b"{}\n")?;
+            }
+            _ => unreachable!(),
+        }
+        let id = fixture.seed(&legacy)?;
+        let before = fixture.storage.fetch_messages(id)?;
+        let approvals = fixture.approve(&incoming)?;
+        assert_eq!(approvals.len(), 1, "{case}");
+        let outcome = fixture
+            .ingest(&incoming, true)
+            .with_context(|| case.to_owned())?;
+        assert_eq!(outcome.conversation_id, id, "{case}");
+        assert_eq!(outcome.updated_indices, [0], "{case}");
+        assert!(outcome.inserted_indices.is_empty(), "{case}");
+        let after = fixture.storage.fetch_messages(id)?;
+        assert_eq!(after.len(), 2, "{case}");
+        assert_eq!(after[0].id, before[0].id, "{case}");
+        assert_eq!(after[0].content, incoming.messages[0].content, "{case}");
+        assert_eq!(after[1].content, before[1].content, "{case}");
+    }
+    Ok(())
+}
+
+/// An approval ends with its guard, and without one nothing is replaced.
+#[test]
+fn an_outdated_row_is_refused_without_an_approval() -> Result<()> {
+    let (fixture, legacy) = Fixture::claude_legacy(CLAUDE_ASSIGNMENT)?;
     let id = fixture.seed(&legacy)?;
     let before = fixture.rows(id)?;
+    drop(fixture.approve(&fixture.conversation)?);
     assert!(fixture.ingest(&fixture.conversation, true).is_err());
     assert_eq!(fixture.rows(id)?, before);
-    assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
+    Ok(())
+}
 
+/// GH #622: the released policy hid the whole message when it held JSON that
+/// was cut off. The text comes back in the same row, for every format whose
+/// history is compared, and later messages are stored again.
+#[test]
+fn text_an_older_policy_hid_comes_back_in_the_same_row() -> Result<()> {
+    let raw = r#"exit 0, output: {"status": "ok", "items": ["alpha", "be"#;
+    for provider in StablePrefixProvider::ALL {
+        for batched in [false, true] {
+            let slug = provider.slug();
+            let fixture = Fixture::with_first_message(3, false, true, provider, Some(raw))?;
+            let incoming = &fixture.conversation;
+            assert_eq!(incoming.messages[0].content, raw, "{slug}");
+            let mut old = fixture.legacy(2);
+            old.messages[0].content = "[REDACTED]".to_owned();
+            let id = fixture.seed(&old)?;
+            let before = fixture.storage.fetch_messages(id)?;
+            assert!(fixture.ingest(incoming, batched).is_err(), "{slug}");
+            let approvals = fixture.approve(incoming)?;
+            assert!(
+                matches!(approvals.as_slice(), [one] if one.conversation_id() == id
+                    && !one.exposed()),
+                "{slug}"
+            );
+            let outcome = fixture.ingest(incoming, batched)?;
+            drop(approvals);
+            assert_eq!(outcome.updated_indices, [0], "{slug}");
+            assert_eq!(outcome.inserted_indices, [2], "{slug}");
+            let after = fixture.storage.fetch_messages(id)?;
+            assert_eq!(after.len(), 3, "{slug}");
+            assert_eq!(after[0].id, before[0].id, "{slug}");
+            assert_eq!(after[0].content, raw, "{slug}");
+            assert_eq!(after[1].id, before[1].id, "{slug}");
+            assert!(fixture.approve(incoming)?.is_empty(), "{slug}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn claude_prefix_redaction_preserves_benign_assignments() -> Result<()> {
     let benign = CLAUDE_ASSIGNMENT.replace("DB_PASSWORD", "DB_PARAMETER");
     let (fixture, legacy) = Fixture::claude_legacy(&benign)?;
     let id = fixture.seed(&legacy)?;
     let before = fixture.rows(id)?;
+    assert!(fixture.approve(&fixture.conversation)?.is_empty());
     let outcome = fixture.ingest(&fixture.conversation, true)?;
     assert!(outcome.updated_indices.is_empty() && outcome.inserted_indices.is_empty());
     assert_eq!(fixture.rows(id)?, before);
@@ -493,6 +584,7 @@ fn claude_prefix_redaction_rolls_back_with_later_conflict() -> Result<()> {
     conflict.messages[1]
         .content
         .push_str(" changed after admission");
+    let approvals = fixture.approve(&fixture.conversation)?;
     let error = fixture
         .storage
         .insert_conversations_batched_with_completion(
@@ -509,11 +601,8 @@ fn claude_prefix_redaction_rolls_back_with_later_conflict() -> Result<()> {
     assert_eq!(fixture.rows(id)?, rows);
     assert_eq!(fixture.metadata_columns(id)?, metadata);
     assert!(fixture.storage.source_ingest_ledger_entries()?.is_empty());
-    assert!(
-        fixture
-            .storage
-            .claude_redaction_repair_needed(&fixture.conversation)?
-    );
+    drop(approvals);
+    assert_eq!(fixture.approve(&fixture.conversation)?.len(), 1);
     Ok(())
 }
 
