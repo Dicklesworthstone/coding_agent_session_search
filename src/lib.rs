@@ -57901,7 +57901,7 @@ fn doctor_raw_mirror_backfill_live_source_changed(
         .is_some_and(|current_hash| current_hash != evidence.source_content_blake3);
     if changed {
         receipt.warnings.push(
-            "current upstream file hash differs from the verified raw mirror source digest; backfill keeps the existing raw mirror evidence rather than recapturing changed live bytes".to_string(),
+            "current upstream file hash differs from the verified raw mirror source digest; backfill keeps the existing raw mirror evidence rather than recapturing changed live bytes; `cass index --full` stores a copy of the current bytes beside it".to_string(),
         );
     }
     changed
@@ -58394,7 +58394,7 @@ fn collect_doctor_raw_mirror_backfill_report(
     }
     if report.changed_source_hash_count > 0 {
         report.warnings.push(format!(
-            "{} archive conversation(s) have live source bytes that differ from already preserved raw mirror evidence",
+            "{} archive conversation(s) have live source bytes that differ from already preserved raw mirror evidence; run `cass index --full` to store copies of the current bytes, within the raw mirror budget",
             report.changed_source_hash_count
         ));
     }

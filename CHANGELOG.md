@@ -136,6 +136,10 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `cass export-html` printed the `note: export privacy: ...` line before
   writing the file, so when the write failed the note came before the JSON
   error envelope that robot callers parse. The note now follows the export.
+- **Doctor says how to store a session file that outgrew its raw copy
+  (#542).** `cass doctor --fix` keeps the shorter copy it has. Its warning now
+  names the command that stores the current file beside it,
+  `cass index --full`.
 - **`cass introspect` describes every field these commands emit.** The cursor
   manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
   memory block that `cass health` reports, were missing or had no type.

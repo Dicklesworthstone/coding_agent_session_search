@@ -802,6 +802,76 @@ fn gh542_a_full_mirror_does_not_reread_the_sources_it_refused() {
     assert_eq!((reused, read), (3, 0));
 }
 
+/// GH #542 ask 5: a source that grew while nothing recorded an owed copy, as
+/// after v0.11.0, keeps its short raw copy. Doctor finds it and names the
+/// command that stores the rest, and that command does.
+#[test]
+fn gh542_doctor_names_the_command_that_captures_a_grown_source() {
+    if env!("CASS_SOURCE_INGEST_REUSE") != "true" {
+        return;
+    }
+    let fixture = Fixture::new();
+    let run = |mirror: &str, args: &[&str]| -> Value {
+        let mut command = fixture.command("1", "");
+        command
+            .env("CASS_RAW_MIRROR", mirror)
+            .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")
+            .args(args);
+        let output = assert_cmd::Command::from_std(command)
+            .timeout(Duration::from_secs(180))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let copies = || {
+        let captured = fixture.captured_sources();
+        captured
+            .iter()
+            .filter(|&path| *path == fixture.public)
+            .count()
+    };
+
+    run("1", &["index", "--json"]);
+    assert_eq!(copies(), 1);
+    let more =
+        json!({"type":"response_item","payload":{"role":"user","content":"cassgrownproof6z"}});
+    let mut grown = fs::read(&fixture.public).unwrap();
+    grown.extend(format!("{more}\n").bytes());
+    fs::write(&fixture.public, grown).unwrap();
+    // An ordinary run does store a file that was modified recently.
+    fs::File::options()
+        .write(true)
+        .open(&fixture.public)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2000)))
+        .unwrap();
+    run("0", &["index", "--json"]);
+    run("1", &["index", "--json"]);
+    assert_eq!(copies(), 1, "nothing recorded that a copy is owed");
+
+    let doctor = run("1", &["doctor", "--fix", "--json"]);
+    let backfill = &doctor["raw_mirror_backfill"];
+    assert_eq!(backfill["changed_source_hash_count"], 1, "{backfill:#}");
+    let warnings = backfill["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("cass index --full")),
+        "{backfill:#}"
+    );
+    assert_eq!(copies(), 1, "doctor keeps the copy it has");
+
+    run("1", &["index", "--full", "--json"]);
+    assert_eq!(
+        copies(),
+        2,
+        "the whole file is stored beside the short copy"
+    );
+}
+
 /// Bead 0f1k0: an excluded directory stays out of the data dir for every
 /// connector and every spelling of the directory: as written, through a `..`
 /// path, as a relative path and through a symlink alias. Before the fix the
