@@ -38941,12 +38941,13 @@ fn run_cli_pack(
     let mut candidates = hits
         .iter()
         .enumerate()
-        .map(|(index, hit)| {
+        .map(|(index, (hit, masked))| {
             let mut candidate = crate::search::pack_planner::PackCandidate::from_search_hit(
                 hit,
                 query_term_count,
                 query_phrase_count,
             );
+            candidate.credential_masked = *masked;
             match mode_meta.realized {
                 SearchMode::Lexical => {
                     // Retain the existing lexical pack's reciprocal-rank
@@ -38986,6 +38987,7 @@ fn run_cli_pack(
         candidate.semantic_score = None;
         candidate.hybrid_rank = None;
         candidate.match_type = "answer_context".to_string();
+        candidate.credential_masked = context.masked;
         candidate.source_explicitly_requested = source_explicitly_requested;
         // A stored assistant role does not itself prove a conclusion. Preserve
         // that uncertainty while excluding actual tool payloads from decisions.

@@ -2063,7 +2063,20 @@ fn pack_excludes_skill_payloads_without_losing_ordinary_evidence() {
             false,
         );
     }
-    run_fresh_index(home, &data_dir);
+    // An archive from before credentials were masked at indexing still holds
+    // them, so here the pack is what has to redact them and say so.
+    let index = cass_cmd(home)
+        .env("CASS_INDEX_REDACTION", "off")
+        .args(["index", "--full", "--json", "--data-dir"])
+        .arg(&data_dir)
+        .timeout(Duration::from_secs(120))
+        .output()
+        .unwrap();
+    assert!(
+        index.status.success(),
+        "{}",
+        String::from_utf8_lossy(&index.stderr)
+    );
     let archive_before = data_tree_snapshot(&data_dir);
     let sources_before = data_tree_snapshot(&codex_home);
 

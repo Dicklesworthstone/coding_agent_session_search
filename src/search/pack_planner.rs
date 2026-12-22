@@ -260,6 +260,10 @@ pub struct PackCandidate {
     // neither alter the machine artifact nor be restored from untrusted JSON.
     #[serde(skip)]
     pub answer_context_anchors: Vec<PackContextAnchor>,
+    /// Search already masked a credential in this excerpt. The planner cannot
+    /// see that in the text, but the pack's privacy report has to say it.
+    #[serde(skip)]
+    pub credential_masked: bool,
 }
 
 impl PackCandidate {
@@ -317,6 +321,7 @@ impl PackCandidate {
             source_readiness: PackSourceReadiness::Healthy,
             source_explicitly_requested: false,
             answer_context_anchors: Vec::new(),
+            credential_masked: false,
         };
         candidate.candidate_id = evidence_id(&candidate);
         candidate
@@ -1056,6 +1061,14 @@ pub fn plan_answer_pack(
             }
             let mut redactions = Vec::new();
             let redacted = redact_pack_output_text(&candidate.excerpt, &mut redactions);
+            if candidate.credential_masked && !redactions.iter().any(|item| item.kind == "secret") {
+                push_full_redaction(
+                    &mut redactions,
+                    "secret",
+                    &candidate.excerpt,
+                    REDACTED_VALUE_MARKER,
+                );
+            }
             let (excerpt, truncated) =
                 truncate_excerpt(&redacted, request.limits.max_excerpt_chars);
             (excerpt, truncated, redactions)
@@ -3439,6 +3452,7 @@ mod tests {
             source_readiness: PackSourceReadiness::Healthy,
             source_explicitly_requested: false,
             answer_context_anchors: Vec::new(),
+            credential_masked: false,
         }
     }
 
@@ -5781,6 +5795,25 @@ mod tests {
                 .unwrap()
                 >= 6
         );
+    }
+
+    #[test]
+    fn a_credential_masked_by_search_is_reported_once() {
+        let mut masked = candidate("masked", "local", "/s/masked.jsonl", 9.0);
+        masked.excerpt = "header Authorization: [REDACTED]".to_string();
+        let count = |candidate: PackCandidate| {
+            let plan = plan_answer_pack(request(vec![candidate])).unwrap();
+            let request = render_request(PackRenderFormat::Json);
+            render_answer_pack_value(&plan, &request).unwrap()["privacy"]["redaction_counts"]
+                ["secret"]
+                .as_u64()
+        };
+        // Text that was already masked in the archive is nothing this pack hid.
+        assert_eq!(count(masked.clone()), None);
+        masked.credential_masked = true;
+        assert_eq!(count(masked.clone()), Some(1));
+        masked.excerpt.push_str(" password=hunter2hunter2");
+        assert_eq!(count(masked), Some(1));
     }
 
     #[test]

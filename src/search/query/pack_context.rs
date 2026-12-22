@@ -21,6 +21,8 @@ pub(crate) struct PackAnswerContext {
     pub role: String,
     pub anchor_message_index: usize,
     pub anchor_content_hash: u64,
+    /// A credential in the archived text was masked for this pack.
+    pub masked: bool,
 }
 
 struct ContextRow {
@@ -31,7 +33,8 @@ struct ContextRow {
 }
 
 pub(crate) struct PackSearchHits {
-    pub hits: Vec<SearchHit>,
+    /// Each hit, and whether a credential in its archived text was masked.
+    pub hits: Vec<(SearchHit, bool)>,
     pub context: Result<Vec<PackAnswerContext>>,
 }
 
@@ -149,11 +152,15 @@ impl SearchClient {
         filters: &SearchFilters,
         search: impl FnOnce(FieldMask) -> Result<Vec<SearchHit>, E>,
     ) -> Result<PackSearchHits, E> {
-        let mut hits = search(FieldMask::VERIFY_PACK)?;
+        let hits = search(FieldMask::VERIFY_PACK)?;
         let context = self.pack_answer_context(&hits, filters);
-        for hit in &mut hits {
-            protect_hit_text(hit, FieldMask::FULL);
-        }
+        let hits = hits
+            .into_iter()
+            .map(|mut hit| {
+                let masked = protect_hit_text(&mut hit, FieldMask::FULL);
+                (hit, masked)
+            })
+            .collect();
         Ok(PackSearchHits { hits, context })
     }
 
@@ -316,7 +323,7 @@ impl SearchClient {
                 }
                 seen_anchors.insert((conversation_id, index));
 
-                for (message_id, hit) in hydrated {
+                for (message_id, mut hit) in hydrated {
                     if message_id == anchor_message_id
                         || !Self::sqlite_fts5_hit_matches_filters(&hit, filters)
                         || !seen_messages.insert(message_id)
@@ -326,8 +333,10 @@ impl SearchClient {
                     if let Some(role) = roles.remove(&message_id) {
                         // These neighbors bypass search pagination. Apply the same
                         // protection to their full bodies before pack selects excerpts.
+                        let masked = protect_hit_text(&mut hit, FieldMask::FULL);
                         context.push(PackAnswerContext {
                             hit: project_hit_content(hit, FieldMask::FULL),
+                            masked,
                             role,
                             anchor_message_index,
                             anchor_content_hash: anchor.content_hash,

@@ -4636,7 +4636,8 @@ fn hit_is_noise(hit: &SearchHit, query: &str) -> bool {
     is_search_noise_text(&hit.content, query) || is_tool_invocation_noise(&hit.content)
 }
 
-fn protect_hit_text(hit: &mut SearchHit, field_mask: FieldMask) {
+/// Returns whether the text the hit shows (body or excerpt) was masked.
+fn protect_hit_text(hit: &mut SearchHit, field_mask: FieldMask) -> bool {
     use crate::indexer::redact_secrets::protect_archived_text;
 
     // An old index may hold a highlighted excerpt containing only the
@@ -4652,9 +4653,10 @@ fn protect_hit_text(hit: &mut SearchHit, field_mask: FieldMask) {
         if !hit.title.is_empty() {
             hit.title = "[REDACTED]".into();
         }
+        true
     } else {
         protect_archived_text(&mut hit.title);
-        protect_archived_text(&mut hit.snippet);
+        protect_archived_text(&mut hit.snippet)
     }
 }
 
@@ -12674,6 +12676,10 @@ public: sibling' WHERE id = 13;"#,
         assert!(original.content.contains("oldvalue"));
         assert_eq!(answer.hit.content_hash, original.content_hash);
         assert_eq!(answer.hit.line_number, original.line_number);
+        assert_eq!(
+            [answer.masked, tool.masked, last.masked],
+            [true, true, false]
+        );
         assert_eq!(last.hit.content, pack_context_anchor(&client, 14)?.content);
         Ok(())
     }
@@ -12696,7 +12702,8 @@ public: sibling' WHERE id = 13;"#,
         };
         let mut matched = search(original.clone())?;
         assert_eq!(matched.context?.len(), 3);
-        let prompt = matched.hits.pop().context("protected prompt")?;
+        let (prompt, masked) = matched.hits.pop().context("protected prompt")?;
+        assert!(masked);
         assert!(prompt.content.contains("[REDACTED]"));
         assert!(!prompt.snippet.contains("firstvalue"));
         {
@@ -12719,8 +12726,8 @@ public: sibling' WHERE id = 13;"#,
         for hit in [original, stale, retitled] {
             let rejected = search(hit)?;
             assert!(rejected.context?.is_empty());
-            assert_eq!(rejected.hits[0].content, prompt.content);
-            assert_eq!(rejected.hits[0].title, prompt.title);
+            assert_eq!(rejected.hits[0].0.content, prompt.content);
+            assert_eq!(rejected.hits[0].0.title, prompt.title);
         }
         assert_eq!(search(current)?.context?.len(), 3);
         Ok(())
