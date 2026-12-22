@@ -1800,6 +1800,8 @@ fn franken_read_message_extra_compat(
 // Keep the writer and both query connection facades on exactly the same raw
 // projection. Nullable IDs/timestamps must not be coalesced: None and Some(0)
 // can produce the same semantic document ID but describe different parents.
+// Production reads the tables one by one; the join is the reference for tests.
+#[cfg(test)]
 const SEMANTIC_PARENT_PROJECTION: &str = "SELECT m.id, m.conversation_id, m.idx, c.started_at, m.created_at, \
      c.source_path, c.external_id, c.title, c.agent_id, a.slug, \
      c.workspace_id, w.path, c.source_id, c.origin_host, \
@@ -1821,6 +1823,7 @@ fn hash_semantic_parent_field(hash: &mut Sha256, field: Option<&[u8]>) {
     }
 }
 
+#[cfg(test)]
 fn semantic_parent_digest_from_row(row: &FrankenRow) -> Result<(i64, [u8; 32])> {
     let values = row.values();
     anyhow::ensure!(values.len() == 20, "unexpected semantic parent projection");
@@ -1889,6 +1892,7 @@ fn semantic_parent_digest(
     Ok((message_id, hash.finalize().into()))
 }
 
+pub(crate) mod keyed_rows;
 mod semantic_parent_stream;
 pub use semantic_parent_stream::visit_semantic_parent_identities;
 
@@ -1896,19 +1900,120 @@ fn lookup_semantic_parent_identities_with_query(
     ids: &[i64],
     mut query: impl FnMut(&str, &[SqliteValue]) -> Result<Vec<FrankenRow>>,
 ) -> Result<HashMap<i64, [u8; 32]>> {
+    use keyed_rows::{DimensionColumns, Dimensions, dimension_text, integer, rows_by_id};
+    const AGENT: usize = 5;
+    const WORKSPACE: usize = 6;
+    const COLUMNS: DimensionColumns = DimensionColumns {
+        agent: Some(AGENT),
+        workspace: Some(WORKSPACE),
+        source: 7,
+    };
+    let messages = rows_by_id(
+        &mut query,
+        "SELECT id, conversation_id, idx, created_at, role FROM messages",
+        "id",
+        ids.iter().copied(),
+    )?;
+    let conversations = rows_by_id(
+        &mut query,
+        "SELECT id, started_at, source_path, external_id, title, agent_id, workspace_id, source_id, origin_host FROM conversations",
+        "id",
+        messages.values().filter_map(|message| integer(message, 1)),
+    )?;
+    let mut dimensions = Dimensions::default();
+    dimensions.load(
+        &mut query,
+        conversations.values(),
+        COLUMNS,
+        "kind, host_label, machine_id",
+    )?;
+    // Messages without a parent have no proof.
+    let owned = messages
+        .values()
+        .filter_map(|message| Some((message, conversations.get(&integer(message, 1)?)?)))
+        .collect::<Vec<_>>();
+    // Only these agents name a message inside its extras, which can be large.
+    let native = owned
+        .iter()
+        .filter(|(_, conversation)| {
+            let slug = dimension_text(dimensions.agent(integer(conversation, AGENT)));
+            matches!(slug.as_deref(), Some("codebuff" | "grok_bot"))
+        })
+        .filter_map(|(message, _)| integer(message, 0));
+    let extras = rows_by_id(
+        &mut query,
+        "SELECT id, extra_json, extra_bin FROM messages",
+        "id",
+        native,
+    )?;
+    let mut identities = HashMap::with_capacity(owned.len());
+    for (message, conversation) in owned {
+        let [id, parent, idx, created_at, role] = message.values() else {
+            bail!("unexpected semantic proof message projection");
+        };
+        let [
+            _,
+            start,
+            path,
+            external_id,
+            title,
+            agent_id,
+            workspace_id,
+            source_id,
+            origin_host,
+        ] = conversation.values()
+        else {
+            bail!("unexpected semantic proof conversation projection");
+        };
+        let null = &SqliteValue::Null;
+        let source = |column| {
+            dimensions
+                .source(conversation, COLUMNS, column)
+                .unwrap_or(null)
+        };
+        let (message_id, digest) = semantic_parent_digest(
+            [id, parent, idx, start, created_at, agent_id, workspace_id],
+            [
+                path,
+                external_id,
+                title,
+                dimensions
+                    .agent(integer(conversation, AGENT))
+                    .unwrap_or(null),
+                dimensions
+                    .workspace(integer(conversation, WORKSPACE))
+                    .unwrap_or(null),
+                source_id,
+                origin_host,
+                source(0),
+                source(1),
+                source(2),
+                role,
+            ],
+            || {
+                let row = integer(message, 0)
+                    .and_then(|id| extras.get(&id))
+                    .context("the extras of a message disappeared")?;
+                Ok(franken_read_message_extra_compat(row, 1, 2))
+            },
+        )?;
+        identities.insert(message_id, digest);
+    }
+    Ok(identities)
+}
+
+/// The same proofs through one join, the way they were defined. The production
+/// lookup and the stream have to agree with it.
+#[cfg(test)]
+fn joined_semantic_parent_identities(
+    connection: &FrankenConnection,
+    ids: &[i64],
+) -> Result<HashMap<i64, [u8; 32]>> {
     let mut identities = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(256) {
-        let placeholders = (1..=chunk.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!("{SEMANTIC_PARENT_PROJECTION} WHERE m.id IN ({placeholders})");
-        let parameters = chunk
-            .iter()
-            .copied()
-            .map(SqliteValue::from)
-            .collect::<Vec<_>>();
-        for row in query(&sql, &parameters)? {
+        let ids = crate::search::query::sql_rowid_literal_list(chunk);
+        let sql = format!("{SEMANTIC_PARENT_PROJECTION} WHERE m.id IN ({ids})");
+        for row in connection.query(&sql)? {
             let (message_id, digest) = semantic_parent_digest_from_row(&row)?;
             identities.insert(message_id, digest);
         }

@@ -155,6 +155,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Semantic search
 
+- **A semantic search no longer reads the whole archive.** v0.12.0 looked up the
+  messages it had found with joins, and FrankenSQLite answers a join by loading
+  all of its tables. Every semantic or hybrid search therefore took time and
+  memory for each message in the archive, and more for a longer result list or
+  with title search. cass now reads only the rows it needs and returns the same
+  hits: with 160,000 messages, 100 results took 0.4 s instead of 11.6 s in a
+  debug build. v0.11.0 was not affected.
 - **Refreshing a few sessions no longer loads every vector (#525).** `cass index
   --semantic --watch-once <path>` read all vectors of the index into memory to
   write the new one, over 22 GiB for one session among 16.5 million vectors.

@@ -65,12 +65,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::franken_sync::SqliteValue;
 #[cfg(test)]
 use crate::franken_sync::compat::OptionalExtension;
 use crate::franken_sync::compat::{ParamValue, RowExt, param_slice_to_values};
 #[cfg(test)]
 use crate::franken_sync::params;
 use crate::search::privacy::PrivacySnapshot;
+use crate::storage::sqlite::keyed_rows::{
+    DimensionColumns, Dimensions, dimension_text, integer, rows_by_id,
+};
 
 /// The database-file witness belongs to the hydration connection, including
 /// connections opened by lexical search before semantic context is attached.
@@ -267,6 +271,10 @@ impl<'conn> SearchReadTransaction<'conn> {
         F: FnMut(&crate::franken_sync::Row) -> Result<T, crate::franken_sync::FrankenError>,
     {
         self.conn.query_map_collect(sql, params, map)
+    }
+
+    fn rows(&self, sql: &str, values: &[SqliteValue]) -> Result<Vec<crate::franken_sync::Row>> {
+        Ok(self.conn.query_with_params_sync(sql, values)?)
     }
 
     fn rollback(&mut self) -> Result<(), crate::franken_sync::FrankenError> {
@@ -2642,6 +2650,22 @@ fn normalized_search_source_id_sql_expr(
          END",
         local = crate::sources::provenance::LOCAL_SOURCE_ID,
     )
+}
+
+/// [`normalized_search_source_id_sql_expr`] for values that were read already.
+/// Without a source ID, a local kind decides before the host does.
+fn normalized_search_source_id(
+    source_id: Option<&str>,
+    origin_kind: Option<&str>,
+    origin_host: Option<&str>,
+) -> String {
+    let source_id = source_id.unwrap_or_default();
+    let origin_kind = origin_kind.unwrap_or_default();
+    let local = crate::sources::provenance::LOCAL_SOURCE_ID;
+    if source_id.trim().is_empty() && origin_kind.trim().eq_ignore_ascii_case(local) {
+        return local.to_owned();
+    }
+    normalized_search_hit_source_id_parts(source_id, origin_kind, origin_host)
 }
 
 /// SQL twin of [`normalized_search_hit_origin_kind`]: the normalized origin
@@ -6899,83 +6923,83 @@ impl SearchClient {
             normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
 
         const CHUNK_SIZE: usize = 300;
-        for chunk in exact_query_keys.chunks(CHUNK_SIZE) {
-            let mut sql = String::from("SELECT c.id, ");
-            sql.push_str(&normalized_source_sql);
-            sql.push_str(
-                ", c.source_path, m.idx, m.id, c.agent_id, c.workspace_id, m.role, m.created_at, m.content, c.title
-                 FROM messages m
-                 JOIN conversations c ON m.conversation_id = c.id
-                 LEFT JOIN sources s ON c.source_id = s.id
-                 WHERE ",
+        const COLUMNS: DimensionColumns = DimensionColumns {
+            agent: None,
+            workspace: None,
+            source: 1,
+        };
+        let mut wanted: HashMap<i64, Vec<i64>> = HashMap::new();
+        for (conversation_id, line_idx) in exact_query_keys {
+            wanted.entry(conversation_id).or_default().push(line_idx);
+        }
+        let mut read =
+            |sql: &str, values: &[SqliteValue]| -> Result<Vec<crate::franken_sync::Row>> {
+                Ok(conn.query_with_params_sync(sql, values)?)
+            };
+        let conversations = rows_by_id(
+            &mut read,
+            "SELECT id, source_id, origin_host, source_path, agent_id, workspace_id, title FROM conversations",
+            "id",
+            wanted.keys().copied(),
+        )?;
+        let mut dimensions = Dimensions::default();
+        dimensions.load(&mut read, conversations.values(), COLUMNS, "kind")?;
+        for (conversation_id, conversation) in &conversations {
+            let source_id = normalized_search_source_id(
+                conversation.get_typed::<Option<String>>(1)?.as_deref(),
+                dimension_text(dimensions.source(conversation, COLUMNS, 0)).as_deref(),
+                conversation.get_typed::<Option<String>>(2)?.as_deref(),
             );
-            let mut params = Vec::with_capacity(chunk.len().saturating_mul(2));
-            for (idx, (conversation_id, line_idx)) in chunk.iter().enumerate() {
-                if idx > 0 {
-                    sql.push_str(" OR ");
-                }
-                sql.push_str("(c.id = ? AND m.idx = ?)");
-                params.push(ParamValue::from(*conversation_id));
-                params.push(ParamValue::from(*line_idx));
-            }
-
-            let chunk_rows: Vec<ResolvedSemanticLookupRow> =
-                conn.query_map_collect(&sql, &params, |row: &crate::franken_sync::Row| {
-                    let conversation_id: i64 = row.get_typed(0)?;
-                    let source_id: String = row.get_typed(1)?;
-                    let source_path: String = row.get_typed(2)?;
-                    let idx: i64 = row.get_typed(3)?;
-                    let message_id_raw: i64 = row.get_typed(4)?;
-                    // agent_id is nullable for legacy V1 conversations; treat
-                    // NULL the same as the negative-sentinel branch below (0).
-                    let agent_id_raw: Option<i64> = row.get_typed(5)?;
-                    let workspace_id_raw: Option<i64> = row.get_typed(6)?;
-                    let role_raw: String = row.get_typed(7)?;
-                    let created_at_ms: Option<i64> = row.get_typed(8)?;
-                    let content: String = row.get_typed(9)?;
-                    let title: Option<String> = row.get_typed(10)?;
-
+            let source_path: String = conversation.get_typed(3)?;
+            // agent_id is nullable for legacy V1 conversations.
+            let agent_id = semantic_doc_component_id_from_db(conversation.get_typed(4)?);
+            let workspace_id = semantic_doc_component_id_from_db(conversation.get_typed(5)?);
+            let title: Option<String> = conversation.get_typed(6)?;
+            let title = title.unwrap_or_default().trim().to_string();
+            for lines in wanted[conversation_id].chunks(CHUNK_SIZE) {
+                let sql = format!(
+                    "SELECT id, idx, role, created_at, content FROM messages
+                     WHERE conversation_id = ? AND idx IN ({})",
+                    sql_placeholders(lines.len())
+                );
+                let mut values = vec![SqliteValue::from(*conversation_id)];
+                values.extend(lines.iter().copied().map(SqliteValue::from));
+                for row in read(&sql, &values)? {
+                    let content: String = row.get_typed(4)?;
                     let canonical = canonicalize_for_embedding(&content);
                     if canonical.is_empty() {
-                        return Ok(None);
+                        continue;
                     }
-
-                    let message_id = u64::try_from(message_id_raw).map_err(|_| {
-                        std::io::Error::other("message id out of range for progressive doc_id")
-                    })?;
-                    let agent_id = semantic_doc_component_id_from_db(agent_id_raw);
-                    let workspace_id = semantic_doc_component_id_from_db(workspace_id_raw);
-                    let role = role_code_from_str(&role_raw).unwrap_or(ROLE_USER);
+                    let message_id = u64::try_from(row.get_typed::<i64>(0)?)
+                        .context("message id out of range for progressive doc_id")?;
+                    let idx: i64 = row.get_typed(1)?;
+                    let role: String = row.get_typed(2)?;
+                    let created_at_ms: Option<i64> = row.get_typed(3)?;
                     let doc_id = SemanticDocId {
                         message_id,
                         chunk_idx: 0,
                         agent_id,
                         workspace_id,
                         source_id: crc32fast::hash(source_id.as_bytes()),
-                        role,
+                        role: role_code_from_str(&role).unwrap_or(ROLE_USER),
                         created_at_ms: created_at_ms.unwrap_or(0),
                         content_hash: Some(content_hash(&canonical)),
                     }
                     .to_doc_id_string();
                     let line_number = usize::try_from(idx).ok().map(|line| line.saturating_add(1));
-                    let lookup_key = (
-                        source_id,
-                        source_path.clone(),
-                        Some(conversation_id),
-                        title.unwrap_or_default().trim().to_string(),
-                        idx,
-                        created_at_ms,
-                        stable_hit_hash(&content, &source_path, line_number, created_at_ms),
-                    );
-
-                    Ok(Some((
-                        lookup_key,
+                    resolved_by_key.insert(
+                        (
+                            source_id.clone(),
+                            source_path.clone(),
+                            Some(*conversation_id),
+                            title.clone(),
+                            idx,
+                            created_at_ms,
+                            stable_hit_hash(&content, &source_path, line_number, created_at_ms),
+                        ),
                         ResolvedSemanticDocId { message_id, doc_id },
-                    )))
-                })?;
-
-            for row in chunk_rows.into_iter().flatten() {
-                resolved_by_key.insert(row.0, row.1);
+                    );
+                }
             }
         }
 
@@ -7194,59 +7218,54 @@ impl SearchClient {
         }
 
         let title_expr = if field_mask.wants_title() {
-            "c.title"
+            "title"
         } else {
-            "''"
+            "NULL"
         };
-        let normalized_source_sql =
-            normalized_search_source_id_sql_expr("c.source_id", "s.kind", "c.origin_host");
-        let mut conversation_ids = Vec::with_capacity(message_rows.len());
-        let mut seen_conversation_ids = HashSet::with_capacity(message_rows.len());
-        for row in &message_rows {
-            if seen_conversation_ids.insert(row.conversation_id) {
-                conversation_ids.push(row.conversation_id);
-            }
-        }
-        // Literal rowid list for the same reason as the message step above.
-        let conversation_rowids = sql_rowid_literal_list(&conversation_ids);
-        // LEFT JOIN + COALESCE on agents so search hits for conversations
-        // with NULL agent_id (legacy V1 schema) still surface instead of
-        // being silently dropped from results.  Consistent with the fts/
-        // lexical rebuild paths (8a0c547c, e1c08e7c).
-        let sql = format!(
-            "SELECT c.id, {title_expr}, c.source_path, {normalized_source_sql}, c.origin_host, COALESCE(a.slug, 'unknown'), w.path, s.kind, c.started_at
-             FROM conversations c
-             LEFT JOIN agents a ON c.agent_id = a.id
-             LEFT JOIN workspaces w ON c.workspace_id = w.id
-             LEFT JOIN sources s ON c.source_id = s.id
-             WHERE c.id IN ({conversation_rowids})"
-        );
-
-        let conversation_rows: Vec<(i64, ConversationHydrationRow)> = transaction
-            .query_map_collect(&sql, &[], |row: &crate::franken_sync::Row| {
-                let conversation_id: i64 = row.get_typed(0)?;
-                let title: Option<String> = if field_mask.wants_title() {
-                    row.get_typed(1)?
-                } else {
-                    None
-                };
+        const COLUMNS: DimensionColumns = DimensionColumns {
+            agent: Some(5),
+            workspace: Some(6),
+            source: 3,
+        };
+        let mut read = |sql: &str, values: &[SqliteValue]| transaction.rows(sql, values);
+        let conversations = rows_by_id(
+            &mut read,
+            &format!(
+                "SELECT id, {title_expr}, source_path, source_id, origin_host, agent_id, workspace_id, started_at
+                 FROM conversations"
+            ),
+            "id",
+            message_rows.iter().map(|message| message.conversation_id),
+        )?;
+        let mut dimensions = Dimensions::default();
+        dimensions.load(&mut read, conversations.values(), COLUMNS, "kind")?;
+        let conversations_by_id = conversations
+            .into_iter()
+            .map(|(conversation_id, row)| {
+                let origin_kind = dimension_text(dimensions.source(&row, COLUMNS, 0));
+                let origin_host: Option<String> = row.get_typed(4)?;
                 Ok((
                     conversation_id,
                     ConversationHydrationRow {
-                        title,
+                        title: row.get_typed(1)?,
                         source_path: row.get_typed(2)?,
-                        source_id: row.get_typed(3)?,
-                        origin_host: row.get_typed(4)?,
-                        agent: row.get_typed(5)?,
-                        workspace: row.get_typed(6)?,
-                        origin_kind: row.get_typed(7)?,
-                        started_at: row.get_typed(8)?,
+                        source_id: normalized_search_source_id(
+                            row.get_typed::<Option<String>>(3)?.as_deref(),
+                            origin_kind.as_deref(),
+                            origin_host.as_deref(),
+                        ),
+                        // Conversations without an agent (legacy V1 schema)
+                        // still surface, as on the lexical paths.
+                        agent: dimension_text(dimensions.agent(integer(&row, 5)))
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        workspace: dimension_text(dimensions.workspace(integer(&row, 6))),
+                        origin_host,
+                        origin_kind,
+                        started_at: row.get_typed(7)?,
                     },
                 ))
-            })?;
-
-        let conversations_by_id: HashMap<i64, ConversationHydrationRow> =
-            conversation_rows.into_iter().collect();
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
 
         let rows: Vec<(u64, SearchHit)> = message_rows
             .into_iter()
@@ -8402,18 +8421,6 @@ impl SearchClient {
             origin_kind: String,
         }
 
-        struct ConvRootRow {
-            conversation_id: i64,
-            agent: String,
-            source_path: String,
-            external_id: Option<String>,
-            metadata_json: Option<String>,
-            metadata_bin: Option<Vec<u8>>,
-            raw_source_id: String,
-            origin_host: Option<String>,
-            raw_origin_kind: Option<String>,
-        }
-
         struct MsgRootRow {
             conversation_id: i64,
             idx: i64,
@@ -8521,71 +8528,60 @@ impl SearchClient {
         let ext_id_expr = schema_cols.conv_external_id_expr();
         let meta_json_expr = schema_cols.conv_metadata_json_expr();
         let meta_bin_expr = schema_cols.conv_metadata_bin_expr();
-        for chunk in conv_ids.chunks(CHUNK_SIZE) {
-            let rowids = sql_rowid_literal_list(chunk);
-            let sql = format!(
-                "SELECT c.id,
-                        COALESCE(a.slug, ''),
-                        COALESCE(c.source_path, ''),
-                        {ext_id_expr},
-                        {meta_json_expr},
-                        {meta_bin_expr},
-                        COALESCE(c.source_id, ''),
-                        c.origin_host,
-                        s.kind
-                 FROM conversations c
-                 LEFT JOIN agents a ON c.agent_id = a.id
-                 LEFT JOIN sources s ON c.source_id = s.id
-                 WHERE c.id IN ({rowids})"
+        const COLUMNS: DimensionColumns = DimensionColumns {
+            agent: Some(1),
+            workspace: None,
+            source: 6,
+        };
+        let mut read =
+            |sql: &str, values: &[SqliteValue]| -> Result<Vec<crate::franken_sync::Row>> {
+                let params = values
+                    .iter()
+                    .cloned()
+                    .map(ParamValue::from)
+                    .collect::<Vec<_>>();
+                Ok(franken_query_map_collect_retry(
+                    conn,
+                    sql,
+                    &params,
+                    |row| Ok(row.clone()),
+                )?)
+            };
+        let conversations = rows_by_id(
+            &mut read,
+            &format!(
+                "SELECT c.id, c.agent_id, COALESCE(c.source_path, ''), {ext_id_expr}, {meta_json_expr},
+                        {meta_bin_expr}, c.source_id, c.origin_host
+                 FROM conversations c"
+            ),
+            "c.id",
+            conv_ids.iter().copied(),
+        )?;
+        let mut dimensions = Dimensions::default();
+        dimensions.load(&mut read, conversations.values(), COLUMNS, "kind")?;
+        for (conversation_id, row) in conversations {
+            let raw_origin_kind = dimension_text(dimensions.source(&row, COLUMNS, 0));
+            let source_id = normalized_search_hit_source_id_parts(
+                &row.get_typed::<Option<String>>(6)?.unwrap_or_default(),
+                raw_origin_kind.as_deref().unwrap_or_default(),
+                row.get_typed::<Option<String>>(7)?.as_deref(),
             );
-            let rows: Vec<ConvRootRow> = franken_query_map_collect_retry(conn, &sql, &[], |row| {
-                Ok(ConvRootRow {
-                    conversation_id: row.get_typed(0)?,
-                    agent: row.get_typed(1)?,
+            let origin_kind =
+                normalized_search_hit_origin_kind(&source_id, raw_origin_kind.as_deref());
+            let metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                row.get_typed::<Option<String>>(4)?.as_deref(),
+                row.get_typed::<Option<Vec<u8>>>(5)?.as_deref(),
+            );
+            conv_meta_by_id.insert(
+                conversation_id,
+                ConvRootMeta {
+                    agent: dimension_text(dimensions.agent(integer(&row, 1))).unwrap_or_default(),
                     source_path: row.get_typed(2)?,
                     external_id: row.get_typed(3)?,
-                    metadata_json: row.get_typed(4)?,
-                    metadata_bin: row.get_typed(5)?,
-                    raw_source_id: row.get_typed(6)?,
-                    origin_host: row.get_typed(7)?,
-                    raw_origin_kind: row.get_typed(8)?,
-                })
-            })?;
-            for ConvRootRow {
-                conversation_id,
-                agent,
-                source_path,
-                external_id,
-                metadata_json,
-                metadata_bin,
-                raw_source_id,
-                origin_host,
-                raw_origin_kind,
-            } in rows
-            {
-                let source_id = normalized_search_hit_source_id_parts(
-                    &raw_source_id,
-                    raw_origin_kind.as_deref().unwrap_or_default(),
-                    origin_host.as_deref(),
-                );
-                let origin_kind =
-                    normalized_search_hit_origin_kind(&source_id, raw_origin_kind.as_deref())
-                        .to_string();
-                let metadata = crate::storage::sqlite::decode_json_or_msgpack(
-                    metadata_json.as_deref(),
-                    metadata_bin.as_deref(),
-                );
-                conv_meta_by_id.insert(
-                    conversation_id,
-                    ConvRootMeta {
-                        agent,
-                        source_path,
-                        external_id,
-                        metadata,
-                        origin_kind,
-                    },
-                );
-            }
+                    metadata,
+                    origin_kind,
+                },
+            );
         }
 
         let mut msg_meta_by_key: HashMap<(i64, i64), (String, Option<serde_json::Value>)> =
@@ -12459,6 +12455,59 @@ mod tests {
     use crate::storage::sqlite::FrankenStorage;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_source_name_is_the_same_from_sql_and_from_rust() -> Result<()> {
+        let connection = SearchSqliteFixture::in_memory()?;
+        connection.execute("CREATE TABLE c(source_id TEXT, kind TEXT, host TEXT)")?;
+        let ids = [None, Some(""), Some("  "), Some(" Local "), Some(" work ")];
+        let kinds = [
+            None,
+            Some(""),
+            Some("LOCAL"),
+            Some(" ssh "),
+            Some("remote"),
+            Some("other"),
+        ];
+        let hosts = [None, Some("  "), Some(" laptop ")];
+        for id in ids {
+            for kind in kinds {
+                for host in hosts {
+                    connection.execute_compat(
+                        "INSERT INTO c VALUES (?1, ?2, ?3)",
+                        &[
+                            ParamValue::from(id),
+                            ParamValue::from(kind),
+                            ParamValue::from(host),
+                        ],
+                    )?;
+                }
+            }
+        }
+        type Row = (Option<String>, Option<String>, Option<String>, String);
+        let name = normalized_search_source_id_sql_expr("source_id", "kind", "host");
+        let rows: Vec<Row> = connection.query_map_collect(
+            &format!("SELECT source_id, kind, host, {name} FROM c"),
+            &[],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                ))
+            },
+        )?;
+        assert_eq!(rows.len(), ids.len() * kinds.len() * hosts.len());
+        for (id, kind, host, from_sql) in rows {
+            assert_eq!(
+                normalized_search_source_id(id.as_deref(), kind.as_deref(), host.as_deref()),
+                from_sql,
+                "{id:?} {kind:?} {host:?}"
+            );
+        }
+        Ok(())
+    }
 
     // Reference implementation of the stable dedup key prior to bead num7z.
     // Kept in tests so the optimized `search_hit_key_doc_id` is pinned to

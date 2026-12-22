@@ -364,6 +364,13 @@ fn admit_titles(
         ),
         None => ("NULL", "NULL", "NULL", "NULL"),
     };
+    const COLUMNS: DimensionColumns = DimensionColumns {
+        agent: Some(1),
+        workspace: Some(2),
+        source: 3,
+    };
+    let mut read = |sql: &str, values: &[SqliteValue]| transaction.rows(sql, values);
+    let mut dimensions = Dimensions::default();
     for artifact in index.artifacts() {
         for start in (0..artifact.record_count()).step_by(256) {
             let end = start.saturating_add(256).min(artifact.record_count());
@@ -378,48 +385,56 @@ fn admit_titles(
                 .iter()
                 .map(|identity| identity.conversation_id)
                 .collect::<Vec<_>>();
-            let sql = format!(
-                "SELECT c.id, COALESCE(c.agent_id, 0), c.workspace_id, \
-                        COALESCE(c.source_id, 'local'), c.external_id, c.source_path, \
-                        c.started_at, substr(c.title, 1, 512), COALESCE(j.invalidation_seq, 0), \
-                        COALESCE(a.slug, 'unknown'), COALESCE(w.path, ''), s.kind, c.origin_host, \
-                        {meta_json_expr}, {meta_bin_expr} \
-                 FROM conversations c \
-                 LEFT JOIN semantic_conversation_changes j ON j.conversation_id = c.id \
-                 LEFT JOIN agents a ON a.id = c.agent_id \
-                 LEFT JOIN workspaces w ON w.id = c.workspace_id \
-                 LEFT JOIN sources s ON s.id = c.source_id \
-                 WHERE c.id IN ({})",
-                sql_rowid_literal_list(&ids),
-            );
-            let rows = transaction.query_map_collect(&sql, &[], |row| {
-                let metadata_json: Option<String> = row.get_typed(13)?;
-                let metadata_bin: Option<Vec<u8>> = row.get_typed(14)?;
-                let metadata = crate::storage::sqlite::decode_json_or_msgpack(
-                    metadata_json.as_deref(),
-                    metadata_bin.as_deref(),
-                );
-                Ok(CanonicalTitle {
-                    conversation_id: row.get_typed(0)?,
-                    agent_id: row.get_typed(1)?,
-                    workspace_id: row.get_typed(2)?,
-                    source_id: row.get_typed(3)?,
-                    external_id: row.get_typed(4)?,
-                    source_path: row.get_typed(5)?,
-                    started_at: row.get_typed(6)?,
-                    title: row.get_typed(7)?,
-                    invalidation_seq: row.get_typed(8)?,
-                    agent: row.get_typed(9)?,
-                    workspace: row.get_typed(10)?,
-                    source_kind: row.get_typed(11)?,
-                    origin_host: row.get_typed(12)?,
-                    metadata,
-                })
-            })?;
-            let current_rows = rows
+            let conversations = rows_by_id(
+                &mut read,
+                &format!(
+                    "SELECT c.id, c.agent_id, c.workspace_id, c.source_id, c.external_id, \
+                            c.source_path, c.started_at, substr(c.title, 1, 512), c.origin_host, \
+                            {meta_json_expr}, {meta_bin_expr} \
+                     FROM conversations c"
+                ),
+                "c.id",
+                ids.iter().copied(),
+            )?;
+            let changes = rows_by_id(
+                &mut read,
+                "SELECT conversation_id, invalidation_seq FROM semantic_conversation_changes",
+                "conversation_id",
+                ids,
+            )?;
+            dimensions.load(&mut read, conversations.values(), COLUMNS, "kind")?;
+            let current_rows = conversations
                 .into_iter()
-                .map(|row| (row.conversation_id, row))
-                .collect::<HashMap<_, _>>();
+                .map(|(conversation_id, row)| {
+                    let metadata = crate::storage::sqlite::decode_json_or_msgpack(
+                        row.get_typed::<Option<String>>(9)?.as_deref(),
+                        row.get_typed::<Option<Vec<u8>>>(10)?.as_deref(),
+                    );
+                    let title = CanonicalTitle {
+                        conversation_id,
+                        agent_id: row.get_typed::<Option<i64>>(1)?.unwrap_or(0),
+                        workspace_id: row.get_typed(2)?,
+                        source_id: row
+                            .get_typed::<Option<String>>(3)?
+                            .unwrap_or_else(|| "local".to_owned()),
+                        external_id: row.get_typed(4)?,
+                        source_path: row.get_typed(5)?,
+                        started_at: row.get_typed(6)?,
+                        title: row.get_typed(7)?,
+                        invalidation_seq: changes
+                            .get(&conversation_id)
+                            .map_or(Ok(0), |change| change.get_typed(1))?,
+                        agent: dimension_text(dimensions.agent(integer(&row, 1)))
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        workspace: dimension_text(dimensions.workspace(integer(&row, 2)))
+                            .unwrap_or_default(),
+                        source_kind: dimension_text(dimensions.source(&row, COLUMNS, 0)),
+                        origin_host: row.get_typed(8)?,
+                        metadata,
+                    };
+                    Ok((conversation_id, title))
+                })
+                .collect::<Result<HashMap<_, _>>>()?;
             let representative_ids = identities
                 .iter()
                 .map(|identity| identity.representative_message_id)

@@ -346,7 +346,11 @@ mod tests {
             .iter()
             .map(|ordinal| ordinal * 11)
             .collect::<Vec<_>>();
-        let oracle = lookup_semantic_parent_identities_in_connection(connection, &ids)?;
+        let oracle = joined_semantic_parent_identities(connection, &ids)?;
+        assert_eq!(
+            lookup_semantic_parent_identities_in_connection(connection, &ids)?,
+            oracle
+        );
         assert_eq!(oracle.len(), 1028);
         for orphan in [1024 * 11, 1025 * 11] {
             assert!(!oracle.contains_key(&orphan));

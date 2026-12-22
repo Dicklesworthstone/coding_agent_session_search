@@ -288,30 +288,52 @@ impl SearchClient {
             let current_parents = lookup_semantic_parent_identities_on_async(conn, &ids)?;
             let mut current = HashMap::with_capacity(ids.len());
             if !globally_invalidated {
-                for chunk in ids.chunks(256) {
-                    let sql = format!(
-                        "SELECT m.id, m.content, m.created_at, c.agent_id, c.workspace_id,
-                            c.source_id, c.origin_host, m.role,
-                            COALESCE(j.invalidation_seq, 0)
-                     FROM messages m JOIN conversations c ON c.id = m.conversation_id
-                     LEFT JOIN semantic_conversation_changes j ON j.conversation_id = c.id
-                     WHERE m.id IN ({})",
-                        sql_rowid_literal_list(chunk),
+                let mut read = |sql: &str, values: &[SqliteValue]| transaction.rows(sql, values);
+                let messages = rows_by_id(
+                    &mut read,
+                    "SELECT id, conversation_id, content, created_at, role FROM messages",
+                    "id",
+                    ids.iter().copied(),
+                )?;
+                let owners = messages
+                    .values()
+                    .filter_map(|message| integer(message, 1))
+                    .collect::<HashSet<_>>();
+                let conversations = rows_by_id(
+                    &mut read,
+                    "SELECT id, agent_id, workspace_id, source_id, origin_host FROM conversations",
+                    "id",
+                    owners.iter().copied(),
+                )?;
+                let changes = rows_by_id(
+                    &mut read,
+                    "SELECT conversation_id, invalidation_seq FROM semantic_conversation_changes",
+                    "conversation_id",
+                    owners,
+                )?;
+                for (id, message) in messages {
+                    let Some((owner, conversation)) = integer(&message, 1)
+                        .and_then(|owner| Some((owner, conversations.get(&owner)?)))
+                    else {
+                        continue;
+                    };
+                    let message_id = semantic_message_id_from_db(id)?;
+                    current.insert(
+                        message_id,
+                        CurrentPassage {
+                            message_id,
+                            content: message.get_typed(2)?,
+                            created_at: message.get_typed(3)?,
+                            role: message.get_typed(4)?,
+                            agent_id: conversation.get_typed(1)?,
+                            workspace_id: conversation.get_typed(2)?,
+                            source_id: conversation.get_typed(3)?,
+                            origin_host: conversation.get_typed(4)?,
+                            invalidation_seq: changes
+                                .get(&owner)
+                                .map_or(Ok(0), |change| change.get_typed(1))?,
+                        },
                     );
-                    let rows = transaction.query_map_collect(&sql, &[], |row| {
-                        Ok(CurrentPassage {
-                            message_id: semantic_message_id_from_db(row.get_typed(0)?)?,
-                            content: row.get_typed(1)?,
-                            created_at: row.get_typed(2)?,
-                            agent_id: row.get_typed(3)?,
-                            workspace_id: row.get_typed(4)?,
-                            source_id: row.get_typed(5)?,
-                            origin_host: row.get_typed(6)?,
-                            role: row.get_typed(7)?,
-                            invalidation_seq: row.get_typed(8)?,
-                        })
-                    })?;
-                    current.extend(rows.into_iter().map(|row| (row.message_id, row)));
                 }
             }
             let published_seq = i64::try_from(certificate.mutation_seq)?;
