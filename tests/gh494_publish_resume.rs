@@ -286,7 +286,12 @@ fn gh494_search_budget_refuses_inline_work_but_explicit_full_index_recovers() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        for expected in ["was not started", "archive_bytes=", "maximum_bytes=0"] {
+        for expected in [
+            "was not started",
+            "archive_bytes=",
+            "maximum_bytes=0",
+            "run `cass index --full --json` with",
+        ] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected}: {rendered}"

@@ -2682,6 +2682,110 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     assert_eq!(state["index"]["fresh"], true, "{state}");
 }
 
+/// GH #620: a first `cass index --full` that crashes leaves its sessions in the
+/// archive but no search index. An ordinary run must bring search back and add
+/// the rest, also on an archive over the automatic-repair size limit (0 here),
+/// and status must recommend that run instead of one that starts over.
+#[test]
+fn gh620_ordinary_run_rebuilds_a_missing_index_on_a_large_archive() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let codex_home = home.join(".codex");
+    let output = |args: &[&str]| -> std::process::Output {
+        let mut cmd = base_cmd(home);
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", &codex_home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .env("TUI_HEADLESS", "1") // a refused search starts nothing itself
+            .env(
+                "CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES",
+                "0",
+            )
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
+        let output = output(args);
+        let report = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?} printed no JSON: {output:?}"));
+        (output.status.code(), report)
+    };
+    let hits = |word: &str| {
+        let (code, report) = run(&["search", word, "--robot", "--mode", "lexical"]);
+        assert_eq!(code, Some(0), "{report}");
+        report["hits"].as_array().unwrap().len()
+    };
+    let refused_search = |word: &str| {
+        let output = output(&["search", word, "--robot", "--mode", "lexical"]);
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let index = ["index", "--json", "--no-progress-events"];
+
+    make_codex_session(&codex_home, "2026/11/05", "rollout-a.jsonl", "gh620stored");
+    let (code, report) = run(&["index", "--full", "--json", "--no-progress-events"]);
+    assert_eq!(code, Some(0), "{report}");
+    let stored = hits("gh620stored");
+    assert!(stored > 0);
+
+    // What the crash leaves: this archive, no index, a session not read yet.
+    fs::rename(data_dir.join("index"), home.join("index-set-aside")).unwrap();
+    make_codex_session(&codex_home, "2026/11/06", "rollout-b.jsonl", "gh620unread");
+    let (_, status) = run(&["status", "--json"]);
+    assert_eq!(status["index"]["exists"], false, "{status}");
+    let action = status["recommended_action"].as_str().unwrap();
+    assert!(
+        action.starts_with("Run 'cass index' to rebuild"),
+        "{action}"
+    );
+    let command = &status["recommended_commands"][0];
+    assert_eq!(command["id"], "rebuild-lexical-index", "{status}");
+    let line = command["command"].as_str().unwrap();
+    assert!(
+        line.contains(" index ") && !line.contains("--full"),
+        "{line}"
+    );
+    let (_, health) = run(&["health", "--json"]);
+    assert_eq!(health["recommended_action"], action, "{health}");
+    let error = refused_search("gh620stored");
+    assert!(error.contains("run `cass index --json` with"), "{error}");
+    assert!(!error.contains("index --full"), "{error}");
+
+    let (code, report) = run(&index);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(hits("gh620stored"), stored);
+    assert_eq!(hits("gh620unread"), stored);
+
+    // With an index in place the size limit still puts off the heavy work.
+    let (code, report) = run(&index);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(
+        report["indexing_stats"]["lexical_certification"]["content_audit"], "skipped_size_limit",
+        "{report}"
+    );
+}
+
 #[test]
 #[serial]
 fn watch_once_indexes_real_aider_session_with_deferred_tantivy_open() {

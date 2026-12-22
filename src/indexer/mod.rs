@@ -20913,6 +20913,11 @@ fn run_index_with_storage_ownership(
     }
     let mut initial_matching_lexical_checkpoint = MatchingLexicalRebuildStateStatus::default();
     let mut restart_pending_lexical_rebuild_from_zero = false;
+    // GH #620: putting off a large lexical repair is only right while an older
+    // generation still answers searches. Without one, for example after a first
+    // `--full` run that crashed, the run could only end in "no readable lexical
+    // index exists", and `--full` would start over.
+    let search_index_missing = !crate::search::tantivy::searchable_index_exists(&index_path);
     let resume_lexical_rebuild = if opts.force_rebuild || mirror_source_ids.is_some() {
         // A mirror-only request must reach its selected scan, rather than
         // returning after resuming a pre-existing canonical lexical rebuild.
@@ -20923,13 +20928,15 @@ fn run_index_with_storage_ownership(
             &opts.db_path,
             initial_canonical_sessions_before_salvage,
         )? {
-            if let Some(deferred) = should_defer_incremental_authoritative_lexical_repair(
-                &opts,
-                canonical_storage_rebuilt,
-                initial_canonical_sessions_before_salvage,
-                true,
-                None,
-            ) {
+            if !search_index_missing
+                && let Some(deferred) = should_defer_incremental_authoritative_lexical_repair(
+                    &opts,
+                    canonical_storage_rebuilt,
+                    initial_canonical_sessions_before_salvage,
+                    true,
+                    None,
+                )
+            {
                 tracing::warn!(
                     db_path = %opts.db_path.display(),
                     canonical_conversations = deferred.canonical_conversations,
@@ -21194,7 +21201,7 @@ fn run_index_with_storage_ownership(
     // bootstrap that rewrites a missing `.lexical-rebuild-state.json` — so a
     // lost checkpoint could never converge on large archives.
     let large_incremental_authoritative_lexical_repair_probe_deferred =
-        if legacy_omp_upgrade.lexical_rebuild_required {
+        if legacy_omp_upgrade.lexical_rebuild_required || search_index_missing {
             None
         } else {
             should_defer_incremental_authoritative_lexical_repair(

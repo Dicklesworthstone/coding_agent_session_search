@@ -27434,14 +27434,16 @@ fn readiness_recommended_commands(
         || index_empty_with_messages
         || state_index_status(state) == Some("incompatible")
     {
+        // GH #620: a missing index needs no second read of every session.
+        let rebuild: &[&str] = if index_exists {
+            &["index", "--full", "--json", "--no-progress-events"]
+        } else {
+            &["index", "--json", "--no-progress-events"]
+        };
         commands.push(readiness_command_recommendation(
             ReadinessCommandRecommendation {
                 id: "rebuild-lexical-index",
-                command: cass_dataset_command(
-                    data_dir,
-                    db_path,
-                    &["index", "--full", "--json", "--no-progress-events"],
-                ),
+                command: cass_dataset_command(data_dir, db_path, rebuild),
                 purpose: "Rebuild the lexical search index from the cass archive.",
                 safety: "writes-derived-index",
                 run_when: "Run when the archive exists but the lexical index is missing, empty, or belongs to an incompatible archive or projection configuration.",
@@ -33343,18 +33345,28 @@ fn search_existing_lexical_generation_is_usable(
 }
 
 fn admit_search_lexical_repair(data_dir: &Path, db_path: &Path, reason: &str) -> CliResult<()> {
+    // An ordinary run rebuilds an index that is missing altogether, at any
+    // size (GH #620). It puts off replacing one that exists but is unusable.
+    let repair: &[&str] = if crate::search::tantivy::searchable_index_exists(
+        &crate::search::tantivy::expected_index_dir(data_dir),
+    ) {
+        &["index", "--full", "--json"]
+    } else {
+        &["index", "--json"]
+    };
     crate::search::inline_repair::admit(
         db_path,
         crate::indexer::incremental_authoritative_lexical_repair_max_db_bytes(),
+        &format!("cass {}", repair.join(" ")),
     )
     .map(|_| ())
     .map_err(|error| {
         let hint = lexical_version_or_path_mismatch_hint(data_dir, db_path, reason, false)
             .unwrap_or_else(|| {
                 format!(
-                    "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit full indexing is outside the search repair budget.",
+                    "Check `{}` for database.schema and index.reason. After taking a quiescent snapshot and checking free space, use `{}` if a full lexical rebuild is needed. Explicit indexing is outside the search repair budget.",
                     cass_dataset_command(data_dir, db_path, &["status", "--json"]),
-                    cass_dataset_command(data_dir, db_path, &["index", "--full", "--json"]),
+                    cass_dataset_command(data_dir, db_path, repair),
                 )
             });
         CliError {
@@ -33525,8 +33537,9 @@ fn ensure_lexical_assets_for_search_admitting(
     // Admit maintenance before even trying a checkpoint refresh: refreshing an
     // incomplete archive can reopen SQLite and perform substantial work. A
     // readable stale generation still takes the existing fail-open path below.
-    // An archive over the inline budget gets its full rebuild started in the
-    // background, so the refusal is not the end of it.
+    // An archive over the inline budget gets its rebuild started in the
+    // background, so the refusal is not the end of it. With no index at all an
+    // ordinary run rebuilds from the archive (GH #620).
     if !diagnosis.existing_index_search_allowed
         && let Err(mut error) = admit_search_lexical_repair(data_dir, db_path, &reason)
     {
@@ -33534,7 +33547,7 @@ fn ensure_lexical_assets_for_search_admitting(
             data_dir,
             db_path,
             "search-lexical-repair-over-inline-budget",
-            true,
+            initial_index_exists,
         ) {
             error.hint = Some(note);
         }
@@ -36361,7 +36374,7 @@ fn open_cli_search_setup(
                         "Search index not found at {}. The archive database exists, but the lexical index has not been built yet.",
                         index_path.display()
                     ),
-                    Some("Run 'cass index --full' to build the search index for this archive.".to_string()),
+                    Some(MISSING_INDEX_RECOMMENDED_ACTION.to_string()),
                 )
             } else if !db_exists && lexical_initialized {
                 (
@@ -93173,7 +93186,7 @@ fn run_status(
     } else if let Some(action) = archive_schema_action(&state) {
         Some(action.to_owned())
     } else if !index_exists {
-        Some("Run 'cass index --full' to rebuild the search index".to_string())
+        Some(MISSING_INDEX_RECOMMENDED_ACTION.to_string())
     } else if index_engine_incompatible {
         Some(
             "Run 'cass index --full' to rebuild the search index for the current engine (a legacy Tantivy generation was found; one-time full lexical rebuild, cost scales with message count — `--force-rebuild` skips the filesystem rescan)"
@@ -94086,7 +94099,7 @@ fn run_triage(
             .and_then(serde_json::Value::as_str)
             .map(str::to_string)
     } else if !index_exists {
-        Some("Run 'cass index --full' to rebuild the search index".to_string())
+        Some(MISSING_INDEX_RECOMMENDED_ACTION.to_string())
     } else if index_engine_incompatible {
         Some(
             "Run 'cass index --full' to rebuild the search index for the current engine (a legacy Tantivy generation was found; one-time full lexical rebuild, cost scales with message count — `--force-rebuild` skips the filesystem rescan)"
@@ -94554,6 +94567,10 @@ const HOLLOW_INDEX_HEALTH_ERROR: &str = "index hollow — the published lexical 
 /// for a hollow lexical generation.
 const HOLLOW_INDEX_RECOMMENDED_ACTION: &str = "Run 'cass index' to rebuild the hollow search index from the canonical database (the published generation serves far fewer documents than its completed checkpoint certified; the pre-scan repair rebuilds it, and 'cass index --full' does the same after a full rescan).";
 
+/// GH #620: `recommended_action` when the archive opens but has no search index,
+/// for example after a first `cass index --full` that crashed.
+const MISSING_INDEX_RECOMMENDED_ACTION: &str = "Run 'cass index' to rebuild the search index from the sessions already archived and add any that are missing ('cass index --full' reads every session again).";
+
 /// mknmt: `errors[]` entry on `cass health` when readers serve `MANIFEST.prev`
 /// because the current MANIFEST is corrupt.
 const CORRUPT_MANIFEST_HEALTH_ERROR: &str = "index MANIFEST corrupt — search serves the previous lexical generation (MANIFEST.prev), which lacks the newest publish; run 'cass index' to rebuild it from the canonical database";
@@ -94771,6 +94788,8 @@ fn run_health(
         Some(HOLLOW_INDEX_RECOMMENDED_ACTION.to_string())
     } else if state_index_manifest_corrupt(&state) {
         Some(CORRUPT_MANIFEST_RECOMMENDED_ACTION.to_string())
+    } else if db_exists && !index_exists {
+        Some(MISSING_INDEX_RECOMMENDED_ACTION.to_string())
     } else if healthy && (quarantined_conversations > 0 || deferred_conversations > 0) {
         ingest_quarantine_recommended_action
     } else if !healthy {

@@ -3040,7 +3040,7 @@ and by who is asking.
 |-----------|------------------------|
 | A readable index exists but its checkpoint metadata is stale | Searches the existing index and leaves the heavy repair to an index run |
 | No usable index, and the archive is within the inline repair budget (`CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES`, default 1 GiB, database plus WAL) | Rebuilds from SQLite inline, then answers. Robot callers get a bounded refusal instead when the ingest-quarantine circuit breaker is active |
-| No usable index, and the archive is over that budget | Refuses with exit 5 `maintenance-required` **and starts a detached `cass index --full --background`**; the error hint names its pid |
+| No usable index, and the archive is over that budget | Refuses with exit 5 `maintenance-required` **and starts a detached run**: `cass index --background` when there is no index at all, which rebuilds it from the archive, or `cass index --full --background` when an index exists but cannot be used. The error hint names its pid |
 | Robot caller, existing index whose incomplete checkpoint the cheap metadata refresh cannot reconcile | Refuses with exit 5 `checkpoint_incomplete` and starts the matching background run (`--full` above the size budget, plain `cass index` below it) |
 | A rebuild is already running and no searchable generation exists | Robot callers get exit 7 `index-busy` immediately, with `N of M conversations processed` when the rebuild has recorded progress. Human callers wait up to `CASS_SEARCH_ACTIVE_REBUILD_WAIT_MS` (30 s) for it to publish |
 
@@ -3063,7 +3063,7 @@ agent never has to guess whether to run maintenance itself:
 ```json
 {"error": {"code": 5, "kind": "maintenance-required",
   "message": "Automatic lexical repair was not started after detecting searchable lexical metadata missing: ...",
-  "hint": "cass started `cass index --full --json --background` as a detached process (pid 62704) to rebuild the search index. Retry this search after it finishes; `cass status --json` shows its progress under .rebuild. Do not run `cass index --full --json` yourself meanwhile: it would exit 7 (index-busy).",
+  "hint": "cass started `cass index --json --background` as a detached process (pid 62704) to rebuild the search index. Retry this search after it finishes; `cass status --json` shows its progress under .rebuild. Do not run `cass index --json` yourself meanwhile: it would exit 7 (index-busy).",
   "retryable": true}}
 ```
 
@@ -4304,7 +4304,7 @@ Forgetting is always an explicit operation. CASS does not automatically delete o
 | `CASS_SEARCH_BUDGET_MS` | 120000 | Default robot-mode search budget when `--timeout` is not given. A search that runs out of it exits 0 with `budget.timed_out: true`, which means "no complete answer", not "no matches" |
 | `CASS_SEARCH_ACTIVE_REBUILD_WAIT_MS` | 30000 | How long a human-mode search, or a robot search whose index is still readable, waits for an active lexical rebuild before returning exit 7 `index-busy`. With `--timeout`, the wait also stops at nine tenths of the time remaining. A robot search with no searchable generation does not wait |
 | `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR` | unset | Set to `1` to make a plain `cass index` run the authoritative lexical repair and the content audit whatever the archive size. One such run re-certifies an index that status reports `unverified` after ordinary runs on a large archive |
-| `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` | 1073741824 (1 GiB) | Largest archive (database plus WAL) that a search may repair inline; plain `cass index` compares the database file alone against the same value to decide whether to defer the authoritative lexical repair to `--full`. Over it, search refuses with `maintenance-required` and starts a detached `cass index --full --background` (see *When the Index Is Missing*) |
+| `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES` | 1073741824 (1 GiB) | Largest archive (database plus WAL) that a search may repair inline; plain `cass index` compares the database file alone against the same value to decide whether to defer the authoritative lexical repair to `--full`, which it never does while there is no search index at all. Over it, search refuses with `maintenance-required` and starts a detached background run (see *When the Index Is Missing*) |
 | **Semantic Search** | | |
 | `CASS_SEMANTIC_EMBEDDER` | auto | Select `hash`, `minilm`, `multilingual-minilm`, or explicit `external` (also requires endpoint consent) |
 | `CASS_EXTERNAL_EMBEDDINGS` | 0 | Consent to text transmission with explicit external selection: `1`/`true` enables, `0`/`false` disables |

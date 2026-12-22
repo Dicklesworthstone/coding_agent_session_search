@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArchiveSize {
@@ -33,8 +33,7 @@ impl ArchiveSize {
             self.total_bytes <= maximum_bytes,
             "search-triggered lexical rebuild was not started: canonical archive exceeds the \
              automatic-repair budget (database_bytes={}, wal_bytes={}, archive_bytes={}, \
-             maximum_bytes={maximum_bytes}); run `cass index --full --json` with the same \
-             --db and --data-dir as this search, then retry the query",
+             maximum_bytes={maximum_bytes})",
             self.database_bytes,
             self.wal_bytes,
             self.total_bytes,
@@ -82,8 +81,13 @@ fn regular_file_size(path: &Path, missing_allowed: bool) -> Result<u64> {
 
 /// A metadata-only admission check. This never opens SQLite, creates an index,
 /// truncates a sidecar or acquires a writer. Recheck immediately before retrying
-/// after a concurrent indexer; the archive can grow during the wait.
-pub(crate) fn admit(database_path: &Path, maximum_bytes: u64) -> Result<ArchiveSize> {
+/// after a concurrent indexer; the archive can grow during the wait. A refusal
+/// for size names `repair_command` as the way to rebuild.
+pub(crate) fn admit(
+    database_path: &Path,
+    maximum_bytes: u64,
+    repair_command: &str,
+) -> Result<ArchiveSize> {
     let canonical_path = std::fs::canonicalize(database_path).with_context(|| {
         format!(
             "search-triggered lexical rebuild was not started: cannot resolve {}",
@@ -97,12 +101,23 @@ pub(crate) fn admit(database_path: &Path, maximum_bytes: u64) -> Result<ArchiveS
     // the larger database observation may overestimate during checkpointing,
     // which is preferable to admitting heavyweight work on a query's behalf.
     let database_after = regular_file_size(&canonical_path, false)?;
-    ArchiveSize::measured(database_before.max(database_after), wal_bytes)?.admit(maximum_bytes)
+    ArchiveSize::measured(database_before.max(database_after), wal_bytes)?
+        .admit(maximum_bytes)
+        .map_err(|refusal| {
+            anyhow!(
+                "{refusal}; run `{repair_command}` with the same --db and --data-dir as this \
+                 search, then retry the query"
+            )
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn admit(database_path: &Path, maximum_bytes: u64) -> Result<ArchiveSize> {
+        super::admit(database_path, maximum_bytes, "cass index --full --json")
+    }
 
     #[test]
     fn gh494_inline_repair_budget_includes_the_actual_wal_without_mutating_it() {
