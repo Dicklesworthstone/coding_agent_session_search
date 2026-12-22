@@ -23,7 +23,8 @@
     },
     "archive-daily-stats-rebuild": {
       "exit_codes": [
-        5
+        5,
+        9
       ]
     },
     "archive-fts-rebuild": {
@@ -184,6 +185,7 @@
     "io": {
       "exit_codes": [
         1,
+        7,
         9,
         14,
         15,
@@ -448,6 +450,7 @@
     },
     "unknown-agent": {
       "exit_codes": [
+        2,
         3
       ]
     },

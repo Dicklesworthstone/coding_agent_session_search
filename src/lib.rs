@@ -121905,13 +121905,29 @@ fn write_conversation_export(
     database: &Path,
     local_session: Option<&Path>,
     contents: &[u8],
-) -> Result<(), (CliErrorKind, io::Error)> {
-    let mut stage = CliErrorKind::FileCreate;
+) -> Result<(), CliError> {
+    let mut writing = false;
     publish_conversation_export(output, database, local_session, |file| {
-        stage = CliErrorKind::FileWrite;
+        writing = true;
         file.write_all(contents)
     })
-    .map_err(|error| (stage, error))
+    .map_err(|error| {
+        let failure = CliError {
+            code: 9,
+            kind: CliErrorKind::FileCreate.kind_str(),
+            message: format!("Failed to publish export at {}: {error}", output.display()),
+            hint: None,
+            retryable: false,
+        };
+        if writing {
+            return CliError {
+                code: 9,
+                kind: CliErrorKind::FileWrite.kind_str(),
+                ..failure
+            };
+        }
+        failure
+    })
 }
 
 fn publish_conversation_export(
@@ -122292,17 +122308,7 @@ fn run_export(
             &db_path,
             allow_direct_file.then_some(path),
             formatted.as_bytes(),
-        )
-        .map_err(|(kind, error)| CliError {
-            code: 9,
-            kind: kind.kind_str(),
-            message: format!(
-                "Failed to publish export at {}: {error}",
-                out_path.display()
-            ),
-            hint: None,
-            retryable: false,
-        })?;
+        )?;
         announce();
         println!("Exported to: {}", out_path.display());
         return Ok(());
