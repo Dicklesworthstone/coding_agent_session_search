@@ -98,11 +98,16 @@ fn scan_prefix_source(
             "Pi-family source no longer projects its previously published messages"
         );
         let evidence = snapshot.receipt_for(None, None)?;
-        if evidence.partial {
+        // Only unread text at the end is unfinished work. A header alone may
+        // be recent or still held open (a new session, or a subagent stopped
+        // before its first message); a later message changes the file, which
+        // brings the next scan back to it (GH #563).
+        if evidence.committed_bytes < evidence.admitted_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "Pi-family source remains active or unfinished with no complete messages; retry this source",
-            ).into());
+                "Pi-family source has an unfinished tail and no complete messages",
+            )
+            .into());
         }
         // Match FAD's no-message contract: absence of a conversation does not
         // certify source completion or advance the durable source ledger.

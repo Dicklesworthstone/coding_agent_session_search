@@ -47,6 +47,10 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 - **Including a purged agent again restores its history (#618).** Purging an
   agent's archived sessions left its sources marked as read, so after the agent
   was included again, sources that had not changed since were skipped.
+- **A Pi or OMP session without a message no longer fails the run (#563).** A
+  file that held only a session header, such as one left by a subagent stopped
+  before its first message, made `cass index` exit 9 while it was recent or
+  still open. It is now passed over until it has a message.
 
 - **Aider prompts are stored as the user and Aider's own output as system
   messages (k05sp).** The reader had Aider's markers reversed: it stored the

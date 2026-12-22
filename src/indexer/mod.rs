@@ -41906,7 +41906,7 @@ mod mirror_scan_skip_tests {
 
         const HEADER: &str = "{\"type\":\"session\",\"id\":\"test-session\",\"cwd\":\"/work\",\"timestamp\":\"2024-01-01T00:00:00Z\"}\n";
         const MESSAGE: &str = "{\"type\":\"message\",\"id\":\"user\",\"timestamp\":\"2024-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
-        for remote in [false, true] {
+        for (remote, recent) in [(false, false), (true, false), (false, true)] {
             let tmp = TempDir::new()?;
             let sessions = tmp.path().join(".pi/agent/sessions");
             fs::create_dir_all(&sessions)?;
@@ -41914,12 +41914,13 @@ mod mirror_scan_skip_tests {
             let empty = sessions.join("2024-01-01T00-00-00_header-only.jsonl");
             fs::write(&healthy, format!("{HEADER}{MESSAGE}"))?;
             fs::write(&empty, HEADER)?;
-            // Age the sessions past the active-session recent-write window. A
-            // just-written local header-only Pi session is unfinished retry
-            // debt (its first message may still be arriving); this test is
-            // about inactive empty sessions.
-            for path in [&healthy, &empty] {
-                File::open(path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            // Age the sessions past the active-session recent-write window,
+            // except in the last case: a header without a message is no
+            // failure when it was just written either (GH #563).
+            let aged = SystemTime::now() - Duration::from_secs(7200);
+            File::open(&healthy)?.set_modified(aged)?;
+            if !recent {
+                File::open(&empty)?.set_modified(aged)?;
             }
             let root = if remote {
                 ssh_root(&sessions, "css")

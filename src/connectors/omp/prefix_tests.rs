@@ -341,6 +341,44 @@ fn metadata_only_prefix_retains_retry_debt_until_inactive_eof_can_be_read() -> R
     Ok(())
 }
 
+/// GH #563: a session with a header and no message yet has nothing left to
+/// read. It must not fail the scan because it is recent or still held open,
+/// and it must not be certified either: its first message has to be found.
+#[test]
+fn recent_header_without_messages_is_neither_a_failure_nor_a_completion() -> Result<()> {
+    for provider in PROVIDERS {
+        for held in [false, true] {
+            let (_directory, path, ctx) = fixture(provider, &header())?;
+            let writer = held
+                .then(|| OpenOptions::new().append(true).open(&path))
+                .transpose()?;
+            let mut seen = 0;
+            connector(provider).scan_with_source_boundaries(
+                &ctx,
+                &mut SourceScanHooks {
+                    should_scan_source: Some(&mut |_| {
+                        seen += 1;
+                        true
+                    }),
+                    on_source_complete: Some(&mut |_| {
+                        anyhow::bail!("no message cannot certify completion")
+                    }),
+                },
+                &mut |_| anyhow::bail!("a header is not a conversation"),
+            )?;
+            assert_eq!(seen, 1, "the session must have been read");
+            drop(writer);
+            OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(line("a", None, "first message").as_bytes())?;
+            let (conversation, _) = scan_one(provider, &ctx, None)?;
+            assert_eq!(contents(&conversation), ["first message"]);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn exclusions_precede_private_prefix_capture_and_source_callbacks() -> Result<()> {
     const CHILD_ROOT: &str = "CASS_PI_PREFIX_EXCLUSION_ROOT";
