@@ -2141,7 +2141,7 @@ mod tests {
         let mut truncated = r#"{"registration_token":"tiny-title-551""#.to_owned();
         let mut privacy = ExportPrivacy::new(false);
         privacy.redact_text(&mut truncated);
-        assert_eq!(truncated, "[REDACTED]");
+        assert_eq!(truncated, r#"{"registration_token":"[REDACTED]""#);
         assert_eq!(privacy.metadata()["redaction_applied"], true);
         Ok(())
     }

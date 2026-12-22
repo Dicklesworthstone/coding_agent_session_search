@@ -68,7 +68,7 @@ describe("the module", () => {
     for (const file of about.cass_sources) expect(statSync(join(repo, file)).isFile()).toBe(true);
     expect(about.embedder).toEqual({ id: "fnv1a-384", dimension: 384 });
     expect(about.redaction.patterns).toBe(16);
-    expect(about.redaction.fingerprint).toMatch(/^redact-v7:[0-9a-f]{64}$/);
+    expect(about.redaction.fingerprint).toMatch(/^redact-v[78]:[0-9a-f]{64}$/);
     expect(about.target).toBe("wasm32-wasip1");
   });
 

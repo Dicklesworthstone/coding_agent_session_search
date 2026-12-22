@@ -4,7 +4,8 @@
 //! Nothing here re-implements what the page shows. Two kinds of code run:
 //!
 //! - **cass's own source files**, compiled from the repository's `src/` in place through `#[path]`
-//!   (never copied, never edited): `indexer/redact_secrets.rs` with `indexer/memoization.rs`,
+//!   (never copied, never edited): `indexer/redact_secrets.rs` with
+//!   `indexer/redact_secrets/unparsed_json.rs` and `indexer/memoization.rs`,
 //!   `search/canonicalize.rs`, `search/embedder.rs`, `search/hash_embedder.rs` with
 //!   `search/hash_embedder/identity.rs`, and `ui/ranking.rs`.
 //! - **the engines cass links**, from git revisions: franken-agent-detection (the session connectors)

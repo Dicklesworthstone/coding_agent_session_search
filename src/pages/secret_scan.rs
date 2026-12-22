@@ -8,7 +8,7 @@ use crate::indexer::redact_secrets::{
     GENERIC_SECRET_ASSIGNMENT_PATTERN, GITHUB_TOKEN_PATTERN, HTTP_AUTHORIZATION_PATTERN,
     HTTP_COOKIE_PATTERN, JWT_PATTERN, JsonPrivacyEvent, JsonSourceSpan, OPENAI_API_KEY_PATTERN,
     PRIVATE_KEY_BLOCK_PATTERN, SLACK_TOKEN_PATTERN, STRIPE_KEY_PATTERN, URL_USERINFO_PATTERN,
-    inspect_json_content, is_masked_assignment, yaml_secret_spans,
+    inspect_json_content, is_masked_assignment, unparsed_json_holds_credential, yaml_secret_spans,
 };
 use anyhow::{Context, Result, bail};
 use console::{Term, style};
@@ -1235,7 +1235,7 @@ fn scan_json_privacy(
         return;
     }
     let mut coverage = JsonScanCoverage::new(original);
-    let mut ambiguous_reported = false;
+    let mut ambiguous_seen = false;
     let mut pending_fields: Vec<PendingSensitiveField> = Vec::new();
     let mut observe = |event: JsonPrivacyEvent<'_>| {
         if *truncated {
@@ -1337,8 +1337,22 @@ fn scan_json_privacy(
                     }
                 }
             }
-            JsonPrivacyEvent::Ambiguous if !ambiguous_reported => {
-                ambiguous_reported = true;
+            JsonPrivacyEvent::Ambiguous if !ambiguous_seen => {
+                ambiguous_seen = true;
+                // The scan of the original text saw every readable character.
+                // Left are credential fields, and whatever escapes disguise.
+                let mut disguised = false;
+                let holds_credential = unparsed_json_holds_credential(text, &mut |decoded| {
+                    if !disguised {
+                        visit_text_candidates(decoded, location.clone(), ctx, config, |_| {
+                            disguised = true;
+                            false
+                        });
+                    }
+                });
+                if !holds_credential && !disguised {
+                    return;
+                }
                 push_json_finding(
                     "uninspectable_json",
                     "bounded_json_policy",
@@ -4163,6 +4177,19 @@ mod tests {
                     .any(|finding| finding.kind == "uninspectable_json")
             );
             assert!(!serde_json::to_string(&findings)?.contains("7319"));
+        }
+
+        // Without a credential, unreadable JSON is no finding.
+        let denied = SecretScanConfig::from_inputs_with_env(&[], &["walrus".to_owned()], false)?;
+        let disguised = r#"{"note": "w\u0061lrus", "next": [1"#;
+        for (text, config, reported) in [
+            (r#"tool output: {"note":"walrus""#, &config, false),
+            (disguised, &config, false),
+            (disguised, &denied, true),
+        ] {
+            let (findings, _) = scan_json_test_field(text, config);
+            assert_eq!(findings.len(), usize::from(reported), "{text}");
+            assert!(findings.iter().all(|f| f.kind == "uninspectable_json"));
         }
 
         let token = "AKIAIOSFODNN7EXAMPLE";

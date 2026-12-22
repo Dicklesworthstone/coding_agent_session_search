@@ -221,7 +221,7 @@ function bind(instance: WebAssembly.Instance, wasi: WASI): Engine {
   const probe: RedactReply = call("cs_redact", { text: "password: &credential |-\n  sample\npublic: visible" });
   if (
     !probe.fingerprint_matches ||
-    !/^redact-v7:[0-9a-f]{64}$/.test(probe.fingerprint) ||
+    !/^redact-v[78]:[0-9a-f]{64}$/.test(probe.fingerprint) ||
     probe.text !== "password: &credential |-\n  [REDACTED]\npublic: visible" ||
     !probe.spans[0]?.patterns.includes("yaml_block_scalar")
   ) {

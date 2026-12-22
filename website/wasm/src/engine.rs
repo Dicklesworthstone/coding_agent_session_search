@@ -60,6 +60,7 @@ pub const FAD_REV: &str = "42dc7bd00efe967d76c44d952ccd2fd89fed6f14";
 /// cass's own files this module compiles, relative to the repository root.
 pub const CASS_SOURCES: &[&str] = &[
     "src/indexer/redact_secrets.rs",
+    "src/indexer/redact_secrets/unparsed_json.rs",
     "src/indexer/memoization.rs",
     "src/search/canonicalize.rs",
     "src/search/embedder.rs",

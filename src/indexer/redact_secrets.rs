@@ -21,7 +21,11 @@ use regex::{Regex, RegexSet};
 use crate::indexer::memoization::MemoRetentionBudget;
 
 /// Placeholder inserted where a secret was found.
-const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
+
+// The website and one integration test compile this file through `#[path]`.
+#[path = "redact_secrets/unparsed_json.rs"]
+mod unparsed_json;
 
 /// One allowance shared by every production redactor, including Rayon workers
 /// inside a giant conversation. Entry-count overrides cannot multiply this
@@ -500,9 +504,7 @@ pub(crate) fn is_masked_assignment(input: &str, start: usize, end: usize) -> boo
         })
 }
 
-/// Replace strictly overlapping original matches with one marker. Keep only
-/// one pending match per canonical or additional pattern, regardless of input
-/// size; adjacent independent matches retain separate markers.
+/// Replace strictly overlapping original matches with one marker.
 fn apply_match_streams<'a, 'r>(
     input: &'a str,
     matches: &regex::SetMatches,
@@ -511,6 +513,39 @@ fn apply_match_streams<'a, 'r>(
     keep_masked: bool,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
+    let mut output: Option<String> = None;
+    let mut copied_until = 0;
+    visit_match_spans(
+        input,
+        matches,
+        additional_patterns,
+        yaml_blocks,
+        keep_masked,
+        &mut |range| {
+            let output = output.get_or_insert_with(|| String::with_capacity(input.len()));
+            output.push_str(&input[copied_until..range.start]);
+            output.push_str(replacement(&input[range.clone()]));
+            copied_until = range.end;
+        },
+    );
+    let Some(mut output) = output else {
+        return Cow::Borrowed(input);
+    };
+    output.push_str(&input[copied_until..]);
+    Cow::Owned(output)
+}
+
+/// Visit the union of strictly overlapping matches in source order. Keep only
+/// one pending match per canonical or additional pattern, regardless of input
+/// size; adjacent independent matches stay separate.
+fn visit_match_spans<'r>(
+    input: &str,
+    matches: &regex::SetMatches,
+    additional_patterns: impl IntoIterator<Item = &'r Regex>,
+    yaml_blocks: impl Iterator<Item = YamlSecretBlock>,
+    keep_masked: bool,
+    visit: &mut impl FnMut(std::ops::Range<usize>),
+) {
     let mut streams: Vec<_> = additional_patterns
         .into_iter()
         .map(|pattern| (false, pattern.find_iter(input).peekable()))
@@ -523,15 +558,6 @@ fn apply_match_streams<'a, 'r>(
         }))
         .collect();
     let mut yaml = yaml_blocks.peekable();
-    if streams
-        .iter_mut()
-        .all(|(_, stream)| stream.peek().is_none())
-        && yaml.peek().is_none()
-    {
-        return Cow::Borrowed(input);
-    }
-    let mut output = String::with_capacity(input.len());
-    let mut copied_until = 0;
     let mut pending: Option<std::ops::Range<usize>> = None;
 
     loop {
@@ -578,19 +604,12 @@ fn apply_match_streams<'a, 'r>(
             continue;
         }
         if let Some(range) = pending.replace(start..end) {
-            output.push_str(&input[copied_until..range.start]);
-            output.push_str(replacement(&input[range.start..range.end]));
-            copied_until = range.end;
+            visit(range);
         }
     }
-
-    let Some(range) = pending else {
-        return Cow::Borrowed(input);
-    };
-    output.push_str(&input[copied_until..range.start]);
-    output.push_str(replacement(&input[range.start..range.end]));
-    output.push_str(&input[range.end..]);
-    Cow::Owned(output)
+    if let Some(range) = pending {
+        visit(range);
+    }
 }
 
 /// Insert a redacted JSON object entry without discarding an earlier value
@@ -749,53 +768,67 @@ pub(crate) enum JsonPrivacyEvent<'a> {
 
 fn ignore_json_privacy_event(_: JsonPrivacyEvent<'_>) {}
 
-/// Inspect transcript JSON without inferring findings from rewritten output.
-/// Field, duplicate-key, malformed-fragment and encoded-depth decisions come
-/// from the production redactor; callers retain their own reporting policy.
-pub(crate) fn inspect_json_content(input: &str, observe: &mut impl FnMut(JsonPrivacyEvent<'_>)) {
-    let _ = redact_json_string(input, &mut str::to_owned, observe, 0, true);
+/// A policy for plain text, applied below the shared JSON field policy.
+trait TextPolicy {
+    /// Whether [`unparsed_json`] covers everything this policy hides. If not,
+    /// text whose JSON cannot be read safely is hidden in full.
+    const BUILT_IN: bool;
+
+    /// Whether a credential field outside of readable JSON, as in a file shown
+    /// with line numbers, makes the text around it unreadable too.
+    const LOOSE_FIELDS: bool = true;
+
+    fn redact(&mut self, text: &str) -> String;
 }
 
-/// Redact secrets from a JSON value, recursively walking strings.
-///
-/// - String values are redacted without changing their JSON type.
-/// - Objects/arrays and quoted JSON strings encoded as strings use the same
-///   field policy. Unchanged valid strings retain their exact bytes.
-///   JSON objects, arrays and encoded strings inside prose or code fences
-///   receive the same policy. Truncated containers, duplicate keys, parser
-///   refusals and payloads beyond eight encoded layers are hidden. Ordinary
-///   malformed quoted prose and bracketed log labels retain their bytes.
-/// - The original whole-text policy runs before structural interpretation.
-///   If its changes cannot be reconciled exactly with structured redaction,
-///   the containing text is hidden in full rather than risking a secret tail.
-/// - Values under credential-bearing object keys are replaced in full.
-/// - Arrays and objects are walked recursively.
-/// - Numbers, booleans, and null are left untouched.
-pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
-    redact_json_with_text_redactor(value, &mut |input| redact_text(input).into_owned())
+struct Indexed;
+
+impl TextPolicy for Indexed {
+    const BUILT_IN: bool = true;
+
+    fn redact(&mut self, text: &str) -> String {
+        redact_text(text).into_owned()
+    }
 }
 
-/// [`redact_json`] for values read back from the archive or already masked.
-pub fn redact_archived_json(value: &serde_json::Value) -> serde_json::Value {
-    redact_json_with_text_redactor(value, &mut |input| redact_archived_text(input).into_owned())
+struct Archived;
+
+impl TextPolicy for Archived {
+    const BUILT_IN: bool = true;
+
+    fn redact(&mut self, text: &str) -> String {
+        redact_archived_text(text).into_owned()
+    }
 }
 
-/// [`redact_content`] for text read back from the archive or already masked.
-pub(crate) fn redact_archived_content(input: &str) -> String {
-    redact_content_with_text_redactor(input, &mut |text| redact_archived_text(text).into_owned())
+struct Memoized<'a>(&'a mut MemoizingRedactor);
+
+impl TextPolicy for Memoized<'_> {
+    const BUILT_IN: bool = true;
+
+    fn redact(&mut self, text: &str) -> String {
+        self.0.redact_text(text)
+    }
 }
 
-/// Redact transcript text with the same credential-field and encoded-JSON
-/// policy as metadata, without wrapping the input in a temporary JSON value.
-pub(crate) fn redact_content(input: &str) -> String {
-    redact_content_with_text_redactor(input, &mut |text| redact_text(text).into_owned())
+struct Custom<'a, F>(&'a mut F);
+
+impl<F: FnMut(&str) -> String> TextPolicy for Custom<'_, F> {
+    const BUILT_IN: bool = false;
+
+    fn redact(&mut self, text: &str) -> String {
+        (self.0)(text)
+    }
 }
 
-/// Reproduce v0.12.0 on private parser scratch space for digest verification
-/// only. This older projection lacks YAML block protection and must never be
-/// displayed or persisted.
-pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
-    *content = redact_content_with_text_redactor(content, &mut |text| {
+/// What v0.12.0 did, which had no rule for YAML block scalars or loose fields.
+struct Version012;
+
+impl TextPolicy for Version012 {
+    const BUILT_IN: bool = false;
+    const LOOSE_FIELDS: bool = false;
+
+    fn redact(&mut self, text: &str) -> String {
         apply_match_streams(
             text,
             &SECRET_REGEX_SET.matches(text),
@@ -805,7 +838,70 @@ pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
             &mut |_| REDACTED,
         )
         .into_owned()
-    });
+    }
+}
+
+/// Report JSON that cannot be read safely. `None` leaves it to [`unparsed_json`].
+fn unreadable<P: TextPolicy>(observe: &mut impl FnMut(JsonPrivacyEvent<'_>)) -> Option<String> {
+    observe(JsonPrivacyEvent::Ambiguous);
+    (!P::BUILT_IN).then(|| REDACTED.to_owned())
+}
+
+/// Whether masking would still hide something in text whose JSON cannot be
+/// read. `decoded` receives its escaped parts with their escapes resolved.
+pub(crate) fn unparsed_json_holds_credential(text: &str, decoded: &mut dyn FnMut(&str)) -> bool {
+    unparsed_json::holds_credential(text, decoded)
+}
+
+/// Inspect transcript JSON without inferring findings from rewritten output.
+/// Field, duplicate-key, malformed-fragment and encoded-depth decisions come
+/// from the production redactor; callers retain their own reporting policy.
+pub(crate) fn inspect_json_content(input: &str, observe: &mut impl FnMut(JsonPrivacyEvent<'_>)) {
+    let _ = redact_json_string(input, &mut Custom(&mut str::to_owned), observe, 0, true);
+}
+
+/// Redact secrets from a JSON value, recursively walking strings.
+///
+/// - String values are redacted without changing their JSON type.
+/// - Objects/arrays and quoted JSON strings encoded as strings use the same
+///   field policy. Unchanged valid strings retain their exact bytes.
+///   JSON objects, arrays and encoded strings inside prose or code fences
+///   receive the same policy. Ordinary malformed quoted prose and bracketed
+///   log labels retain their bytes.
+/// - The original whole-text policy runs before structural interpretation.
+/// - Text with truncated containers, duplicate keys, parser refusals or more
+///   than eight encoded layers, text with a credential field outside of any
+///   readable container, and text where both policies change different parts,
+///   is masked character by character: credential fields and tokens are hidden,
+///   everything else stays. A caller's own policy hides it in full.
+/// - Values under credential-bearing object keys are replaced in full.
+/// - Arrays and objects are walked recursively.
+/// - Numbers, booleans, and null are left untouched.
+pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
+    redact_json_with_policy(value, &mut Indexed)
+}
+
+/// [`redact_json`] for values read back from the archive or already masked.
+pub fn redact_archived_json(value: &serde_json::Value) -> serde_json::Value {
+    redact_json_with_policy(value, &mut Archived)
+}
+
+/// [`redact_content`] for text read back from the archive or already masked.
+pub(crate) fn redact_archived_content(input: &str) -> String {
+    redact_content_with_policy(input, &mut Archived)
+}
+
+/// Redact transcript text with the same credential-field and encoded-JSON
+/// policy as metadata, without wrapping the input in a temporary JSON value.
+pub(crate) fn redact_content(input: &str) -> String {
+    redact_content_with_policy(input, &mut Indexed)
+}
+
+/// Reproduce v0.12.0 on private scratch text, only to recognize what that
+/// release stored. This older projection lacks YAML block protection and must
+/// never be displayed or persisted.
+pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
+    *content = redact_content_with_policy(content, &mut Version012);
 }
 
 /// Older archives can predate the current rules. Recheck display text
@@ -832,13 +928,11 @@ pub(crate) fn redact_content_with_text_redactor(
     input: &str,
     redact_plain_text: &mut impl FnMut(&str) -> String,
 ) -> String {
-    redact_json_string(
-        input,
-        redact_plain_text,
-        &mut ignore_json_privacy_event,
-        0,
-        false,
-    )
+    redact_content_with_policy(input, &mut Custom(redact_plain_text))
+}
+
+fn redact_content_with_policy(input: &str, policy: &mut impl TextPolicy) -> String {
+    redact_json_string(input, policy, &mut ignore_json_privacy_event, 0, false)
 }
 
 /// Inspect original JSON keys and encoded values before applying a text policy.
@@ -848,9 +942,16 @@ pub(crate) fn redact_json_with_text_redactor(
     value: &serde_json::Value,
     redact_plain_text: &mut impl FnMut(&str) -> String,
 ) -> serde_json::Value {
+    redact_json_with_policy(value, &mut Custom(redact_plain_text))
+}
+
+fn redact_json_with_policy(
+    value: &serde_json::Value,
+    policy: &mut impl TextPolicy,
+) -> serde_json::Value {
     redact_json_with(
         value,
-        redact_plain_text,
+        policy,
         &mut ignore_json_privacy_event,
         0,
         None,
@@ -861,7 +962,7 @@ pub(crate) fn redact_json_with_text_redactor(
 
 fn redact_json_with(
     value: &serde_json::Value,
-    redact_plain_text: &mut impl FnMut(&str) -> String,
+    policy: &mut impl TextPolicy,
     observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
     source_span: Option<JsonSourceSpan>,
@@ -877,7 +978,7 @@ fn redact_json_with(
             });
             serde_json::Value::String(redact_json_string(
                 input,
-                redact_plain_text,
+                policy,
                 observe,
                 embedded_layers,
                 inspect_sensitive_values,
@@ -888,7 +989,7 @@ fn redact_json_with(
                 .map(|value| {
                     redact_json_with(
                         value,
-                        redact_plain_text,
+                        policy,
                         observe,
                         embedded_layers,
                         source_span,
@@ -907,7 +1008,7 @@ fn redact_json_with(
                     layer: embedded_layers,
                     source_span,
                 });
-                let redacted_key = redact_plain_text(key);
+                let redacted_key = policy.redact(key);
                 let sensitive = is_sensitive_json_field(key)
                     || (key == "value" && sensitive_record_value(obj, cookie_entry));
                 let nested_cookies = key.eq_ignore_ascii_case("cookies") && value.is_array();
@@ -924,17 +1025,12 @@ fn redact_json_with(
                         // initial text event has already been represented by
                         // SensitiveField; inspect only its embedded layers.
                         if let serde_json::Value::String(text) = value {
-                            let _ = redact_json_string(
-                                text,
-                                redact_plain_text,
-                                observe,
-                                embedded_layers,
-                                true,
-                            );
+                            let _ =
+                                redact_json_string(text, policy, observe, embedded_layers, true);
                         } else {
                             let _ = redact_json_with(
                                 value,
-                                redact_plain_text,
+                                policy,
                                 observe,
                                 embedded_layers,
                                 source_span,
@@ -948,7 +1044,7 @@ fn redact_json_with(
                 } else {
                     redact_json_with(
                         value,
-                        redact_plain_text,
+                        policy,
                         observe,
                         embedded_layers,
                         source_span,
@@ -969,9 +1065,9 @@ fn redact_json_with(
     }
 }
 
-fn redact_json_string(
+fn redact_json_string<P: TextPolicy>(
     input: &str,
-    redact_plain_text: &mut impl FnMut(&str) -> String,
+    policy: &mut P,
     observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
     inspect_sensitive_values: bool,
@@ -979,7 +1075,7 @@ fn redact_json_string(
     // Capture the original whole-string obligation before decoding or
     // replacing a fragment can hide a credential prefix or custom policy.
     // This is also the only callback on the ordinary no-JSON fast path.
-    let original_plain = redact_plain_text(input);
+    let original_plain = policy.redact(input);
     if !input.contains(['{', '[', '"']) {
         return original_plain;
     }
@@ -990,7 +1086,7 @@ fn redact_json_string(
     {
         redact_complete_json(
             input,
-            redact_plain_text,
+            policy,
             observe,
             embedded_layers,
             keys,
@@ -1003,11 +1099,14 @@ fn redact_json_string(
     } else {
         redact_mixed_json_fragments(
             input,
-            redact_plain_text,
+            policy,
             observe,
             embedded_layers,
             inspect_sensitive_values,
         )
+    };
+    let Some(structured) = structured else {
+        return unparsed_json::mask(input);
     };
     if original_plain == input {
         return structured;
@@ -1015,48 +1114,47 @@ fn redact_json_string(
     if structured == input {
         return original_plain;
     }
-    let combined = redact_plain_text(&structured);
+    let combined = policy.redact(&structured);
     if combined == original_plain {
         return combined;
     }
     // The two policies changed different representations. Without original
-    // span proof, hide the containing text instead of retaining an uncertain
-    // suffix. This also protects custom policies across JSON/prose boundaries.
-    observe(JsonPrivacyEvent::Ambiguous);
-    REDACTED.to_owned()
+    // span proof, a caller's policy hides the containing text instead of
+    // retaining an uncertain suffix, also across JSON/prose boundaries.
+    unreadable::<P>(observe).unwrap_or_else(|| unparsed_json::mask(input))
 }
 
-fn redact_complete_json(
+/// `None` leaves unreadable JSON to [`unparsed_json`].
+fn redact_complete_json<P: TextPolicy>(
     input: &str,
-    redact_plain_text: &mut impl FnMut(&str) -> String,
+    policy: &mut P,
     observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
     keys: EmbeddedJsonKeyCheck,
     source_span: JsonSourceSpan,
     inspect_sensitive_values: bool,
-) -> String {
+) -> Option<String> {
     if keys.0 || embedded_layers >= MAX_EMBEDDED_JSON_LAYERS {
-        observe(JsonPrivacyEvent::Ambiguous);
-        return REDACTED.to_owned();
+        return unreadable::<P>(observe);
     }
     let Ok(embedded) = serde_json::from_str::<serde_json::Value>(input.trim()) else {
-        observe(JsonPrivacyEvent::Ambiguous);
-        return REDACTED.to_owned();
+        return unreadable::<P>(observe);
     };
     let redacted = redact_json_with(
         &embedded,
-        redact_plain_text,
+        policy,
         observe,
         embedded_layers + 1,
         Some(source_span),
         inspect_sensitive_values,
         false,
     );
-    if redacted != embedded {
-        return redacted.to_string();
-    }
     // Do not reformat clean tool output or falsely report that it changed.
-    input.to_owned()
+    Some(if redacted == embedded {
+        input.to_owned()
+    } else {
+        redacted.to_string()
+    })
 }
 
 /// Admit JSON-looking containers without treating log labels or source-code
@@ -1175,14 +1273,22 @@ fn json_fragment_end(input: &str, start: usize) -> (usize, bool) {
 /// closing quote is reconsidered once. Escaped quotes are never retry points;
 /// each intervening byte range is scanned a bounded number of times. No span
 /// list grows with input size. Decoding retains serde's nesting limit and the
-/// same eight-layer encoded-string limit as whole JSON.
-fn redact_mixed_json_fragments(
+/// same eight-layer encoded-string limit as whole JSON. `None` leaves the whole
+/// input to [`unparsed_json`].
+fn redact_mixed_json_fragments<P: TextPolicy>(
     input: &str,
-    redact_plain_text: &mut impl FnMut(&str) -> String,
+    policy: &mut P,
     observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
     inspect_sensitive_values: bool,
-) -> String {
+) -> Option<String> {
+    // Text that was masked before still names such fields, with nothing to hide.
+    let has_loose_credential = std::cell::LazyCell::new(|| {
+        P::BUILT_IN || unparsed_json::holds_credential(input, &mut |_| {})
+    });
+    if P::LOOSE_FIELDS && unparsed_json::begins_inside_a_name(input) && *has_loose_credential {
+        return unreadable::<P>(observe);
+    }
     let mut cursor = 0;
     let mut copied_until = 0;
     let mut output: Option<String> = None;
@@ -1212,6 +1318,14 @@ fn redact_mixed_json_fragments(
         cursor = end;
         let fragment = &input[start..end];
         let quoted = input.as_bytes()[start] == b'"';
+        if P::LOOSE_FIELDS
+            && quoted
+            && complete
+            && unparsed_json::names_a_credential(input, start, end)
+            && *has_loose_credential
+        {
+            return unreadable::<P>(observe);
+        }
         // A prose quote can end on a JSON object's first key quote: "{" is a
         // complete string, but consuming it would hide the object's opener.
         // Resume at that inner container, never at every intervening quote.
@@ -1221,18 +1335,19 @@ fn redact_mixed_json_fragments(
                 // ambiguous result, not its decoded fields, is observable.
                 if redact_complete_json(
                     fragment,
-                    redact_plain_text,
+                    policy,
                     &mut ignore_json_privacy_event,
                     embedded_layers,
                     keys,
                     JsonSourceSpan { start, end },
                     false,
-                ) != fragment
+                )
+                .as_deref()
+                    != Some(fragment)
                 {
                     // Decoding this overlapping prose quote also revealed a
                     // secret. Its two interpretations cannot be spliced safely.
-                    observe(JsonPrivacyEvent::Ambiguous);
-                    return REDACTED.to_owned();
+                    return unreadable::<P>(observe);
                 }
             } else if input[start + 1..end]
                 .match_indices('{')
@@ -1240,9 +1355,8 @@ fn redact_mixed_json_fragments(
             {
                 // A malformed literal can contain a harmless raw array before
                 // an encoded object. Rerouting to the array would abandon the
-                // object's escaped keys, so hide this ambiguous containing text.
-                observe(JsonPrivacyEvent::Ambiguous);
-                return REDACTED.to_owned();
+                // object's escaped keys.
+                return unreadable::<P>(observe);
             }
             cursor = inner;
             continue;
@@ -1250,13 +1364,13 @@ fn redact_mixed_json_fragments(
         let protected = match serde_json::from_str::<EmbeddedJsonKeyCheck>(fragment) {
             Ok(keys) => redact_complete_json(
                 fragment,
-                redact_plain_text,
+                policy,
                 observe,
                 embedded_layers,
                 keys,
                 JsonSourceSpan { start, end },
                 inspect_sensitive_values,
-            ),
+            )?,
             Err(_) if quoted && quoted_container_start(input, start + 1, end, true).is_none() => {
                 // Windows paths and ordinary quoted prose need not be JSON
                 // strings. Without an actual (possibly encoded) container
@@ -1272,10 +1386,7 @@ fn redact_mixed_json_fragments(
                 // fields or encoded strings. Keep its exact original bytes.
                 continue;
             }
-            Err(_) => {
-                observe(JsonPrivacyEvent::Ambiguous);
-                REDACTED.to_owned()
-            }
+            Err(_) => unreadable::<P>(observe)?,
         };
         if protected != fragment {
             if quoted
@@ -1285,8 +1396,7 @@ fn redact_mixed_json_fragments(
             {
                 // A changed decoded literal overlaps another possible encoded
                 // container. Neither interpretation may expose the other.
-                observe(JsonPrivacyEvent::Ambiguous);
-                return REDACTED.to_owned();
+                return unreadable::<P>(observe);
             }
             let buffer = output.get_or_insert_with(|| String::with_capacity(input.len()));
             buffer.push_str(&input[copied_until..start]);
@@ -1296,13 +1406,13 @@ fn redact_mixed_json_fragments(
             cursor = end - 1;
         }
     }
-    match output {
+    Some(match output {
         Some(mut output) => {
             output.push_str(&input[copied_until..]);
             output
         }
         None => input.to_owned(),
-    }
+    })
 }
 
 #[doc(hidden)]
@@ -1369,11 +1479,12 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v7:<blake3-hex>` where the hash covers
+/// The fingerprint is `redact-v8:<blake3-hex>` where the hash covers
 /// every credential and YAML-header pattern source string concatenated with
-/// NUL separators and the replacement marker. The `v7` epoch also covers
+/// NUL separators and the replacement marker. The epoch also covers
 /// indentation-aware YAML block scalars, credential labels paired with a
-/// sibling value, and cookies stored as name/value records.
+/// sibling value, cookies stored as name/value records, and since `v8` the
+/// masking of text whose JSON cannot be read.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> =
@@ -1392,7 +1503,7 @@ pub(crate) fn fingerprint_for_patterns<'a>(patterns: impl IntoIterator<Item = &'
     hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
     hasher.update(&[0]);
     hasher.update(REDACTED.as_bytes());
-    format!("redact-v7:{}", hasher.finalize().to_hex())
+    format!("redact-v8:{}", hasher.finalize().to_hex())
 }
 
 /// Content-addressed memoizing redactor for the ingestion hot path.
@@ -1686,7 +1797,7 @@ impl MemoizingRedactor {
     /// Structured transcript text keeps the same field policy as metadata;
     /// only the plain-text leaves participate in the existing bounded cache.
     pub(crate) fn redact_content(&mut self, input: &str) -> String {
-        redact_content_with_text_redactor(input, &mut |text| self.redact_text(text))
+        redact_content_with_policy(input, &mut Memoized(self))
     }
 
     /// Memoized counterpart to the shared JSON redactor. Field semantics and
@@ -1694,7 +1805,7 @@ impl MemoizingRedactor {
     /// values and object keys are memoized independently.
     /// Arrays and objects themselves are not cached.
     pub(crate) fn redact_json(&mut self, value: &serde_json::Value) -> serde_json::Value {
-        redact_json_with_text_redactor(value, &mut |input| self.redact_text(input))
+        redact_json_with_policy(value, &mut Memoized(self))
     }
 
     fn key_for(&self, input: &str) -> crate::indexer::memoization::MemoKey {
@@ -2900,8 +3011,8 @@ mod tests {
         assert_eq!(redact_content(assignment), REDACTED);
         assert_eq!(memo.redact_content(assignment), REDACTED);
         let encoded_assignment = serde_json::to_string(assignment)?;
-        assert_eq!(redact_content(&encoded_assignment), REDACTED);
-        assert_eq!(memo.redact_content(&encoded_assignment), REDACTED);
+        assert_eq!(redact_content(&encoded_assignment), r#""[REDACTED]""#);
+        assert_eq!(memo.redact_content(&encoded_assignment), r#""[REDACTED]""#);
         Ok(())
     }
 
@@ -2914,13 +3025,15 @@ mod tests {
             r#""end":"-----END PRIVATE KEY-----","safe":42}"#,
         );
         assert!(!redact_text(input).contains("synthetic-private-body"));
-        assert_eq!(redact_content(input), REDACTED);
+        let expected = r#"{"head":"[REDACTED]","safe":42}"#;
+        assert_eq!(redact_content(input), expected);
         let mut memo = MemoizingRedactor::with_capacity(8);
-        assert_eq!(memo.redact_content(input), REDACTED);
-        assert_eq!(memo.redact_content(input), REDACTED);
+        assert_eq!(memo.redact_content(input), expected);
+        assert_eq!(memo.redact_content(input), expected);
         let encoded = serde_json::to_string(input)?;
-        assert_eq!(redact_content(&encoded), REDACTED);
-        assert_eq!(memo.redact_content(&encoded), REDACTED);
+        let expected = serde_json::to_string(expected)?;
+        assert_eq!(redact_content(&encoded), expected);
+        assert_eq!(memo.redact_content(&encoded), expected);
 
         let single_field = json!({
             "key": "-----BEGIN PRIVATE KEY-----\nsynthetic-private-body\n-----END PRIVATE KEY-----",
@@ -2944,8 +3057,9 @@ mod tests {
 
         let with_field_secret =
             r#"{"s":"password=\u0061\u0062, SAFE","registration_token":"tiny"}"#;
-        assert_eq!(redact_content(with_field_secret), REDACTED);
-        assert_eq!(memo.redact_content(with_field_secret), REDACTED);
+        let expected = r#"{"s":"[REDACTED], SAFE","registration_token":"[REDACTED]"}"#;
+        assert_eq!(redact_content(with_field_secret), expected);
+        assert_eq!(memo.redact_content(with_field_secret), expected);
     }
 
     #[test]
@@ -3005,9 +3119,13 @@ mod tests {
         ]);
         let input = json!({"content": json!({"output": details.to_string()}).to_string()});
         // The original unquoted assignment match consumes an encoded closing
-        // quote. A field-by-field rewrite cannot prove that original span was
-        // preserved, so this containing encoded payload is hidden in full.
-        let expected = json!({"content": REDACTED});
+        // quote, so a field-by-field rewrite cannot prove that its span was
+        // preserved. Masking the characters leaves that quote in place.
+        let masked = json!([
+            {"registration_token": REDACTED, "detail": REDACTED},
+            {"detail": REDACTED}
+        ]);
+        let expected = json!({"content": json!({"output": masked.to_string()}).to_string()});
         assert_eq!(redact_json(&input), expected);
         let mut memo = MemoizingRedactor::with_capacity(16);
         assert_eq!(memo.redact_json(&input), expected);
@@ -3145,7 +3263,7 @@ mod tests {
     }
 
     #[test]
-    fn gh551_mixed_text_malformed_and_deep_json_fails_closed() {
+    fn gh551_mixed_text_malformed_and_deep_json_hides_only_credentials() {
         let deep = format!(
             "{}{}{}",
             "[".repeat(130),
@@ -3160,10 +3278,10 @@ mod tests {
             r#"{"registration_token":"synthetic-hidden","text":"\uD800"}"#,
         ] {
             let input = format!("result: {fragment}\nfinished");
-            let expected = "result: [REDACTED]\nfinished";
+            let expected = input.replace("synthetic-hidden", REDACTED);
             assert_eq!(redact_content(&input), expected, "{input}");
             assert_eq!(memo.redact_content(&input), expected);
-            assert_eq!(redact_content(expected), expected);
+            assert_eq!(redact_content(&expected), expected);
         }
         for fragment in [
             deep.as_str(),
@@ -3176,7 +3294,7 @@ mod tests {
             r#""{\"registration_token\":\"synthetic-hidden\""#,
         ] {
             let input = format!("result: {fragment}");
-            let expected = "result: [REDACTED]";
+            let expected = input.replace("synthetic-hidden", REDACTED);
             assert_eq!(redact_content(&input), expected, "{input}");
             assert_eq!(memo.redact_content(&input), expected);
         }
@@ -3215,20 +3333,29 @@ mod tests {
     #[test]
     fn gh551_mixed_text_preserves_original_and_custom_cross_boundary_protection() {
         let mut memo = MemoizingRedactor::with_capacity(8);
-        for input in [
-            concat!(
-                "-----BEGIN PRIVATE KEY-----\n",
-                "{\"registration_token\":\"tiny\",\"note\":\"PUBLICISH\"}\n",
-                "synthetic-private-tail\n-----END PRIVATE KEY-----",
+        for (input, expected) in [
+            (
+                concat!(
+                    "-----BEGIN PRIVATE KEY-----\n",
+                    "{\"registration_token\":\"tiny\",\"note\":\"PUBLICISH\"}\n",
+                    "synthetic-private-tail\n-----END PRIVATE KEY-----",
+                ),
+                REDACTED,
             ),
-            concat!(
-                "log: {\"note\":\"-----BEGIN PRIVATE KEY-----\"}\n",
-                "synthetic-private-tail\n-----END PRIVATE KEY-----",
+            (
+                concat!(
+                    "log: {\"note\":\"-----BEGIN PRIVATE KEY-----\"}\n",
+                    "synthetic-private-tail\n-----END PRIVATE KEY-----",
+                ),
+                r#"log: {"note":"[REDACTED]"#,
             ),
-            r#"log: "\u0073k-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij {"pin":12}"#,
+            (
+                r#"log: "\u0073k-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij {"pin":12}"#,
+                r#"log: "[REDACTED] {"pin":"[REDACTED]"}"#,
+            ),
         ] {
             let output = redact_content(input);
-            assert_eq!(output, REDACTED, "{input}");
+            assert_eq!(output, expected, "{input}");
             assert_eq!(memo.redact_content(input), output);
             assert_eq!(redact_json(&json!(input)), json!(output));
         }
@@ -3306,8 +3433,9 @@ mod tests {
             r#"prefix "bad \q [1] {\"registration_token\":\"tiny\"}" suffix"#,
             r#"prefix "bad \q [1] {\"registration_token\":\"tiny\"}"#,
         ] {
-            assert_eq!(redact_content(input), REDACTED);
-            assert_eq!(redact_json(&json!(input)), json!(REDACTED));
+            let expected = input.replace("tiny", REDACTED);
+            assert_eq!(redact_content(input), expected);
+            assert_eq!(redact_json(&json!(input)), json!(expected));
         }
         Ok(())
     }
@@ -3330,18 +3458,36 @@ mod tests {
             "[".repeat(16_384),
             r#"{"pin":"synthetic-hidden"}"#,
         );
-        assert_eq!(redact_content(&input), "before [REDACTED]");
+        assert_eq!(
+            redact_content(&input),
+            input.replace("synthetic-hidden", REDACTED)
+        );
     }
 
     #[test]
     fn gh551_json_prefix_admission_separates_structured_data_from_prose() {
         let mut memo = MemoizingRedactor::with_capacity(8);
         for (input, expected) in [
-            (r#"{"note": DB_PASSWORD=synthetic-assignment }"#, REDACTED),
-            (r#"[null, {"registration_token":"tiny"}, ]"#, REDACTED),
-            (r#"{"registration_token":"tiny""#, REDACTED),
-            (r#"[{"passphrase":"tiny"}"#, REDACTED),
-            (r#"{"registration_token":"tiny"#, REDACTED),
+            (
+                r#"{"note": DB_PASSWORD=synthetic-assignment }"#,
+                r#"{"note": [REDACTED] }"#,
+            ),
+            (
+                r#"[null, {"registration_token":"tiny"}, ]"#,
+                r#"[null, {"registration_token":"[REDACTED]"}, ]"#,
+            ),
+            (
+                r#"{"registration_token":"tiny""#,
+                r#"{"registration_token":"[REDACTED]""#,
+            ),
+            (
+                r#"[{"passphrase":"tiny"}"#,
+                r#"[{"passphrase":"[REDACTED]"}"#,
+            ),
+            (
+                r#"{"registration_token":"tiny"#,
+                r#"{"registration_token":"[REDACTED]"#,
+            ),
             ("{not valid JSON}", "{not valid JSON}"),
             ("[not valid JSON]", "[not valid JSON]"),
             ("[unfinished", "[unfinished"),
@@ -3374,7 +3520,7 @@ mod tests {
             r#"{"registration_token":"tiny","broken":[}"#.to_owned(),
         ] {
             let value = json!(input);
-            let expected = json!(REDACTED);
+            let expected = json!(input.replace("tiny", REDACTED));
             assert_eq!(redact_json(&value), expected);
             assert_eq!(memo.redact_json(&value), expected);
             assert_eq!(memo.redact_json(&value), expected);
@@ -3383,7 +3529,7 @@ mod tests {
     }
 
     #[test]
-    fn gh551_duplicate_keys_fail_closed_at_every_object_depth() {
+    fn gh551_duplicate_keys_hide_only_credentials_at_every_object_depth() {
         let mut memo = MemoizingRedactor::with_capacity(8);
         for input in [
             r#"{"registration_token":"synthetic-hidden","registration_token":null}"#,
@@ -3393,7 +3539,7 @@ mod tests {
             r#"{"safe":1,"safe":2}"#,
         ] {
             let value = json!(input);
-            let expected = json!(REDACTED);
+            let expected = json!(input.replace("synthetic-hidden", REDACTED));
             assert_eq!(redact_json(&value), expected);
             assert_eq!(memo.redact_json(&value), expected);
             assert_eq!(memo.redact_json(&value), expected);
@@ -3427,14 +3573,10 @@ mod tests {
                     .ok_or("encoded child missing")?
                     .to_owned();
             }
-            if wrappers == MAX_EMBEDDED_JSON_LAYERS {
-                assert_eq!(decoded, REDACTED, "over-depth payload must be hidden");
-            } else {
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&decoded)?,
-                    json!({"registration_token": REDACTED})
-                );
-            }
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&decoded)?,
+                json!({"registration_token": REDACTED})
+            );
         }
         Ok(())
     }
@@ -3599,17 +3741,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v7:<hex>`) guards against an
+    /// fingerprint structure (`redact-v8:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v7:"),
+            fingerprint.starts_with("redact-v8:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v7:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v8:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -3781,7 +3923,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v7:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v8:"));
         }
     }
 
@@ -4279,6 +4421,30 @@ mod tests {
         let protected = redact_content(&input);
         assert!(!protected.contains("7319"));
         assert!(protected.contains("public tail"));
+    }
+
+    #[test]
+    fn credential_fields_outside_of_readable_json_are_covered() {
+        let text = "  1\t{\n  2\t  \"note\": \"walrus\",\n  3\t  \"password\": \"tiny\"\n  4\t}\n";
+        let masked = text.replace("tiny", REDACTED);
+        assert_eq!(redact_content(text), masked);
+        assert_eq!(redact_content(&masked), masked);
+        // A caller's own policy hides such text in full, unless nothing in it
+        // is left to hide, and an inspection reports it.
+        let mut own_policy = str::to_owned;
+        for (input, expected) in [(text, REDACTED), (masked.as_str(), masked.as_str())] {
+            let output = redact_content_with_text_redactor(input, &mut own_policy);
+            assert_eq!(output, expected);
+            let mut refused = false;
+            inspect_json_content(input, &mut |event| {
+                refused |= matches!(event, JsonPrivacyEvent::Ambiguous);
+            });
+            assert_eq!(refused, input == text);
+        }
+        // v0.12.0 stored it as it was, and the proof for its rows says so.
+        let mut released = text.to_owned();
+        project_v012_for_archive_proof(&mut released);
+        assert_eq!(released, text);
     }
 
     #[test]

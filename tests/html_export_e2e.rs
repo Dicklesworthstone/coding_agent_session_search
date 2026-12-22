@@ -965,14 +965,13 @@ fn gh551_truncated_json_tool_results_keep_export_privacy() -> Result<(), Box<dyn
                         messages[1]["message"]["content"][0]["id"],
                         "call-551-truncated"
                     );
-                    assert_eq!(
-                        messages[2]["message"]["content"][0]["content"].as_str(),
-                        Some(if include_secrets {
-                            payload.as_str()
-                        } else {
-                            "[REDACTED]"
-                        })
-                    );
+                    // Only the credential is hidden, not the rest of the result.
+                    let expected = if include_secrets {
+                        payload.clone()
+                    } else {
+                        payload.replace(EXPORT_PRIVACY_SECRET, "[REDACTED]")
+                    };
+                    assert_eq!(messages[2]["message"]["content"][0]["content"], expected);
                 }
             }
             let (receipt, html) =

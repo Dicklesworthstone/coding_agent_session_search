@@ -31,6 +31,7 @@ const optimized = join(staging, "optimized.wasm");
 /** The cass sources the bridge compiles in place (lib.rs `#[path]` modules), for the freshness check. */
 const cassSources = [
   "src/indexer/redact_secrets.rs",
+  "src/indexer/redact_secrets/unparsed_json.rs",
   "src/indexer/memoization.rs",
   "src/search/canonicalize.rs",
   "src/search/embedder.rs",
