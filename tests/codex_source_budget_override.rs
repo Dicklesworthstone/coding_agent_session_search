@@ -49,6 +49,7 @@ mod budget_override {
     const POLICY: &str = "CASS_CODEX_MAX_SOURCE_BYTES";
     const CHILD_ROOT: &str = "CASS_TEST_CODEX_BUDGET_ROOT";
     const CHILD_CASE: &str = "CASS_TEST_CODEX_BUDGET_CASE";
+    const UNFINISHED_TAIL: &[u8] = b"{\"type\":";
 
     fn paths(root: &Path) -> [PathBuf; 3] {
         ["a", "b", "c"].map(|name| {
@@ -643,10 +644,14 @@ mod budget_override {
             );
             let before = receipt(&paths[1])?;
             let mut completed = Vec::new();
+            let mut finished = Vec::new();
             let mut complete = |done: &SourceCompletion| {
                 // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
                 assert_eq!(done.conversations_emitted, 1);
                 completed.push(done.source.source_path.clone());
+                if done.source.size_bytes.is_some() {
+                    finished.push(done.source.source_path.clone());
+                }
                 Ok(())
             };
             let mut hooks = SourceScanHooks {
@@ -663,7 +668,11 @@ mod budget_override {
                     Ok(())
                 });
             let emitted: Vec<_> = delivered.iter().map(|c| c.source_path.clone()).collect();
-            if case == "allowed" {
+            // Where a file can be identified while it is written, a session
+            // whose last line is unfinished delivers its complete lines at
+            // once. Elsewhere it is withheld whole.
+            let delivers_prefix = case == "unfinished" && cfg!(unix);
+            if case == "allowed" || delivers_prefix {
                 result?;
                 // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
                 assert_eq!(emitted, paths);
@@ -705,6 +714,20 @@ mod budget_override {
                     tool.content.contains("budgettoolneedle"),
                     "enrichment must run past the old cap"
                 );
+                // The unfinished session must be read again, so it may never
+                // be recorded as finished. The settled one is.
+                // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
+                assert_eq!(finished.contains(&paths[1]), !delivers_prefix);
+                if delivers_prefix {
+                    let evidence = &large.metadata["cass"]["codex_stable_prefix"];
+                    // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
+                    assert_eq!(evidence["admitted_bytes"], before.1);
+                    // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
+                    assert_eq!(
+                        evidence["committed_bytes"],
+                        before.1 - UNFINISHED_TAIL.len() as u64
+                    );
+                }
             } else if case == "sink-failure" {
                 // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.
                 assert_eq!(emitted, [paths[0].clone()]);
@@ -741,6 +764,11 @@ mod budget_override {
         let root = tempfile::tempdir()?;
         let (_, paths) = fixture(root.path())?;
         grow_modern_rollout(&paths[1])?;
+        // A session written moments ago still counts as active.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&paths[1])?
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))?;
         let before = receipt(&paths[1])?;
         let exact_limit = before.1.to_string();
         let test = "large_jsonl_budget_preserves_history_and_failure_boundaries";
@@ -752,7 +780,7 @@ mod budget_override {
         fs::OpenOptions::new()
             .append(true)
             .open(&paths[1])?
-            .write_all(b"{\"type\":")?;
+            .write_all(UNFINISHED_TAIL)?;
         let unfinished = receipt(&paths[1])?;
         run_child(root.path(), test, "unfinished", Some("536870912"))?;
         // ubs:ignore[rust.panic.assert-macros] -- Intentional test assertion.

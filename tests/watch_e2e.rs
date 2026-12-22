@@ -290,8 +290,12 @@ mod deferred_watch_sources {
     fn snapshot_mirror(data: &Path) -> Vec<(std::path::PathBuf, Vec<u8>, std::time::SystemTime)> {
         let root = data.join("raw-mirror/v1");
         let mut paths = vec![root.join(".usage-generation")];
-        for directory in ["manifests", "capture-cache", "blobs"] {
-            for entry in walkdir::WalkDir::new(root.join(directory)) {
+        let mut directories = vec![root.join("manifests"), root.join("blobs")];
+        // Only a whole-file capture leaves a source cache. The verified prefix
+        // of a Codex or Claude Code session is proved by its own receipt.
+        directories.extend(Some(root.join("capture-cache")).filter(|cache| cache.exists()));
+        for directory in directories {
+            for entry in walkdir::WalkDir::new(directory) {
                 let entry = entry.expect("enumerate preserved mirror files");
                 if entry.file_type().is_file() {
                     paths.push(entry.into_path());
@@ -793,18 +797,19 @@ mod deferred_watch_sources {
     fn assert_deferred_source_retried(skipped_at_startup: bool, streaming: bool) {
         let home = indexed_watch_home();
         let data = home.path().join("cass-data");
-        // Claude retains whole-source deferral. Complete guarded Codex reads
-        // have their own positive/partial-tail regression below (GH #563).
-        let deferred = home.path().join(".claude/projects/-test/deferred.jsonl");
+        // Droid (Factory) sessions are still deferred whole. Codex and Claude
+        // Code sessions are read up to their last complete record while they
+        // are written; the held-writer test below covers that (GH #563).
+        let deferred = home.path().join(".factory/sessions/-test/deferred.jsonl");
         fs::create_dir_all(deferred.parent().unwrap()).unwrap();
         if skipped_at_startup {
-            write_claude_session_with_id(&deferred, "deferredwatchneedle", "deferred-watch");
+            write_factory_session(&deferred, "deferredwatchneedle", "deferred-watch");
         }
         let (mut child, log_path) = start_watch(home.path(), &data, streaming);
         if !skipped_at_startup {
             // Exactly one source write after the actual watcher is installed.
             // Neither this source nor its directory is touched again.
-            write_claude_session_with_id(&deferred, "deferredwatchneedle", "deferred-watch");
+            write_factory_session(&deferred, "deferredwatchneedle", "deferred-watch");
         }
         let before = fs::read(&deferred).expect("deferred source bytes");
         let modified = fs::metadata(&deferred)
@@ -880,12 +885,12 @@ mod deferred_watch_sources {
     fn watch_retains_writer_held_source_after_another_deferred_source_is_indexed() {
         let home = indexed_watch_home();
         let data = home.path().join("cass-data");
-        let sessions = home.path().join(".claude/projects/-test");
+        let sessions = home.path().join(".factory/sessions/-test");
         fs::create_dir_all(&sessions).unwrap();
         let completed = sessions.join("completed.jsonl");
         let held = sessions.join("held.jsonl");
-        write_claude_session_with_id(&completed, "completedwatchneedle", "completed-watch");
-        write_claude_session_with_id(&held, "heldwatchneedle", "held-watch");
+        write_factory_session(&completed, "completedwatchneedle", "completed-watch");
+        write_factory_session(&held, "heldwatchneedle", "held-watch");
         let writer = fs::OpenOptions::new()
             .append(true)
             .open(&held)
@@ -1168,11 +1173,11 @@ mod deferred_watch_sources {
                 .expect("staging directory modification time")
         }
 
-        fn capture_count(logs: &str) -> usize {
+        // An unchanged Codex session is discovered again without being captured
+        // again, so count the scans themselves.
+        fn scan_count(logs: &str) -> usize {
             logs.lines()
-                .filter(|line| {
-                    line.contains("captured discovered provider source into raw mirror before connector parse")
-                })
+                .filter(|line| line.contains("watch_scan kind=Codex"))
                 .count()
         }
 
@@ -1200,9 +1205,11 @@ mod deferred_watch_sources {
         }
         let expected_idle_mirror = snapshot_mirror(&data);
         let expected_idle_staging = staging_modified(&data);
-        assert!(
-            expected_idle_mirror.len() >= 388,
-            "fixture must contain 129 manifests, their source caches/blobs, and its generation fence"
+        assert_eq!(
+            expected_idle_mirror.len(),
+            387,
+            "128 whole-file captures (manifest, blob, source cache), the baseline's prefix \
+             capture (manifest, blob) and the generation fence"
         );
 
         let stall_abort_secs = STALL_ABORT_SECS.to_string();
@@ -1225,18 +1232,18 @@ mod deferred_watch_sources {
         // even when the first three cycles finish quickly on this machine.
         let mut cycle = 0;
         while cycle < 3 || watch_started.elapsed() <= Duration::from_secs(STALL_ABORT_SECS) {
-            let previous = capture_count(&fs::read_to_string(&log_path).unwrap());
+            let previous = scan_count(&fs::read_to_string(&log_path).unwrap());
             let marker = sessions.join(format!("rediscover-{cycle}.marker"));
             fs::write(&marker, b"root discovery notification").expect("emit filesystem event");
             age_source(&marker, 1_600_000_000);
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                let logs = fs::read_to_string(&log_path).expect("read capture evidence");
+                let logs = fs::read_to_string(&log_path).expect("read scan evidence");
                 assert!(
                     child.0.try_wait().unwrap().is_none(),
                     "watch exited: {logs}"
                 );
-                if capture_count(&logs) > previous {
+                if scan_count(&logs) > previous {
                     break;
                 }
                 assert!(
@@ -1354,8 +1361,8 @@ mod deferred_watch_sources {
         let baseline = sessions.join("rollout-baseline.jsonl");
         let preserved = snapshot_mirror(&data);
         assert!(
-            preserved.len() >= 4,
-            "the baseline must have a real manifest, source cache, blob and generation"
+            preserved.len() >= 3,
+            "the baseline must have a real manifest, blob and generation"
         );
         let environment = [
             ("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
@@ -1496,7 +1503,11 @@ mod deferred_watch_sources {
         let status: Value = serde_json::from_slice(&status.stdout).expect("status JSON");
         assert_eq!(status["pending"]["watch_active"], true, "{status}");
         assert_eq!(status["pending"]["sessions"], 0, "{status}");
-        assert_eq!(status["index"]["status"], "ready", "{status}");
+        // A resident watcher publishes without the content audit that ends an
+        // ordinary run: its index is complete, but not verified.
+        assert_eq!(status["index"]["status"], "unverified", "{status}");
+        assert_eq!(status["index"]["stale"], false, "{status}");
+        assert_eq!(status["index"]["partial"], false, "{status}");
         // The five Codex fixture conversations each contain one
         // "acknowledged" assistant message. They remain canonical evidence
         // but are intentionally excluded from lexical search as hard noise.
@@ -2108,6 +2119,20 @@ fn write_claude_session_with_id(path: &Path, user_text: &str, session_id: &str) 
     std::fs::write(path, sample).expect("write claude session");
 }
 
+fn write_factory_session(path: &Path, user_text: &str, session_id: &str) {
+    let mut lines = vec![serde_json::json!({
+        "type": "session_start", "id": session_id, "title": session_id, "cwd": "/workspace"
+    })];
+    for (second, role, text) in [(18, "user", user_text), (20, "assistant", "ready")] {
+        lines.push(serde_json::json!({
+            "type": "message", "timestamp": format!("2025-11-12T18:31:{second}.000Z"),
+            "message": {"role": role, "content": text}
+        }));
+    }
+    let lines: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(path, lines).expect("write factory session");
+}
+
 /// E2E: targeted watch-once reindex should index the changed file without persisting daemon watermarks.
 #[test]
 fn watch_once_reindexes_targeted_file_without_persisting_watch_state() {
@@ -2247,10 +2272,9 @@ fn watch_once_reindexes_updated_content_without_persisting_watch_state() {
         "expected a single indexed hit for initial content: {first_hits}"
     );
 
-    // Rewrite the same file with different same-idx content. The storage layer
-    // intentionally retains the canonical first variant for duplicate idx
-    // replays, so the rerun must remain idempotent rather than replacing prior
-    // searchable content in place.
+    // Rewrite the same file with different content for an indexed message. The
+    // archive keeps the first version, and the run says so with exit code 9
+    // instead of ignoring the new text; --reconcile-sources accepts it.
     write_codex_session(&rollout, "secondunique", "watch-rapid");
     std::thread::sleep(Duration::from_millis(20));
     let (second, stdout2, stderr2) = run_watch_once(
@@ -2260,9 +2284,10 @@ fn watch_once_reindexes_updated_content_without_persisting_watch_state() {
         &xdg_data,
         &xdg_config,
     );
-    assert!(
-        second.status.success(),
-        "second watch failed\nstdout:\n{stdout2}\nstderr:\n{stderr2}"
+    assert_eq!(
+        second.status.code(),
+        Some(9),
+        "a changed message must be reported\nstdout:\n{stdout2}\nstderr:\n{stderr2}"
     );
 
     assert!(

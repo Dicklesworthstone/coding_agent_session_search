@@ -49,13 +49,10 @@ fn search_logs_backend_selection() {
 
     let out = trace.output();
     eprintln!("logs: {out}");
-    // Pin the exact `search_start` line shape: backend label AND the
-    // query string we passed must both appear on the SAME line, not
-    // separately across unrelated spans. A regression that emitted
-    // `search_start` with `backend="frankensearch"` or dropped the
-    // query field would slip past two independent `.contains(...)`
-    // probes even though the span no longer correctly describes the
-    // search that ran.
+    // Pin the exact `search_start` line shape: the backend label and the
+    // query's size must be on the SAME line, not spread across unrelated
+    // spans. The query itself can hold a credential, so its text must not
+    // reach the log at all (e318ea20).
     let search_start_line = out
         .lines()
         .find(|line| line.contains("search_start"))
@@ -65,8 +62,12 @@ fn search_logs_backend_selection() {
         "search_start span must name the quill backend; got line:\n{search_start_line}"
     );
     assert!(
-        search_start_line.contains("query=") && search_start_line.contains("hello"),
-        "search_start span must record the actual query string `hello`; got line:\n{search_start_line}"
+        search_start_line.contains("query_bytes=5"),
+        "search_start span must record the size of the query `hello`; got line:\n{search_start_line}"
+    );
+    assert!(
+        !out.contains("hello"),
+        "the query text must not be logged; got:\n{out}"
     );
 }
 

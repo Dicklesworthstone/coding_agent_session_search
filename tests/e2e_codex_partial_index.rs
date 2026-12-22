@@ -241,7 +241,8 @@ fn repeated_canonical_refusal_preserves_generation(streaming: &str) {
         id: None,
         agent_slug: "codex".into(),
         workspace: None,
-        external_id: Some("permanent-canonical-refusal".into()),
+        // The Codex parser names a session after its path below sessions/.
+        external_id: Some("rollout-canonical-refusal".into()),
         title: Some("retained canonical history".into()),
         source_path: source.clone(),
         started_at: Some(1_704_067_200_000),
@@ -276,9 +277,19 @@ fn repeated_canonical_refusal_preserves_generation(streaming: &str) {
     let manifest_path = index_dir.join("MANIFEST");
     let checkpoint_path = index_dir.join(".lexical-rebuild-state.json");
     let manifest = std::fs::read(&manifest_path).unwrap();
-    let checkpoint = std::fs::read(&checkpoint_path).unwrap();
-    let completed: Value = serde_json::from_slice(&checkpoint).unwrap();
-    assert_eq!(completed["completed"], true, "{completed}");
+    // Every run touches the database, so the state of its files that a certified
+    // index is bound to is recorded again. All other fields must stay.
+    let checkpoint = || {
+        let bytes = std::fs::read(&checkpoint_path).unwrap();
+        let mut state: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(state["completed"], true, "{state}");
+        assert!(state["completed_source_epoch"].is_object(), "{state}");
+        for volatile in ["updated_at_ms", "completed_source_epoch"] {
+            state.as_object_mut().unwrap().remove(volatile).unwrap();
+        }
+        state
+    };
+    let completed = checkpoint();
     let canonical_snapshot = || {
         let storage = SqliteStorage::open_readonly(&db_path).unwrap();
         let conversations = storage.list_conversations(10, 0).unwrap();
@@ -300,6 +311,12 @@ fn repeated_canonical_refusal_preserves_generation(streaming: &str) {
         json!({"timestamp":"2024-01-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"canonicalrefusaldivergentsentinel"}]}})
     );
     std::fs::write(&source, &source_bytes).unwrap();
+    // A finished rollout: the last record of one written in the past two
+    // minutes stays pending, so its conflicting message would not be read.
+    std::fs::File::open(&source)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+        .unwrap();
     for full in [false, true] {
         for pass in 0..2 {
             let mut command = cass(home, streaming);
@@ -338,8 +355,8 @@ fn repeated_canonical_refusal_preserves_generation(streaming: &str) {
                 "lexical generation changed on full={full} pass={pass}"
             );
             assert_eq!(
-                std::fs::read(&checkpoint_path).unwrap(),
-                checkpoint,
+                checkpoint(),
+                completed,
                 "completed checkpoint changed on full={full} pass={pass}"
             );
             let storage = SqliteStorage::open_readonly(&db_path).unwrap();

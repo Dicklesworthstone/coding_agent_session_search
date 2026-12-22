@@ -992,14 +992,19 @@ fn gh513_an_older_codex_watermark_does_not_hide_old_compressed_sessions() {
 /// GH #499 (bead 2l1b0.49): once an incremental run tombstones a row inside a
 /// sealed Quill segment, every date-filtered search failed with "posting
 /// cursor invariant failed: Boolean children belong to different segment
-/// domains" (exit 9) on frankensearch-quill 0.3.1. The indexer tombstones on
-/// the revised-native-message path, so a Codebuff edit reproduces it. Twelve
-/// messages keep the tombstone density under the engine's compaction
-/// threshold, and the window covers only some of them: a window over every
-/// row lowers to a whole-segment match and never reached the bug.
+/// domains" (exit 9) on frankensearch-quill 0.3.1. A run that finds a revised
+/// native message now publishes a rebuilt index without tombstones, so the
+/// test then rewrites that row in place, as the repair of a partly indexed
+/// session does. Twelve messages keep the tombstone density under the engine's
+/// compaction threshold, and the window covers only some of them: a window
+/// over every row lowers to a whole-segment match and never reached the bug.
 #[test]
-fn gh499_date_window_after_a_native_revision_tombstones_a_sealed_segment() {
+fn gh499_date_window_over_a_revised_message_and_a_tombstoned_sealed_segment() {
+    use coding_agent_search::model::conversation_packet::{
+        ConversationPacket, ConversationPacketProvenance,
+    };
     use coding_agent_search::search::{quill_bridge, tantivy};
+    use coding_agent_search::storage::sqlite::FrankenStorage;
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
     use std::time::{Duration, SystemTime};
@@ -1100,6 +1105,21 @@ fn gh499_date_window_after_a_native_revision_tombstones_a_sealed_segment() {
     index(&["index", "--json"]);
 
     let index_root = tantivy::expected_index_dir(&data);
+    {
+        let storage = FrankenStorage::open_readonly(&data.join("agent_search.db")).unwrap();
+        let mut conversation = storage.list_conversations(1, 0).unwrap().remove(0);
+        conversation.messages = storage.fetch_messages(conversation.id.unwrap()).unwrap();
+        let packet = ConversationPacket::from_canonical_replay(
+            &conversation,
+            ConversationPacketProvenance::local(),
+        );
+        let rows = tantivy::TantivyIndex::build_packet_documents(&packet, conversation.id);
+        assert_eq!(rows.len(), 12);
+        assert!(rows[5].content.contains("revisedanswer"));
+        let mut writer = tantivy::TantivyIndex::open_or_create(&index_root).unwrap();
+        writer.upsert_prebuilt_documents_slice(&rows[5..6]).unwrap();
+        writer.commit().unwrap();
+    }
     let (tombstones, segments) = manifest_totals(&index_root);
     eprintln!(
         "{}",
@@ -1165,17 +1185,19 @@ fn gh499_date_window_after_a_native_revision_tombstones_a_sealed_segment() {
         (3..=8).collect::<BTreeSet<usize>>(),
         "{contents:?}"
     );
-    assert!(
+    assert_eq!(
         contents
             .iter()
-            .any(|content| content.contains("revisedanswer")),
-        "the live replacement is served: {contents:?}"
+            .filter(|content| content.contains("revisedanswer"))
+            .count(),
+        1,
+        "the live replacement is served once: {contents:?}"
     );
     assert!(
         !contents
             .iter()
             .any(|content| content.contains("originalanswer5")),
-        "the tombstoned row is not: {contents:?}"
+        "the text before the revision is not: {contents:?}"
     );
 }
 
