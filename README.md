@@ -3321,6 +3321,7 @@ Re-index affected files
   archive a new message is usually searchable within about 10 seconds. When
   scans take 1.5 seconds or more, the pause is 30 seconds.
   `--watch-interval <seconds>` sets a fixed pause instead.
+  With `--verbose`, the log shows every scan's duration and the pause after it.
 
 The debounce only batches events. On Unix, regular Codex `rollout-*.jsonl`
 files, primary Claude Code JSONL logs, and local Pi Agent / Oh My Pi `.jsonl`

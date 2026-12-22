@@ -37569,6 +37569,17 @@ fn watch_pause(watch_interval_secs: u64, last_scan: Duration) -> Duration {
         .clamp(Duration::from_secs(3), MAX_WATCH_PAUSE)
 }
 
+/// [`watch_pause`], logged: it explains when a new message will be searchable.
+fn pause_after_scan(watch_interval_secs: u64, last_scan: Duration) -> Duration {
+    let pause = watch_pause(watch_interval_secs, last_scan);
+    tracing::info!(
+        scan_ms = last_scan.as_millis() as u64,
+        pause_ms = pause.as_millis() as u64,
+        "watch mode: pausing before the next scan"
+    );
+    pause
+}
+
 #[allow(clippy::too_many_arguments)]
 fn watch_sources<F>(
     watch_once_paths: Option<Vec<PathBuf>>,
@@ -37739,7 +37750,7 @@ where
                         &roots,
                         &callback,
                     );
-                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
+                    min_scan_interval = pause_after_scan(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                     continue;
@@ -37795,7 +37806,7 @@ where
                         &roots,
                         &callback,
                     );
-                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
+                    min_scan_interval = pause_after_scan(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                 }
@@ -37811,7 +37822,7 @@ where
                         &roots,
                         &callback,
                     );
-                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
+                    min_scan_interval = pause_after_scan(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                 }
@@ -37856,7 +37867,8 @@ where
                                     &roots,
                                     &callback,
                                 );
-                                min_scan_interval = watch_pause(watch_interval_secs, scan_took);
+                                min_scan_interval =
+                                    pause_after_scan(watch_interval_secs, scan_took);
                                 last_scan = Instant::now();
                                 first_event = (pending_rescan || !pending.paths.is_empty())
                                     .then(Instant::now);

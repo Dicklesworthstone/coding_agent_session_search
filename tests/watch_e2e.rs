@@ -788,9 +788,28 @@ mod deferred_watch_sources {
             }
             waited.push(appended.elapsed());
         }
+        // Where a scan waits for a busy disk, a longer pause follows it. So the
+        // limit is the pause this watcher chose, which must fit its scan.
+        let log = fs::read_to_string(&log).expect("read watch log");
+        let field = |line: &str, name: &str| -> u64 {
+            let value = line.split_once(name).expect("field of the pause").1;
+            let digits = value.split(' ').next().unwrap_or_default();
+            digits.parse().expect("milliseconds")
+        };
+        let mut longest = 0;
+        for line in log
+            .lines()
+            .filter(|line| line.contains("pausing before the next scan"))
+        {
+            let (scan, pause) = (field(line, "scan_ms="), field(line, "pause_ms="));
+            let expected = (20 * scan).clamp(3_000, 30_000);
+            assert!(pause.abs_diff(expected) <= 20, "{line}");
+            longest = longest.max(pause);
+        }
+        assert!(longest > 0, "no pause was logged: {log}");
         assert!(
-            waited[1] < Duration::from_secs(10),
-            "appends became searchable after {waited:?}"
+            waited[1] < Duration::from_millis(longest) + Duration::from_secs(10),
+            "appends became searchable after {waited:?}, with pauses up to {longest} ms"
         );
     }
 

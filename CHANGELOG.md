@@ -87,6 +87,7 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   took, at least 3 and at most 30 seconds. Scans that take 1.5 seconds or more
   run as often as before. `--watch-interval <seconds>` still sets a fixed wait.
   `--watch-interval 0`, which used to mean one second, now selects this default.
+  With `--verbose`, the log shows what each scan took and the pause after it.
 - **Transcripts are not hashed again and again (#555, #557).** Since v0.12.0,
   `cass index` hashed each unchanged Codex, Claude Code, Pi and OMP transcript
   in full on every run, and read a new or changed one 15 times. A hash now
