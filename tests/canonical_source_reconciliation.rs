@@ -806,7 +806,7 @@ fn gh593_watch_once_reconcile_and_negative_controls_fail_closed() {
 }
 
 #[test]
-fn gh593_preview_counts_shifted_duplicates_and_reports_refused_compressed_rollouts() {
+fn gh593_preview_counts_shifted_duplicates_and_compressed_rollouts_reconcile() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let path = home.join(".codex/sessions/2026/08/01/rollout-preview.jsonl");
@@ -838,11 +838,31 @@ fn gh593_preview_counts_shifted_duplicates_and_reports_refused_compressed_rollou
     assert_eq!(row["source_path"], packed.to_str().unwrap(), "{preview}");
     assert_eq!(row["proof_kind"], "codex_compressed_rollout");
     assert_eq!(row["unmatched_archived_messages"], 2);
-    assert_eq!(row["would_reconcile"], false);
-    assert_eq!(preview["would_reconcile_sources"], 0);
-    let (code, applied) = index_json(home, &["--full", "--reconcile-sources"]);
-    assert_eq!(code, Some(9), "{applied}");
+    assert_eq!(row["would_reconcile"], true);
+    assert_eq!(preview["would_reconcile_sources"], 1);
+
+    // Without the flag the archive keeps all four messages.
+    let (code, refused) = index_json(home, &["--full"]);
+    assert_eq!(code, Some(9), "{refused}");
     assert_eq!(claude_rows(home, &path), (1, 4));
+
+    let (code, applied) = index_json(home, &["--full", "--reconcile-sources"]);
+    assert_eq!(code, Some(0), "{applied}");
+    assert_eq!(find_connector(&applied, "codex")["reconciled_sources"], 1);
+    assert_eq!(claude_rows(home, &path), (0, 0));
+    assert_eq!(claude_rows(home, &packed), (1, 2));
+    assert!(search_hits(home, "shifted") > 0);
+    assert_eq!(search_hits(home, "old"), 0);
+
+    // The archive is settled: ordinary runs succeed and change nothing.
+    for args in [&[][..], &["--full"][..]] {
+        let (code, repeat) = index_json(home, args);
+        assert_eq!(code, Some(0), "{repeat}");
+        assert_eq!(claude_rows(home, &packed), (1, 2));
+    }
+    let (code, preview) = index_json(home, &["--full", "--reconcile-sources", "--dry-run"]);
+    assert_eq!(code, Some(0), "{preview}");
+    assert_eq!(preview["sources"], json!([]));
 }
 
 #[test]

@@ -428,6 +428,166 @@ fn gh602_compression_requires_contiguous_slices_and_guards_future_replays() -> R
 }
 
 #[test]
+fn gh593_explicit_reconciliation_accepts_a_compressed_rollout() -> Result<()> {
+    use std::fs;
+
+    let needed = |fixture: &Fixture, incoming: &Conversation| {
+        with_source_prefix_reconciliation_authorized(true, || {
+            fixture
+                .storage
+                .source_prefix_reconciliation_needed(incoming)
+        })
+    };
+    // The file was compressed after its projection changed: it now has fewer
+    // messages than the archive, or a different one.
+    for (case, batched) in [
+        ("shorter", false),
+        ("shorter", true),
+        ("rewritten", false),
+        ("rewritten", true),
+    ] {
+        let fixture = Fixture::new(3, false, true)?;
+        let id = fixture.seed(&fixture.conversation)?;
+        let plain = &fixture.conversation.source_path;
+        let retained = plain.with_extension("retained");
+        fs::rename(plain, &retained)?;
+        let original = fs::read_to_string(&retained)?;
+        let decoded: String = match case {
+            "shorter" => original.split_inclusive('\n').take(2).collect(),
+            _ => original.replace("canonical prefix message 2", "changed final turn"),
+        };
+        let packed = plain.with_extension("jsonl.zst");
+        let incoming = scan_compressed(&fixture, &packed, &decoded)?;
+        let before = persisted_snapshot(&fixture.storage)?;
+
+        // Without the flag the archive keeps its rows.
+        assert!(
+            !fixture
+                .storage
+                .source_prefix_reconciliation_needed(&incoming)?
+        );
+        assert!(fixture.ingest(&incoming, batched).is_err());
+        // The plain rollout came back: which file is current is not settled.
+        fs::rename(&retained, plain)?;
+        assert!(!needed(&fixture, &incoming)?);
+        let refused = with_source_prefix_reconciliation_authorized(true, || {
+            fixture.ingest(&incoming, batched)
+        });
+        assert!(matches!(
+            refused
+                .err()
+                .context("a returned plain rollout was replaced")?
+                .downcast_ref::<CodexCanonicalRefusal>()
+                .map(|refusal| &refusal.reason),
+            Some(CodexCanonicalRefusalReason::PrefixRequired)
+        ));
+        fs::rename(plain, &retained)?;
+        // The compressed file changed after it was parsed.
+        let packed_bytes = fs::read(&packed)?;
+        fs::write(&packed, b"another file")?;
+        assert!(needed(&fixture, &incoming).is_err());
+        fs::write(&packed, packed_bytes)?;
+        assert_eq!(persisted_snapshot(&fixture.storage)?, before, "{case}");
+
+        let incoming = scan_compressed(&fixture, &packed, &decoded)?;
+        assert!(needed(&fixture, &incoming)?);
+        let outcome = with_source_prefix_reconciliation_authorized(true, || {
+            fixture.ingest(&incoming, batched)
+        })?;
+        assert_eq!(outcome.conversation_id, id);
+        assert!(!outcome.conversation_inserted);
+        assert!(outcome.source_prefix_reconciled);
+        let rows = fixture.storage.fetch_messages(id)?;
+        assert_eq!(
+            rows.iter().map(|row| &row.content).collect::<Vec<_>>(),
+            incoming
+                .messages
+                .iter()
+                .map(|message| &message.content)
+                .collect::<Vec<_>>(),
+            "{case}"
+        );
+        assert_eq!(
+            fixture.storage.list_conversations(2, 0)?[0].source_path,
+            packed
+        );
+        let metadata = fixture.metadata(id)?;
+        assert!(metadata.pointer("/cass/codex_stable_prefix").is_none());
+        assert_eq!(metadata["cass"]["codex_prefix_required"], true);
+        assert_eq!(
+            metadata["cass"]["codex_compressed_rollout"],
+            incoming.metadata_json["cass"]["codex_compressed_rollout"]
+        );
+
+        // From now on an ordinary run accepts the file and changes nothing.
+        let settled = persisted_snapshot(&fixture.storage)?;
+        assert!(read_only_probe(&fixture, &incoming)?.is_none());
+        assert!(!needed(&fixture, &incoming)?);
+        let repeat = fixture.ingest(&incoming, batched)?;
+        assert!(!repeat.source_prefix_reconciled);
+        assert!(repeat.inserted_indices.is_empty() && repeat.updated_indices.is_empty());
+        assert_eq!(persisted_snapshot(&fixture.storage)?, settled, "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn gh593_a_compressed_rollout_reconciles_when_only_a_later_slice_differs() -> Result<()> {
+    let fixture = Fixture::new(4, false, true)?;
+    let id = fixture.seed(&fixture.conversation)?;
+    let plain = &fixture.conversation.source_path;
+    let decoded =
+        std::fs::read_to_string(plain)?.replace("canonical prefix message 3", "changed final turn");
+    std::fs::rename(plain, plain.with_extension("retained"))?;
+    let packed = plain.with_extension("jsonl.zst");
+    let mut first = scan_compressed(&fixture, &packed, &decoded)?;
+    let whole = first.clone();
+    let mut last = first.clone();
+    last.messages = first.messages.split_off(2);
+    let write = |slice: &Conversation| -> Result<InsertOutcome> {
+        fixture
+            .storage
+            .insert_conversations_batched_with_analytics(&[(fixture.agent, None, slice)], false)?
+            .pop()
+            .context("slice outcome")
+    };
+    with_source_prefix_reconciliation_authorized(true, || -> Result<()> {
+        assert!(
+            !fixture
+                .storage
+                .source_prefix_has_reconcilable_conflict(&first)?
+        );
+        assert!(
+            fixture
+                .storage
+                .source_prefix_has_reconcilable_conflict(&last)?
+        );
+        let outcome = with_source_prefix_late_slice_conflict_proven(true, || write(&first))?;
+        assert!(outcome.source_prefix_reconciled);
+        // An interruption here must not look like a finished rollout.
+        assert_eq!(
+            fixture.metadata(id)?["cass"]["codex_compression_progress"]["next"],
+            2
+        );
+        let outcome = write(&last)?;
+        assert!(!outcome.source_prefix_reconciled);
+        assert_eq!(outcome.inserted_indices, [2, 3]);
+        Ok(())
+    })?;
+    let rows = fixture.storage.fetch_messages(id)?;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[3].content, whole.messages[3].content);
+    assert!(
+        fixture
+            .metadata(id)?
+            .pointer("/cass/codex_compression_progress")
+            .is_none()
+    );
+    assert!(read_only_probe(&fixture, &whole)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn codex_preflight_uses_exact_external_identity_and_allows_path_aliases() -> Result<()> {
     let fixture = Fixture::new(3, false, true)?;
     let id = fixture.seed(&fixture.legacy(2))?;

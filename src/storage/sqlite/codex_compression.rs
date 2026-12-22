@@ -11,6 +11,15 @@ pub(super) fn has_proof(conv: &Conversation) -> bool {
     conv.agent_slug == "codex" && conv.metadata_json["cass"].get(PROOF).is_some()
 }
 
+/// Messages in the complete projection of a compressed rollout, checked
+/// against the file as it is now. None when `conv` carries no such proof.
+pub(super) fn projected_messages(conv: &Conversation) -> Result<Option<usize>> {
+    if !has_proof(conv) {
+        return Ok(None);
+    }
+    codex::compressed_rollout_message_count(&conv.metadata_json, &conv.source_path)
+}
+
 pub(super) fn finishes_move(conv: &Conversation, metadata: &serde_json::Value) -> bool {
     has_proof(conv)
         && metadata["cass"].get(PROOF).is_none()

@@ -1881,10 +1881,10 @@ archived and parsed row counts, and proof kind. `unmatched_archived_messages`
 counts archived rows whose exact text is missing from the parsed messages.
 Moving a message preserves a match. Two identical archived messages need two
 parsed copies. The preview omits message text and conversations without a
-projection conflict. A complete `stable_prefix` receipt can authorize replacement.
-A `codex_compressed_rollout` proof can establish a conflict but leaves divergent
-history deferred. Check `would_reconcile` before removing `--dry-run`. The
-actual run checks the current files again.
+projection conflict. Replacement needs proof that the whole file was read: a
+complete `stable_prefix` receipt, or `codex_compressed_rollout` for a
+`.jsonl.zst` rollout whose plain file is gone. Check `would_reconcile` before
+removing `--dry-run`. The actual run checks the current files again.
 
 When `health --json` or `status --json` reports `index.status: "hollow"`, the
 live Quill generation serves fewer than half the documents certified by its

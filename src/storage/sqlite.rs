@@ -24409,7 +24409,7 @@ struct SourcePrefixReconciliationPlan {
     conversation_id: i64,
     provider: crate::connectors::codex::StablePrefixProvider,
     canonical_metadata: serde_json::Value,
-    receipt: crate::connectors::codex::StablePrefixReceipt,
+    projected_messages: usize,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -24486,14 +24486,22 @@ fn source_prefix_reconciliation_plan(
     let Some(provider) = StablePrefixProvider::from_slug(&conv.agent_slug) else {
         return Ok(None);
     };
-    let Some(receipt) = source_prefix_receipt(conv)? else {
-        return Ok(None);
+    let receipt = source_prefix_receipt(conv)?;
+    let projected_messages = match &receipt {
+        Some(receipt) if receipt.partial || receipt.admitted_bytes != receipt.committed_bytes => {
+            return Ok(None);
+        }
+        Some(receipt) => receipt.message_count,
+        // A compressed rollout is a finished file with evidence of its own:
+        // the strict parse of the whole file (GH #602).
+        None => match codex_compression::projected_messages(conv)? {
+            Some(count) => count,
+            None => return Ok(None),
+        },
     };
-    if receipt.partial
-        || receipt.admitted_bytes != receipt.committed_bytes
-        || receipt.message_count == 0
+    if projected_messages == 0
         || conv.messages.is_empty()
-        || conv.messages.len() > receipt.message_count
+        || conv.messages.len() > projected_messages
     {
         return Ok(None);
     }
@@ -24539,16 +24547,13 @@ fn source_prefix_reconciliation_plan(
         match franken_plan_source_prefix_overlap(tx, conversation_id, conv, &canonical_metadata) {
             Ok(_) => late_slice_conflict_proven,
             Err(error) => match error.downcast_ref::<CodexCanonicalRefusal>() {
-                Some(refusal)
-                    if matches!(
-                        refusal.reason,
-                        CodexCanonicalRefusalReason::ProjectionMismatch(_)
-                            | CodexCanonicalRefusalReason::HistoryBeyondPrefix
-                    ) =>
-                {
-                    true
-                }
-                _ => return Err(error),
+                // Ordinary admission reports every other refusal.
+                Some(refusal) => matches!(
+                    refusal.reason,
+                    CodexCanonicalRefusalReason::ProjectionMismatch(_)
+                        | CodexCanonicalRefusalReason::HistoryBeyondPrefix
+                ),
+                None => return Err(error),
             },
         };
     if !has_reconcilable_conflict {
@@ -24561,21 +24566,22 @@ fn source_prefix_reconciliation_plan(
     }
     // Re-verify the live file on disk right before authorizing canonical
     // replacement so a concurrent truncate/rewrite fails closed.
-    if receipt.validate_source().is_err() {
-        return Ok(None);
-    }
-    let current_len = match fs::symlink_metadata(&receipt.source_path) {
-        Ok(meta) if meta.is_file() => meta.len(),
-        _ => return Ok(None),
+    let source_unchanged = match &receipt {
+        Some(receipt) => {
+            receipt.validate_source().is_ok()
+                && fs::symlink_metadata(&receipt.source_path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == receipt.committed_bytes)
+        }
+        None => codex_compression::projected_messages(conv)? == Some(projected_messages),
     };
-    if current_len != receipt.committed_bytes {
+    if !source_unchanged {
         return Ok(None);
     }
     Ok(Some(SourcePrefixReconciliationPlan {
         conversation_id,
         provider,
         canonical_metadata,
-        receipt,
+        projected_messages,
     }))
 }
 
@@ -24628,8 +24634,7 @@ fn franken_reconcile_source_prefix_if_authorized(
         conversation_id = id,
         provider = plan.provider.slug(),
         source_path = %conv.source_path.display(),
-        committed_bytes = plan.receipt.committed_bytes,
-        projected_messages = plan.receipt.message_count,
+        projected_messages = plan.projected_messages,
         "reconciling deferred canonical source projection in place"
     );
 
@@ -24729,8 +24734,8 @@ impl FrankenStorage {
     }
 
     /// Compare the entire unsliced projection against the same snapshot used
-    /// for admission. A compressed proof permits comparison, but does not
-    /// by itself authorize replacing divergent canonical history.
+    /// for admission, and say whether `--reconcile-sources` would replace the
+    /// archived rows.
     pub(crate) fn preview_source_reconciliation(
         &self,
         conv: &Conversation,

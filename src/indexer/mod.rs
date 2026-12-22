@@ -46929,14 +46929,17 @@ pub mod persist {
                         crate::storage::sqlite::CodexCanonicalRefusalReason::ProjectionMismatch(_)
                             | crate::storage::sqlite::CodexCanonicalRefusalReason::HistoryBeyondPrefix
                     )
-                    && crate::connectors::codex::metadata_receipt(&conv.metadata)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|receipt| {
-                            !receipt.partial
-                                && receipt.admitted_bytes == receipt.committed_bytes
-                                && receipt.message_count > 0
-                        });
+                    // The comparison that produced this refusal has already
+                    // checked a compressed rollout's proof.
+                    && (compressed_codex_packet(conv)
+                        || crate::connectors::codex::metadata_receipt(&conv.metadata)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|receipt| {
+                                !receipt.partial
+                                    && receipt.admitted_bytes == receipt.committed_bytes
+                                    && receipt.message_count > 0
+                            }));
                 if !eligible_for_reconcile {
                     return Ok(Some(refusal));
                 }

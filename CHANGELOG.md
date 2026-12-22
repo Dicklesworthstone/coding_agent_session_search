@@ -81,6 +81,14 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   still for two seconds when it was made. A run with nothing to index reads no
   such transcript, and a new or changed one is read three or four times. A
   transcript that is being written is still hashed at every step.
+- **`cass index --reconcile-sources` repairs sources that every run defers
+  (#593).** After an upgrade, a transcript whose parsed messages differ from the
+  archived ones is deferred with `reconciliation is required`, and each run
+  exits 9. With `--full`, or `--watch-once <path>` for selected files, this flag
+  replaces the archived messages of such a source with those of the current,
+  complete file. `--dry-run` first shows how many archived messages would have
+  no match. It also covers Codex rollouts compressed to `.jsonl.zst`, which
+  stayed deferred until now. Nothing is replaced without the flag.
 - **The nightly job no longer parses every session again (#472).** Since
   v0.12.0 every `cass index --full` reread every source, including the
   nightly job's source census, so each night parsed the whole history. The
