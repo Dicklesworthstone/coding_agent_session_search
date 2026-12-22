@@ -234,6 +234,14 @@ impl Failures {
             SourceFailureReason::ReadBudgetExceeded
         } else {
             let reason = match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+                // GH #616: the indexed bytes are gone, and what replaced them
+                // does not parse into the messages published before. That is a
+                // changed source, whichever step of the parser noticed it.
+                None | Some(io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData)
+                    if stable_prefix::indexed_bytes_were_rewritten(&source.source_path) =>
+                {
+                    SourceFailureReason::SourceChanged
+                }
                 Some(io::ErrorKind::UnexpectedEof) => SourceFailureReason::UnfinishedSource,
                 Some(io::ErrorKind::Interrupted) => SourceFailureReason::SourceChanged,
                 Some(io::ErrorKind::NotFound) => SourceFailureReason::SourceMissing,

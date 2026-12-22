@@ -318,6 +318,8 @@ impl WatchSourceLedger {
         let source_failures =
             RefCell::new(crate::connectors::codex::SourceAdmissionFailures::default());
         let sibling_prefixes = OnceCell::<SiblingPrefixIndex>::new();
+        // Admitted on their earlier messages alone, with their ledger keys.
+        let rewritten_sources = RefCell::new(Vec::<(PathBuf, Option<String>)>::new());
         let mut should_scan = |source: &DiscoveredSourceFile| {
             if terminal_admission_error.borrow().is_some() {
                 return false;
@@ -472,19 +474,27 @@ impl WatchSourceLedger {
                     &source.source_path,
                     effective_prefix_observation.as_deref(),
                 ) {
-                    if crate::storage::sqlite::source_prefix_reconciliation_authorized()
-                        && super::should_reset_stale_prefix_receipt_for_reconciliation(
-                            &source.source_path,
-                            &error,
-                        )
-                    {
+                    let reconcile_sources =
+                        crate::storage::sqlite::source_prefix_reconciliation_authorized();
+                    if super::may_read_rewritten_source(
+                        provider,
+                        &source.source_path,
+                        effective_prefix_observation.as_deref(),
+                        reconcile_sources,
+                        &error,
+                    ) {
                         tracing::info!(
                             connector = connector_name,
                             source = %source.source_path.display(),
                             error = %error,
-                            "re-capturing non-empty regular watch source with stale persisted prefix receipt under --reconcile-sources"
+                            reconcile_sources,
+                            "reading a watch source again whose saved prefix receipt no longer matches"
                         );
-                        crate::connectors::codex::stable_prefix::clear_previous_prefix_receipt();
+                        if !reconcile_sources {
+                            rewritten_sources
+                                .borrow_mut()
+                                .push((source.source_path.clone(), key.clone()));
+                        }
                     } else {
                         ledger.borrow_mut().unstable_sources = true;
                         active_filter.defer_source(&source.source_path);
@@ -765,6 +775,24 @@ impl WatchSourceLedger {
         }
         {
             let mut ledger = ledger.borrow_mut();
+            for (path, key) in rewritten_sources.into_inner() {
+                if ledger.completions.contains_key(&path) {
+                    continue;
+                }
+                // The parser refused this source because an earlier message
+                // changed, and nothing of it was delivered. As for a source
+                // refused before parsing, its saved proof stays as it is.
+                if let Some(key) = key {
+                    ledger.admitted_keys.remove(&key);
+                    if let Some(value) = ledger.prefix_invalidations.remove(&key) {
+                        ledger.invalidation_bytes = ledger
+                            .invalidation_bytes
+                            .saturating_sub(key.len() + value.len());
+                    }
+                }
+                ledger.unstable_sources = true;
+                active_filter.defer_source(&path);
+            }
             let mut incomplete = false;
             for (path, completion) in &ledger.completions {
                 if !completion.certified {

@@ -3337,9 +3337,11 @@ Prefix publication does not certify EOF. Its durable receipt retains the byte
 boundary and normalized-message overlap, and the source stays queued for
 retry without advancing a complete-source watermark. Each retry reparses a
 bounded prefix through the pinned parser and validates the earlier projection
-before canonical message insertion. Truncation, replacement,
-in-place edits, or changes to already published message indices fail closed
-and require source reconciliation. Raw-mirror capture, when enabled, retains
+before canonical message insertion. If the bytes of the published part
+changed, as when Claude Code writes a new header into a session it resumes,
+the source is admitted only if every message published before is still there,
+unchanged and at the same index. Otherwise it fails closed and requires source
+reconciliation. Raw-mirror capture, when enabled, retains
 the same admitted bytes. An advisory lock still defers the source. Settled EOF
 and abandoned-tail recovery retain their existing inactivity checks.
 

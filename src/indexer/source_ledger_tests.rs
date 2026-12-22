@@ -2520,14 +2520,40 @@ fn gh555_primary_changed_after_capture_still_receives_diagnostics() -> Result<()
     assert_eq!(next.report.diagnostics[0].line_or_row, Some(2));
     assert_eq!(fs::read_to_string(&path)?, changed);
 
-    // Rewriting bytes that were already certified is refused, and the refusal
-    // names the source instead of passing for a clean scan.
-    let rewritten = format!("not-json\n{transcript}");
+    // GH #616: rewriting certified bytes around an unchanged message has the
+    // source read again, with its own diagnostics.
+    let around = format!("not-json\n{transcript}");
+    let next = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || {
+        fs::write(&path, &around)?;
+        Ok(())
+    })?;
+    assert!(next.scan_error.is_none(), "{:#?}", next.scan_error);
+    assert!(next.reused_sources.is_empty());
+    assert_eq!(next.conversations.len(), 1);
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.report.diagnostics.len(), 1);
+    assert_eq!(
+        next.report.diagnostics[0].failure_kind,
+        IngestFailureKind::MalformedJsonLine
+    );
+    assert_eq!(next.report.diagnostics[0].line_or_row, Some(1));
+
+    // Rewriting a message that was already certified is refused, and the
+    // refusal names the source instead of passing for a clean scan.
+    config.active_source_filter.take_deferred_sources();
+    let rewritten = transcript.replace("retained transcript", "rewritten transcript");
     let refused = collect_diagnostic_ledger_scan(&connector, &ctx, &config, "claude", || {
         fs::write(&path, &rewritten)?;
         Ok(())
     })?;
     assert!(refused.scan_error.is_some());
+    assert!(
+        config
+            .active_source_filter
+            .take_deferred_sources()
+            .contains(&path),
+        "a refused source keeps its retry debt"
+    );
     assert!(refused.reused_sources.is_empty());
     assert!(refused.conversations.is_empty());
     assert!(refused.entries.is_empty());

@@ -755,6 +755,9 @@ impl StablePrefixSnapshot {
             );
             return Ok(None);
         }
+        // Without bytes, a prior receipt claims only its messages, which
+        // `receipt_for` compares with the new projection.
+        let proven = previous.filter(|previous| previous.committed_bytes > 0);
         let file = open_source(provider, source)?;
         let checked = unix_now_ns();
         let before = file.metadata()?;
@@ -766,7 +769,7 @@ impl StablePrefixSnapshot {
             .into());
         }
         require_unlocked(&file)?;
-        if let Some(previous) = previous {
+        if let Some(previous) = proven {
             anyhow::ensure!(
                 previous.provider == provider,
                 "prior prefix belongs to another parser"
@@ -784,6 +787,9 @@ impl StablePrefixSnapshot {
             previous.validate_identity(&file)?;
         }
         if before.len() == 0 {
+            if previous.is_some() {
+                return Err(changed("Codex prefix source was emptied"));
+            }
             return Ok(None);
         }
         let mut input = &file;
@@ -796,13 +802,13 @@ impl StablePrefixSnapshot {
             source,
             &file,
             before.len(),
-            previous,
+            proven,
             tick,
             inactive_eof,
             provider == StablePrefixProvider::Codex && !inactive,
         )?;
         let boundary = copied.bytes;
-        if previous.is_some_and(|receipt| boundary < receipt.committed_bytes) {
+        if proven.is_some_and(|receipt| boundary < receipt.committed_bytes) {
             return Err(changed("Codex admitted prefix boundary moved backwards"));
         }
         if boundary == 0 {
@@ -962,6 +968,7 @@ impl ProjectionDigest {
 thread_local! {
     static CURRENT: RefCell<Option<(StablePrefixReceipt, bool)>> = const { RefCell::new(None) };
     static PREVIOUS: RefCell<Option<StablePrefixReceipt>> = const { RefCell::new(None) };
+    static REWRITTEN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PARSER_VIEW: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
@@ -1050,6 +1057,52 @@ pub(crate) fn guarded_prefix_delivery_for(provider: StablePrefixProvider, path: 
     })
 }
 
+fn persisted_receipt(
+    provider: StablePrefixProvider,
+    path: &Path,
+    observation: &str,
+) -> Result<Option<StablePrefixReceipt>> {
+    let value: serde_json::Value = serde_json::from_str(observation)?;
+    let receipt = observation_receipt(&value)?;
+    anyhow::ensure!(
+        receipt
+            .as_ref()
+            .is_none_or(|receipt| receipt.provider == provider && receipt.source_path == path),
+        "previous prefix receipt belongs to another parser or source"
+    );
+    Ok(receipt)
+}
+
+/// Keep what a saved receipt says about messages, for a source whose indexed
+/// bytes were rewritten. Claude Code replaces the header of a session it
+/// resumes, which changes no message (GH #616). The next capture must then
+/// reproduce every message published before, unchanged and in place.
+pub(crate) fn set_previous_messages_for(
+    provider: StablePrefixProvider,
+    path: &Path,
+    observation: &str,
+) -> Result<()> {
+    clear_previous_prefix_receipt();
+    let mut receipt =
+        persisted_receipt(provider, path, observation)?.context("no earlier prefix receipt")?;
+    receipt.validate_shape()?;
+    anyhow::ensure!(
+        receipt.message_count > 0,
+        "an earlier prefix receipt without messages proves nothing about rewritten bytes"
+    );
+    receipt.admitted_bytes = 0;
+    receipt.committed_bytes = 0;
+    PREVIOUS.with(|previous| *previous.borrow_mut() = Some(receipt));
+    REWRITTEN.with(|rewritten| *rewritten.borrow_mut() = Some(path.to_path_buf()));
+    Ok(())
+}
+
+/// Whether the scan of this source had only its earlier messages to go by,
+/// because its indexed bytes were rewritten.
+pub(crate) fn indexed_bytes_were_rewritten(path: &Path) -> bool {
+    REWRITTEN.with(|rewritten| rewritten.borrow().as_deref() == Some(path))
+}
+
 /// The host supplies the last durable observation before admission. Invalidated
 /// publication receipts retain overlap evidence; they grant no reuse authority.
 #[cfg(test)]
@@ -1062,18 +1115,13 @@ pub(crate) fn set_previous_prefix_receipt_for(
     path: &Path,
     observation: Option<&str>,
 ) -> Result<()> {
-    PREVIOUS.with(|previous| *previous.borrow_mut() = None);
+    clear_previous_prefix_receipt();
     let Some(observation) = observation else {
         return Ok(());
     };
-    let value: serde_json::Value = serde_json::from_str(observation)?;
-    let Some(receipt) = observation_receipt(&value)? else {
+    let Some(receipt) = persisted_receipt(provider, path, observation)? else {
         return Ok(());
     };
-    anyhow::ensure!(
-        receipt.provider == provider && receipt.source_path == path,
-        "previous prefix receipt belongs to another parser or source"
-    );
     // Admission may take the legacy strict path (for example after a pathname
     // becomes a symlink). Such a transition must not bypass a prior prefix's
     // object/content proof merely because the new format is ineligible.
@@ -1084,6 +1132,7 @@ pub(crate) fn set_previous_prefix_receipt_for(
 
 pub(crate) fn clear_previous_prefix_receipt() {
     PREVIOUS.with(|previous| *previous.borrow_mut() = None);
+    REWRITTEN.with(|rewritten| *rewritten.borrow_mut() = None);
 }
 
 pub(crate) fn take_previous_prefix_receipt(path: &Path) -> Result<Option<StablePrefixReceipt>> {

@@ -16456,6 +16456,8 @@ fn scan_with_durable_source_boundaries(
     let flush_error = std::cell::RefCell::new(None);
     let source_failures =
         std::cell::RefCell::new(crate::connectors::codex::SourceAdmissionFailures::default());
+    // Admitted on their earlier messages alone, and not completed yet.
+    let rewritten_sources = std::cell::RefCell::new(HashSet::new());
     let flush_source = || {
         let mut sender = sender.borrow_mut();
         if let Some(path) = &sender.pending_prefix_source {
@@ -16549,16 +16551,25 @@ fn scan_with_durable_source_boundaries(
                 saved.map(String::as_str),
             )
         {
-            if config.reconcile_sources
-                && should_reset_stale_prefix_receipt_for_reconciliation(&source.source_path, &error)
-            {
+            if may_read_rewritten_source(
+                provider,
+                &source.source_path,
+                saved.map(String::as_str),
+                config.reconcile_sources,
+                &error,
+            ) {
                 tracing::info!(
                     connector = sender.borrow().connector_name,
                     source = %source.source_path.display(),
                     error = %error,
-                    "re-capturing non-empty regular source with stale persisted prefix receipt under --reconcile-sources"
+                    reconcile_sources = config.reconcile_sources,
+                    "reading a source again whose saved prefix receipt no longer matches"
                 );
-                crate::connectors::codex::stable_prefix::clear_previous_prefix_receipt();
+                if !config.reconcile_sources {
+                    rewritten_sources
+                        .borrow_mut()
+                        .insert(source.source_path.clone());
+                }
             } else {
                 // A prior proof belongs to this source alone. Preserve its retry
                 // debt and report the refusal after scanning healthy siblings;
@@ -16590,6 +16601,9 @@ fn scan_with_durable_source_boundaries(
         !skip
     };
     let mut complete = |completion: &franken_agent_detection::connectors::SourceCompletion| {
+        rewritten_sources
+            .borrow_mut()
+            .remove(&completion.source.source_path);
         let sessions = sessions.borrow();
         let prefix_observation =
             source_prefix_ledger_observation(&completion.source, &producer_contract, false)?;
@@ -16753,6 +16767,12 @@ fn scan_with_durable_source_boundaries(
     } else {
         result
     };
+    // The parser refused these because an earlier message changed. They keep
+    // the retry debt of a source refused before parsing.
+    for path in rewritten_sources.into_inner() {
+        config.active_source_filter.defer_source(&path);
+        sender.borrow_mut().partial_sources_observed = true;
+    }
     // FAD can omit completion for empty/header-only sessions and for a
     // transient read failure. Neither may certify the whole mirror as done;
     // completed siblings still retain their individual durable receipts.
@@ -17037,24 +17057,50 @@ fn is_streaming_consumer_disconnected(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
-/// Under explicit `--reconcile-sources`, allow a non-empty regular file whose
-/// previously persisted prefix receipt no longer matches (e.g. an offline edit
-/// or migration mismatch) to be freshly captured for storage's strict
-/// reconciliation gate. Oversized files (`FileTooLarge`), symlinks, and empty
+/// Whether to read a source again although its saved prefix receipt no longer
+/// matches (`error`). Oversized files (`FileTooLarge`), symlinks, and empty
 /// truncated files still fail closed immediately.
-pub(super) fn should_reset_stale_prefix_receipt_for_reconciliation(
+///
+/// Explicit `--reconcile-sources` drops the receipt (e.g. after an offline edit
+/// or a migration mismatch) and leaves the decision to storage's strict
+/// reconciliation gate.
+///
+/// Any other run keeps what the receipt says about messages. Resuming a Claude
+/// Code session rewrites its header and no message, but every run refused such
+/// a session until someone reconciled it (GH #616). The parser must now
+/// reproduce each message published before, unchanged and in place. If it does
+/// not, the source is refused as before.
+pub(super) fn may_read_rewritten_source(
+    provider: crate::connectors::codex::StablePrefixProvider,
     path: &Path,
+    saved: Option<&str>,
+    reconcile: bool,
     error: &anyhow::Error,
 ) -> bool {
-    let is_size_budget_error = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::FileTooLarge)
-    });
-    if is_size_budget_error {
+    use crate::connectors::codex::stable_prefix;
+    let caused_by = |kind: std::io::ErrorKind| {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == kind)
+        })
+    };
+    if caused_by(std::io::ErrorKind::FileTooLarge)
+        || !std::fs::symlink_metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    {
         return false;
     }
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    if reconcile {
+        stable_prefix::clear_previous_prefix_receipt();
+        return true;
+    }
+    // Prefix checks report changed bytes as `Interrupted`. A lock or a read
+    // error says nothing about them and keeps its own refusal.
+    caused_by(std::io::ErrorKind::Interrupted)
+        && saved.is_some_and(|saved| {
+            stable_prefix::set_previous_messages_for(provider, path, saved).is_ok()
+        })
 }
 
 #[derive(Clone)]

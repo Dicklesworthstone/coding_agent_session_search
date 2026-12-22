@@ -503,6 +503,88 @@ fn a_changed_prior_prefix_is_rejected_before_delivery_while_healthy_siblings_con
     Ok(())
 }
 
+/// GH #616: resuming a session replaces its header, which holds no message.
+/// The earlier messages alone then admit the file, whatever its new length,
+/// but only while each of them is still there, unchanged and in place.
+#[test]
+fn rewritten_bytes_are_admitted_only_with_every_earlier_message_in_place() -> Result<()> {
+    let header = |mode: &str| {
+        let entry = json!({"type":"permission-mode","permissionMode":mode});
+        format!("{entry}\n")
+    };
+    let (first, second) = (line("user", "first"), line("assistant", "second"));
+    let third = line("user", "third");
+    let (_directory, path, ctx) = fixture(&format!("{}{first}{second}", header("default")))?;
+    let (_, published) = scan_one(&ctx, None)?;
+    assert_eq!(published.message_count, 2);
+    let observation = json!({"claude_prefix":published}).to_string();
+
+    let resumed = header("plan") + &header("acceptEdits");
+    let edited = line("user", "edited");
+    for (rewritten, admitted) in [
+        (format!("{resumed}{first}{second}"), Some(2)),
+        (format!("{resumed}{first}{second}{third}"), Some(3)),
+        (format!("{first}{second}"), Some(2)),
+        (format!("{resumed}{edited}{second}{third}"), None),
+        (format!("{resumed}{first}{third}"), None),
+        (format!("{resumed}{third}{first}{second}"), None),
+        (format!("{resumed}{first}"), None),
+        (resumed.clone(), None),
+        ("{".to_owned(), None),
+        ("not json\n".to_owned(), None),
+        (String::new(), None),
+    ] {
+        fs::write(&path, &rewritten)?;
+        let mut before = |source: &DiscoveredSourceFile| {
+            let path = &source.source_path;
+            assert!(
+                stable_prefix::set_previous_prefix_receipt_for(PROVIDER, path, Some(&observation))
+                    .is_err(),
+                "the bytes no longer match: {rewritten}"
+            );
+            stable_prefix::set_previous_messages_for(PROVIDER, path, &observation).unwrap();
+            true
+        };
+        let mut delivered = Vec::new();
+        let result = ClaudeCodeConnector::new().scan_with_source_boundaries(
+            &ctx,
+            &mut SourceScanHooks {
+                should_scan_source: Some(&mut before),
+                on_source_complete: None,
+            },
+            &mut |conversation| {
+                delivered.push(conversation.messages.len());
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), admitted.is_some(), "{rewritten}");
+        assert_eq!(delivered, Vec::from_iter(admitted), "{rewritten}");
+        if let Err(error) = result {
+            // Whatever stopped the parser, the rewrite is the cause: this file
+            // is retried and offered for reconciliation, not called unfinished.
+            let mut reasons = Vec::new();
+            assert!(crate::connectors::codex::for_each_source_failure(
+                &error,
+                |_, reason| reasons.push(reason)
+            ));
+            assert_eq!(
+                reasons,
+                [crate::connectors::codex::SourceFailureReason::SourceChanged],
+                "{rewritten}"
+            );
+        }
+    }
+
+    let empty = StablePrefixReceipt {
+        message_count: 0,
+        ..published
+    };
+    let empty = json!({"claude_prefix":empty}).to_string();
+    assert!(stable_prefix::set_previous_messages_for(PROVIDER, &path, &empty).is_err());
+    assert!(stable_prefix::take_previous_prefix_receipt_for(PROVIDER, &path)?.is_none());
+    Ok(())
+}
+
 #[test]
 fn consumer_cancellation_stops_siblings_and_never_certifies_source_completion() -> Result<()> {
     let (_directory, path, ctx) = fixture(&line("user", "first"))?;

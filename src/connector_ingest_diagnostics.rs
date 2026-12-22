@@ -291,14 +291,14 @@ fn classify_kind(
             IngestSeverity::Warning,
             true,
             SourceIngestDisposition::Skipped,
-            // GH #616: a settled file whose already indexed start was
-            // rewritten (a resumed Claude Code session, an in-place Codex
-            // edit) is refused on every run; waiting never clears it.
+            // GH #616: a settled file in which an already indexed message was
+            // changed, moved or removed is refused on every run; waiting never
+            // clears it.
             format!(
                 "{provider} source changed while being read; this observation was withheld. \
                  Retry after the writer settles; completed sibling sources remain indexed. If \
-                 this repeats after the file has stopped changing, the already indexed start \
-                 of the file was rewritten: run `cass index --full --reconcile-sources`"
+                 this repeats after the file has stopped changing, a message that was already \
+                 indexed has changed: run `cass index --full --reconcile-sources`"
             ),
         ),
         IngestFailureKind::UnfinishedSource => (

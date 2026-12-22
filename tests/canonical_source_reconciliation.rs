@@ -8,9 +8,9 @@
 //!    (and per-source via `--watch-once <path> --reconcile-sources`), preserving
 //!    conversation IDs and untouched healthy conversations, advancing connector
 //!    watermarks, clearing status debt, and converging to exit 0 no-op runs.
-//! 3. Keep negative controls fail-closed (ordinary runs still refuse in-place
-//!    rewrites; `--reconcile-sources` still refuses 0-byte truncated or partial
-//!    active files without erasing canonical history).
+//! 3. Keep negative controls fail-closed (ordinary runs still refuse to change
+//!    archived messages; `--reconcile-sources` still refuses 0-byte truncated or
+//!    partial active files without erasing canonical history).
 #![cfg(unix)]
 
 use coding_agent_search::franken_sync::compat::{ConnectionExt, ParamValue, RowExt};
@@ -147,7 +147,7 @@ fn write_pi_family(path: &Path, sid: &str, cwd: &str, messages: &[&str]) {
     age_hours(path, 3);
 }
 
-fn search_hits(home: &Path, token: &str) -> usize {
+fn search(home: &Path, token: &str) -> Vec<Value> {
     let output = cass(home)
         .args(["search", token, "--json", "--limit", "10"])
         .output()
@@ -158,7 +158,25 @@ fn search_hits(home: &Path, token: &str) -> usize {
         String::from_utf8_lossy(&output.stderr)
     );
     let parsed: Value = serde_json::from_slice(&output.stdout).expect("json");
-    parsed["hits"].as_array().map_or(0, Vec::len)
+    parsed["hits"].as_array().cloned().unwrap_or_default()
+}
+
+fn search_hits(home: &Path, token: &str) -> usize {
+    search(home, token).len()
+}
+
+/// Hits on messages that hold `token` themselves. A search also matches
+/// titles, and a session's title is its first prompt, so a word of that prompt
+/// finds the session's other messages too.
+fn message_hits(home: &Path, token: &str) -> usize {
+    search(home, token)
+        .iter()
+        .filter(|hit| {
+            hit["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(token))
+        })
+        .count()
 }
 
 fn find_connector<'a>(report: &'a Value, name: &str) -> &'a Value {
@@ -904,14 +922,24 @@ fn claude_with_header(session_id: &str, header: &[(&str, Value)], messages: &[&s
     out
 }
 
+/// The advice given for one source in a `cass index` report.
+fn advice_for<'a>(report: &'a Value, source: &str) -> Vec<&'a str> {
+    report["indexing_stats"]["connector_diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["source_path"] == source)
+        .filter_map(|entry| entry["safe_next_action"].as_str())
+        .collect()
+}
+
 /// GH #616: resuming a session makes Claude Code rewrite the header block at
-/// the start of an already indexed file. Ordinary `cass index` keeps refusing
-/// the rewritten prefix (exit 9), so its advice must name the recovery, and
-/// `cass index --full --reconcile-sources` must leave an archive where the
-/// next ordinary run exits 0 with the conversation stored once, resume after
-/// resume.
+/// the start of an already indexed file. An ordinary `cass index` takes that
+/// and the new messages, resume after resume, because every archived message
+/// is still in place. It refuses (exit 9) a rewrite that changes, moves or
+/// drops one, leaves the archive alone, and names the recovery.
 #[test]
-fn gh616_claude_header_rewrite_reconciles_to_a_clean_index() {
+fn gh616_claude_header_rewrite_needs_no_reconciliation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path();
     fs::create_dir_all(home.join("data")).unwrap();
@@ -919,78 +947,98 @@ fn gh616_claude_header_rewrite_reconciles_to_a_clean_index() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let source = path.display().to_string();
     let sid = "claude-resumed-616";
-    let messages = ["quokkaheadermarmalade", "zephyrplinthsextant"];
-    let write_header = |hours: u64, header: &[(&str, Value)]| {
-        fs::write(&path, claude_with_header(sid, header, &messages)).unwrap();
+    let [first, second, third] = [
+        "quokkaheadermarmalade",
+        "zephyrplinthsextant",
+        "vexillumtundracipher",
+    ];
+    let write = |hours: u64, header: &[(&str, Value)], messages: &[&str]| {
+        fs::write(&path, claude_with_header(sid, header, messages)).unwrap();
         age_hours(&path, hours);
     };
-    write_header(
-        3,
-        &[("permission-mode", json!({"permissionMode": "default"}))],
-    );
+    let original = [("permission-mode", json!({"permissionMode": "default"}))];
+    write(30, &original, &[first, second]);
 
     let (code, report) = index_json(home, &[]);
     assert_eq!(code, Some(0), "initial index: {report}");
     assert_eq!(claude_rows(home, &path), (1, 2));
-    let hits = || {
-        (
-            search_hits(home, "quokkaheadermarmalade"),
-            search_hits(home, "zephyrplinthsextant"),
-        )
-    };
-    let hits_before = hits();
-    assert!(hits_before.0 >= 1 && hits_before.1 >= 1, "{hits_before:?}");
+    let hits = || [first, second, third].map(|word| message_hits(home, word));
+    assert_eq!(hits(), [1, 1, 0]);
 
-    let recovery = ["--full", "--reconcile-sources"];
-    let rewrites: [&[(&str, Value)]; 2] = [
-        &[
-            ("last-prompt", json!({"lastPrompt": "continue"})),
-            ("permission-mode", json!({"permissionMode": "plan"})),
-            ("session-owner", json!({"owner": "first-resume"})),
-        ],
-        &[
-            ("last-prompt", json!({"lastPrompt": "again"})),
-            ("mode", json!({"mode": "default"})),
-            ("permission-mode", json!({"permissionMode": "default"})),
-            ("session-owner", json!({"owner": "second-resume"})),
-        ],
+    let resumed = [
+        ("last-prompt", json!({"lastPrompt": "continue"})),
+        ("permission-mode", json!({"permissionMode": "plan"})),
+        ("session-owner", json!({"owner": "first-resume"})),
     ];
-    for (round, header) in rewrites.into_iter().enumerate() {
-        write_header(2, header);
+    let resumed_again = [
+        ("last-prompt", json!({"lastPrompt": "again"})),
+        ("mode", json!({"mode": "default"})),
+        ("permission-mode", json!({"permissionMode": "default"})),
+        ("session-owner", json!({"owner": "second-resume"})),
+    ];
+    type Header<'a> = &'a [(&'a str, Value)];
+    let accepted: [(&str, Header, &[&str]); 3] = [
+        ("header only", &resumed, &[first, second]),
+        (
+            "header and a new message",
+            &resumed_again,
+            &[first, second, third],
+        ),
+        ("a shorter file", &[], &[first, second, third]),
+    ];
+    let mut hours = 29;
+    for (name, header, messages) in accepted {
+        write(hours, header, messages);
+        hours -= 1;
+        for run in ["first", "next"] {
+            let (code, report) = index_json(home, &[]);
+            assert_eq!(code, Some(0), "{name}, {run} run: {report}");
+        }
+        let count = messages.len();
+        assert_eq!(claude_rows(home, &path), (1, count as i64), "{name}");
+        assert_eq!(hits(), [1, 1, usize::from(count == 3)], "{name}");
+    }
 
+    let refused: [(&str, &[&str]); 3] = [
+        ("changed", &["narwhalcolophon", second, third]),
+        ("moved", &[second, first, third]),
+        ("dropped", &[first, second]),
+    ];
+    for (name, messages) in refused {
+        write(hours, &resumed, messages);
+        hours -= 1;
         let (code, report) = index_json(home, &[]);
-        assert_eq!(
-            code,
-            Some(9),
-            "round {round}: a rewritten prefix stays refused: {report}"
-        );
-        let advice: Vec<&str> = report["indexing_stats"]["connector_diagnostics"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|entry| entry["source_path"] == source.as_str())
-            .filter_map(|entry| entry["safe_next_action"].as_str())
-            .collect();
+        assert_eq!(code, Some(9), "a {name} message is refused: {report}");
+        let advice = advice_for(&report, &source);
         assert!(
             !advice.is_empty() && advice.iter().all(|a| a.contains("--reconcile-sources")),
-            "round {round}: the refusal must name the recovery: {advice:?} in {report}"
+            "{name}: the refusal must name the recovery: {advice:?} in {report}"
         );
-        assert_eq!(claude_rows(home, &path), (1, 2), "round {round}");
-
-        let (code, report) = index_json(home, &recovery);
-        assert_eq!(code, Some(0), "round {round} reconcile: {report}");
-        let (code, report) = index_json(home, &[]);
-        assert_eq!(code, Some(0), "round {round} after reconcile: {report}");
-        assert_eq!(claude_rows(home, &path), (1, 2), "round {round}");
-        assert_eq!(hits(), hits_before, "round {round}");
+        assert_eq!(claude_rows(home, &path), (1, 3), "{name}");
+        assert_eq!(hits(), [1, 1, 1], "{name}");
+        assert_eq!(message_hits(home, "narwhalcolophon"), 0, "{name}");
     }
+
+    // A refusal does not use up the saved proof.
+    write(hours, &resumed, &[first, second, third]);
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "unchanged messages again: {report}");
+
+    write(hours - 1, &resumed, &["narwhalcolophon", second, third]);
+    let (code, report) = index_json(home, &["--full", "--reconcile-sources"]);
+    assert_eq!(code, Some(0), "reconcile: {report}");
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(0), "after reconcile: {report}");
+    assert_eq!(claude_rows(home, &path), (1, 3));
+    assert_eq!(hits(), [0, 1, 1]);
+    assert_eq!(message_hits(home, "narwhalcolophon"), 1);
 }
 
-/// GH #616, Codex side: the same refusal advice covers a Codex rollout whose
-/// already indexed `session_meta` line was rewritten in place, so the named
-/// recovery must clear that too.
+/// GH #616, Codex side: a rollout whose already indexed `session_meta` line was
+/// rewritten in place is accepted too. One whose message was edited is refused,
+/// and the named recovery clears that.
 #[test]
-fn gh616_codex_head_rewrite_reconciles_to_a_clean_index() {
+fn gh616_codex_head_rewrite_needs_no_reconciliation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path();
     fs::create_dir_all(home.join("data")).unwrap();
@@ -1010,23 +1058,18 @@ fn gh616_codex_head_rewrite_reconciles_to_a_clean_index() {
         1,
     );
     assert_ne!(rewritten, original);
-    fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, rewritten.as_bytes()))
-        .unwrap();
+    fs::write(&path, &rewritten).unwrap();
     age_hours(&path, 2);
-
     let (code, report) = index_json(home, &[]);
-    assert_eq!(code, Some(9), "a rewritten prefix stays refused: {report}");
-    let advice: Vec<&str> = report["indexing_stats"]["connector_diagnostics"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry["source_path"] == source.as_str())
-        .filter_map(|entry| entry["safe_next_action"].as_str())
-        .collect();
+    assert_eq!(code, Some(0), "a rewritten head: {report}");
+    assert_eq!(search_hits(home, "ocelotbramblequasar"), hits_before);
+
+    let edited = rewritten.replace("ocelotbramblequasar", "ocelotbramblequasar amended");
+    fs::write(&path, edited).unwrap();
+    age_hours(&path, 1);
+    let (code, report) = index_json(home, &[]);
+    assert_eq!(code, Some(9), "an edited message stays refused: {report}");
+    let advice = advice_for(&report, &source);
     assert!(
         !advice.is_empty() && advice.iter().all(|a| a.contains("--reconcile-sources")),
         "the refusal must name the recovery: {advice:?} in {report}"
@@ -1039,25 +1082,26 @@ fn gh616_codex_head_rewrite_reconciles_to_a_clean_index() {
     assert_eq!(search_hits(home, "ocelotbramblequasar"), hits_before);
 }
 
-/// GH #616: `--watch-once <path> --reconcile-sources` must synchronize stale
-/// sibling `source_ingest_v1:*` receipts so the very next ordinary `cass index`
-/// exits 0, while still refusing un-authorized `--watch-once <path>` runs and
-/// catching subsequent rewrites.
+/// GH #616: `--watch-once <path>` takes a rewritten header like an ordinary run
+/// does. For an edited message, `--watch-once <path> --reconcile-sources` must
+/// synchronize stale sibling `source_ingest_v1:*` receipts so the very next
+/// ordinary `cass index` exits 0, while still refusing un-authorized
+/// `--watch-once <path>` runs and catching subsequent edits.
 #[test]
 fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     let temp = tempfile::tempdir().expect("tempdir");
     let home = temp.path();
     fs::create_dir_all(home.join("data")).unwrap();
 
-    // Part 1: Claude Code header rewrites across multiple rounds.
+    // Part 1: Claude Code header rewrites and edited replies across rounds.
     let claude_path = home.join(".claude/projects/work/gh616-watch-once.jsonl");
     let claude_source = claude_path.display().to_string();
-    let write_claude_header = |age_h: u64, header: &[(&str, Value)]| {
+    let write_claude = |age_h: u64, header: &[(&str, Value)], reply: &str| {
         fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
         let body = claude_with_header(
             "claude-watch-once-616",
             header,
-            &["zephyrcobaltparadox", "quartzlanternalbatross"],
+            &["zephyrcobaltparadox", reply],
         );
         fs::OpenOptions::new()
             .create(true)
@@ -1069,12 +1113,13 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
         age_hours(&claude_path, age_h);
     };
 
-    write_claude_header(
-        4,
+    write_claude(
+        6,
         &[
             ("last-prompt", json!({"lastPrompt": "initial"})),
             ("mode", json!({"mode": "default"})),
         ],
+        "quartzlanternalbatross",
     );
 
     let (code, report) = index_json(home, &[]);
@@ -1083,15 +1128,30 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     let claude_hits_before = search_hits(home, "zephyrcobaltparadox");
     assert!(claude_hits_before >= 1);
 
-    // Round 1: rewrite header; ordinary index exits 9; watch-once WITHOUT
+    // Round 0: a rewritten header needs no flag, whichever kind of run sees it
+    // first.
+    write_claude(
+        5,
+        &[("last-prompt", json!({"lastPrompt": "resumed"}))],
+        "quartzlanternalbatross",
+    );
+    for args in [&["--watch-once", claude_source.as_str()][..], &[]] {
+        let (code, report) = index_json(home, args);
+        assert_eq!(code, Some(0), "rewritten header, {args:?}: {report}");
+        assert_eq!(claude_rows(home, &claude_path), (1, 2));
+        assert_eq!(search_hits(home, "zephyrcobaltparadox"), claude_hits_before);
+    }
+
+    // Round 1: edit a reply; ordinary index exits 9; watch-once WITHOUT
     // --reconcile-sources must also refuse; watch-once WITH --reconcile-sources
     // exits 0 AND clears the refusal for the next ordinary index.
-    write_claude_header(
+    write_claude(
         3,
         &[
             ("last-prompt", json!({"lastPrompt": "resumed once"})),
             ("permission-mode", json!({"permissionMode": "acceptEdits"})),
         ],
+        "quartzlanternalbatross once",
     );
     let (code, report) = index_json(home, &[]);
     assert_eq!(code, Some(9), "round 1 ordinary refusal: {report}");
@@ -1100,7 +1160,7 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     assert_ne!(
         code,
         Some(0),
-        "watch-once without --reconcile-sources must refuse rewritten prefix: {report}"
+        "watch-once without --reconcile-sources must refuse an edited reply: {report}"
     );
 
     let (code, report) = index_json(
@@ -1118,15 +1178,16 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     assert_eq!(claude_rows(home, &claude_path), (1, 2));
     assert_eq!(search_hits(home, "zephyrcobaltparadox"), claude_hits_before);
 
-    // Round 2: watch-once reconcile, then IMMEDIATELY rewrite again before any
+    // Round 2: watch-once reconcile, then IMMEDIATELY edit again before any
     // ordinary index runs. The synchronized invalidated sibling receipt must
-    // still detect the subsequent rewrite on the next ordinary index.
-    write_claude_header(
+    // still detect the subsequent edit on the next ordinary index.
+    write_claude(
         2,
         &[
             ("last-prompt", json!({"lastPrompt": "resumed twice"})),
             ("session-owner", json!({"owner": "pane-2"})),
         ],
+        "quartzlanternalbatross twice",
     );
     let (code, report) = index_json(
         home,
@@ -1134,18 +1195,19 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     );
     assert_eq!(code, Some(0), "round 2 watch-once reconcile: {report}");
 
-    write_claude_header(
+    write_claude(
         1,
         &[
             ("last-prompt", json!({"lastPrompt": "resumed thrice"})),
             ("session-owner", json!({"owner": "pane-3"})),
         ],
+        "quartzlanternalbatross thrice",
     );
     let (code, report) = index_json(home, &[]);
     assert_eq!(
         code,
         Some(9),
-        "rewrite after watch-once reconcile must still be refused by ordinary index: {report}"
+        "an edit after watch-once reconcile must still be refused by ordinary index: {report}"
     );
 
     let (code, report) = index_json(
@@ -1162,7 +1224,7 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     assert_eq!(claude_rows(home, &claude_path), (1, 2));
     assert_eq!(search_hits(home, "zephyrcobaltparadox"), claude_hits_before);
 
-    // Part 2: Codex session_meta rewrite cleared by --watch-once --reconcile-sources.
+    // Part 2: an edited Codex message cleared by --watch-once --reconcile-sources.
     let codex_path = home.join(".codex/sessions/2026/08/01/rollout-watch-once-616.jsonl");
     let codex_source = codex_path.display().to_string();
     write_codex(
@@ -1176,11 +1238,7 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     assert!(codex_hits_before >= 1);
 
     let original = fs::read_to_string(&codex_path).unwrap();
-    let rewritten = original.replacen(
-        "\"cwd\":\"/work/migrated-codex\"",
-        "\"cli_version\":\"resumed-watch-once\",\"cwd\":\"/work/migrated-codex\"",
-        1,
-    );
+    let rewritten = original.replace("basaltkestrelnebula", "basaltkestrelnebula amended");
     assert_ne!(rewritten, original);
     fs::OpenOptions::new()
         .write(true)
@@ -1206,9 +1264,9 @@ fn gh616_watch_once_reconcile_sources_clears_ordinary_index_refusal() {
     assert_eq!(search_hits(home, "basaltkestrelnebula"), codex_hits_before);
 }
 
-/// GH #616: When multiple sources have rewritten prefixes in one index run,
-/// all affected paths must surface in `deferred_reconciliation_source_sample`
-/// and `connector_diagnostics` (not only the last failure).
+/// GH #616: When multiple sources have edited messages in one index run, all
+/// affected paths must surface in `deferred_reconciliation_source_sample` and
+/// `connector_diagnostics` (not only the last failure).
 #[test]
 fn gh616_multiple_rewritten_sources_all_reported_in_diagnostics_and_sample() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1231,7 +1289,10 @@ fn gh616_multiple_rewritten_sources_all_reported_in_diagnostics_and_sample() {
                     ),
                     ("mode", json!({"mode": "default"})),
                 ],
-                &[&format!("multirewriteprobe{idx}"), "secondaryreply"],
+                &[
+                    &format!("multirewriteprobe{idx}"),
+                    &format!("secondaryreply {prompt_label}"),
+                ],
             );
             fs::OpenOptions::new()
                 .create(true)

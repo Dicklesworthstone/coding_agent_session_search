@@ -89,6 +89,14 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   complete file. `--dry-run` first shows how many archived messages would have
   no match. It also covers Codex rollouts compressed to `.jsonl.zst`, which
   stayed deferred until now. Nothing is replaced without the flag.
+- **A resumed Claude Code session is indexed again without a manual repair
+  (#616).** Claude Code writes a new header into a session file when it resumes
+  the session. Since v0.12.0 every `cass index` then refused the file and exited
+  9, and its new messages were missing from search until `cass index --full
+  --reconcile-sources` ran. A Codex, Claude Code, Pi or OMP transcript whose
+  indexed part was rewritten is now read again, and accepted if every message
+  indexed before is still there, unchanged and in the same place. A file in
+  which one has changed is still refused, and still needs that command.
 - **The nightly job no longer parses every session again (#472).** Since
   v0.12.0 every `cass index --full` reread every source, including the
   nightly job's source census, so each night parsed the whole history. The
