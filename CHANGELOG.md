@@ -116,6 +116,14 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   --watch-once` failed, a plain `cass index` failed once, and a running watcher
   found new messages but could not make them searchable. cass now moves that
   file aside when it opens the index for writing.
+- **A crash while the search index is written no longer makes it look missing.**
+  Each write replaces the index's manifest in two steps, and in between the
+  complete index has only its old name. After a crash there, search failed,
+  `cass status` said there was no index, and the next run rebuilt all of it. In
+  v0.12.0 a plain `cass index` on an archive over 1 GiB exited 9 every time
+  instead. The previous index now stays in use until the next run has brought it
+  up to date. A `cass search --no-maintenance` next to a running watcher could
+  also hit the moment between the two steps and exit 7.
 - **The nightly job no longer parses every session again (#472).** Since
   v0.12.0 every `cass index --full` reread every source, including the
   nightly job's source census, so each night parsed the whole history. The

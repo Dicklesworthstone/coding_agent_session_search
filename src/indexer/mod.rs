@@ -26786,11 +26786,11 @@ pub struct LexicalSegmentGcReport {
 /// refuses to open the index.
 pub fn run_lexical_segment_gc(data_dir: &Path) -> Result<LexicalSegmentGcReport> {
     use crate::search::quill_bridge::{
-        QUILL_INDEX_MARKER, QuillCassIndex, quill_directory_footprint, segment_file_count,
+        QuillCassIndex, published_manifest_path, quill_directory_footprint, segment_file_count,
     };
 
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
-    if !index_path.join(QUILL_INDEX_MARKER).is_file() {
+    if published_manifest_path(&index_path).is_none() {
         anyhow::bail!(
             "no published lexical index at {} (run `cass index` first)",
             index_path.display()

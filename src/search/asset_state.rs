@@ -1904,9 +1904,7 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
     // open. `exists` stays true; the state must say "rebuild required", not
     // "ready".
     let engine_incompatible = exists
-        && !index_path
-            .join(crate::search::quill_bridge::QUILL_INDEX_MARKER)
-            .exists()
+        && crate::search::quill_bridge::published_manifest_path(index_path).is_none()
         && !crate::search::tantivy::federated_search_manifest_path(index_path).exists()
         && index_path.join("meta.json").exists();
     let checkpoint_db_matches =
@@ -3185,8 +3183,9 @@ mod tests {
 
     /// mknmt: a corrupt current MANIFEST is read through `MANIFEST.prev`, so
     /// the generation is stale (searchable, one publish behind) and the reason
-    /// names the slot and the repair. A missing current slot is reported as
-    /// missing, never as corruption.
+    /// names the slot and the repair. A missing current slot is never called
+    /// corruption: with `MANIFEST.prev` it is a publish between its two renames,
+    /// and without it there is no index.
     #[test]
     fn lexical_state_reports_a_corrupt_current_manifest_as_stale() {
         use crate::search::quill_bridge::QuillManifestSource;
@@ -3247,6 +3246,11 @@ mod tests {
         );
         let reason = missing.status_reason.as_deref().unwrap_or_default();
         assert!(!reason.contains("corrupt"), "{reason}");
+
+        std::fs::rename(&parked, index_path.join("MANIFEST.prev")).expect("first rename");
+        let publishing = probe(QuillManifestSource::PreviousAfterMissingCurrent);
+        assert!(publishing.exists);
+        assert_eq!(publishing.status, "ready");
     }
 
     /// GH #457: without a certifying checkpoint, or without a decodable

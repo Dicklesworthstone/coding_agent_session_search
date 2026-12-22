@@ -2786,6 +2786,88 @@ fn gh620_ordinary_run_rebuilds_a_missing_index_on_a_large_archive() {
     );
 }
 
+/// A publish renames `MANIFEST` to `MANIFEST.prev` and then installs the new
+/// `MANIFEST`. A crash in between leaves a complete index under the old name:
+/// search and status must see it, and the next ordinary run must continue it,
+/// also on an archive over the automatic-repair size limit (0 here).
+#[test]
+fn an_index_whose_publish_was_cut_off_between_renames_stays_in_use() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    fs::write(home.join(".env"), "").unwrap();
+    let data_dir = home.join("data");
+    let codex_home = home.join(".codex");
+    let run = |args: &[&str]| -> serde_json::Value {
+        let mut cmd = base_cmd(home);
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let output = cmd
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+            .env("CODEX_HOME", &codex_home)
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("RUST_MIN_STACK", "134217728")
+            .env(
+                "CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES",
+                "0",
+            )
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?} printed no JSON: {output:?}"))
+    };
+    let hits = |word: &str| {
+        let report = run(&[
+            "search",
+            word,
+            "--robot",
+            "--mode",
+            "lexical",
+            "--no-maintenance",
+        ]);
+        report["hits"].as_array().unwrap().len()
+    };
+
+    make_codex_session(&codex_home, "2026/11/05", "rollout-a.jsonl", "cutofffirst");
+    run(&["index", "--full", "--json", "--no-progress-events"]);
+    make_codex_session(&codex_home, "2026/11/06", "rollout-b.jsonl", "cutoffsecond");
+    run(&["index", "--json", "--no-progress-events"]);
+    let stored = hits("cutofffirst");
+    assert!(stored > 0);
+    assert_eq!(hits("cutoffsecond"), stored);
+
+    let manifest = walkdir::WalkDir::new(data_dir.join("index"))
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .find(|path| path.ends_with("MANIFEST"))
+        .expect("a published index");
+    fs::rename(&manifest, manifest.with_file_name("MANIFEST.prev")).unwrap();
+    assert_eq!(hits("cutofffirst"), stored);
+    assert_eq!(hits("cutoffsecond"), stored);
+    let status = run(&["status", "--json"]);
+    assert_eq!(status["index"]["exists"], true, "{status}");
+    assert_ne!(status["index"]["status"], "missing", "{status}");
+
+    make_codex_session(&codex_home, "2026/11/07", "rollout-c.jsonl", "cutoffthird");
+    run(&["index", "--json", "--no-progress-events"]);
+    assert!(manifest.is_file(), "the next publish installs MANIFEST");
+    for word in ["cutofffirst", "cutoffsecond", "cutoffthird"] {
+        assert_eq!(hits(word), stored, "{word}");
+    }
+}
+
 #[test]
 #[serial]
 fn watch_once_indexes_real_aider_session_with_deferred_tantivy_open() {

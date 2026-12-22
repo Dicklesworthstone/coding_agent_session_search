@@ -48,6 +48,30 @@ mod fuel_errors;
 /// authority, so its presence is what makes a directory readable.
 pub const QUILL_INDEX_MARKER: &str = "MANIFEST";
 
+/// Name that a publish gives the old [`QUILL_INDEX_MARKER`] before it installs
+/// the new one.
+const QUILL_PREVIOUS_MARKER: &str = "MANIFEST.prev";
+
+/// The manifest that announces the Quill index in `path`, if there is one.
+///
+/// A publish takes two renames, `MANIFEST` to `MANIFEST.prev` and the new file
+/// to `MANIFEST`. In between there is no `MANIFEST`: for a moment while a
+/// publish runs, and until the next publish after a crash there. The engine
+/// reads and continues that state from `MANIFEST.prev`, so it is an index. A
+/// check for `MANIFEST` alone took it for a folder without one.
+///
+/// A `meta.json` marks a Tantivy-era folder, whatever else is in it.
+#[must_use]
+pub fn published_manifest_path(path: &Path) -> Option<PathBuf> {
+    let current = path.join(QUILL_INDEX_MARKER);
+    if current.exists() {
+        return Some(current);
+    }
+    // Looked up second: the first rename has already put it there.
+    let previous = path.join(QUILL_PREVIOUS_MARKER);
+    (previous.is_file() && !path.join("meta.json").exists()).then_some(previous)
+}
+
 /// Operator override for Quill's deterministic per-query work budget
 /// (`QuillConfig::query_fuel_budget`, default 10,000,000 units). The budget is
 /// what turns a pathological query into a fast typed refusal instead of an
@@ -617,9 +641,7 @@ const QUILL_SEGMENT_FILE_SUFFIX: &str = ".fslx";
 /// inputs stay on disk for a while after a merge, so the two can differ.
 #[must_use]
 pub fn live_segment_count(path: &Path) -> Option<usize> {
-    if !path.join(QUILL_INDEX_MARKER).is_file() {
-        return None;
-    }
+    published_manifest_path(path)?;
     open_cass_reader(path)
         .ok()
         .and_then(|reader| reader.segment_count().ok())
@@ -644,9 +666,7 @@ pub const CASS_SEGMENT_PRESSURE_FILES: usize = 8 * CASS_MERGE_SEGMENT_THRESHOLD;
 /// when the directory is not a Quill index.
 #[must_use]
 pub fn segment_file_count(path: &Path) -> Option<usize> {
-    if !path.join(QUILL_INDEX_MARKER).is_file() {
-        return None;
-    }
+    published_manifest_path(path)?;
     let entries = std::fs::read_dir(path).ok()?;
     Some(
         entries
@@ -801,9 +821,7 @@ const QUILL_RETIREMENT_RECEIPT_SUFFIX: &str = ".retired";
 /// directory is flat.
 #[must_use]
 pub fn quill_directory_footprint(path: &Path) -> Option<QuillDirectoryFootprint> {
-    if !path.join(QUILL_INDEX_MARKER).is_file() {
-        return None;
-    }
+    published_manifest_path(path)?;
     let loaded = frankensearch::quill::load_manifest_pair(path).ok()?;
     let live_segments: std::collections::HashSet<String> = loaded
         .manifest
@@ -1188,7 +1206,8 @@ impl QuillCassIndex {
     fn open_or_create_with_config(path: &Path, config: &QuillConfig) -> Result<Self> {
         std::fs::create_dir_all(path)?;
         let directory = path.to_path_buf();
-        // Create ONLY when the directory holds no published manifest.
+        // Create ONLY when the directory holds no published manifest, in either
+        // of its two names (see `published_manifest_path`).
         //
         // The obvious spelling — try `open_with_schema`, fall back to
         // `create_with_schema` on any error — is wrong: it converts every open
@@ -1201,7 +1220,7 @@ impl QuillCassIndex {
         // `create_with_schema` is create-or-open-compatible, so two processes
         // racing on a fresh directory both end up with the same index rather
         // than one failing.
-        let index_exists = path.join(QUILL_INDEX_MARKER).exists();
+        let index_exists = published_manifest_path(path).is_some();
         let index = drive(|cx| {
             let directory = directory.clone();
             let config = config.clone();
@@ -4660,6 +4679,75 @@ mod tests {
             lexical_merge_max_output_bytes_from(Some(" 268_435_456 ")),
             268_435_456
         );
+    }
+
+    /// A reader that looks between the two renames of a publish, and every run
+    /// after a crash there, must find the index that the engine still serves.
+    #[test]
+    fn a_publish_cut_off_between_its_renames_keeps_its_index() {
+        use crate::search::tantivy::{
+            searchable_index_exists, searchable_index_fingerprint, searchable_index_modified_time,
+            searchable_index_summary,
+        };
+
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let path = directory.path();
+        let current = path.join(QUILL_INDEX_MARKER);
+        let previous = path.join(QUILL_PREVIOUS_MARKER);
+        assert_eq!(published_manifest_path(path), None);
+
+        let mut index = QuillCassIndex::open_or_create(path).expect("create");
+        for name in ["alpha", "beta"] {
+            index
+                .add_cass_documents(&[sample(name, 0, "kept across the interrupted publish")])
+                .expect("index one document");
+            index.commit().expect("commit");
+        }
+        drop(index);
+        assert_eq!(published_manifest_path(path), Some(current.clone()));
+        let fingerprint = searchable_index_fingerprint(path).expect("fingerprint");
+        assert!(fingerprint.is_some());
+        let segments = (live_segment_count(path), segment_file_count(path));
+
+        std::fs::rename(&current, &previous).expect("the first rename of a publish");
+        assert_eq!(published_manifest_path(path), Some(previous.clone()));
+        assert!(searchable_index_exists(path));
+        assert_eq!(
+            searchable_index_fingerprint(path).expect("fingerprint"),
+            fingerprint,
+            "the same generation is served"
+        );
+        assert!(searchable_index_modified_time(path).is_some());
+        let summary = searchable_index_summary(path)
+            .expect("summary")
+            .expect("an index");
+        assert_eq!(summary.docs, 2);
+        assert_eq!(
+            (live_segment_count(path), segment_file_count(path)),
+            segments
+        );
+        assert!(quill_directory_footprint(path).is_some());
+
+        // The writer continues this index; it does not start an empty one.
+        let mut index = QuillCassIndex::open_or_create(path).expect("reopen");
+        assert_eq!(index.doc_count().expect("document count"), 2);
+        index
+            .add_cass_documents(&[sample("gamma", 0, "written after the crash")])
+            .expect("index one document");
+        index.commit().expect("commit");
+        drop(index);
+        assert!(
+            current.is_file(),
+            "the next publish installs MANIFEST again"
+        );
+        let reader = open_cass_reader(path).expect("reader");
+        assert_eq!(reader.doc_count().expect("document count"), 3);
+
+        // An old engine's folder stays one, with its own marker deciding.
+        std::fs::rename(&current, path.join("meta.json")).expect("legacy shape");
+        assert!(previous.is_file());
+        assert_eq!(published_manifest_path(path), None);
+        assert!(searchable_index_exists(path));
     }
 
     /// The test-only merge cap is seen by the thread that set it and by no

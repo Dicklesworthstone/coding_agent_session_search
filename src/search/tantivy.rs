@@ -979,9 +979,7 @@ pub fn searchable_index_exists(index_path: &Path) -> bool {
     // the Tantivy-era marker and is still accepted so a not-yet-migrated
     // directory is recognized as an index (and therefore rebuilt) rather than
     // being mistaken for an empty one.
-    index_path
-        .join(crate::search::quill_bridge::QUILL_INDEX_MARKER)
-        .exists()
+    crate::search::quill_bridge::published_manifest_path(index_path).is_some()
         || index_path.join("meta.json").exists()
         || federated_search_manifest_path(index_path).exists()
 }
@@ -1100,10 +1098,7 @@ fn validate_standard_lexical_metadata(index_path: &Path) -> Result<()> {
     // current engine?", and a Tantivy `meta.json` is not: Quill cannot read
     // those segments. Accepting it here would report a contract-valid index
     // that no reader can open.
-    if !index_path
-        .join(crate::search::quill_bridge::QUILL_INDEX_MARKER)
-        .exists()
-    {
+    if crate::search::quill_bridge::published_manifest_path(index_path).is_none() {
         return Err(anyhow::anyhow!(
             "standard lexical index metadata is missing in {}",
             index_path.display()
@@ -1115,9 +1110,8 @@ fn validate_standard_lexical_metadata(index_path: &Path) -> Result<()> {
 pub fn searchable_index_modified_time(index_path: &Path) -> Option<SystemTime> {
     // Prefer the active engine's publication authority. The remaining paths
     // support legacy Tantivy generations and federated lexical bundles.
-    let quill_manifest = index_path.join(crate::search::quill_bridge::QUILL_INDEX_MARKER);
-    if quill_manifest.exists() {
-        return fs::metadata(quill_manifest).and_then(|m| m.modified()).ok();
+    if let Some(manifest) = crate::search::quill_bridge::published_manifest_path(index_path) {
+        return fs::metadata(manifest).and_then(|m| m.modified()).ok();
     }
 
     let meta_path = index_path.join("meta.json");
@@ -1146,6 +1140,13 @@ pub fn searchable_index_fingerprint(index_path: &Path) -> Result<Option<String>>
                 format!("reading Quill index manifest {}", quill_manifest.display())
             });
         }
+    }
+    // Between the two renames of a publish the served generation, and with it
+    // this fingerprint, is the one now called MANIFEST.prev.
+    if let Some(manifest) = crate::search::quill_bridge::published_manifest_path(index_path) {
+        return fs::read(&manifest)
+            .map(|bytes| Some(blake3::hash(&bytes).to_hex().to_string()))
+            .with_context(|| format!("reading Quill index manifest {}", manifest.display()));
     }
 
     let meta_path = index_path.join("meta.json");
@@ -1179,10 +1180,7 @@ pub fn searchable_index_summary(index_path: &Path) -> Result<Option<SearchableIn
     // `meta.json` read below remains for a not-yet-migrated directory so a
     // pre-flip index still summarizes (and therefore still rebuilds) instead of
     // reading as "no index".
-    if index_path
-        .join(crate::search::quill_bridge::QUILL_INDEX_MARKER)
-        .exists()
-    {
+    if crate::search::quill_bridge::published_manifest_path(index_path).is_some() {
         let reader = crate::search::quill_bridge::open_cass_reader(index_path)?;
         return Ok(Some(SearchableIndexSummary {
             docs: usize::try_from(reader.doc_count()?).unwrap_or(usize::MAX),
