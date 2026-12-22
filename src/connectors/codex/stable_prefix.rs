@@ -1,15 +1,20 @@
 //! A bounded immutable parser view of an append-oriented session transcript.
 //!
 //! This is content-verified evidence, not a filesystem transaction. We retain
-//! the original descriptor, check the named object's identity, and rehash the
-//! admitted bytes before and after delivery. No claim covers a future write.
+//! the original descriptor, check the named object's identity, and verify the
+//! admitted bytes before and after delivery: by hashing them, or by a hash
+//! that the file's change metadata shows to be current. No claim covers a
+//! future write.
 //! Non-Unix platforms keep the existing strict snapshot path until an equally
 //! strong file-object identity is available.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -337,6 +342,104 @@ fn hash_prefix(file: &File, bytes: u64, tick: Option<&(dyn Fn() + Send + Sync)>)
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Two writes within one tick of a filesystem's clock leave equal timestamps.
+/// Two seconds is the coarsest tick in use (FAT).
+pub(crate) const SETTLED_SOURCE_NS: i128 = 2_000_000_000;
+
+pub(crate) fn unix_now_ns() -> Option<i128> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i128::try_from(now.as_nanos()).ok()
+}
+
+/// Whether a file whose ctime is `changed` (seconds, nanoseconds) had been
+/// still for longer than a timestamp tick when a content check began at
+/// `checked`. Any later change then has a later ctime, so the check stands
+/// while the metadata stays equal. Without that margin (as for git's "racily
+/// clean" files) a same-size rewrite could go unnoticed.
+pub(crate) fn settled_before(checked: i128, changed: (i64, i64)) -> bool {
+    let changed = i128::from(changed.0) * 1_000_000_000 + i128::from(changed.1);
+    checked
+        .checked_sub(changed)
+        .is_some_and(|age| age >= SETTLED_SOURCE_NS)
+}
+
+/// A content check of a settled file, and the metadata it stands for.
+#[derive(PartialEq, Eq)]
+struct CheckedPrefix {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+    committed_bytes: u64,
+    blake3: String,
+}
+
+/// Every step from capture to publication checks the same prefix, which read a
+/// transcript twelve more times (GH #557). This holds the sources in flight.
+static CHECKED_PREFIXES: Mutex<VecDeque<CheckedPrefix>> = Mutex::new(VecDeque::new());
+const MAX_CHECKED_PREFIXES: usize = 1024;
+
+fn checked_prefixes() -> MutexGuard<'static, VecDeque<CheckedPrefix>> {
+    CHECKED_PREFIXES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+impl CheckedPrefix {
+    /// None without a ctime, which leaves every check to read the content.
+    fn new(metadata: &Metadata, committed_bytes: u64, blake3: &str) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                size: metadata.len(),
+                modified: (metadata.mtime(), metadata.mtime_nsec()),
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+                committed_bytes,
+                blake3: blake3.to_owned(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (metadata, committed_bytes, blake3);
+            None
+        }
+    }
+
+    fn is_known(&self) -> bool {
+        checked_prefixes().contains(self)
+    }
+
+    /// Keep a check that began at `checked`, if the file was settled then and
+    /// has not changed since its metadata was taken.
+    fn remember(self, checked: Option<i128>, file: &File) -> Result<()> {
+        if checked.is_some_and(|checked| settled_before(checked, self.changed))
+            && Self::new(&file.metadata()?, self.committed_bytes, &self.blake3).as_ref()
+                == Some(&self)
+        {
+            let mut known = checked_prefixes();
+            if !known.contains(&self) {
+                if known.len() == MAX_CHECKED_PREFIXES {
+                    known.pop_front();
+                }
+                known.push_back(self);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Make the next check of this file read its content.
+#[cfg(all(test, unix))]
+pub(crate) fn forget_checked_prefix(path: &Path) -> Result<()> {
+    let (device, inode) = identity(&fs::metadata(path)?)?;
+    checked_prefixes().retain(|known| (known.device, known.inode) != (device, inode));
+    Ok(())
+}
+
 impl StablePrefixReceipt {
     pub(crate) fn validate_shape(&self) -> Result<()> {
         anyhow::ensure!(
@@ -372,7 +475,13 @@ impl StablePrefixReceipt {
     fn validate_opened(&self, file: &File, tick: Option<&(dyn Fn() + Send + Sync)>) -> Result<()> {
         self.validate_shape()?;
         self.validate_identity(file)?;
-        if hash_prefix(file, self.committed_bytes, tick)? != self.blake3 {
+        // Before the metadata and the content, so that a change during either
+        // can never look settled.
+        let checked = unix_now_ns();
+        let check = CheckedPrefix::new(&file.metadata()?, self.committed_bytes, &self.blake3)
+            .filter(|check| !check.is_known());
+        let must_hash = cfg!(not(unix)) || check.is_some();
+        if must_hash && hash_prefix(file, self.committed_bytes, tick)? != self.blake3 {
             return Err(changed("Codex admitted prefix was modified in place"));
         }
         let mut source = file;
@@ -383,7 +492,11 @@ impl StablePrefixReceipt {
             self.inactive_eof || last == *b"\n",
             "Codex prefix boundary is not a complete record"
         );
-        self.validate_identity(file)
+        self.validate_identity(file)?;
+        match check {
+            Some(check) => check.remember(checked, file),
+            None => Ok(()),
+        }
     }
 
     /// Validate the retained source descriptor used by a bounded raw capture.
@@ -399,6 +512,13 @@ impl StablePrefixReceipt {
         self.validate_shape()?;
         let file = open_source(self.provider, &self.source_path)?;
         self.validate_opened(&file, None)
+    }
+
+    /// Recheck everything but the content. Only for a source whose change
+    /// metadata already proves that its content is the one last hashed.
+    pub(crate) fn validate_settled_source(&self) -> Result<()> {
+        self.validate_shape()?;
+        self.validate_identity(&open_source(self.provider, &self.source_path)?)
     }
 
     /// A mount's device number can change between runs (GH #597), and a rollout
@@ -636,6 +756,7 @@ impl StablePrefixSnapshot {
             return Ok(None);
         }
         let file = open_source(provider, source)?;
+        let checked = unix_now_ns();
         let before = file.metadata()?;
         if before.len() > limit {
             return Err(io::Error::new(
@@ -710,6 +831,10 @@ impl StablePrefixSnapshot {
             messages_blake3: blake3::hash(b"").to_hex().to_string(),
             inactive_eof,
         };
+        // The copy hashed what it read from the source.
+        if let Some(check) = CheckedPrefix::new(&before, boundary, &receipt.blake3) {
+            check.remember(checked, &file)?;
+        }
         let snapshot = Self {
             file,
             before,

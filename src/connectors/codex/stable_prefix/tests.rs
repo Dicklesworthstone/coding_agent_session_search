@@ -646,6 +646,89 @@ fn header_only_and_blank_prefixes_do_not_fabricate_completions() -> Result<()> {
 }
 
 #[test]
+fn a_content_check_stands_only_after_the_settling_margin() {
+    let changed = (1_700_000_000, 999_999_999);
+    let at = 1_700_000_000 * 1_000_000_000 + 999_999_999;
+    for (checked, settled) in [
+        (i128::MIN, false),
+        (at - SETTLED_SOURCE_NS, false),
+        (at, false),
+        (at + SETTLED_SOURCE_NS - 1, false),
+        (at + SETTLED_SOURCE_NS, true),
+        (at + 100 * SETTLED_SOURCE_NS, true),
+    ] {
+        assert_eq!(settled_before(checked, changed), settled, "{checked}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gh557_a_settled_prefix_is_read_once_until_the_file_changes() -> Result<()> {
+    fn read_chars() -> Result<u64> {
+        // This thread only, so parallel tests do not count.
+        fs::read_to_string("/proc/thread-self/io")?
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .context("per-thread read accounting lacks rchar")?
+            .trim()
+            .parse()
+            .context("invalid per-thread read count")
+    }
+    fn check(receipt: &StablePrefixReceipt) -> Result<(bool, u64)> {
+        let before = read_chars()?;
+        let valid = receipt.validate_source().is_ok();
+        Ok((valid, read_chars()?.saturating_sub(before)))
+    }
+    let first = format!("{{\"text\":\"{}\"}}\n", "x".repeat(512 * 1024));
+    let (_directory, path) = fixture(first.as_bytes())?;
+    let receipt = snapshot(&path)?.receipt_for(None, None)?;
+    let whole = receipt.committed_bytes;
+    let settle = || std::thread::sleep(std::time::Duration::from_millis(2_100));
+
+    settle();
+    forget_checked_prefix(&path)?;
+    let (valid, reads) = check(&receipt)?;
+    assert!(valid && reads >= whole, "the first check read {reads}");
+    let (valid, reads) = check(&receipt)?;
+    assert!(valid && reads < 4096, "a settled recheck read {reads}");
+
+    // An append leaves the prefix valid, but only its content can show that.
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"{\"later\":true}\n")?;
+    let (valid, reads) = check(&receipt)?;
+    assert!(valid && reads >= whole, "after an append it read {reads}");
+    settle();
+    assert!(check(&receipt)?.0);
+    assert!(check(&receipt)?.1 < 4096);
+
+    // The same size and mtime do not hide a rewrite, now or once settled.
+    let modified = fs::metadata(&path)?.modified()?;
+    let mut writer = OpenOptions::new().write(true).open(&path)?;
+    writer.seek(SeekFrom::Start(20))?;
+    writer.write_all(b"y")?;
+    writer.set_modified(modified)?;
+    assert!(!check(&receipt)?.0);
+    settle();
+    assert!(!check(&receipt)?.0);
+    assert!(!check(&receipt)?.0, "a failed check must not be remembered");
+
+    // Another prefix of the same file is its own check.
+    writer.seek(SeekFrom::Start(20))?;
+    writer.write_all(b"x")?;
+    settle();
+    assert!(check(&receipt)?.0);
+    let mut wrong = receipt.clone();
+    wrong.blake3 = blake3::hash(b"other").to_hex().to_string();
+    assert!(!check(&wrong)?.0);
+    let longer = snapshot(&path)?.receipt_for(None, None)?;
+    assert!(longer.committed_bytes > whole);
+    assert!(check(&longer)?.0);
+    Ok(())
+}
+
+#[test]
 fn retained_descriptor_receipt_allows_appends_and_rejects_object_substitution() -> Result<()> {
     let original = b"{\"original\":true}\n";
     let (directory, path) = fixture(original)?;

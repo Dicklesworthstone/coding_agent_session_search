@@ -67,6 +67,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Scheduled indexing
 
+- **Transcripts are not hashed again and again (#555, #557).** Since v0.12.0,
+  `cass index` hashed each unchanged Codex, Claude Code, Pi and OMP transcript
+  in full on every run, and read a new or changed one 15 times. A hash now
+  stands while the file's size, inode and timestamps do, if the file had been
+  still for two seconds when it was made. A run with nothing to index reads no
+  such transcript, and a new or changed one is read three or four times. A
+  transcript that is being written is still hashed at every step.
 - **The nightly job no longer parses every session again (#472).** Since
   v0.12.0 every `cass index --full` reread every source, including the
   nightly job's source census, so each night parsed the whole history. The

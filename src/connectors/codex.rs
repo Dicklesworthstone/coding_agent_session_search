@@ -20,10 +20,13 @@ use anyhow::{Context, Result};
 // Indexer/raw-mirror consumers are absent from the standalone Codex harness.
 #[cfg(test)]
 pub(crate) use stable_prefix::set_previous_prefix_receipt;
+#[cfg(all(test, unix))]
+#[allow(unused_imports)]
+pub(crate) use stable_prefix::{SETTLED_SOURCE_NS, forget_checked_prefix};
 #[allow(unused_imports)]
 pub(crate) use stable_prefix::{
     StablePrefixProvider, StablePrefixReceipt, current_prefix_receipt, metadata_receipt,
-    observation_receipt, set_previous_prefix_receipt_for,
+    observation_receipt, set_previous_prefix_receipt_for, settled_before, unix_now_ns,
 };
 
 use super::{

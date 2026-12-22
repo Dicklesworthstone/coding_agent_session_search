@@ -733,10 +733,17 @@ fn watch_codex_preflight_multiple_chunks_and_restart_preserve_healthy_receipts()
         );
         assert!(outcome.retry_sources.contains(&fixture.root.path));
         assert_eq!(count_total_messages_exact(&storage.lock().unwrap())?, rows);
-        assert_eq!(
-            storage.lock().unwrap().source_ingest_ledger_entries()?,
-            before
-        );
+        // The refused source was read again, which dates its content check
+        // anew. Nothing else may change, and no healthy receipt at all.
+        let refused_key = &fixture.keys[&fixture.paths[refused]];
+        let receipts = |mut entries: HashMap<String, String>| -> Result<_> {
+            let refused = entries.remove(refused_key).context("refused receipt")?;
+            let mut refused: serde_json::Value = serde_json::from_str(&refused)?;
+            refused[CONTENT_CHECKED_KEY] = serde_json::Value::Null;
+            Ok((entries, refused))
+        };
+        let after = storage.lock().unwrap().source_ingest_ledger_entries()?;
+        assert_eq!(receipts(after)?, receipts(before)?);
         assert!(!load_watch_lexical_replay_debt(&storage.lock().unwrap())?.is_empty());
         for source in (0..3).filter(|source| *source != refused) {
             assert_eq!(

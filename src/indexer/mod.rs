@@ -15863,6 +15863,22 @@ fn source_ledger_producer_contract(connector_name: &str) -> Result<(String, bool
     })
 }
 
+/// When a prefix's last content check began, in Unix nanoseconds.
+const CONTENT_CHECKED_KEY: &str = "content_checked_ns";
+
+/// Whether the row's content check still stands while its metadata does. A row
+/// that does not record the time of the check never says so.
+fn prefix_settled_before_check(saved: &serde_json::Value) -> bool {
+    let checked = saved[CONTENT_CHECKED_KEY]
+        .as_str()
+        .and_then(|value| value.parse().ok());
+    let ctime = &saved["primary"]["ctime"];
+    let changed = ctime[0].as_i64().zip(ctime[1].as_i64());
+    checked.zip(changed).is_some_and(|(checked, changed)| {
+        crate::connectors::codex::settled_before(checked, changed)
+    })
+}
+
 /// Whether the saved receipt still describes the source. A raw copy it may
 /// owe is the caller's question: see `raw_mirror::standing_refusals`.
 fn source_ledger_matches_with_contract(
@@ -15895,7 +15911,7 @@ fn source_ledger_matches_with_contract(
         }
         // The shared matcher deliberately refuses prefix certificates on its
         // own. Remove the marker only inside this host path, which still must
-        // verify the content before it can authorize reuse.
+        // establish the content before it can authorize reuse.
         saved
             .as_object_mut()
             .expect("receipt is an object")
@@ -15914,8 +15930,17 @@ fn source_ledger_matches_with_contract(
             &source.source_path,
             source_folder_is_dependency(source),
             producer_contract,
-        ) || prefix.validate_source().is_err()
-        {
+        ) {
+            return false;
+        }
+        // GH #555: hashing every unchanged transcript made a run with nothing
+        // to index read the whole corpus.
+        let verified = if prefix_settled_before_check(&saved) {
+            prefix.validate_settled_source()
+        } else {
+            prefix.validate_source()
+        };
+        if verified.is_err() {
             return false;
         }
     }
@@ -16003,6 +16028,8 @@ fn source_prefix_ledger_observation(
         source.provider_slug == prefix.provider.slug() && prefix.source_path == source.source_path,
         "prefix proof does not match its admitted provider and source"
     );
+    // Before the check, so that a change during it can never look settled.
+    let checked = crate::connectors::codex::unix_now_ns();
     prefix.validate_source()?;
     let Some(primary) = source_file_observation(&source.source_path) else {
         return Ok(None);
@@ -16025,6 +16052,9 @@ fn source_prefix_ledger_observation(
         "source_origin_remote": source.origin.is_remote(),
     });
     observation[key] = prefix;
+    if let Some(checked) = checked {
+        observation[CONTENT_CHECKED_KEY] = checked.to_string().into();
+    }
     if watch_published {
         observation["watch_published"] = serde_json::Value::Bool(true);
     }

@@ -655,6 +655,184 @@ fn measured_prefix_ledger_match(
     Ok((matched, after.saturating_sub(before)))
 }
 
+#[cfg(unix)]
+use crate::connectors::codex::{SETTLED_SOURCE_NS, forget_checked_prefix};
+
+/// Move a row's recorded content check to `offset_ns` after the source's ctime.
+#[cfg(unix)]
+fn check_content_after_change(saved: &mut serde_json::Value, offset_ns: i128) -> Result<()> {
+    let ctime = &saved["primary"]["ctime"];
+    let seconds = ctime[0].as_i64().context("ctime seconds")?;
+    let nanos = ctime[1].as_i64().context("ctime nanoseconds")?;
+    let checked = i128::from(seconds) * 1_000_000_000 + i128::from(nanos) + offset_ns;
+    saved[CONTENT_CHECKED_KEY] = checked.to_string().into();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn gh555_settled_prefix_reuse_still_refuses_changed_content() -> Result<()> {
+    let temp = TempDir::new()?;
+    let (path, ctx, config) = codex_prefix_fixture(&temp)?;
+    let modified = SystemTime::now() - Duration::from_secs(7200);
+    File::open(&path)?.set_modified(modified)?;
+    let (_, mut entries) = collect_ledger_scan(
+        &crate::connectors::codex::CodexConnector::new(),
+        &ctx,
+        &config,
+        "codex",
+    )?;
+    let entry = entries.pop().context("settled prefix receipt")?;
+    let mut saved: serde_json::Value = serde_json::from_str(&entry.observation)?;
+    // The scan itself records the check, and records it after the last change.
+    let recorded: i128 = saved[CONTENT_CHECKED_KEY]
+        .as_str()
+        .context("recorded content check")?
+        .parse()?;
+    check_content_after_change(&mut saved, 0)?;
+    let changed: i128 = saved[CONTENT_CHECKED_KEY].as_str().unwrap().parse()?;
+    assert!(recorded >= changed);
+
+    let source = discovered(&path, "codex");
+    check_content_after_change(&mut saved, SETTLED_SOURCE_NS)?;
+    assert!(source_ledger_matches(&saved.to_string(), &source));
+    // A writer that holds the lock still defers the source.
+    let writer = OpenOptions::new().append(true).open(&path)?;
+    writer.lock()?;
+    assert!(!source_ledger_matches(&saved.to_string(), &source));
+    writer.unlock()?;
+    assert!(source_ledger_matches(&saved.to_string(), &source));
+
+    // A same-size rewrite that restores mtime keeps a newer ctime.
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&path, fs::read_to_string(&path)?.replace("first", "other"))?;
+    File::open(&path)?.set_modified(modified)?;
+    let source = discovered(&path, "codex");
+    assert!(!source_ledger_matches(&saved.to_string(), &source));
+
+    // Give the row the rewritten file's metadata, as if both writes fell into
+    // one timestamp tick. Only the content can refuse it now, so it must be
+    // read unless the source had been still for the whole margin.
+    saved["primary"] = source_file_observation(&path).context("rewritten source")?;
+    for offset in [i128::from(i64::MIN), -1, 0, 1, SETTLED_SOURCE_NS - 1] {
+        check_content_after_change(&mut saved, offset)?;
+        assert!(
+            !source_ledger_matches(&saved.to_string(), &source),
+            "a check {offset} ns after the change was trusted"
+        );
+    }
+    let too_long = "9".repeat(60);
+    let lowest = i128::MIN.to_string();
+    for invalid in ["", "soon", "1e30", &too_long, &lowest] {
+        saved[CONTENT_CHECKED_KEY] = invalid.into();
+        assert!(!source_ledger_matches(&saved.to_string(), &source));
+    }
+    for invalid in [serde_json::Value::Null, serde_json::json!(i64::MAX)] {
+        saved[CONTENT_CHECKED_KEY] = invalid;
+        assert!(!source_ledger_matches(&saved.to_string(), &source));
+    }
+    saved
+        .as_object_mut()
+        .context("ledger row")?
+        .remove(CONTENT_CHECKED_KEY);
+    assert!(!source_ledger_matches(&saved.to_string(), &source));
+    Ok(())
+}
+
+/// The whole producer scan, not only its matcher: no later step may read an
+/// unchanged transcript either. The same scan of a row that must be hashed is
+/// the control that this thread's read count sees such a read.
+#[cfg(target_os = "linux")]
+#[test]
+#[serial_test::serial]
+fn gh555_scan_does_not_read_settled_unchanged_transcripts() -> Result<()> {
+    if env!("CASS_SOURCE_INGEST_REUSE") != "true" {
+        return Ok(());
+    }
+    const BODY: usize = 4 * 1024 * 1024;
+    let codex = crate::connectors::codex::CodexConnector::new();
+    let claude = crate::connectors::claude_code::ClaudeCodeConnector::new();
+    let codex_record = |body: usize| {
+        serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": "x".repeat(body)}})
+    };
+    let claude_record = |body: usize| {
+        serde_json::json!({"type": "user", "sessionId": "gh555", "uuid": "message-1",
+            "timestamp": "2026-08-01T10:00:00Z", "cwd": "/work/gh555",
+            "message": {"role": "user", "content": "x".repeat(body)}})
+    };
+    type Record<'a> = &'a dyn Fn(usize) -> serde_json::Value;
+    let cases: [(&dyn Connector, &'static str, &str, Record<'_>); 2] = [
+        (&codex, "codex", "rollout-gh555.jsonl", &codex_record),
+        (
+            &claude,
+            "claude",
+            "claude/projects/gh555/session.jsonl",
+            &claude_record,
+        ),
+    ];
+    for (connector, name, file, record) in cases {
+        // A scan also reads what does not depend on the transcript, such as the
+        // open files of every process on the host. A tiny transcript measures
+        // that part.
+        let mut reads = Vec::new();
+        for body in [1, BODY] {
+            let temp = TempDir::new()?;
+            let path = temp.path().join(file);
+            fs::create_dir_all(path.parent().context("transcript folder")?)?;
+            fs::write(&path, format!("{}\n", record(body)))?;
+            File::open(&path)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+            let data = temp.path().join("data");
+            fs::create_dir(&data)?;
+            let ctx =
+                ScanContext::with_roots(data.clone(), vec![ScanRoot::local(path.clone())], None);
+            let mut config = diagnostic_ledger_config(data);
+            thread::sleep(Duration::from_millis(2_100));
+            let before = ledger_thread_read_chars()?;
+            let (first, entries) = collect_ledger_scan(connector, &ctx, &config, name)?;
+            let mut measured = vec![ledger_thread_read_chars()?.saturating_sub(before)];
+            assert_eq!(first.len(), 1, "{name}");
+            assert_eq!(entries.len(), 1, "{name}");
+            for offset in [0, SETTLED_SOURCE_NS] {
+                let mut saved: serde_json::Value = serde_json::from_str(&entries[0].observation)?;
+                check_content_after_change(&mut saved, offset)?;
+                config.source_ledger =
+                    Arc::new(HashMap::from([(entries[0].key.clone(), saved.to_string())]));
+                forget_checked_prefix(&path)?;
+                let before = ledger_thread_read_chars()?;
+                let (again, _) = collect_ledger_scan(connector, &ctx, &config, name)?;
+                measured.push(ledger_thread_read_chars()?.saturating_sub(before));
+                assert!(again.is_empty(), "{name} parsed an unchanged transcript");
+            }
+            reads.push(measured);
+        }
+        let half_reads: Vec<u64> = reads[1]
+            .iter()
+            .zip(&reads[0])
+            .map(|(large, small)| large.saturating_sub(*small) / (BODY as u64 / 2))
+            .collect();
+        // GH #557: one read to copy it and one to parse the private copy, which
+        // the Codex connector parses again for its own fields. Checking it at
+        // every step read it ten more times.
+        let expected = if name == "codex" { 6 } else { 4 };
+        assert!(
+            (expected - 1..=expected + 1).contains(&half_reads[0]),
+            "{name}: ingesting a transcript read it {} half times: {reads:?}",
+            half_reads[0]
+        );
+        assert!(
+            half_reads[1] >= 1,
+            "{name}: control read nothing: {reads:?}"
+        );
+        assert_eq!(
+            half_reads[2], 0,
+            "{name}: an unchanged transcript was read: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[serial_test::serial]
@@ -684,11 +862,23 @@ fn gh557_changed_prefix_source_skips_reuse_content_read() -> Result<()> {
         .context("real parser did not publish a prefix receipt")?;
     assert!(!prefix.partial);
     let source = discovered(&path, "codex");
-    let (unchanged, unchanged_reads) = measured_prefix_ledger_match(&entry.observation, &source)?;
+    // Checked as the source changed: only its content can prove it unchanged.
+    check_content_after_change(&mut saved, 0)?;
+    forget_checked_prefix(&path)?;
+    let (unchanged, unchanged_reads) = measured_prefix_ledger_match(&saved.to_string(), &source)?;
     assert!(unchanged);
     assert!(
         unchanged_reads >= prefix.committed_bytes,
-        "successful reuse must still verify the full historical prefix"
+        "reuse of a source that was not settled must verify the full historical prefix"
+    );
+    check_content_after_change(&mut saved, SETTLED_SOURCE_NS)?;
+    forget_checked_prefix(&path)?;
+    let (settled, settled_reads) = measured_prefix_ledger_match(&saved.to_string(), &source)?;
+    assert!(settled);
+    assert!(
+        settled_reads < 4096,
+        "settled reuse read {settled_reads} bytes from a {}-byte prefix",
+        prefix.committed_bytes
     );
 
     OpenOptions::new().append(true).open(&path)?.write_all(
@@ -738,6 +928,7 @@ fn gh557_changed_prefix_source_skips_reuse_content_read() -> Result<()> {
             "test": "gh557_changed_prefix_source_skips_reuse_content_read",
             "prefix_bytes": prefix.committed_bytes,
             "unchanged_read_chars": unchanged_reads,
+            "settled_read_chars": settled_reads,
             "eager_append_read_chars": eager_reads,
             "append_read_chars": append_reads,
             "dependency_read_chars": dependency_reads,
