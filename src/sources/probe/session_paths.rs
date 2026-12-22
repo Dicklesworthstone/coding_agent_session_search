@@ -30,7 +30,7 @@ fn classify(agent: &str, path: &str) -> Selection {
         let histories: &'static [&'static str] = match &parts[..len] {
             [
                 ..,
-                ".grok" | ".continue" | ".factory" | ".clawdbot" | ".kimi" | ".kimi-code",
+                ".grok" | ".continue" | ".factory" | ".clawdbot" | ".kimi" | ".kimi-code" | ".dsh",
             ] => &["sessions"],
             [.., ".kiro"] => &["sessions/cli"],
             [.., ".vibe"] => &["logs/session"],
@@ -222,6 +222,7 @@ mod tests {
             ("~/.kiro", "sessions/cli", "sessions/ide"),
             ("~/.continue", "sessions", "config.yaml"),
             ("~/.factory", "sessions", "auth.json"),
+            ("~/.dsh", "sessions", ".credentials.yaml"),
             ("~/.vibe", "logs/session", "logs/debug"),
         ] {
             let selected = format!("{root}/{child}");

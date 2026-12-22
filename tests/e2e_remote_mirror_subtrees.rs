@@ -89,7 +89,12 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
         .unwrap();
     }
     let mut rows = Vec::new();
-    if agent == "factory" {
+    if agent == "dsh" {
+        rows.push(
+            json!({"type": "session", "version": 4, "id": id, "createdAt": 1_700_000_000_000_i64,
+                         "cwd": "/remote/project", "isSeeded": false, "delegationDepth": 0}),
+        );
+    } else if agent == "factory" {
         rows.push(json!({"type": "session_start", "id": id, "cwd": "/remote/project"}));
     } else if agent == "prime_agent" {
         rows.push(json!({"type": "session", "version": 3, "id": id,
@@ -102,6 +107,13 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
         } else if agent == "kiro" {
             json!({"version": "v1", "kind": if role == "user" { "Prompt" } else { "AssistantMessage" },
                    "data": {"message_id": format!("m{index}"), "content": [{"kind": "text", "data": content}]}})
+        } else if agent == "dsh" {
+            let message = json!({"role": role, "id": format!("m{index}"), "source": {"kind": "user"},
+                                 "content": [{"type": "text", "text": content}]});
+            json!({"type": format!("{role}/message"), "seq": index, "time": time, "surfaceOp": "append",
+                   "data": if role == "user" { message } else {
+                       json!({"turn": 1, "step": 1, "message": message})
+                   }})
         } else if agent == "kimi" && id == "legacy" {
             json!({"timestamp": time, "message": {"type": if role == "user" { "TurnBegin" } else { "ContentPart" },
                    "payload": {"role": role, "content": content}}})
@@ -170,6 +182,12 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
             "~/.kimi-code/sessions",
             "project/modern/agents/main/wire.jsonl",
             "modern",
+        ),
+        (
+            "dsh",
+            "~/.dsh/sessions",
+            "--remote-project--/session-dsh-subtree/session.v4.jsonl",
+            "dsh-subtree",
         ),
         (
             "factory",
@@ -352,6 +370,7 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         ("clawdbot", 1),
         ("kiro", 1),
         ("kimi", 2),
+        ("dsh", 1),
         ("factory", 1),
         ("prime_agent", 1),
         ("vibe", 2),

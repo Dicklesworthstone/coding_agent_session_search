@@ -307,6 +307,7 @@ pub mod copilot_cli;
 pub mod crush;
 pub mod cursor;
 pub mod devin;
+pub mod dsh;
 pub mod factory;
 pub mod gemini;
 pub mod goose;

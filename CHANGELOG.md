@@ -37,6 +37,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Connectors
 
+- **DeepSeek Harness sessions are indexed (#569).** The new `dsh` connector
+  reads `~/.dsh/sessions` (or `$DSH_HOME/sessions`), plain or compressed, log
+  formats 0 to 4. A session in use is read up to its last finished write, and
+  one rewritten in a newer format stays one conversation. Context the harness
+  injects is not stored as a prompt, and credentials and profiles are not read.
 - **An active Hermes profile no longer rereads its whole history (#618).** A
   Hermes `state.db` that changed since the last run was parsed in full, however
   little had changed. CASS now records a digest for each session in the store

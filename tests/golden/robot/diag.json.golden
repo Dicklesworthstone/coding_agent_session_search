@@ -191,6 +191,11 @@
       "found": false
     },
     {
+      "name": "dsh",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "zcode",
       "path": "(not detected)",
       "found": false

@@ -81,6 +81,7 @@
     "crush",
     "hermes",
     "shelley",
+    "dsh",
     "zcode"
   ],
   "global_flags": [
@@ -4555,6 +4556,11 @@
       "name": "ZCODE_STORAGE_DIR",
       "default": "~/.zcode",
       "description": "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base."
+    },
+    {
+      "name": "DSH_HOME",
+      "default": "~/.dsh",
+      "description": "DeepSeek Harness home. Only its sessions directory is read."
     },
     {
       "name": "CASS_OMP_DATA_ROOT",

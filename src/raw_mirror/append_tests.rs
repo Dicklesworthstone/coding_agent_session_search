@@ -89,10 +89,14 @@ pub(super) fn read_capture(data: &Path, record: &RawMirrorCaptureRecord) -> Vec<
 #[test]
 fn gh522_frequent_appends_bound_tail_amplification_and_preserve_every_capture() {
     // Exercise both sides of the old 8-MiB whole-blob threshold.
-    for initial_lines in [35_000, 105_000] {
+    for (name, initial_lines) in [
+        ("active.jsonl", 35_000),
+        ("active.jsonl", 105_000),
+        ("session.v4.jsonl.zstd", 35_000),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let source = dir.path().join("active.jsonl");
+        let source = dir.path().join(name);
         let mut content = lines(0, initial_lines);
         fs::write(&source, &content).unwrap();
         let mut captures = Vec::new();

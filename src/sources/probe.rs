@@ -716,6 +716,8 @@ fn infer_agent_type(path: &str) -> String {
         "kimi".to_string()
     } else if path.split(['/', '\\']).any(|p| p == ".kiro") {
         "kiro".to_string()
+    } else if path.split(['/', '\\']).any(|p| p == ".dsh") {
+        "dsh".to_string()
     } else if path.contains(".clawdbot") {
         "clawdbot".to_string()
     } else if path.contains(".factory") {
@@ -1571,6 +1573,7 @@ CASS_VERSION=0.4.2
             ".kimi/sessions",
             ".kimi-code/sessions",
             ".kiro/sessions/cli",
+            ".dsh/sessions",
         ] {
             std::fs::create_dir_all(home.path().join(child)).unwrap();
         }
@@ -1588,6 +1591,7 @@ CASS_VERSION=0.4.2
             ".kimi/config.toml",
             ".kimi-code/config.toml",
             ".kiro/sessions/ide.json",
+            ".dsh/.credentials.yaml",
         ] {
             std::fs::write(home.path().join(private), b"private marker").unwrap();
         }
@@ -1603,6 +1607,7 @@ CASS_VERSION=0.4.2
                 "~/.clawdbot/sessions",
                 "~/.config/gemini/tmp",
                 "~/.continue/sessions",
+                "~/.dsh/sessions",
                 "~/.factory/sessions",
                 "~/.grok/sessions",
                 "~/.kimi-code/sessions",
@@ -1704,6 +1709,8 @@ CASS_VERSION=0.4.2
         assert_eq!(infer_agent_type("~/.kimi/sessions"), "kimi");
         assert_eq!(infer_agent_type("~/.kimi-code/sessions"), "kimi");
         assert_eq!(infer_agent_type("~/.kiro/sessions/cli"), "kiro");
+        assert_eq!(infer_agent_type("~/.dsh/sessions"), "dsh");
+        assert_eq!(infer_agent_type("~/.dsh-other/sessions"), "unknown");
         assert_eq!(infer_agent_type("~/.factory/sessions"), "factory");
         assert_eq!(infer_agent_type("~/.vibe/logs/session"), "vibe");
         assert_eq!(infer_agent_type("~/.windsurf"), "windsurf");

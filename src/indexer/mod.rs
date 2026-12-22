@@ -80,7 +80,7 @@ use crate::connectors::{
     amp::AmpConnector, antigravity::AntigravityConnector, chatgpt::ChatGptConnector,
     claude_code::ClaudeCodeConnector, clawdbot::ClawdbotConnector, cline::ClineConnector,
     codex::CodexConnector, copilot::CopilotConnector, copilot_cli::CopilotCliConnector,
-    cursor::CursorConnector, factory::FactoryConnector, gemini::GeminiConnector,
+    cursor::CursorConnector, dsh::DshConnector, factory::FactoryConnector, gemini::GeminiConnector,
     grok::GrokConnector, kimi::KimiConnector, muse::MuseConnector, omp::OmpConnector,
     openclaw::OpenClawConnector, opencode::OpenCodeConnector, pi_agent::PiAgentConnector,
     qwen::QwenConnector, vibe::VibeConnector, zcode::ZCodeConnector,
@@ -19768,6 +19768,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             "antigravity" | "antigravity-cli" => Some(&["antigravity"][..]),
             ".vibe" => Some(&["vibe"][..]),
             ".continue" => Some(&["continue"][..]),
+            ".dsh" => Some(&["dsh"][..]),
             ".zcode" => Some(&["zcode"][..]),
             ".goose" => Some(&["goose"][..]),
             "opencode" => Some(&["opencode"][..]),
@@ -35895,6 +35896,7 @@ impl ConnectorKind {
             "prime_agent" => Some(Self::PrimeAgent),
             "kiro" => Some(Self::Kiro),
             "devin" => Some(Self::Devin),
+            "dsh" => Some(Self::Dsh),
             "shelley" => Some(Self::Shelley),
             "grok_bot" => Some(Self::GrokBot),
             "openhands" => Some(Self::OpenHands),
@@ -35956,6 +35958,7 @@ impl ConnectorKind {
             Self::PrimeAgent => "prime_agent",
             Self::Kiro => "kiro",
             Self::Devin => "devin",
+            Self::Dsh => "dsh",
             Self::Shelley => "shelley",
             Self::GrokBot => "grok_bot",
             Self::OpenHands => "openhands",
@@ -36001,6 +36004,7 @@ impl ConnectorKind {
             Self::PrimeAgent => Box::new(franken_agent_detection::PrimeAgentConnector::new()),
             Self::Kiro => Box::new(franken_agent_detection::KiroConnector::new()),
             Self::Devin => Box::new(crate::connectors::devin::DevinConnector::new()),
+            Self::Dsh => Box::new(DshConnector::new()),
             Self::Shelley => Box::new(franken_agent_detection::ShelleyConnector::new()),
             Self::GrokBot => Box::new(crate::connectors::grok::GrokBotConnector::new()),
             Self::OpenHands => Box::new(franken_agent_detection::OpenHandsConnector::new()),
@@ -42281,6 +42285,9 @@ enum ConnectorKind {
     Kiro,
     #[serde(rename = "dv", alias = "Devin")]
     Devin,
+    /// DeepSeek Harness session logs (GH #569).
+    #[serde(rename = "ds", alias = "Dsh")]
+    Dsh,
     #[serde(rename = "sh", alias = "Shelley")]
     Shelley,
     #[serde(rename = "gb", alias = "GrokBot")]
@@ -86669,7 +86676,7 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 24] = [
+        let cases: [(&str, &[&str]); 26] = [
             ("~/.clawdbot/sessions", &["clawdbot"]),
             ("~/.kimi/sessions", &["kimi"]),
             ("~/.kimi-code/sessions", &["kimi"]),
@@ -86695,6 +86702,8 @@ c.close()
                 &["cline"],
             ),
             (r"C:\Users\u\.claude\projects", &["claude"]),
+            ("~/.dsh/sessions", &["dsh"]),
+            ("/home/u/.dsh/sessions/--work-project--", &["dsh"]),
             ("~/.zcode/cli/db/db.sqlite", &["zcode"]),
             (r"C:\Users\u\.zcode\cli\db", &["zcode"]),
         ];

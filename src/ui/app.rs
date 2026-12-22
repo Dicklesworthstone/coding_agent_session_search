@@ -237,6 +237,7 @@ const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "crush",
     "cursor",
     "devin",
+    "dsh",
     "factory",
     "gemini",
     "goose",
@@ -3109,6 +3110,7 @@ fn legacy_agent_color(agent: &str) -> ftui::PackedRgba {
         "kimi" => ftui::PackedRgba::rgb(190, 220, 80), // yellow-green
         "qwen" => ftui::PackedRgba::rgb(80, 210, 180), // mint
         "zcode" => ftui::PackedRgba::rgb(120, 180, 255), // light blue
+        "dsh" => ftui::PackedRgba::rgb(77, 107, 254),  // royal blue
         _ => ftui::PackedRgba::rgb(169, 169, 169),     // gray fallback
     }
 }
@@ -12942,6 +12944,7 @@ impl CassApp {
                     .into(),
                 "        Vibe, Crush, Factory, Goose, Grok, Hermes, Kimi, Muse Code, OpenHands, Qwen"
                     .into(),
+                "        DeepSeek Harness".into(),
             ],
         );
 

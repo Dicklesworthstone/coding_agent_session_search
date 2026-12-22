@@ -479,6 +479,7 @@ impl ThemePalette {
             "kimi" => (colors::AGENT_KIMI_BG, PackedRgba::rgb(190, 220, 80)), // Yellow-green
             "qwen" => (colors::AGENT_QWEN_BG, PackedRgba::rgb(80, 210, 180)), // Mint
             "zcode" => (PackedRgba::rgb(18, 29, 48), PackedRgba::rgb(120, 180, 255)), // Light blue
+            "dsh" => (PackedRgba::rgb(16, 20, 50), PackedRgba::rgb(77, 107, 254)), // Royal blue
             _ => (colors::BG_DEEP, colors::ACCENT_PRIMARY),
         };
 
@@ -519,6 +520,7 @@ impl ThemePalette {
             "kimi" => "✧",
             "qwen" => "◒",
             "zcode" => "Z",
+            "dsh" => "◎",
             _ => "•",
         }
     }
@@ -1666,6 +1668,7 @@ mod tests {
         "kimi",
         "qwen",
         "zcode",
+        "dsh",
     ];
 
     #[test]

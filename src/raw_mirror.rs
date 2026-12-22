@@ -112,6 +112,13 @@ pub(crate) fn zcode_source_is_sensitive(path: &std::path::Path) -> anyhow::Resul
 const TRANSCRIPT_CHUNK_BYTES: usize = 256 * 1024;
 
 fn is_append_transcript(path: &std::path::Path) -> bool {
+    // DeepSeek Harness appends whole compressed frames, so the earlier bytes of
+    // `session.v4.jsonl.zstd` stay as they are (GH #569). Codex's `.jsonl.zst`
+    // is written once, when a rollout is archived.
+    let path = match path.extension() {
+        Some(extension) if extension.eq_ignore_ascii_case("zstd") => path.with_extension(""),
+        _ => path.to_path_buf(),
+    };
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {

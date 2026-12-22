@@ -31266,6 +31266,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  ZCODE_SESSION_DB_PATH=<path>            ZCode SQLite session database (highest-priority override)".to_string(),
             "  ZCODE_SESSION_DB=<path>                 fallback ZCode session database override".to_string(),
             "  ZCODE_STORAGE_DIR=<path>                ZCode storage base (default ~/.zcode); cli/config.json storage.sessionDbPath precedes cli/db/db.sqlite".to_string(),
+            "  DSH_HOME=<path>                          DeepSeek Harness home (default ~/.dsh); only its sessions directory is read".to_string(),
             "  CASS_QUILL_QUERY_FUEL_BUDGET=<N>         deterministic per-query work ceiling for Quill lexical queries (default 10000000)".to_string(),
             "  CASS_REDACT_MEMO_CAPACITY=<N>            per-worker redaction memo cache entry cap during batched persist (default 4096)".to_string(),
             "  CASS_REDACT_SECRETS=0|1                  legacy redaction toggle (default 1; CASS_INDEX_REDACTION takes precedence)".to_string(),
@@ -104841,6 +104842,11 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "ZCODE_STORAGE_DIR",
             Some("~/.zcode"),
             "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base.",
+        ),
+        env_var_capability(
+            "DSH_HOME",
+            Some("~/.dsh"),
+            "DeepSeek Harness home. Only its sessions directory is read.",
         ),
         env_var_capability(
             "CASS_OMP_DATA_ROOT",

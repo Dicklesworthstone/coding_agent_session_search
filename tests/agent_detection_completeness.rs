@@ -159,7 +159,7 @@ fn feature_gated_connectors_available() {
     let slugs = factory_fad_slugs();
     for gated in [
         "chatgpt", "cursor", "opencode", "crush", "goose", "hermes", "devin", "shelley",
-        "grok_bot", "codebuff", "zcode",
+        "grok_bot", "codebuff", "zcode", "dsh",
     ] {
         assert!(
             slugs.contains(gated),
@@ -167,7 +167,7 @@ fn feature_gated_connectors_available() {
              Check Cargo.toml enables the feature for franken-agent-detection"
         );
     }
-    assert_eq!(slugs.len(), 35, "Expected 35 connector factories");
+    assert_eq!(slugs.len(), 36, "Expected 36 connector factories");
 }
 
 // ---------------------------------------------------------------------------
