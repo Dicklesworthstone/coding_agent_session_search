@@ -789,9 +789,56 @@ mod deferred_watch_sources {
             waited.push(appended.elapsed());
         }
         assert!(
-            waited[1] < Duration::from_secs(20),
+            waited[1] < Duration::from_secs(10),
             "appends became searchable after {waited:?}"
         );
+    }
+
+    /// A live session that is cut back in place and then goes on differently
+    /// is never stored twice, and the watcher keeps serving other sessions.
+    #[cfg(unix)]
+    #[test]
+    fn watch_stores_a_truncated_live_session_once() {
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let claude = home.path().join(".claude/projects/-test/live.jsonl");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        write_claude_session_with_id(&claude, "truncatekeptneedle", "truncate-claude");
+        let codex = home
+            .path()
+            .join(".codex/sessions/rollout-truncate-live.jsonl");
+        write_codex_session(&codex, "truncatebystander", "truncate-codex");
+        let writer = fs::OpenOptions::new()
+            .append(true)
+            .open(&claude)
+            .expect("hold the live session open");
+        let kept = fs::metadata(&claude).unwrap().len();
+        let (mut watcher, log) = start_watch(home.path(), &data, true);
+        append_claude_user(&claude, "truncatedroppedneedle", "truncate-claude");
+        for needle in ["truncatekeptneedle", "truncatedroppedneedle"] {
+            wait_for_hit(&mut watcher, home.path(), &data, &log, needle);
+        }
+
+        writer.set_len(kept).expect("cut the live session back");
+        append_claude_user(&claude, "truncatereplacedneedle", "truncate-claude");
+        for round in ["one", "two", "three"] {
+            // Another session's message proves that a scan ran after the cut.
+            let needle = format!("truncatescan{round}needle");
+            append_user(&codex, &needle);
+            wait_for_hit(&mut watcher, home.path(), &data, &log, &needle);
+            for (needle, at_least) in [
+                ("truncatekeptneedle", 1),
+                ("truncatedroppedneedle", 0),
+                ("truncatereplacedneedle", 0),
+            ] {
+                let result = search(home.path(), &data, needle);
+                let hits = content_hit_count(&result, needle);
+                assert!(
+                    (at_least..=1).contains(&hits),
+                    "{needle} after scan {round}: {result}"
+                );
+            }
+        }
     }
 
     fn assert_deferred_source_retried(skipped_at_startup: bool, streaming: bool) {
