@@ -60582,7 +60582,16 @@ impl DoctorConnectorReparse {
                         "the {provider} connector returned a conversation from outside the staged source"
                     )
                 })?;
-            conversation.source_path = original_root.join(relative);
+            let parsed =
+                std::mem::replace(&mut conversation.source_path, original_root.join(relative));
+            // The archive refuses a session whose prefix evidence names
+            // another path than the session itself.
+            crate::connectors::codex::stable_prefix::rebind_metadata_source(
+                &mut conversation.metadata,
+                &parsed,
+                &conversation.source_path,
+            )
+            .map_err(|err| format!("the {provider} connector's evidence is unusable: {err:#}"))?;
             crate::indexer::inject_provenance(conversation, &crate::connectors::Origin::local());
         }
         Ok(conversations)
@@ -60758,6 +60767,35 @@ fn doctor_connector_reparse_keeps_identity_and_never_overwrites_staged_sources()
         std::fs::read(&original).expect("read untouched original"),
         original_sentinel
     );
+    #[cfg(unix)]
+    assert_eq!(
+        crate::connectors::codex::metadata_receipt(&conversation.metadata)
+            .expect("valid prefix evidence")
+            .expect("a complete rollout carries prefix evidence")
+            .source_path,
+        original
+    );
+    let storage =
+        crate::storage::sqlite::SqliteStorage::open(&dir.path().join("candidate-archive.db"))
+            .expect("open a candidate archive");
+    let agent_id = storage
+        .ensure_agent(&crate::model::types::Agent {
+            id: None,
+            slug: "codex".to_string(),
+            name: "codex".to_string(),
+            version: None,
+            kind: crate::model::types::AgentKind::Cli,
+        })
+        .expect("candidate agent");
+    let mapped = crate::indexer::persist::map_batch_to_internal(
+        &conversations,
+        crate::indexer::persist::PersistHeartbeat::NONE,
+    );
+    let outcome = storage
+        .insert_conversation_tree(agent_id, None, &mapped[0])
+        .expect("the archive accepts a session re-read from its mirror copy");
+    assert!(outcome.conversation_inserted);
+    assert_eq!(outcome.inserted_indices.len(), 2);
 
     let staged = reparse
         .scratch
@@ -61098,6 +61136,36 @@ fn doctor_candidate_reconstruct_archive_from_raw_mirror(
     ))
 }
 
+/// Evidence label of a candidate whose rebuild failed.
+const DOCTOR_CANDIDATE_REBUILD_FAILED: &str = "candidate-rebuild-failed";
+
+/// Failed rebuilds are kept for inspection, so retries are bounded.
+const DOCTOR_CANDIDATE_MAX_FAILED_REBUILDS: usize = 3;
+
+/// A candidate lists the archive copy or every raw-mirror session it was
+/// built from. An empty list means the rebuild failed: the database is empty,
+/// or holds only the sessions written before the failure. Releases up to
+/// v0.12.0 recorded such a candidate as `completed` whenever the live archive
+/// was unreadable, because it then lost nothing that could be counted.
+fn doctor_candidate_rebuild_failed(manifest: &serde_json::Value) -> bool {
+    manifest
+        .get("evidence_sources")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty)
+}
+
+/// Only failed rebuilds may be followed by another build; any other staged
+/// candidate waits for its promotion or inspection.
+fn doctor_candidate_staging_allows_build(staging: &DoctorCandidateStagingReport) -> bool {
+    staging.candidates.len() < DOCTOR_CANDIDATE_MAX_FAILED_REBUILDS
+        && staging.candidates.iter().all(|candidate| {
+            candidate
+                .evidence
+                .iter()
+                .any(|evidence| evidence == DOCTOR_CANDIDATE_REBUILD_FAILED)
+        })
+}
+
 fn doctor_candidate_build_should_run(
     fix_can_mutate: bool,
     db_ok: bool,
@@ -61304,6 +61372,7 @@ fn build_doctor_reconstruct_candidate(
         return report;
     }
 
+    let mut rebuild_error = None;
     let mut skipped_records = Vec::new();
     let mut parse_errors = Vec::new();
     for manifest in &raw_mirror.manifests {
@@ -61436,9 +61505,7 @@ fn build_doctor_reconstruct_candidate(
                     "Reconstructed candidate archive from {inserted_conversations} verified raw mirror conversation(s) and {inserted_messages} message(s)."
                 ));
             }
-            Err(err) => {
-                report.warnings.push(err);
-            }
+            Err(err) => rebuild_error = Some(err),
         }
     }
 
@@ -61530,6 +61597,18 @@ fn build_doctor_reconstruct_candidate(
         None,
         None,
     );
+    if report.evidence_sources.is_empty() {
+        // With an unreadable live archive the counts above compare to zero, so
+        // they cannot show that the rebuild failed.
+        report.coverage_gate.status = "blocked".to_string();
+        report.coverage_gate.promote_allowed = false;
+        report.coverage_gate.blocking_reasons.push(format!(
+            "the candidate archive was not rebuilt: {}",
+            rebuild_error
+                .as_deref()
+                .unwrap_or("it has no recorded evidence source")
+        ));
+    }
     if !report.coverage_gate.promote_allowed {
         report.warnings.extend(
             report
@@ -61797,6 +61876,12 @@ fn collect_doctor_candidate_staging_report(
                     summary
                         .evidence
                         .push("candidate-manifest-present".to_string());
+                    if doctor_candidate_rebuild_failed(&value) && !summary.interrupted {
+                        summary.lifecycle_status = "blocked".to_string();
+                        summary
+                            .evidence
+                            .push(DOCTOR_CANDIDATE_REBUILD_FAILED.to_string());
+                    }
                     if summary.interrupted {
                         summary
                             .evidence
@@ -69714,6 +69799,12 @@ fn promote_doctor_reconstruct_candidate_bundle(
         report
             .blocked_reasons
             .push("candidate coverage gate does not allow promotion".to_string());
+    }
+    if doctor_candidate_rebuild_failed(&manifest) {
+        report.blocked_reasons.push(
+            "candidate archive was not rebuilt: its manifest records no evidence source"
+                .to_string(),
+        );
     }
     if manifest
         .get("live_inventory_unchanged")
@@ -83784,6 +83875,137 @@ mod doctor_asset_taxonomy_tests {
                 .expect("read fallback skipped log");
         assert!(fallback_skipped_log.contains(&manifest_b.manifest_id));
         assert!(fallback_skipped_log.contains("source verification changed"));
+    }
+
+    #[test]
+    fn doctor_candidate_with_a_failed_rebuild_is_blocked_and_can_be_retried() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let db_path = data_dir.join("agent_search.db");
+        let index_path = data_dir.join("index");
+        std::fs::write(&db_path, b"corrupt").expect("write corrupt db");
+        let source = temp.path().join("session.jsonl");
+        let bytes = b"{\"role\":\"user\",\"content\":\"only copy\"}\n";
+        let manifest =
+            raw_mirror_test_manifest(&data_dir, "codex", "local", &source, bytes, Vec::new());
+        let (blob_path, _) = write_raw_mirror_test_manifest(&data_dir, &manifest, bytes);
+        let raw_mirror = collect_doctor_raw_mirror_report(&data_dir);
+        assert_eq!(raw_mirror.status, "verified");
+        let source_inventory =
+            build_doctor_source_inventory_report(&data_dir, false, None, Vec::new(), Vec::new());
+        let source_authority =
+            build_doctor_source_authority_report(&db_path, &source_inventory, &raw_mirror);
+        // An unreadable archive is counted as holding nothing.
+        let coverage_summary = DoctorCoverageSummary {
+            schema_version: 1,
+            confidence_tier: "verified_raw_mirror_coverage".to_string(),
+            raw_mirror_manifest_count: 1,
+            ..DoctorCoverageSummary::default()
+        };
+        let rebuild = || {
+            build_doctor_reconstruct_candidate(
+                &data_dir,
+                &db_path,
+                &index_path,
+                &raw_mirror,
+                &source_authority,
+                &coverage_summary,
+            )
+        };
+        let staging = || collect_doctor_candidate_staging_report(&data_dir, &db_path, &index_path);
+        assert!(doctor_candidate_staging_allows_build(&staging()));
+
+        std::fs::write(&blob_path, vec![b'X'; bytes.len()]).expect("damage the mirror copy");
+        let failed = rebuild();
+        assert_eq!(failed.status, "blocked", "{failed:#?}");
+        assert!(!failed.coverage_gate.promote_allowed);
+        assert!(
+            failed.warnings.iter().any(|warning| warning.contains(
+                "the candidate archive was not rebuilt: no verified raw mirror conversations"
+            )),
+            "the cause must be reported: {failed:#?}"
+        );
+        let after_failure = staging();
+        assert_eq!(after_failure.completed_candidate_count, 0);
+        assert_eq!(after_failure.blocked_candidate_count, 1);
+        assert!(doctor_candidate_staging_allows_build(&after_failure));
+        let promotion = promote_doctor_reconstruct_candidate_bundle(
+            &data_dir,
+            &db_path,
+            &index_path,
+            Path::new(failed.path.as_deref().expect("candidate path")),
+        );
+        assert_eq!(promotion.status, "blocked", "{promotion:#?}");
+        assert_eq!(std::fs::read(&db_path).expect("read live db"), b"corrupt");
+
+        std::fs::write(&blob_path, bytes).expect("repair the mirror copy");
+        let rebuilt = rebuild();
+        assert_eq!(rebuilt.status, "completed", "{rebuilt:#?}");
+        assert_eq!(rebuilt.candidate_message_count, Some(1));
+        let after_success = staging();
+        assert_eq!(after_success.completed_candidate_count, 1);
+        assert!(!doctor_candidate_staging_allows_build(&after_success));
+    }
+
+    #[test]
+    fn doctor_candidate_left_empty_by_an_earlier_release_is_not_promoted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        std::fs::create_dir_all(&data_dir).expect("create data dir");
+        let db_path = data_dir.join("agent_search.db");
+        let index_path = data_dir.join("index");
+        std::fs::write(&db_path, b"damaged live archive").expect("write live db");
+        let candidate_dir = doctor_candidate_root(&data_dir).join("candidate-empty");
+        let manifest_path = write_candidate_promotion_test_manifest(
+            &db_path,
+            &index_path,
+            &candidate_dir,
+            "candidate-empty",
+            b"empty candidate archive",
+            true,
+        );
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        assert_eq!(manifest["lifecycle_status"], "completed");
+        assert_eq!(manifest["coverage_gate"]["promote_allowed"], true);
+        manifest["evidence_sources"] = serde_json::json!([]);
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+        )
+        .expect("write manifest");
+
+        let mut staging = collect_doctor_candidate_staging_report(&data_dir, &db_path, &index_path);
+        assert_eq!(staging.completed_candidate_count, 0);
+        assert_eq!(staging.blocked_candidate_count, 1);
+        assert!(doctor_candidate_staging_allows_build(&staging));
+        staging.candidates =
+            vec![staging.candidates[0].clone(); DOCTOR_CANDIDATE_MAX_FAILED_REBUILDS];
+        assert!(
+            !doctor_candidate_staging_allows_build(&staging),
+            "failed rebuilds are kept, so they must not pile up"
+        );
+
+        let report = promote_doctor_reconstruct_candidate_bundle(
+            &data_dir,
+            &db_path,
+            &index_path,
+            &candidate_dir,
+        );
+        assert_eq!(report.status, "blocked", "{report:#?}");
+        assert!(
+            report
+                .blocked_reasons
+                .iter()
+                .any(|reason| reason.contains("was not rebuilt")),
+            "{report:#?}"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).expect("read live db"),
+            b"damaged live archive"
+        );
     }
 
     #[test]
@@ -100904,7 +101126,7 @@ pub(crate) fn run_doctor_impl(
     let mut candidate_staging =
         collect_doctor_candidate_staging_report(&data_dir, &db_path, &index_path);
     if candidate_repair_authority_complete
-        && candidate_staging.total_candidate_count == 0
+        && doctor_candidate_staging_allows_build(&candidate_staging)
         && doctor_candidate_build_should_run(
             fix_can_mutate,
             archive_queryable_for_non_destructive_derived_rebuild,
@@ -100990,7 +101212,7 @@ pub(crate) fn run_doctor_impl(
             false,
         )
     };
-    let candidate_buildable = candidate_staging.total_candidate_count == 0
+    let candidate_buildable = doctor_candidate_staging_allows_build(&candidate_staging)
         && candidate_repair_authority_complete
         && doctor_candidate_build_should_run(
             !fix && operation_state.mutating_doctor_allowed,

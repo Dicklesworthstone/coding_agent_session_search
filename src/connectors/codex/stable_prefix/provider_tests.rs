@@ -60,6 +60,35 @@ fn receipt_provider_binding_preserves_legacy_codex_and_refuses_cross_parser_mark
 }
 
 #[test]
+fn rebinding_a_parsed_copy_changes_only_the_named_source() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let copy = directory.path().join("rollout-copy.jsonl");
+    let original = directory.path().join("removed/rollout-original.jsonl");
+    fs::write(&copy, b"{\"record\":true}\n")?;
+    for provider in StablePrefixProvider::ALL {
+        let snapshot = StablePrefixSnapshot::capture_for(provider, &copy, 1024, None, None)?
+            .context("complete record")?;
+        let mut expected = snapshot.receipt_for(None, None)?;
+        let parsed = json!({"cass": {provider.metadata_key(): serde_json::to_value(&expected)?}});
+
+        let mut metadata = parsed.clone();
+        rebind_metadata_source(&mut metadata, &copy, &original)?;
+        expected.source_path = original.clone();
+        assert_eq!(metadata_receipt(&metadata)?, Some(expected));
+
+        // Evidence about another file must not be renamed.
+        let mut foreign = parsed.clone();
+        assert!(rebind_metadata_source(&mut foreign, &original, &copy).is_err());
+        assert_eq!(foreign, parsed);
+    }
+    let mut without_evidence = json!({"cass": {"origin": {"kind": "local"}}});
+    let before = without_evidence.clone();
+    rebind_metadata_source(&mut without_evidence, &copy, &original)?;
+    assert_eq!(without_evidence, before);
+    Ok(())
+}
+
+#[test]
 fn claude_admission_does_not_expand_codex_or_sidecar_eligibility() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("session.jsonl");

@@ -230,6 +230,27 @@ pub(crate) fn metadata_receipt(
     named_receipt(cass, StablePrefixProvider::metadata_key)
 }
 
+/// Name `original` in a conversation's parser evidence after a verified copy
+/// of that source was parsed at `parsed`. The sizes, digests and boundary
+/// describe bytes, which the copy shares. Device and inode stay the copy's:
+/// persisted evidence is rebound to the current file before any reuse.
+pub(crate) fn rebind_metadata_source(
+    metadata: &mut serde_json::Value,
+    parsed: &Path,
+    original: &Path,
+) -> Result<()> {
+    let Some(receipt) = metadata_receipt(metadata)? else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        receipt.source_path == parsed,
+        "session prefix evidence names another source than the parsed copy"
+    );
+    metadata["cass"][receipt.provider.metadata_key()]["source_path"] =
+        serde_json::to_value(original)?;
+    Ok(())
+}
+
 fn changed(message: &'static str) -> anyhow::Error {
     io::Error::new(io::ErrorKind::Interrupted, message).into()
 }

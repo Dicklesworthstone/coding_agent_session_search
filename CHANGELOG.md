@@ -84,6 +84,18 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Storage (FrankenSQLite)
 
+- **`cass doctor` no longer replaces a damaged archive with an empty one.**
+  When the archive cannot be read, `cass doctor --fix` rebuilds a candidate
+  from the raw mirror and `cass doctor repair` puts it in place. In v0.12.0 the
+  rebuild stopped at the first Codex, Claude Code, Pi or OMP session, because
+  the session's read receipt named a temporary copy instead of its source. The
+  empty or incomplete candidate was still marked complete: an unreadable
+  archive counts as holding nothing, so nothing seemed to be lost. Sessions
+  are now rebuilt with the right receipt. A candidate whose rebuild failed is
+  blocked, says why, and is never put in place, including one that v0.12.0 left
+  behind; doctor tries again on its next run and keeps at most three failed
+  ones. If a repair by v0.12.0 emptied your archive, the files it replaced are
+  in the data directory, under `doctor/candidate-promotions/<id>/backup`.
 - **A new archive can be created where cass set an old one aside.** The engine
   leaves an identity record beside a moved archive and refuses to create a
   database next to it, so after `cass doctor --fix` moved a corrupt archive, or
