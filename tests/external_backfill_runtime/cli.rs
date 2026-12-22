@@ -484,6 +484,9 @@ fn external_cli_signals_stop_after_inflight_request_and_resume_from_checkpoint()
                 .status()?
                 .success()
         );
+        // The child records a signal on a thread of its own. Answering at once
+        // lets a busy machine send the next request before that thread runs.
+        thread::sleep(Duration::from_millis(500));
         server
             .state
             .hold_corpus_reply

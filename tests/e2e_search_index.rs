@@ -1460,11 +1460,12 @@ mod gh472 {
                         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(100)),
                 )
                 .unwrap();
-            // The shorter file is not a prefix of what was delivered: admission
-            // refuses it before parsing and the run defers it. The unchanged
-            // sibling is reused by the census.
+            // The shorter file is not a prefix of what was delivered, so it is
+            // read once more (GH #616). It lacks messages that were indexed
+            // from it, and the run defers it. The census reuses the unchanged
+            // sibling.
             let truncated = fixture.nightly_deferring(source);
-            truncated.assert_codex_observations(1, 0);
+            truncated.assert_codex_observations(1, 1);
             assert_eq!(fixture.archive(), grown);
             fixture.assert_search("gh472retainedtailz", &grown);
 

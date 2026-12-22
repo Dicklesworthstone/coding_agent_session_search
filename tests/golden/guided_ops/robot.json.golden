@@ -113,15 +113,18 @@
         "source": "fixture"
       },
       "exclusions": {
+        "CASS_EXCLUDE_PATHS": null,
+        "CASS_EXCLUDE_WORKSPACES": null,
+        "agent_policy": "fixture",
         "excluded_agents": [
           "private-agent"
         ],
-        "policy": "excluded agents are never read, indexed, exported, or captured"
+        "policy": "Future exclusions can leave archived conversations and earlier raw captures intact."
       },
       "exports": {
         "chatgpt_encrypted_present": true,
         "html_export_privacy_tier": "redacted",
-        "policy": "export and capsule outputs are redaction-first; decryption and raw capture require opt-in",
+        "policy": "Review archived content before sharing. This preview does not inspect exports.",
         "repro_capsule_requested": true,
         "source_mirror_capture_requested": false,
         "support_capsule_requested": true
@@ -129,11 +132,18 @@
       "guided_workflow": {
         "apply_mode_available": false,
         "bead_id": "coding_agent_session_search-guided-ops-repro-trust-5u82n.5",
+        "list_exclusions_argv": [
+          "cass",
+          "sources",
+          "agents",
+          "list",
+          "--json"
+        ],
         "next_step": "confirm-required-opt-ins",
         "surface": "cass swarm privacy-preview --json"
       },
       "live_enumeration": {
-        "note": "live preview is policy-only by default; pass --fixture <file> for a populated preview or opt in to a scan",
+        "note": "No providers were inspected. Fixture counts describe only the supplied fixture.",
         "performed": false
       },
       "mutation_contract": {
@@ -185,48 +195,55 @@
         }
       ],
       "raw_mirror": {
+        "default_enabled": true,
         "enabled": false,
         "manifest_count": 0,
-        "policy": "raw-mirror stores verbatim source copies; treat as sensitive at rest",
+        "policy": "Eligible sources can be copied verbatim during indexing. Turning capture off leaves existing copies intact.",
+        "policy_source": "fixture",
         "stored_bytes": 0
       },
       "required_opt_ins": [
         {
+          "argv": [
+            "cass",
+            "pages",
+            "--scan-secrets",
+            "--json"
+          ],
           "currently_requested": false,
           "default_state": "off",
-          "flag": "--scan-secrets",
-          "mode": "live-secret-scan",
-          "reason": "Scanning live files for secret-like strings reads raw file contents.",
+          "mode": "archive-secret-scan",
+          "reason": "Review archived messages for secret-like strings. This reads the archive only.",
           "severity": "review"
         },
         {
+          "argv": null,
           "currently_requested": true,
           "default_state": "off",
-          "flag": "--allow-decrypt-export",
           "mode": "decrypt-export",
           "reason": "Decrypting ChatGPT exports exposes plaintext conversation content.",
           "severity": "high"
         },
         {
+          "argv": null,
           "currently_requested": true,
           "default_state": "off",
-          "flag": "--allow-support-capsule",
           "mode": "support-capsule",
           "reason": "Support capsules bundle redacted diagnostics intended for sharing.",
           "severity": "review"
         },
         {
+          "argv": null,
           "currently_requested": true,
           "default_state": "off",
-          "flag": "--allow-repro-capsule",
           "mode": "repro-capsule",
           "reason": "Repro capsules embed redacted session excerpts for failure reproduction.",
           "severity": "review"
         },
         {
+          "argv": null,
           "currently_requested": false,
-          "default_state": "off",
-          "flag": "--allow-source-mirror",
+          "default_state": "on-for-eligible-sources",
           "mode": "source-mirror-capture",
           "reason": "Source-mirror capture stores raw copies of source files on disk.",
           "severity": "high"
@@ -258,6 +275,7 @@
       "schema_version": "cass.swarm.privacy_exposure.v1",
       "status": "warning",
       "summary": {
+        "coverage": "limited",
         "enabled_provider_count": 1,
         "excluded_agent_count": 1,
         "high_risk_count": 1,

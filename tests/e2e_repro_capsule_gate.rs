@@ -474,20 +474,11 @@ fn capsule_redacts_original_json_before_path_rewrites() -> TestResult {
         ),
         || "precise command marker was lost".to_string(),
     )?;
-    let quoted = env
-        .get("encoded")
-        .and_then(Value::as_str)
-        .ok_or("encoded content changed JSON type")?;
-    let decoded_text: String = serde_json::from_str(quoted)?;
-    let decoded: Value = serde_json::from_str(&decoded_text)?;
+    // The path policy and the credential policy change different bytes of this
+    // text. A capsule is made to be shared, so it withholds the whole value.
     ensure(
-        decoded.eq(&json!({
-            "password": "[REDACTED]",
-            "path": "[REDACTED_PATH]",
-            "public_note": "kept café 界",
-            "token_count": 7,
-        })),
-        || "encoded content lost credential privacy or public structure".to_string(),
+        str_is(&payload, "/capsule/env_summary/encoded", "[REDACTED]"),
+        || "encoded content with a credential and a private path was not withheld".to_string(),
     )?;
     ensure(std::fs::read(&fixture_path)?.eq(&fixture_bytes), || {
         "capsule command changed its source fixture".to_string()
