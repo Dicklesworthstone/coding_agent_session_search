@@ -281,7 +281,7 @@ def directory_bytes(root, exclude=None):
 
 def verify_native_title_metadata(meta, policy, weight, candidates):
     """Require request-local proof, rather than trusting accepted env vars."""
-    title = meta.get('title_semantic')
+    title = meta.get('title_search')
     if not isinstance(title, dict):
         raise RuntimeError('Native title metadata absent; cannot prove this binary used titles')
     effective = title.get('policy', {})
@@ -329,7 +329,7 @@ def search(cass, query, env, log, limit, native_policy=None, weight=None):
         raise RuntimeError('Refusing a fallback')
     if native_policy is not None:
         verify_native_title_metadata(meta, native_policy, weight, limit)
-    elif (meta.get('title_semantic') or {}).get('policy', {}).get('enabled'):
+    elif (meta.get('title_search') or {}).get('policy', {}).get('enabled'):
         raise RuntimeError('Body baseline unexpectedly enabled title retrieval')
     hits = [(Path(h['source_path']).stem,float(h['score'])) for h in payload['hits']]
     if any(not math.isfinite(score) for _, score in hits):
@@ -546,7 +546,7 @@ def evaluate(args, receipt):
                     channels[name],times[name],meta=search(cass,query,native_env,
                         base/'logs'/f'p{pass_no}-{name}-q{qid}',args.candidates,
                         native_policy=policy,weight=policy_weight)
-                    native_metadata[name]=meta['title_semantic']
+                    native_metadata[name]=meta['title_search']
                     if any(doc not in docs for doc,score in channels[name]):
                         raise RuntimeError('Native search returned a document outside the isolated corpus')
             rankings={k:distinct(v) for k,v in channels.items()}

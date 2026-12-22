@@ -2,6 +2,7 @@
 """Checks for public relevance accounting and bounded fusion, without a model."""
 import argparse
 import importlib.util
+import json
 import math
 import os
 import signal
@@ -128,7 +129,7 @@ class NativeEvidenceAndFailureReceipts(unittest.TestCase):
         self.assertEqual(changed_weight[2][2], .75)
 
     def native_meta(self):
-        return {'title_semantic': {
+        return {'title_search': {
             'policy': {'enabled': True, 'fusion': 'weighted', 'title_weight': .25,
                        'body_candidates': 1000, 'title_candidates': 1000,
                        'total_candidates': 2000},
@@ -139,14 +140,14 @@ class NativeEvidenceAndFailureReceipts(unittest.TestCase):
         }}
 
     def test_old_binary_ignoring_env_cannot_pass_native_evaluation(self):
-        for meta in ({}, {'title_semantic': None}, {'search_mode': 'semantic'}):
+        for meta in ({}, {'title_search': None}, {'search_mode': 'semantic'}):
             with self.assertRaisesRegex(RuntimeError, 'metadata absent'):
                 evaluation.verify_native_title_metadata(meta, 'weighted', .25, 1000)
 
     def test_native_request_must_prove_effective_policy_and_loaded_sidecar(self):
         valid = self.native_meta()
         self.assertEqual(evaluation.verify_native_title_metadata(valid,'weighted',.25,1000),
-                         valid['title_semantic'])
+                         valid['title_search'])
         mutations = [
             ('policy', 'enabled', False), ('policy', 'fusion', 'max'),
             ('policy', 'title_weight', .5), ('policy', 'body_candidates', 500),
@@ -156,11 +157,21 @@ class NativeEvidenceAndFailureReceipts(unittest.TestCase):
         ]
         for section, key, value in mutations:
             changed = self.native_meta()
-            target = changed['title_semantic']
+            target = changed['title_search']
             if section:target = target[section]
             target[key] = value
             with self.subTest(key=key), self.assertRaises(RuntimeError):
                 evaluation.verify_native_title_metadata(changed,'weighted',.25,1000)
+
+    def test_body_baseline_refuses_an_answer_that_used_titles(self):
+        # Field names as `cass search --robot-meta` reports them.
+        def answer(**extra):
+            return json.dumps({'hits': [], '_meta': {'search_mode': 'semantic', **extra}}), .1
+        with mock.patch.object(evaluation, 'run', return_value=answer()):
+            self.assertEqual(evaluation.search('cass', 'q', {}, Path('log'), 1000)[0], [])
+        with mock.patch.object(evaluation, 'run', return_value=answer(**self.native_meta())), \
+             self.assertRaisesRegex(RuntimeError, 'unexpectedly enabled title retrieval'):
+            evaluation.search('cass', 'q', {}, Path('log'), 1000)
 
     def test_failed_child_persists_resource_receipt_before_raising(self):
         # Keep the failed-command receipt for inspection; no test-owned cleanup.
