@@ -2510,6 +2510,13 @@ fn should_defer_incremental_authoritative_lexical_repair(
     })
 }
 
+/// Why a run only finished the search index of an interrupted one. It keeps the
+/// scan watermark and reads no session; the next run does.
+pub(crate) const RESUMED_REBUILD_REASON: &str =
+    "resume_incomplete_authoritative_db_rebuild_from_checkpoint";
+pub(crate) const RESTARTED_REBUILD_REASON: &str =
+    "readonly_fast_resume_incomplete_nonresumable_lexical_rebuild";
+
 fn record_lexical_population_strategy(
     progress: Option<&Arc<IndexingProgress>>,
     strategy: LexicalPopulationStrategy,
@@ -20484,11 +20491,11 @@ fn run_index_with_storage_ownership(
                 record_lexical_population_strategy(
                     opts.progress.as_ref(),
                     LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
-                    "readonly_fast_resume_incomplete_nonresumable_lexical_rebuild",
+                    RESTARTED_REBUILD_REASON,
                 );
                 tracing::info!(
                     strategy = LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild.as_str(),
-                    reason = "readonly_fast_resume_incomplete_nonresumable_lexical_rebuild",
+                    reason = RESTARTED_REBUILD_REASON,
                     "selected_lexical_population_strategy"
                 );
                 ensure_authoritative_lexical_rebuild_storage_headroom(
@@ -21297,11 +21304,11 @@ fn run_index_with_storage_ownership(
         record_lexical_population_strategy(
             opts.progress.as_ref(),
             LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
-            "resume_incomplete_authoritative_db_rebuild_from_checkpoint",
+            RESUMED_REBUILD_REASON,
         );
         tracing::info!(
             strategy = LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild.as_str(),
-            reason = "resume_incomplete_authoritative_db_rebuild_from_checkpoint",
+            reason = RESUMED_REBUILD_REASON,
             "selected_lexical_population_strategy"
         );
         ensure_authoritative_lexical_rebuild_storage_headroom(&opts.data_dir, &opts.db_path)?;

@@ -5323,6 +5323,92 @@ fn gh413_legacy_readonly_resume_drops_oversized_shadow_before_opening_readers() 
     assert_gh413_fts_shadow_bound(true);
 }
 
+/// Make a completed checkpoint look like one whose rebuild was interrupted
+/// before its first commit.
+fn interrupt_lexical_rebuild(checkpoint_path: &std::path::Path) {
+    let mut checkpoint: serde_json::Value =
+        serde_json::from_slice(&fs::read(checkpoint_path).unwrap()).unwrap();
+    checkpoint["completed"] = false.into();
+    checkpoint["committed_offset"] = 0.into();
+    checkpoint["processed_conversations"] = 0.into();
+    checkpoint["indexed_docs"] = 0.into();
+    checkpoint["committed_conversation_id"] = serde_json::Value::Null;
+    checkpoint["committed_meta_fingerprint"] = serde_json::Value::Null;
+    checkpoint["pending"] = serde_json::Value::Null;
+    checkpoint.as_object_mut().unwrap().remove("execution_mode");
+    fs::write(checkpoint_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+}
+
+/// The run after an interrupted one only finishes its search index and reads
+/// no session. It succeeds, but it must not look like a run that read them
+/// all, and a retry with its idempotency key must not return it.
+#[test]
+fn index_says_when_it_only_finished_an_interrupted_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let data_dir = home.join("cass_data");
+    fs::create_dir_all(&data_dir).unwrap();
+    seed_fts_liveness_sessions(home);
+    let checkpoint_path = coding_agent_search::search::tantivy::expected_index_dir(&data_dir)
+        .join(".lexical-rebuild-state.json");
+    let index = |arguments: &[&str]| {
+        let output = base_cmd(home)
+            .current_dir(home)
+            .args(arguments)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            .output()
+            .expect("run cass index");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+        (output.stdout, stderr)
+    };
+    let report = |key: &str| -> serde_json::Value {
+        let arguments = [
+            "index",
+            "--full",
+            "--json",
+            "--no-progress-events",
+            "--idempotency-key",
+            key,
+        ];
+        serde_json::from_slice(&index(&arguments).0).expect("index report")
+    };
+
+    let ordinary = report("first");
+    assert_eq!(ordinary["conversations"], 2, "{ordinary}");
+    assert!(ordinary.get("sources_scanned").is_none(), "{ordinary}");
+    assert!(ordinary.get("hint").is_none(), "{ordinary}");
+
+    make_codex_session(
+        &home.join(".codex"),
+        "2026/09/02",
+        "rollout-late.jsonl",
+        "a session written after the interrupted run",
+    );
+    interrupt_lexical_rebuild(&checkpoint_path);
+    let resumed = report("second");
+    assert_eq!(resumed["success"], true, "{resumed}");
+    assert_eq!(resumed["sources_scanned"], false, "{resumed}");
+    assert_eq!(resumed["conversations"], 2, "{resumed}");
+    let hint = resumed["hint"].as_str().expect("hint");
+    assert!(hint.contains("`cass index --full` again"), "{hint}");
+
+    let repeated = report("second");
+    assert_eq!(repeated["cached"], false, "{repeated}");
+    assert_eq!(repeated["conversations"], 3, "{repeated}");
+    assert!(repeated.get("sources_scanned").is_none(), "{repeated}");
+
+    interrupt_lexical_rebuild(&checkpoint_path);
+    let notice = "read no session files";
+    let (_, resumed) = index(&["--progress", "plain", "index"]);
+    assert!(resumed.contains(notice), "{resumed}");
+    let (_, ordinary) = index(&["--progress", "plain", "index"]);
+    assert!(ordinary.contains("index completed"), "{ordinary}");
+    assert!(!ordinary.contains(notice), "{ordinary}");
+}
+
 fn assert_gh413_fts_shadow_bound(legacy_checkpoint: bool) {
     use frankensqlite::compat::RowExt;
 
@@ -5395,21 +5481,12 @@ fn assert_gh413_fts_shadow_bound(legacy_checkpoint: bool) {
         // current version without execution_mode. A copied checkpoint with
         // the old path takes the ordinary writable route and cannot exercise
         // this regression.
-        let mut legacy = initial_checkpoint.clone();
-        assert_eq!(legacy["version"], 3);
+        assert_eq!(initial_checkpoint["version"], 3);
         assert_eq!(
-            legacy["db"]["db_path"].as_str().unwrap(),
+            initial_checkpoint["db"]["db_path"].as_str().unwrap(),
             fs::canonicalize(&db_path).unwrap().to_str().unwrap()
         );
-        legacy["completed"] = false.into();
-        legacy["committed_offset"] = 0.into();
-        legacy["processed_conversations"] = 0.into();
-        legacy["indexed_docs"] = 0.into();
-        legacy["committed_conversation_id"] = serde_json::Value::Null;
-        legacy["committed_meta_fingerprint"] = serde_json::Value::Null;
-        legacy["pending"] = serde_json::Value::Null;
-        legacy.as_object_mut().unwrap().remove("execution_mode");
-        fs::write(&checkpoint_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        interrupt_lexical_rebuild(&checkpoint_path);
     }
 
     let bounded = base_cmd(home)

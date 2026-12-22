@@ -3186,6 +3186,7 @@ schemas: (auto-generated from contract)
     - error: ?
     - force_rebuild: ?
     - full: ?
+    - hint: string
     - indexing_stats: object
     - lexical_update_deferred: boolean
     - messages: ?
@@ -3203,6 +3204,7 @@ schemas: (auto-generated from contract)
         - workers: integer
       - name: string
       - settings: array
+    - sources_scanned: boolean
     - success: boolean
   introspect:
     - api_version: integer

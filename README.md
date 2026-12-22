@@ -1927,6 +1927,10 @@ document identities. Final segment maintenance can still rewrite retained
 segments. Verification progress therefore starts at the first conversation;
 that does not mean the committed index work was discarded.
 
+A run that only finishes an interrupted rebuild reads no session files. Its
+JSON report then has `"sources_scanned": false` and a `hint`; run the same
+command again to index new and changed sessions.
+
 Every retained document must match the canonical identity and full projected
 content, and every document in the saved generation must be accounted for.
 Edits or deletions affecting retained search documents, a replaced archive,

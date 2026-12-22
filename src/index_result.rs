@@ -4,7 +4,7 @@
 //! become a success event, exit zero or an idempotency success either. This
 //! boundary consumes the indexer's existing observations; it never opens a DB.
 
-use crate::indexer::ConnectorStats;
+use crate::indexer::{ConnectorStats, RESTARTED_REBUILD_REASON, RESUMED_REBUILD_REASON};
 use crate::model::cli_error_kind::ErrorKind;
 use crate::{CliError, CliResult};
 use serde_json::{Value, json};
@@ -83,6 +83,20 @@ pub(crate) fn annotate_partial_scan(
         );
     }
     true
+}
+
+/// What to tell the user if this run only finished the search index of an
+/// interrupted one. Its success must not pass for "every session was read".
+pub(crate) fn unscanned_notice(strategy_reason: Option<&str>, full: bool) -> Option<String> {
+    let resumed = [RESUMED_REBUILD_REASON, RESTARTED_REBUILD_REASON];
+    strategy_reason
+        .is_some_and(|reason| resumed.contains(&reason))
+        .then(|| {
+            format!(
+                "This run finished the search index of an interrupted run and read no session files. Run `cass index{}` again to index new and changed sessions.",
+                if full { " --full" } else { "" }
+            )
+        })
 }
 
 /// Detect false-success receipts produced before partial coverage reached the

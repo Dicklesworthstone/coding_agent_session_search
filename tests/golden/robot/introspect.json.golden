@@ -32089,6 +32089,13 @@
         "lexical_update_deferred": {
           "type": "boolean"
         },
+        "sources_scanned": {
+          "type": "boolean",
+          "description": "false when this run only finished the search index of an interrupted run and read no session files; omitted otherwise"
+        },
+        "hint": {
+          "type": "string"
+        },
         "indexing_stats": {
           "type": "object",
           "additionalProperties": true

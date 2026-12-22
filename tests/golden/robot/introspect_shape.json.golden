@@ -58970,6 +58970,25 @@
                     }
                   }
                 },
+                "sources_scanned": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "hint": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "indexing_stats": {
                   "type": "object",
                   "properties": {

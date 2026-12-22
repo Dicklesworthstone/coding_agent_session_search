@@ -223,6 +223,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Command line and robot output
 
+- **`cass index` says when it read no session.** After an interrupted run, the
+  next one may only finish the search index of that run and leave new and
+  changed sessions to the run after it. It reported plain success, even for
+  `--full`. The JSON report now has `"sources_scanned": false` and a `hint` to
+  run the command again, the text output says so too, and an idempotency key no
+  longer stores such a run.
 - **`cass export` reports a bad destination as `file-create` again.** Since
   v0.12.0 every failure to write an export had the error kind `file-write`,
   including a missing or unwritable directory. `file-write` now means that the

@@ -110942,6 +110942,8 @@ fn build_response_schemas() -> std::collections::BTreeMap<String, serde_json::Va
                 "messages": { "type": ["integer", "null"] },
                 "quarantined_conversations": { "type": "integer" },
                 "lexical_update_deferred": { "type": "boolean" },
+                "sources_scanned": { "type": "boolean", "description": "false when this run only finished the search index of an interrupted run and read no session files; omitted otherwise" },
+                "hint": { "type": "string" },
                 "indexing_stats": response_schema_opaque_object(),
                 "rebuild_profile": {
                     "type": "object",
@@ -119774,6 +119776,15 @@ fn run_index_with_data(
     {
         res = Err(err);
     }
+    // A watcher, and a run for given paths, go on to read sessions.
+    let unscanned_notice = index_progress
+        .stats
+        .lock()
+        .ok()
+        .filter(|_| !watch && watch_once_paths.is_none())
+        .and_then(|stats| {
+            index_result::unscanned_notice(stats.lexical_strategy_reason.as_deref(), full)
+        });
 
     if let Some((pb, conversations, agents)) = progress_completion {
         match &res {
@@ -119890,19 +119901,27 @@ fn run_index_with_data(
             );
         }
 
+        if let Some(notice) = &unscanned_notice {
+            payload["sources_scanned"] = serde_json::json!(false);
+            payload["hint"] = serde_json::json!(notice);
+        }
+
         // Store idempotency key if provided
         if let Some(key) = &idempotency_key {
             payload["idempotency_key"] = serde_json::json!(key);
             payload["cached"] = serde_json::json!(false);
 
-            if let Err(e) = store_index_idempotency_result(
-                &data_dir,
-                &db_path,
-                key,
-                params_hash,
-                &payload,
-                chrono::Utc::now().timestamp_millis(),
-            ) {
+            // A retry with this key still has to read the sessions.
+            if unscanned_notice.is_none()
+                && let Err(e) = store_index_idempotency_result(
+                    &data_dir,
+                    &db_path,
+                    key,
+                    params_hash,
+                    &payload,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            {
                 // Persistence is best-effort, including typed index-busy when
                 // a new writer starts after the completed indexing worker.
                 tracing::warn!("Failed to store idempotency key: {e:#}");
@@ -119975,6 +119994,9 @@ fn run_index_with_data(
             );
         } else {
             eprintln!("index completed");
+        }
+        if let Some(notice) = &unscanned_notice {
+            eprintln!("{notice}");
         }
     }
 
