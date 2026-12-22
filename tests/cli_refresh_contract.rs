@@ -443,7 +443,9 @@ fn index_watch_refresh_defaults_stay_bounded() -> Result<(), String> {
         match cli.command {
             Some(Commands::Index {
                 watch: true,
-                watch_interval: 30,
+                // 0 selects the automatic pause: 20 times the last scan's
+                // duration, never under 3 or over 30 seconds.
+                watch_interval: 0,
                 watch_once: None,
                 ..
             }) => Ok(()),

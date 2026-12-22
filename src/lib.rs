@@ -468,10 +468,11 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',', num_args = 1..)]
         watch_once: Option<Vec<PathBuf>>,
 
-        /// Minimum seconds between watch scan cycles (default: 30).
-        /// Prevents high CPU usage from tight-loop scanning when filesystem
-        /// events arrive continuously.
-        #[arg(long, default_value_t = 30)]
+        /// Minimum seconds between watch scan cycles. 0 (the default) pauses
+        /// 20 times as long as the last scan took, between 3 and 30 seconds,
+        /// so new messages are searchable soon and continuous filesystem
+        /// events cannot keep the CPU busy.
+        #[arg(long, default_value_t = 0)]
         watch_interval: u64,
 
         /// Build semantic vector index after text indexing. Progress reports

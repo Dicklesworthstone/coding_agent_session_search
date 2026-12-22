@@ -3309,11 +3309,18 @@ File change detected
        ↓
 [5 second max wait]         ← Force flush if changes keep coming
        ↓
+[pause after the last scan] ← 20 times as long as it took, 3 to 30 seconds
+       ↓
 Re-index affected files
 ```
 
 - **Debounce**: 2 seconds (wait for burst of changes to settle)
 - **Max wait**: 5 seconds (don't wait forever during continuous activity)
+- **Pause**: 20 times as long as the last scan took, at least 3 and at most 30
+  seconds, so that continuous activity cannot keep the CPU busy. On a small
+  archive a new message is usually searchable within about 10 seconds. When
+  scans take 1.5 seconds or more, the pause is 30 seconds.
+  `--watch-interval <seconds>` sets a fixed pause instead.
 
 The debounce only batches events. On Unix, regular Codex `rollout-*.jsonl`
 files, primary Claude Code JSONL logs, and local Pi Agent / Oh My Pi `.jsonl`

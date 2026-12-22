@@ -81,6 +81,16 @@ mod deferred_watch_sources {
         streaming: bool,
         environment: &[(&str, &str)],
     ) -> (WatchChild, std::path::PathBuf) {
+        start_watch_with_interval(home, data, streaming, Some("1"), environment)
+    }
+
+    fn start_watch_with_interval(
+        home: &Path,
+        data: &Path,
+        streaming: bool,
+        interval: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> (WatchChild, std::path::PathBuf) {
         // Retain each process's evidence across restarts. In particular a
         // successor must not truncate the stall event that explains why its
         // predecessor exited. Files avoid a full stderr/stdout pipe stalling
@@ -98,14 +108,12 @@ mod deferred_watch_sources {
         command
             // JSON mode suppresses the INFO readiness signal unless requested.
             .arg("--verbose")
-            .args([
-                "index",
-                "--watch",
-                "--watch-interval",
-                "1",
-                "--json",
-                "--no-progress-events",
-            ])
+            .args(["index", "--watch", "--json", "--no-progress-events"])
+            .args(
+                interval
+                    .iter()
+                    .flat_map(|seconds| ["--watch-interval", *seconds]),
+            )
             .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "8")
             .env("CASS_STREAMING_INDEX", if streaming { "1" } else { "0" })
             .env("RUST_LOG", "info")
@@ -731,6 +739,55 @@ mod deferred_watch_sources {
     #[test]
     fn watch_openclaw_state_override_preserves_historical_activity() {
         assert_openclaw_watch_preserves_historical_activity(true);
+    }
+
+    /// On the default settings, a message appended to a live session becomes
+    /// searchable soon while its writer keeps the file open. The second append
+    /// comes right after the scan that found the first one, so it waits for a
+    /// whole pause. That used to be 30 seconds however little a scan cost.
+    #[cfg(unix)]
+    #[test]
+    fn watch_default_pause_makes_successive_appends_searchable_soon() {
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let claude = home.path().join(".claude/projects/-test/live.jsonl");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        write_claude_session_with_id(&claude, "defaultclaudehistory", "default-claude");
+        let codex = home
+            .path()
+            .join(".codex/sessions/rollout-default-live.jsonl");
+        write_codex_session(&codex, "defaultcodexhistory", "default-codex");
+        let _writers = [&claude, &codex].map(|path| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .expect("hold the live session open")
+        });
+        let (mut watcher, log) = start_watch_with_interval(
+            home.path(),
+            &data,
+            true,
+            None,
+            &[("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "120")],
+        );
+        let mut waited = Vec::new();
+        for round in ["first", "second"] {
+            let needles = [
+                format!("defaultclaude{round}needle"),
+                format!("defaultcodex{round}needle"),
+            ];
+            append_claude_user(&claude, &needles[0], "default-claude");
+            append_user(&codex, &needles[1]);
+            let appended = Instant::now();
+            for needle in &needles {
+                wait_for_hit(&mut watcher, home.path(), &data, &log, needle);
+            }
+            waited.push(appended.elapsed());
+        }
+        assert!(
+            waited[1] < Duration::from_secs(20),
+            "appends became searchable after {waited:?}"
+        );
     }
 
     fn assert_deferred_source_retried(skipped_at_startup: bool, streaming: bool) {

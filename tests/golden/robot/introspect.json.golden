@@ -703,11 +703,11 @@
         },
         {
           "name": "watch-interval",
-          "description": "Minimum seconds between watch scan cycles (default: 30). Prevents high CPU usage from tight-loop scanning when filesystem events arrive continuously",
+          "description": "Minimum seconds between watch scan cycles. 0 (the default) pauses 20 times as long as the last scan took, between 3 and 30 seconds, so new messages are searchable soon and continuous filesystem events cannot keep the CPU busy",
           "arg_type": "option",
           "value_type": "string",
           "required": false,
-          "default": "30"
+          "default": "0"
         },
         {
           "name": "semantic",

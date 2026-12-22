@@ -67,6 +67,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Scheduled indexing
 
+- **`cass index --watch` makes new messages searchable sooner.** The watcher
+  waited at least 30 seconds between scans, even when a scan took a fraction of
+  a second, so a message in an active session was often searchable only after
+  half a minute. By default it now waits 20 times as long as the last scan
+  took, at least 3 and at most 30 seconds. Scans that take 1.5 seconds or more
+  run as often as before. `--watch-interval <seconds>` still sets a fixed wait.
+  `--watch-interval 0`, which used to mean one second, now selects this default.
 - **Transcripts are not hashed again and again (#555, #557).** Since v0.12.0,
   `cass index` hashed each unchanged Codex, Claude Code, Pi and OMP transcript
   in full on every run, and read a new or changed one 15 times. A hash now

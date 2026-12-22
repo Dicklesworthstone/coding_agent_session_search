@@ -2094,7 +2094,8 @@ pub struct IndexOptions {
     pub embedder: String,
     pub progress: Option<Arc<IndexingProgress>>,
     /// Minimum interval (in seconds) between watch scan cycles. Prevents tight-loop
-    /// CPU burn when filesystem events arrive continuously. Default: 30.
+    /// CPU burn when filesystem events arrive continuously. With 0, the pause
+    /// follows from the duration of the last scan.
     pub watch_interval_secs: u64,
 }
 
@@ -36602,9 +36603,11 @@ fn dispatch_pending_watch_callback<F>(
     pending_rescan: &mut bool,
     roots: &[(ConnectorKind, ScanRoot)],
     callback: &F,
-) where
+) -> Duration
+where
     F: Fn(Vec<PathBuf>, &[(ConnectorKind, ScanRoot)], bool) -> Result<BTreeSet<PathBuf>>,
 {
+    let started = Instant::now();
     let is_rebuild = std::mem::take(pending_rescan);
     let mut paths = std::mem::take(&mut pending.paths);
     pending.path_bytes = 0;
@@ -36614,6 +36617,7 @@ fn dispatch_pending_watch_callback<F>(
     if (is_rebuild && !succeeded) || !pending.extend(paths) {
         *pending_rescan = true;
     }
+    started.elapsed()
 }
 
 enum WatchLoopEvent {
@@ -37471,6 +37475,24 @@ fn refresh_watch_roots_after_notifications<W: Watcher>(
     refresh_watch_root_registrations(watcher, roots, registered, progress)
 }
 
+/// The longest automatic pause between scan cycles, and how often the watcher
+/// checks its roots and polls databases when no interval was chosen.
+const MAX_WATCH_PAUSE: Duration = Duration::from_secs(30);
+
+/// How long to wait after a scan before the next one. An active session is
+/// always due for another scan, so this pause sets how soon its new messages
+/// are searchable. Without a chosen interval, it grows with the cost of the
+/// scan: scanning takes at most a twentieth of the time until a scan needs
+/// more than 1.5 seconds, and GH #129's fixed 30 seconds apply from there.
+fn watch_pause(watch_interval_secs: u64, last_scan: Duration) -> Duration {
+    if watch_interval_secs > 0 {
+        return Duration::from_secs(watch_interval_secs);
+    }
+    last_scan
+        .saturating_mul(20)
+        .clamp(Duration::from_secs(3), MAX_WATCH_PAUSE)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn watch_sources<F>(
     watch_once_paths: Option<Vec<PathBuf>>,
@@ -37519,9 +37541,10 @@ where
         progress,
     )?;
     let mut polled_database_roots = initial_roots.database_roots;
+    let upkeep_interval = watch_pause(watch_interval_secs, MAX_WATCH_PAUSE);
     let (mut database_poller, mut retry_database_registration) = database_root_poller(
         &polled_database_roots,
-        Duration::from_secs(watch_interval_secs.max(1)),
+        upkeep_interval,
         Arc::clone(&notification_backlog),
         Arc::clone(&notification_rescan),
         wake.clone(),
@@ -37531,8 +37554,8 @@ where
     let debounce = Duration::from_secs(2);
     let max_wait = Duration::from_secs(5);
     // Minimum interval between scan cycles to prevent tight-loop CPU burn
-    // when filesystem events arrive continuously. Default: 30s. (Issue #129)
-    let min_scan_interval = Duration::from_secs(watch_interval_secs.max(1));
+    // when filesystem events arrive continuously. (Issue #129)
+    let mut min_scan_interval = watch_pause(watch_interval_secs, Duration::ZERO);
     // Stale check interval: check every 5 minutes for quicker detection
     let stale_check_interval = Duration::from_secs(300);
     let mut pending = WatchEventBacklog::default();
@@ -37563,6 +37586,7 @@ where
 
     tracing::info!(
         watch_interval_secs,
+        automatic = watch_interval_secs == 0,
         "watch mode: minimum interval between scan cycles"
     );
 
@@ -37570,7 +37594,7 @@ where
         if let Some(progress) = progress {
             progress.check_stop()?;
         }
-        if last_registration_check.elapsed() >= min_scan_interval {
+        if last_registration_check.elapsed() >= upkeep_interval {
             let mut refreshed = refresh_watch_roots_after_notifications(
                 &mut watcher,
                 &roots,
@@ -37590,7 +37614,7 @@ where
                 polled_database_roots = refreshed.database_roots;
                 (database_poller, retry_database_registration) = database_root_poller(
                     &polled_database_roots,
-                    min_scan_interval,
+                    upkeep_interval,
                     Arc::clone(&notification_backlog),
                     Arc::clone(&notification_rescan),
                     wake.clone(),
@@ -37626,19 +37650,20 @@ where
             // create scan work, and an active batch retains its existing
             // debounce/cooldown behavior.
             stale_check_interval
-                .min(min_scan_interval.saturating_sub(last_registration_check.elapsed()))
+                .min(upkeep_interval.saturating_sub(last_registration_check.elapsed()))
         } else {
             let now = Instant::now();
             let elapsed = now.duration_since(first_event.unwrap_or(now));
             if elapsed >= max_wait {
                 if cooldown_remaining.is_zero() {
                     // Cooldown elapsed and max_wait exceeded: fire now.
-                    dispatch_pending_watch_callback(
+                    let scan_took = dispatch_pending_watch_callback(
                         &mut pending,
                         &mut pending_rescan,
                         &roots,
                         &callback,
                     );
+                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                     continue;
@@ -37688,12 +37713,13 @@ where
                         &mut pending_rescan,
                     );
                     pending_rescan = true;
-                    dispatch_pending_watch_callback(
+                    let scan_took = dispatch_pending_watch_callback(
                         &mut pending,
                         &mut pending_rescan,
                         &roots,
                         &callback,
                     );
+                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                 }
@@ -37703,12 +37729,13 @@ where
                 if (pending_rescan || !pending.paths.is_empty())
                     && last_scan.elapsed() >= min_scan_interval
                 {
-                    dispatch_pending_watch_callback(
+                    let scan_took = dispatch_pending_watch_callback(
                         &mut pending,
                         &mut pending_rescan,
                         &roots,
                         &callback,
                     );
+                    min_scan_interval = watch_pause(watch_interval_secs, scan_took);
                     last_scan = Instant::now();
                     first_event = (pending_rescan || !pending.paths.is_empty()).then(Instant::now);
                 }
@@ -37747,12 +37774,13 @@ where
                                     &mut pending_rescan,
                                 );
                                 pending_rescan = true;
-                                dispatch_pending_watch_callback(
+                                let scan_took = dispatch_pending_watch_callback(
                                     &mut pending,
                                     &mut pending_rescan,
                                     &roots,
                                     &callback,
                                 );
+                                min_scan_interval = watch_pause(watch_interval_secs, scan_took);
                                 last_scan = Instant::now();
                                 first_event = (pending_rescan || !pending.paths.is_empty())
                                     .then(Instant::now);
@@ -37802,6 +37830,10 @@ mod watch_registration_tests {
 
     impl NativeWatch {
         fn start(root_exists: bool) -> Self {
+            Self::start_with_interval(root_exists, 1)
+        }
+
+        fn start_with_interval(root_exists: bool, watch_interval_secs: u64) -> Self {
             let temp = TempDir::new().unwrap();
             let root = temp.path().join("sessions");
             if root_exists {
@@ -37822,7 +37854,7 @@ mod watch_registration_tests {
                         ..StaleConfig::default()
                     })),
                     Some(&worker_progress),
-                    1,
+                    watch_interval_secs,
                     BTreeSet::new(),
                     move |paths, roots, force_full| {
                         assert!(
@@ -37917,6 +37949,40 @@ mod watch_registration_tests {
             .unwrap(),
             "baseline"
         );
+    }
+
+    #[test]
+    fn automatic_watch_pause_follows_the_cost_of_the_last_scan() {
+        let millis = Duration::from_millis;
+        for (took, pause) in [
+            (0, 3_000),
+            (50, 3_000),
+            (150, 3_000),
+            (400, 8_000),
+            (1_500, 30_000),
+            (90_000, 30_000),
+        ] {
+            assert_eq!(watch_pause(0, millis(took)), millis(pause), "{took} ms");
+        }
+        // A chosen interval is exact, whatever a scan costs.
+        for interval in [1, 5, 300] {
+            for took in [0, 90_000] {
+                let pause = watch_pause(interval, millis(took));
+                assert_eq!(pause, Duration::from_secs(interval));
+            }
+        }
+    }
+
+    /// Successive appends are each scanned within `wait_for`'s 12 seconds. The
+    /// fixed 30 second pause made the second one wait for the rest of it.
+    #[test]
+    fn automatic_watch_pause_scans_successive_appends_promptly() {
+        let watch = NativeWatch::start_with_interval(true, 0);
+        watch.wait_for(Some("baseline"));
+        for content in ["first append", "second append"] {
+            fs::write(watch.root.join("rollout.jsonl"), content).unwrap();
+            watch.wait_for(Some(content));
+        }
     }
 
     #[test]
