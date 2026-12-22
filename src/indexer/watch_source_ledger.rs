@@ -9,6 +9,7 @@
 use super::watch_source_cache::SourceObservationLookup;
 use super::*;
 use crate::franken_sync::compat::TransactionExt;
+use crate::raw_mirror::PendingCapture;
 use crate::storage::sqlite::SourceIngestLedgerEntry;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -33,18 +34,30 @@ struct Completion {
     /// when the live parsing policy cannot be encoded for durable reuse.
     /// Such proof authorizes this scan only, never a reusable source receipt.
     can_publish_receipt: bool,
-    capture_pending: bool,
+    owed_captures: Vec<PendingCapture>,
     budget_bytes: usize,
 }
 
 impl Completion {
     fn published_observation(&self) -> Result<Cow<'_, str>> {
-        if !self.capture_pending {
+        if self.owed_captures.is_empty() {
             return Ok(Cow::Borrowed(&self.entry.observation));
         }
         let mut value: serde_json::Value = serde_json::from_str(&self.entry.observation)?;
-        value["raw_capture_pending"] = serde_json::Value::Bool(true);
+        crate::raw_mirror::record_pending_captures(&mut value, &self.owed_captures);
         Ok(Cow::Owned(serde_json::to_string(&value)?))
+    }
+
+    /// A file with several conversations reports the same copy for each.
+    fn owe_capture(&mut self, owed: PendingCapture) {
+        match self
+            .owed_captures
+            .iter_mut()
+            .find(|known| known.source_path == owed.source_path)
+        {
+            Some(known) => *known = owed,
+            None => self.owed_captures.push(owed),
+        }
     }
 }
 
@@ -69,6 +82,9 @@ pub(super) struct WatchSourceLedger {
     /// GH #573: for a configured local root, the sources the connector's
     /// default local roots own. They are skipped before parsing.
     pub(super) earlier_local_claims: Option<LocalSourceClaims>,
+    /// Where the raw mirror lives. Without it, a source that owes a raw copy
+    /// is always read again.
+    pub(super) capture_data_dir: Option<PathBuf>,
 }
 
 impl WatchSourceLedger {
@@ -389,7 +405,15 @@ impl WatchSourceLedger {
                 && allow_reuse
                 && env!("CASS_SOURCE_INGEST_REUSE") == "true"
                 && !filtered.get();
-            let reusable = reuse_allowed
+            let standing = saved_observation
+                .filter(|_| reuse_allowed)
+                .and_then(|observation| {
+                    crate::raw_mirror::standing_refusals(
+                        ledger.borrow().capture_data_dir.as_deref(),
+                        observation,
+                    )
+                });
+            let reusable = standing.is_some()
                 && saved_observation.is_some_and(|observation| {
                     (!replay_canonical || observation_has_watch_publication(observation))
                         && source_ledger_matches_with_contract(
@@ -399,7 +423,17 @@ impl WatchSourceLedger {
                         )
                 });
             if reusable {
-                ledger.borrow_mut().note_reused_source(&source.source_path);
+                let mut ledger = ledger.borrow_mut();
+                ledger.note_reused_source(&source.source_path);
+                if let Some((data_dir, standing)) = ledger.capture_data_dir.as_deref().zip(standing)
+                {
+                    crate::raw_mirror::note_standing_refusals(
+                        data_dir,
+                        crate::connectors::archive_provider_slug(connector_name),
+                        &source.origin,
+                        standing,
+                    );
+                }
                 return false;
             }
             if connector_name == "hermes" {
@@ -630,7 +664,7 @@ impl WatchSourceLedger {
                     partial: partial || store_moved,
                     certified: true,
                     can_publish_receipt: source_reuse_enabled,
-                    capture_pending: false,
+                    owed_captures: Vec::new(),
                     budget_bytes: bytes,
                 },
             );
@@ -704,7 +738,7 @@ impl WatchSourceLedger {
                             partial: true,
                             certified: false,
                             can_publish_receipt: false,
-                            capture_pending: false,
+                            owed_captures: Vec::new(),
                             budget_bytes: bytes,
                         },
                     );
@@ -829,9 +863,9 @@ impl WatchSourceLedger {
         )
     }
 
-    pub(super) fn require_capture_retry(&mut self, path: &Path) {
-        if let Some(completion) = self.completions.get_mut(path) {
-            completion.capture_pending = true;
+    pub(super) fn owe_capture(&mut self, owed: PendingCapture) {
+        if let Some(completion) = self.completions.get_mut(&owed.source_path) {
+            completion.owe_capture(owed);
         }
     }
 
@@ -847,14 +881,16 @@ impl WatchSourceLedger {
     ) -> Result<()> {
         let mut unchanged = Vec::new();
         for (database, completion) in &mut self.completions {
-            completion.capture_pending |= [
+            for path in [
                 database.clone(),
                 crate::connectors::hermes::sidecar_path(database, "-wal"),
-            ]
-            .iter()
-            .any(|path| {
-                crate::raw_mirror::capture_refused_for_source(data_dir, "hermes", source_id, path)
-            });
+            ] {
+                if let Some(owed) =
+                    crate::raw_mirror::pending_capture(data_dir, "hermes", source_id, &path)
+                {
+                    completion.owe_capture(owed);
+                }
+            }
             if completion.certified && completion.remaining == 0 {
                 unchanged.push(database.clone());
             }
@@ -1091,7 +1127,7 @@ mod canonical_refusal_tests {
             partial: false,
             certified: true,
             can_publish_receipt: true,
-            capture_pending: false,
+            owed_captures: Vec::new(),
             budget_bytes: 0,
         }
     }

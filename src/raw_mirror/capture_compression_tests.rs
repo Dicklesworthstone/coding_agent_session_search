@@ -752,6 +752,7 @@ fn gh562_legacy_chunked_persisted_cache_is_not_a_migration_trigger() -> Result<(
             source_bytes: whole.blob_size_bytes,
             policy: policy(4 * 1024 * 1024),
             used: 0,
+            reserved: 0,
             inventoried: false,
         };
         let mut seen = HashSet::new();

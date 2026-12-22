@@ -15863,6 +15863,8 @@ fn source_ledger_producer_contract(connector_name: &str) -> Result<(String, bool
     })
 }
 
+/// Whether the saved receipt still describes the source. A raw copy it may
+/// owe is the caller's question: see `raw_mirror::standing_refusals`.
 fn source_ledger_matches_with_contract(
     observation: &str,
     source: &DiscoveredSourceFile,
@@ -15871,9 +15873,6 @@ fn source_ledger_matches_with_contract(
     let Ok(mut saved) = serde_json::from_str::<serde_json::Value>(observation) else {
         return false;
     };
-    if saved["raw_capture_pending"] == true && crate::raw_mirror::capture_enabled() {
-        return false;
-    }
     let mut verified_observation = None;
     let prefix = match crate::connectors::codex::observation_receipt(&saved) {
         Ok(prefix) => prefix,
@@ -16485,10 +16484,21 @@ fn scan_with_durable_source_boundaries(
         let saved = key.as_ref().and_then(|key| config.source_ledger.get(key));
         let reuse_allowed =
             source_reuse_enabled && env!("CASS_SOURCE_INGEST_REUSE") == "true" && !filtered.get();
-        let skip = reuse_allowed
+        let standing = saved
+            .filter(|_| reuse_allowed)
+            .and_then(|saved| crate::raw_mirror::standing_refusals(Some(&config.data_dir), saved));
+        let skip = standing.is_some()
             && saved.is_some_and(|saved| {
                 source_ledger_matches_with_contract(saved, source, &producer_contract)
             });
+        if skip && let Some(standing) = standing {
+            crate::raw_mirror::note_standing_refusals(
+                &config.data_dir,
+                mirror_provider,
+                &source.origin,
+                standing,
+            );
+        }
         if !skip && connector_name == "hermes" {
             sessions.borrow_mut().offer(
                 saved.filter(|_| reuse_allowed).map(String::as_str),
@@ -16627,19 +16637,18 @@ fn scan_with_durable_source_boundaries(
         sessions.record_in(&mut observation);
         // Preserve the parser's overlap proof, including for unchanged prefix
         // sources. A successful archive commit alone cannot certify raw capture.
-        if std::iter::once(&completion.source)
+        let owed: Vec<_> = std::iter::once(&completion.source)
             .chain(&completion.required_sidecars)
-            .any(|source| {
-                crate::raw_mirror::capture_refused_for_source(
+            .filter_map(|source| {
+                crate::raw_mirror::pending_capture(
                     &config.data_dir,
                     mirror_provider,
                     &source.origin.source_id,
                     &source.source_path,
                 )
             })
-        {
-            observation["raw_capture_pending"] = serde_json::Value::Bool(true);
-        }
+            .collect();
+        crate::raw_mirror::record_pending_captures(&mut observation, &owed);
         let Some(key) = source_ledger_key(&completion.source, &ctx) else {
             // GH #538: an identity that cannot be encoded (for example a scan
             // root whose path is not valid UTF-8) cannot be certified, so no
@@ -39255,6 +39264,7 @@ fn reindex_paths_with_semantic_delta(
         source_ledger
             .earlier_local_claims
             .clone_from(&default_local_claims);
+        source_ledger.capture_data_dir = Some(opts.data_dir.clone());
         let scan_error = match source_ledger.scan_with_ledger_lookup(
             conn.as_ref(),
             kind.slug(),
@@ -39679,13 +39689,13 @@ fn reindex_paths_with_semantic_delta(
                 }
                 if capture_allowed {
                     capture_prepared_conversation(&opts.data_dir, conv, &raw_source_exclusions);
-                    if crate::raw_mirror::capture_refused_for_source(
+                    if let Some(owed) = crate::raw_mirror::pending_capture(
                         &opts.data_dir,
                         &conv.agent_slug,
                         &root.origin.source_id,
                         &conv.source_path,
                     ) {
-                        source_ledger.require_capture_retry(&conv.source_path);
+                        source_ledger.owe_capture(owed);
                     }
                 }
                 if let Some(progress) = &opts.progress {

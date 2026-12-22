@@ -168,6 +168,12 @@ maintenance can reclaim eligible old prefixes before the next index preflight;
 capture resumes when a new copy fits. During a capture pause, newer source bytes
 are not independently preserved against upstream deletion.
 
+A refused source stays marked, with the storage its copy needed when it was
+refused. An incremental run parses an unchanged marked source again only when
+that much fits. Until then it skips the source like any other unchanged one, and
+still counts it as refused in `last_run`. A source that changed is always read,
+and `cass index --full` reads every source.
+
 ## Capture reports in status and health
 
 `cass status --json` and `cass health --json` include `raw_mirror_capture`, and
@@ -277,4 +283,6 @@ The integration target `e2e_codex_exclusion_capture` contains
 `gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_search`:
 it exercises real budget refusals in batch and streaming indexing, bounded stderr,
 status and health visibility, unchanged search results, and successful raw
-capture after raising the budget for still-existing sources.
+capture after raising the budget for still-existing sources. Beside it,
+`gh542_a_full_mirror_does_not_reread_the_sources_it_refused` counts the sources
+each run parses while the mirror stays full, after one grows, and with room again.

@@ -3907,14 +3907,17 @@ fn unique_capture_temp_dir(root: &Path) -> PathBuf {
     ))
 }
 
-fn remove_temp_best_effort(path: &Path) {
-    if let Err(err) = raw_mirror_tracked_io("remove_temp_file", path, || fs::remove_file(path)) {
+/// Whether the file was there and is gone now.
+fn remove_temp_best_effort(path: &Path) -> bool {
+    let removed = raw_mirror_tracked_io("remove_temp_file", path, || fs::remove_file(path));
+    if let Err(err) = &removed {
         tracing::debug!(
             path = %path.display(),
             error = %err,
             "failed to remove raw mirror temp file"
         );
     }
+    removed.is_ok()
 }
 
 fn remove_empty_temp_dir_best_effort(path: &Path) {

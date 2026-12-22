@@ -73,6 +73,16 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   census again reuses a source whose ingest receipt still matches, and its
   report still gives the archive's totals. An explicit `cass index --full`
   still rereads every source.
+- **A full raw mirror no longer makes every index run parse the refused
+  sessions again (#542).** Since v0.12.0 a session whose raw copy the storage budget
+  refused is tried again until its copy is stored. Each try read and parsed the
+  whole session, even when the mirror was still full, so with thousands of
+  refused sessions no incremental run was incremental. cass now remembers how
+  much storage each refused copy needed and parses the session again only when
+  that much fits, or when the session changes. Status and health still count
+  it as refused. After the upgrade each refused session is parsed once more.
+  A refused copy also no longer counts against the next session in the same
+  run, which could be refused although its copy would have fitted.
 
 ### Remote sources (SSH)
 

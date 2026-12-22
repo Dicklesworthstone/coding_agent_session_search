@@ -627,6 +627,7 @@ fn growing_source_reads_only_the_admitted_length_and_publishes_nothing() {
         source_bytes: metadata.len(),
         policy: policy(2 * 1024 * 1024),
         used: 0,
+        reserved: 0,
         inventoried: true,
     };
     let result = prepare_bounded(
@@ -645,7 +646,7 @@ fn growing_source_reads_only_the_admitted_length_and_publishes_nothing() {
     let staged: u64 = staging
         .files
         .iter()
-        .map(|path| fs::metadata(path).unwrap().len())
+        .map(|(path, _)| fs::metadata(path).unwrap().len())
         .sum();
     assert_eq!(
         staged,
@@ -764,6 +765,7 @@ fn budget_math_fails_closed_on_overflow_and_low_space() {
         source_bytes: 80,
         policy: policy(u64::MAX),
         used: u64::MAX - 4,
+        reserved: 0,
         inventoried: true,
     };
     assert!(budget.reserve_with_available(8, u64::MAX).is_err());
@@ -1239,5 +1241,95 @@ fn a_prune_drops_the_shared_inventory() {
         measured_usage_walks(&root),
         1,
         "the next admission walked again"
+    );
+}
+
+/// GH #542: a refused capture removes what it staged, so it must not count
+/// against the next one. That one would be refused although it fits, and its
+/// source read again on every run.
+#[test]
+fn gh542_a_refused_capture_leaves_room_for_a_smaller_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let (large, small) = (
+        temp.path().join("large.jsonl"),
+        temp.path().join("small.jsonl"),
+    );
+    // Incompressible, so that one chunk takes more than the whole small copy.
+    let mut noise = vec![0_u8; 2 * CHUNK];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    fs::write(&large, noise).unwrap();
+    fs::write(&small, transcript(1, 1024)).unwrap();
+    let refusal = |source: &Path, cap: u64| {
+        let error = capture(input(&data, source), 1, CHUNK, policy(cap)).unwrap_err();
+        assert_staging_empty(&data);
+        *error.downcast_ref::<RawMirrorCapturePaused>().unwrap()
+    };
+    // Room for one chunk of the large source and the first of the small one.
+    let first_chunk = refusal(&large, 1).requested_bytes;
+    let cap = first_chunk + refusal(&small, 1).requested_bytes + 1024;
+    let refused = refusal(&large, cap);
+    assert_eq!(
+        refused.needed_bytes - refused.requested_bytes,
+        first_chunk,
+        "the large capture staged one chunk before its refusal"
+    );
+    let stored = capture(input(&data, &small), 1, CHUNK, policy(cap))
+        .expect("the refused capture holds no space");
+    assert_eq!(contents(&data, &stored), fs::read(&small).unwrap());
+    assert!(measured_usage(&raw_mirror_root(&data)).unwrap() <= cap);
+}
+
+/// GH #542: a refusal says how much the capture needed so far. A later run
+/// can then tell that it would be refused again without reading the source.
+#[test]
+fn gh542_refusal_bound_predicts_the_next_refusal_and_never_exceeds_the_need() {
+    let temp = tempfile::tempdir().unwrap();
+    let (data, source) = (temp.path().join("data"), temp.path().join("rollout.jsonl"));
+    fs::write(&source, transcript(1, 1024 * 1024)).unwrap();
+    let root = raw_mirror_root(&data);
+    let mut bounds = Vec::new();
+    let admitted = (1..500)
+        .map(|blocks| blocks * 4096)
+        .find(|&cap| {
+            let error = match capture(input(&data, &source), 1, CHUNK, policy(cap)) {
+                Ok(_) => return true,
+                Err(error) => error,
+            };
+            let paused = *error.downcast_ref::<RawMirrorCapturePaused>().unwrap();
+            assert!(paused.needed_bytes >= paused.requested_bytes);
+            let before = measured_usage(&root).unwrap();
+            let again = refused_again(&data, policy(cap), paused.needed_bytes, 77)
+                .unwrap()
+                .expect("nothing changed since the refusal");
+            assert_eq!(again.source_bytes, 77);
+            assert_eq!(again.max_bytes, cap);
+            assert_eq!(measured_usage(&root).unwrap(), before);
+            assert_staging_empty(&data);
+            bounds.push(paused.needed_bytes);
+            false
+        })
+        .expect("the transcript fits below the last cap");
+    assert!(bounds.is_sorted(), "{bounds:?}");
+    let (first, last) = (bounds[0], bounds[bounds.len() - 1]);
+    assert!(
+        first < last,
+        "a capture that got further reports more: {bounds:?}"
+    );
+    assert!(
+        last <= admitted,
+        "{last} exceeds the {admitted} that sufficed"
+    );
+    assert!(
+        refused_again(&data, policy(u64::MAX), last, 77)
+            .unwrap()
+            .is_none(),
+        "room for the bound means that the source is tried again"
+    );
+    assert!(
+        refused_again(&temp.path().join("absent"), policy(0), last, 77)
+            .unwrap()
+            .is_none(),
+        "no mirror, no refusal"
     );
 }

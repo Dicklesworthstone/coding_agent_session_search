@@ -721,6 +721,87 @@ fn gh542_capture_budget_pause_is_bounded_visible_and_recovers_without_losing_sea
     }
 }
 
+/// GH #542: a refused source stays owed, but a mirror that is still full must
+/// not make every later run parse it again. The run counts it as refused all
+/// the same, so status and health do not claim full raw coverage.
+#[test]
+fn gh542_a_full_mirror_does_not_reread_the_sources_it_refused() {
+    if env!("CASS_SOURCE_INGEST_REUSE") != "true" {
+        return;
+    }
+    let fixture = Fixture::new();
+    let home = fixture.home.path();
+    let index = |step: &str, max_bytes: &str| {
+        let trace = home.join(format!("{step}.trace.jsonl"));
+        let mut command = fixture.command("1", "");
+        command
+            .env("CASS_RAW_MIRROR_MAX_BYTES", max_bytes)
+            .env("CASS_RAW_MIRROR_MIN_FREE_BYTES", "0")
+            .env(
+                "CASS_TRACE_FILTER",
+                "warn,coding_agent_search::indexer=debug",
+            )
+            .arg("--trace-file")
+            .arg(&trace)
+            .args(["index", "--json"]);
+        assert_cmd::Command::from_std(command)
+            .timeout(Duration::from_secs(180))
+            .assert()
+            .success();
+        let reused: Vec<bool> = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["fields"]["message"] == "source_ingest_observation")
+            .map(|event| event["fields"]["skipped"].as_bool().unwrap())
+            .collect();
+        let receipt = fs::read(home.join("data/raw-mirror-capture.json")).unwrap();
+        (
+            reused.iter().filter(|&&reused| reused).count(),
+            reused.iter().filter(|&&reused| !reused).count(),
+            serde_json::from_slice::<Value>(&receipt).unwrap(),
+        )
+    };
+
+    let (reused, read, refused) = index("refused", "0");
+    assert_eq!((reused, read), (0, 3));
+    assert_eq!(refused["skipped_sources"], 3, "{refused}");
+    for step in ["still-full", "still-full-again"] {
+        let (reused, read, receipt) = index(step, "0");
+        assert_eq!((reused, read), (3, 0), "{step}: {receipt}");
+        assert_eq!(receipt["capture_paused"], true, "{step}: {receipt}");
+        for field in ["skipped_sources", "skipped_source_bytes"] {
+            assert_eq!(receipt[field], refused[field], "{step}: {receipt}");
+        }
+    }
+
+    // A refused source that grew is read, and only that one.
+    let more =
+        json!({"type":"response_item","payload":{"role":"user","content":"cassgrownproof6z"}});
+    let mut grown = fs::read(&fixture.public).unwrap();
+    grown.extend(format!("{more}\n").bytes());
+    fs::write(&fixture.public, grown).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&fixture.public)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(2000)))
+        .unwrap();
+    let (reused, read, receipt) = index("grown", "0");
+    assert_eq!((reused, read), (2, 1), "{receipt}");
+    assert_eq!(receipt["skipped_sources"], 3, "{receipt}");
+    fixture.assert_hits("cassgrownproof6z", 1);
+
+    // With room again, all three are copied without being touched.
+    assert!(fixture.captured_sources().is_empty());
+    let (reused, read, receipt) = index("room", "1048576");
+    assert_eq!((reused, read), (0, 3), "{receipt}");
+    assert_eq!(receipt["capture_paused"], false, "{receipt}");
+    assert_eq!(fixture.captured_sources(), fixture.all_sources());
+    let (reused, read, _) = index("settled", "1048576");
+    assert_eq!((reused, read), (3, 0));
+}
+
 /// Bead 0f1k0: an excluded directory stays out of the data dir for every
 /// connector and every spelling of the directory: as written, through a `..`
 /// path, as a relative path and through a symlink alias. Before the fix the

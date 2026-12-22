@@ -38,6 +38,9 @@ pub struct RawMirrorCapturePaused {
     pub available_bytes: u64,
     pub min_free_bytes: u64,
     pub requested_bytes: u64,
+    /// Everything this capture had reserved when it was refused, with the
+    /// refused request: a lower bound of what the whole capture needs.
+    pub needed_bytes: u64,
 }
 
 impl std::fmt::Display for RawMirrorCapturePaused {
@@ -289,6 +292,15 @@ fn record_admitted_usage(root: &Path, used: u64) {
     }
 }
 
+/// A capture that published nothing removed what it had staged, so its
+/// reservations must not count against the next capture. That one could
+/// otherwise be refused although the mirror has room for it.
+fn release_admitted_usage(root: &Path, bytes: u64) {
+    if let Some(entry) = measured_usage_cache().get_mut(root) {
+        entry.admitted = entry.admitted.saturating_sub(bytes);
+    }
+}
+
 /// A prune in this process removes files, so the next admission walks again.
 pub(super) fn forget_measured_usage(root: &Path) {
     measured_usage_cache().remove(root);
@@ -306,6 +318,7 @@ struct Budget<'a> {
     source_bytes: u64,
     policy: RawMirrorRetentionPolicy,
     used: u64,
+    reserved: u64,
     inventoried: bool,
 }
 
@@ -328,10 +341,12 @@ impl Budget<'_> {
                 available_bytes: available,
                 min_free_bytes: self.policy.min_free_bytes,
                 requested_bytes: requested,
+                needed_bytes: self.reserved.saturating_add(requested),
             }
             .into());
         }
         self.used = next.expect("checked budget addition");
+        self.reserved = self.reserved.saturating_add(requested);
         Ok(())
     }
 
@@ -350,13 +365,50 @@ impl Budget<'_> {
     }
 }
 
+/// Whether a capture refused after needing `needed_bytes` would be refused
+/// again under `policy`, and how. This reads no source and admits nothing.
+///
+/// A capture stored since then may share content with this source and so lower
+/// its real need. Such a source still waits until the whole bound fits.
+pub(crate) fn refused_again(
+    data_dir: &Path,
+    policy: RawMirrorRetentionPolicy,
+    needed_bytes: u64,
+    source_bytes: u64,
+) -> Result<Option<RawMirrorCapturePaused>> {
+    let root = raw_mirror_root(data_dir);
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let _mutation = acquire_raw_mirror_mutation_lock(&root)?;
+    // The bound already includes the allocation block a reservation adds.
+    let bytes = needed_bytes.saturating_sub(4096);
+    let mut budget = Budget {
+        root: &root,
+        source_bytes,
+        policy,
+        used: shared_usage(&root, policy, bytes)?,
+        reserved: 0,
+        inventoried: true,
+    };
+    let available = raw_mirror_io("available_space", &root, || fs2::available_space(&root))?;
+    match budget.reserve_with_available(bytes, available) {
+        Ok(()) => Ok(None),
+        Err(error) => error.downcast().map(Some),
+    }
+}
+
 // Own only files successfully created by THIS capture. In particular, a failed
 // write/read/verification never leaves a growing staging directory behind.
 struct Staging {
     root: PathBuf,
     directory: Option<PathBuf>,
-    files: Vec<PathBuf>,
+    /// Each file with the bytes that were reserved for it.
+    files: Vec<(PathBuf, u64)>,
     mutation_noted: bool,
+    /// Set before the first staged file can become part of the mirror. From
+    /// then on, removing a staged name need not free its bytes.
+    publishing: bool,
 }
 impl Staging {
     fn new(root: &Path) -> Self {
@@ -365,6 +417,7 @@ impl Staging {
             directory: None,
             files: Vec::new(),
             mutation_noted: false,
+            publishing: false,
         }
     }
 
@@ -401,7 +454,9 @@ impl Staging {
             .expect("initialized staging directory");
         let path = unique_temp_path(directory, name);
         let mut file = private_create_new_file(&path)?;
-        self.files.push(path.clone());
+        // The reservation includes one allocation block.
+        self.files
+            .push((path.clone(), (bytes.len() as u64).saturating_add(4096)));
         raw_mirror_io("write_staging", &path, || file.write_all(bytes))?;
         sync_open_file_if_required(&file, &path, || {
             "sync bounded raw-mirror staging".to_string()
@@ -411,11 +466,17 @@ impl Staging {
 }
 impl Drop for Staging {
     fn drop(&mut self) {
-        for path in &self.files {
-            remove_temp_best_effort(path);
+        let mut released = 0_u64;
+        for (path, reserved) in &self.files {
+            if remove_temp_best_effort(path) {
+                released = released.saturating_add(*reserved);
+            }
         }
         if let Some(directory) = &self.directory {
             remove_empty_temp_dir_best_effort(directory);
+        }
+        if !self.publishing {
+            release_admitted_usage(&self.root, released);
         }
     }
 }
@@ -770,6 +831,7 @@ pub(super) fn prepare_for_test(
         source_bytes: metadata.len(),
         policy: RawMirrorRetentionPolicy::from_env()?,
         used: 0,
+        reserved: 0,
         inventoried: false,
     };
     prepare_bounded(
@@ -936,6 +998,7 @@ fn capture_with_prefix(
         source_bytes: prefix.map_or(metadata.len(), |receipt| receipt.committed_bytes),
         policy,
         used: 0,
+        reserved: 0,
         inventoried: false,
     };
     let key = raw_mirror_blob_cache_key(&input, &metadata, threshold, chunk_size);
@@ -1069,6 +1132,7 @@ fn capture_with_prefix(
         staging.note_mutation()?;
     }
     let mut already_present = existing.is_some();
+    staging.publishing = true;
     for file in prepared.files {
         let target = root.join(
             raw_mirror_blob_relative_path(&file.blob_blake3)

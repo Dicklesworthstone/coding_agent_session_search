@@ -99,13 +99,39 @@ impl CaptureReceipt {
     }
 }
 
+/// Set in a source receipt while the source's raw copy is still owed.
+const PENDING_FIELD: &str = "raw_capture_pending";
+/// Beside it, when the storage budget refused every owed copy: what each needs.
+const REFUSED_FIELD: &str = "raw_capture_refused";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    needed_bytes: u64,
+    source_bytes: u64,
+}
+
+/// A raw copy one source still owes after this run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingCapture {
+    pub(crate) source_path: PathBuf,
+    /// Absent when only another attempt can tell: the write failed, or this
+    /// run tracked too many refusals to remember them all.
+    refusal: Option<Refusal>,
+}
+
+/// A refusal from an earlier run that still holds.
+pub(crate) struct StandingRefusal {
+    source_path: PathBuf,
+    paused: RawMirrorCapturePaused,
+}
+
 struct CaptureRunState {
     receipt: CaptureReceipt,
     // Digests stay in memory. A later success clears pending recovery work
     // without erasing the count of unique budget refusals in this run.
     sources: HashSet<[u8; 32]>,
     refused_remote_origins: HashSet<blake3::Hash>,
-    pending: HashSet<[u8; 32]>,
+    pending: HashMap<[u8; 32], Option<Refusal>>,
     pending_overflowed: bool,
     last_write: Option<Instant>,
     write_failure_reported: bool,
@@ -143,7 +169,7 @@ impl CaptureRunState {
             },
             sources: HashSet::new(),
             refused_remote_origins: HashSet::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             pending_overflowed: false,
             last_write: None,
             write_failure_reported: false,
@@ -329,24 +355,114 @@ pub(crate) fn capture_refused_for_origin(data_dir: &Path, source_id: &str) -> bo
     })
 }
 
-pub(crate) fn capture_refused_for_source(
+pub(crate) fn pending_capture(
     data_dir: &Path,
     provider: &str,
     source_id: &str,
     path: &Path,
-) -> bool {
-    active_capture_run(data_dir).is_some_and(|state| {
-        let state = state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.pending_overflowed || !state.receipt.skipped_sources_exact {
-            return true;
-        }
-        !state.pending.is_empty()
-            && state
-                .pending
-                .contains(&capture_identity(provider, source_id, path))
+) -> Option<PendingCapture> {
+    let run = active_capture_run(data_dir)?;
+    let state = run.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = if state.pending.is_empty() {
+        None
+    } else {
+        state
+            .pending
+            .get(&capture_identity(provider, source_id, path))
+            .copied()
+    };
+    let refusal = match known {
+        Some(refusal) => refusal,
+        None if state.pending_overflowed || !state.receipt.skipped_sources_exact => None,
+        None => return None,
+    };
+    Some(PendingCapture {
+        source_path: path.to_path_buf(),
+        refusal,
     })
+}
+
+/// Mark a source receipt as owing `pending`. An older cass reads the first
+/// field alone and tries again on every run.
+pub(crate) fn record_pending_captures(observation: &mut Value, pending: &[PendingCapture]) {
+    if pending.is_empty() {
+        return;
+    }
+    observation[PENDING_FIELD] = Value::Bool(true);
+    let refused: Option<Vec<Value>> = pending
+        .iter()
+        .map(|capture| {
+            let refusal = capture.refusal?;
+            Some(json!({
+                "source_path": capture.source_path.to_str()?,
+                "needed_bytes": refusal.needed_bytes,
+                "source_bytes": refusal.source_bytes,
+            }))
+        })
+        .collect();
+    if let Some(refused) = refused {
+        observation[REFUSED_FIELD] = Value::Array(refused);
+    }
+}
+
+/// The raw copies a saved receipt owes and the mirror would refuse again now.
+/// `None` means that the source must be read again, because a copy may be
+/// admitted or only another attempt can tell. A full mirror otherwise made
+/// every run parse every refused source again (GH #542).
+pub(crate) fn standing_refusals(
+    data_dir: Option<&Path>,
+    observation: &str,
+) -> Option<Vec<StandingRefusal>> {
+    if !observation.contains(PENDING_FIELD) {
+        return Some(Vec::new());
+    }
+    let saved: Value = serde_json::from_str(observation).ok()?;
+    if saved[PENDING_FIELD] != true || !super::capture_enabled() {
+        return Some(Vec::new());
+    }
+    let data_dir = data_dir?;
+    let policy = super::RawMirrorRetentionPolicy::from_env().ok()?;
+    let refused = saved[REFUSED_FIELD]
+        .as_array()
+        .filter(|refused| !refused.is_empty())?;
+    refused
+        .iter()
+        .map(|capture| {
+            let needed_bytes = capture["needed_bytes"].as_u64()?;
+            let source_bytes = capture["source_bytes"].as_u64()?;
+            let paused =
+                super::store::policy::refused_again(data_dir, policy, needed_bytes, source_bytes)
+                    .ok()??;
+            Some(StandingRefusal {
+                source_path: capture["source_path"].as_str()?.into(),
+                paused,
+            })
+        })
+        .collect()
+}
+
+/// Count refusals that still hold for a source this run did not read again, so
+/// that its receipt, status and health do not report full raw coverage.
+pub(crate) fn note_standing_refusals(
+    data_dir: &Path,
+    provider: &str,
+    origin: &crate::sources::provenance::Origin,
+    standing: Vec<StandingRefusal>,
+) {
+    for refusal in standing {
+        observe_capture_result(
+            &RawMirrorCaptureInput {
+                data_dir,
+                provider,
+                source_id: &origin.source_id,
+                origin_kind: origin.kind.as_str(),
+                origin_host: origin.host.as_deref(),
+                source_path: &refusal.source_path,
+                db_links: &[],
+            },
+            Some(&refusal.paused.into()),
+        );
+    }
 }
 
 pub(super) fn observe_capture_result(
@@ -388,9 +504,20 @@ pub(super) fn observe_capture_result(
         }
     }
     let identity = capture_identity(input.provider, input.source_id, input.source_path);
-    if state.pending.len() < CAPTURE_SOURCE_LIMIT {
-        state.pending.insert(identity);
-    } else if !state.pending.contains(&identity) {
+    let refusal = paused.map(|paused| Refusal {
+        needed_bytes: paused.needed_bytes,
+        source_bytes: paused.source_bytes,
+    });
+    if let Some(known) = state.pending.get_mut(&identity) {
+        // One source can have two captures, a whole file and its parsed
+        // prefix. Either may fit first, so keep the smaller need.
+        *known = known.zip(refusal).map(|(known, refusal)| Refusal {
+            needed_bytes: known.needed_bytes.min(refusal.needed_bytes),
+            source_bytes: known.source_bytes.max(refusal.source_bytes),
+        });
+    } else if state.pending.len() < CAPTURE_SOURCE_LIMIT {
+        state.pending.insert(identity, refusal);
+    } else {
         state.pending_overflowed = true;
     }
     let Some(paused) = paused else {
@@ -644,6 +771,7 @@ mod tests {
             available_bytes: 10_000,
             min_free_bytes: 100,
             requested_bytes,
+            needed_bytes: requested_bytes,
         }
     }
 
@@ -678,24 +806,10 @@ mod tests {
             &source,
             7,
         );
-        assert!(capture_refused_for_source(
-            data.path(),
-            "private-provider",
-            "private-origin",
-            &source
-        ));
-        assert!(!capture_refused_for_source(
-            data.path(),
-            "other-provider",
-            "private-origin",
-            &source
-        ));
-        assert!(!capture_refused_for_source(
-            data.path(),
-            "private-provider",
-            "other-origin",
-            &source
-        ));
+        let owed = |provider, origin| pending_capture(data.path(), provider, origin, &source);
+        assert!(owed("private-provider", "private-origin").is_some());
+        assert!(owed("other-provider", "private-origin").is_none());
+        assert!(owed("private-provider", "other-origin").is_none());
         assert!(!capture_refused_for_origin(data.path(), "private-origin"));
         let first = read_capture_receipt(data.path()).unwrap();
         assert_eq!(
@@ -802,7 +916,7 @@ mod tests {
             source_path: &path,
             db_links: &[],
         };
-        let pending = || capture_refused_for_source(data.path(), "codex", "local", &path);
+        let pending = || pending_capture(data.path(), "codex", "local", &path).is_some();
         let error = anyhow::Error::new(std::io::Error::other("mirror write failed"))
             .context("publishing the raw copy");
         observe_capture_result(&input, Some(&error));
@@ -815,6 +929,70 @@ mod tests {
             Some(&anyhow::anyhow!("source deliberately omitted")),
         );
         assert!(!pending());
+    }
+
+    #[test]
+    fn gh542_a_receipt_keeps_what_each_refused_copy_needs_and_nothing_uncertain() {
+        const HUGE: u64 = u64::MAX / 2;
+        let data = tempfile::tempdir().unwrap();
+        let _guard = begin_capture_run(data.path());
+        let path = data.path().join("rollout.jsonl");
+        let receipt = || {
+            let mut receipt = json!({"primary": 1});
+            let owed = pending_capture(data.path(), "provider", "local", &path);
+            record_pending_captures(&mut receipt, owed.as_slice());
+            receipt
+        };
+        let standing = |receipt: &Value| {
+            standing_refusals(Some(data.path()), &receipt.to_string())
+                .map(|standing| standing.len())
+        };
+        assert_eq!(receipt(), json!({"primary": 1}));
+        assert_eq!(standing(&receipt()), Some(0));
+
+        // Two captures of one source: the smaller need may fit first.
+        refuse(data.path(), "provider", "local", &path, HUGE + 9);
+        refuse(data.path(), "provider", "local", &path, HUGE);
+        refuse(data.path(), "provider", "local", &path, HUGE + 5);
+        let refused = receipt();
+        assert_eq!(
+            refused,
+            json!({
+                "primary": 1,
+                "raw_capture_pending": true,
+                "raw_capture_refused": [
+                    {"source_path": path, "needed_bytes": HUGE, "source_bytes": 100},
+                ],
+            })
+        );
+        assert_eq!(standing(&refused), None, "an absent mirror has room");
+        fs::create_dir_all(data.path().join("raw-mirror/v1")).unwrap();
+        assert_eq!(standing(&refused), Some(1));
+        assert!(
+            standing_refusals(None, &refused.to_string()).is_none(),
+            "a caller that cannot ask the mirror reads the source"
+        );
+        let mut without_need = refused.clone();
+        without_need
+            .as_object_mut()
+            .unwrap()
+            .remove("raw_capture_refused");
+        assert_eq!(standing(&without_need), None, "a v0.12.0 receipt");
+        assert_eq!(standing(&json!({"raw_capture_pending": false})), Some(0));
+
+        // A failed write says nothing about the need.
+        let input = RawMirrorCaptureInput {
+            data_dir: data.path(),
+            provider: "provider",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &path,
+            db_links: &[],
+        };
+        let failed = std::io::Error::other("mirror write failed").into();
+        observe_capture_result(&input, Some(&failed));
+        assert_eq!(receipt(), without_need);
     }
 
     #[test]
