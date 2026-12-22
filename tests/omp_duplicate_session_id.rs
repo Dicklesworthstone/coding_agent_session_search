@@ -248,10 +248,13 @@ fn gh592_omp_duplicate_session_id_across_project_folders_converges_for_all_arms(
                 );
             }
 
+            // Only the fork arm changes the copied sidecar. An exact copy adds
+            // no conversation of its own.
+            let copied_sidecar_differs = arm == "fork";
             let rows = db_conversations(home);
             assert_eq!(
                 rows.len(),
-                5,
+                4 + usize::from(copied_sidecar_differs),
                 "arm={arm} streaming={streaming} rows={rows:?}"
             );
 
@@ -267,14 +270,18 @@ fn gh592_omp_duplicate_session_id_across_project_folders_converges_for_all_arms(
                 by_path[&sub1_a.display().to_string()],
                 (SUB1.to_string(), 4)
             );
-            assert_eq!(
-                by_path[&main_b.display().to_string()],
-                (format!("{SID}@--tmp-proj-b--"), expected_b_main)
-            );
-            assert_eq!(
-                by_path[&sub1_b.display().to_string()],
-                (format!("{SUB1}@--tmp-proj-b--"), expected_b_sub1)
-            );
+            let (copy_id, copy_messages) = &by_path[&main_b.display().to_string()];
+            assert_eq!(*copy_messages, expected_b_main);
+            assert_ne!(copy_id, SID, "the copy needs an ID of its own");
+            if arm == "append" {
+                assert_eq!(*copy_id, format!("{SID}@--tmp-proj-b--"));
+            }
+            let sidecar = by_path.get(&sub1_b.display().to_string());
+            assert_eq!(sidecar.is_some(), copied_sidecar_differs, "{by_path:?}");
+            if let Some((sidecar_id, sidecar_messages)) = sidecar {
+                assert_eq!(*sidecar_messages, expected_b_sub1);
+                assert_ne!(sidecar_id, SUB1);
+            }
             assert_eq!(
                 by_path[&sub2_b.display().to_string()],
                 (SUB2.to_string(), 4)
@@ -300,6 +307,95 @@ fn gh592_omp_duplicate_session_id_across_project_folders_converges_for_all_arms(
                 );
             }
         }
+    }
+}
+
+/// A renamed project folder must not store its sessions a second time, whether
+/// or not the session goes on afterwards. An exact mirror adds nothing either.
+#[test]
+fn gh592_omp_renamed_folder_or_mirror_keeps_one_conversation() {
+    for streaming in ["1", "0"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        let sessions = home.join(".omp/agent/sessions");
+        let name = format!("{TS_PREFIX}_{SID}.jsonl");
+        let original = sessions.join("--tmp-proj-a--").join(&name);
+        write_omp_transcript(&original, SID, "/tmp/proj-a", 12, "proja_main", false);
+        age_hours(&original, 2);
+        run_index_ok(home, streaming);
+
+        let mirror = sessions.join("--tmp-mirror--").join(&name);
+        fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        fs::copy(&original, &mirror).unwrap();
+        age_hours(&mirror, 2);
+        run_index_ok(home, streaming);
+        let rows = db_conversations(home);
+        assert_eq!(rows.len(), 1, "streaming={streaming} mirror: {rows:?}");
+
+        // Both files move, so no file is left where the session was indexed.
+        fs::rename(sessions.join("--tmp-mirror--"), home.join("set-aside")).unwrap();
+        fs::rename(
+            sessions.join("--tmp-proj-a--"),
+            sessions.join("--tmp-renamed--"),
+        )
+        .unwrap();
+        run_index_ok(home, streaming);
+        let renamed = sessions.join("--tmp-renamed--").join(&name);
+        write_omp_transcript(&renamed, SID, "/tmp/proj-a", 2, "renamed_tail", true);
+        age_hours(&renamed, 1);
+        run_index_ok(home, streaming);
+        run_index_ok(home, streaming);
+        let rows = db_conversations(home);
+        assert_eq!(rows.len(), 1, "streaming={streaming} renamed: {rows:?}");
+        assert_eq!((rows[0].0.as_str(), rows[0].2), (SID, 14));
+        assert_eq!(search_hits(home, streaming, "marker_renamed_tail_013"), 1);
+    }
+}
+
+/// A session copied into a second folder and continued in both keeps two
+/// conversations, and the copy keeps the ID it got first.
+#[test]
+fn gh592_omp_copy_continued_in_both_folders_keeps_its_first_id() {
+    for streaming in ["1", "0"] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        let sessions = home.join(".omp/agent/sessions");
+        let name = format!("{TS_PREFIX}_{SID}.jsonl");
+        let original = sessions.join("--tmp-proj-a--").join(&name);
+        let copy = sessions.join("--tmp-proj-b--").join(&name);
+        write_omp_transcript(&original, SID, "/tmp/proj-a", 12, "shared", false);
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(&original, &copy).unwrap();
+        age_hours(&original, 2);
+        run_index_ok(home, streaming);
+
+        let scoped = format!("{SID}@--tmp-proj-b--");
+        let mut expected = (12, 12);
+        for (path, tag, added) in [
+            (&copy, "copy_first", 2),
+            (&original, "original_tail", 3),
+            (&copy, "copy_second", 2),
+        ] {
+            write_omp_transcript(path, SID, "/tmp/proj-a", added, tag, true);
+            age_hours(path, 1);
+            if path == &copy {
+                expected.1 += added as i64;
+            } else {
+                expected.0 += added as i64;
+            }
+            run_index_ok(home, streaming);
+            assert_eq!(
+                db_conversations(home),
+                [
+                    (SID.to_string(), original.display().to_string(), expected.0),
+                    (scoped.clone(), copy.display().to_string(), expected.1),
+                ],
+                "streaming={streaming} after {tag}"
+            );
+        }
+        assert_eq!(expected, (15, 16));
+        assert_eq!(search_hits(home, streaming, "marker_original_tail_014"), 1);
+        assert_eq!(search_hits(home, streaming, "marker_copy_second_015"), 1);
     }
 }
 

@@ -47,6 +47,10 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 - **Including a purged agent again restores its history (#618).** Purging an
   agent's archived sessions left its sources marked as read, so after the agent
   was included again, sources that had not changed since were skipped.
+- **Copies of a Pi or OMP session in two project folders both stay searchable
+  (#592).** A copy that went its own way was refused on every run, which then
+  exited 9. It is now a conversation of its own. A renamed project folder or an
+  exact copy still belongs to the original conversation.
 - **A Pi or OMP session without a message no longer fails the run (#563).** A
   file that held only a session header, such as one left by a subagent stopped
   before its first message, made `cass index` exit 9 while it was recent or

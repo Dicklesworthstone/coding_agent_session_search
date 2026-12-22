@@ -12285,14 +12285,14 @@ pub struct MessageForEmbedding {
 // =========================================================================
 
 impl FrankenStorage {
-    /// GH592. Keep the original native key on its established history.
-    /// A second project may use the same native ID after copying a session.
-    /// A path change or a shorter copy alone is never evidence of a fork.
-    pub(crate) fn omp_project_fork_id<'a>(
+    /// GH592. The external ID for a whole Pi-family session file, when it
+    /// must differ from the ID in the file's own header. Decide this before a
+    /// long session is stored in slices, so that all of them agree.
+    pub(crate) fn pi_family_copy_id<'a>(
         &self,
+        agent_slug: &str,
         source_id: &str,
         native: &str,
-        project: &str,
         path: &Path,
         messages: impl Iterator<Item = (i64, Cow<'a, str>)>,
     ) -> Result<Option<String>> {
@@ -12300,77 +12300,24 @@ impl FrankenStorage {
             !native.starts_with("omp:fork:v1:"),
             "OMP session ID conflicts with the derived fork namespace"
         );
-        let original = self
-            .conn
-            .query_row_map(
-                "SELECT id, source_path FROM conversations
-                 WHERE source_id = ?1 AND external_id = ?2
-                   AND agent_id = (SELECT id FROM agents WHERE slug = 'omp')
-                 LIMIT 1",
-                fparams![source_id, native],
-                |row| {
-                    Ok((
-                        row.get_typed::<i64>(0)?,
-                        row.get_typed::<Option<String>>(1)?,
-                    ))
-                },
-            )
-            .optional()?;
-        if let Some((_, Some(owner))) = &original
-            && Path::new(owner) == path
-        {
-            return Ok(None);
-        }
-
-        // Reuse the established branch on append or rewrite, including
-        // after the original was forgotten. A rewrite must still pass the
-        // canonical prefix check and cannot mint a new branch at this path.
-        let mut namespace = format!("omp:fork:v1:{}:", blake3::hash(native.as_bytes()));
-        let bound = self.conn.query_map_collect(
-            "SELECT external_id FROM conversations INDEXED BY idx_conversations_source_path
-             WHERE source_path = ?1 AND source_id = ?2
-               AND agent_id = (SELECT id FROM agents WHERE slug = 'omp')
-             LIMIT 2",
-            fparams![path_to_string(path).as_str(), source_id],
-            |row| row.get_typed::<Option<String>>(0),
-        )?;
-        anyhow::ensure!(bound.len() < 2, "ambiguous OMP source path");
-        if let Some(key) = bound.into_iter().flatten().next()
-            && key.starts_with(&namespace)
-        {
-            return Ok(Some(key));
-        }
-        let Some((id, Some(owner))) = original else {
-            return Ok(None);
-        };
-        let previous = crate::connectors::omp::session_project(Path::new(&owner));
-        if previous.as_deref().is_none_or(|name| name == project) {
-            return Ok(None);
-        }
-        // The first different projected turn is stable across later appends
-        // and directory renames. Missing positions are not disagreements.
-        // Compare one redacted message at a time without loading the archive.
-        for (idx, text) in messages {
-            let differs = self
-                .conn
+        let mut tx = self.conn.transaction()?;
+        let result = (|| {
+            let agent_id: Option<i64> = tx
                 .query_row_map(
-                    "SELECT CASE WHEN content IS ?3 THEN 0 ELSE 1 END
-                     FROM messages INDEXED BY sqlite_autoindex_messages_1
-                     WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
-                    fparams![id, idx, text.as_ref()],
-                    |row| row.get_typed::<i64>(0),
+                    "SELECT id FROM agents WHERE slug = ?1 LIMIT 1",
+                    fparams![agent_slug],
+                    |row| row.get_typed(0),
                 )
                 .optional()?;
-            if differs == Some(1) {
-                let mut digest = blake3::Hasher::new_derive_key("cass omp project fork v1");
-                digest.update(namespace.as_bytes());
-                digest.update(&idx.to_le_bytes());
-                digest.update(text.as_bytes());
-                namespace.push_str(digest.finalize().to_hex().as_str());
-                return Ok(Some(namespace));
-            }
-        }
-        Ok(None)
+            let Some(agent_id) = agent_id else {
+                return Ok(None);
+            };
+            franken_pi_family_copy_id(&tx, agent_slug, agent_id, source_id, native, path, messages)
+        })();
+        let rollback = tx.rollback();
+        let id = result?;
+        rollback?;
+        Ok(id)
     }
 
     /// Detect a known Codex history conflict before a watch batch writes any
@@ -22268,16 +22215,121 @@ fn franken_promote_legacy_hermes_profile_collision(
     Ok(())
 }
 
-/// Disambiguate Pi-family (`omp`, `pi_agent`) transcripts that share the same
-/// embedded session ID across distinct project folders or profiles (GH #592).
+/// Two Pi-family (`omp`, `pi_agent`) session files can carry the same session
+/// ID, because copying or moving a session to another project folder keeps it
+/// (GH #592). Return the external ID for the file at `path` when it must differ
+/// from `native`, the ID in its header.
 ///
-/// Ordinary single-copy sessions keep their bare embedded session ID for full
-/// backward compatibility with existing archives and store relocations. When
-/// a second transcript with the same session ID arrives from a different
-/// project folder (such as a moved or forked `omp` session plus its subagent
-/// sidecars), it receives a deterministic project-folder-scoped `external_id`
-/// (`<session_id>@<scope>`) so both copies are indexed independently and
-/// neither collides on the strict prefix guard.
+/// A copy has a conversation of its own once a message differs from the
+/// original at the same position, or once it goes on while the original file
+/// still exists: merging that tail would refuse the original as soon as it goes
+/// on too. A renamed folder or an exact copy stays with the original, so that no
+/// session is stored twice.
+fn franken_pi_family_copy_id<'a>(
+    tx: &FrankenTransaction<'_>,
+    agent_slug: &str,
+    agent_id: i64,
+    source_id: &str,
+    native: &str,
+    path: &Path,
+    messages: impl Iterator<Item = (i64, Cow<'a, str>)>,
+) -> Result<Option<String>> {
+    use crate::connectors::omp;
+
+    let Some(scope) = omp::pi_family_session_folder_scope(path) else {
+        return Ok(None);
+    };
+    let scoped = omp::pi_family_scoped_external_id(native, path);
+    let original: Option<(i64, String)> = tx
+        .query_row_map(
+            "SELECT id, source_path FROM conversations
+             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
+             LIMIT 1",
+            fparams![source_id, agent_id, native],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )
+        .optional()?;
+    if let Some((_, owner)) = &original
+        && omp::same_session_file(Path::new(owner), path)
+    {
+        return Ok(None);
+    }
+
+    // Keep the ID this file already has on append or rewrite, including after
+    // the original was forgotten. A rewrite must still pass the canonical
+    // prefix check and cannot mint a new conversation at this path.
+    let mut fork = format!("omp:fork:v1:{}:", blake3::hash(native.as_bytes()));
+    let bound: Vec<Option<String>> = tx.query_map_collect(
+        "SELECT external_id FROM conversations INDEXED BY idx_conversations_source_path
+         WHERE source_path = ?1 AND source_id = ?2 AND agent_id = ?3
+         LIMIT 2",
+        fparams![path_to_string(path).as_str(), source_id, agent_id],
+        |row| row.get_typed(0),
+    )?;
+    anyhow::ensure!(
+        agent_slug != "omp" || bound.len() < 2,
+        "ambiguous OMP source path"
+    );
+    if let [Some(key)] = bound.as_slice()
+        && (Some(key) == scoped.as_ref() || key.starts_with(&fork))
+    {
+        return Ok(Some(key.clone()));
+    }
+
+    let Some((original_id, owner)) = original else {
+        return Ok(None);
+    };
+    let owner = Path::new(&owner);
+    if omp::pi_family_session_folder_scope(owner).as_deref() == Some(scope.as_str()) {
+        return Ok(None);
+    }
+    let last: Option<i64> = tx.query_row_map(
+        "SELECT MAX(idx) FROM messages INDEXED BY sqlite_autoindex_messages_1
+         WHERE conversation_id = ?1",
+        fparams![original_id],
+        |row| row.get_typed(0),
+    )?;
+    let mut goes_on = false;
+    // Compare one redacted message at a time without loading the archive.
+    // Missing positions are not disagreements.
+    for (idx, text) in messages {
+        if last.is_none_or(|last| idx > last) {
+            goes_on = true;
+            continue;
+        }
+        let differs: Option<i64> = tx
+            .query_row_map(
+                "SELECT CASE WHEN content IS ?3 THEN 0 ELSE 1 END
+                 FROM messages INDEXED BY sqlite_autoindex_messages_1
+                 WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
+                fparams![original_id, idx, text.as_ref()],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        if differs != Some(1) {
+            continue;
+        }
+        if agent_slug != "omp" {
+            return Ok(scoped);
+        }
+        // The first different turn is stable across later appends and
+        // directory renames.
+        let mut digest = blake3::Hasher::new_derive_key("cass omp project fork v1");
+        digest.update(fork.as_bytes());
+        digest.update(&idx.to_le_bytes());
+        digest.update(text.as_bytes());
+        fork.push_str(digest.finalize().to_hex().as_str());
+        return Ok(Some(fork));
+    }
+    if goes_on && !omp::session_file_moved(owner, path) {
+        return Ok(scoped);
+    }
+    Ok(None)
+}
+
+/// Apply [`franken_pi_family_copy_id`] to a conversation about to be stored or
+/// compared. The indexer has already decided for a whole file; this covers every
+/// other caller, and leaves an ID that was decided before unchanged.
 fn franken_resolve_pi_family_project_collision<'a>(
     tx: &FrankenTransaction<'_>,
     agent_id: i64,
@@ -22286,7 +22338,7 @@ fn franken_resolve_pi_family_project_collision<'a>(
     if !matches!(conv.agent_slug.as_str(), "omp" | "pi_agent") {
         return Ok(Cow::Borrowed(conv));
     }
-    let Some(raw_external_id) = conv
+    let Some(native) = conv
         .external_id
         .as_deref()
         .map(str::trim)
@@ -22294,77 +22346,25 @@ fn franken_resolve_pi_family_project_collision<'a>(
     else {
         return Ok(Cow::Borrowed(conv));
     };
-    let Some(incoming_scope) =
-        crate::connectors::omp::pi_family_session_folder_scope(&conv.source_path)
-    else {
-        return Ok(Cow::Borrowed(conv));
-    };
-    let Some(scoped_external_id) =
-        crate::connectors::omp::pi_family_scoped_external_id(raw_external_id, &conv.source_path)
-    else {
-        return Ok(Cow::Borrowed(conv));
-    };
-
-    // Step 1: If this exact source_path already owns a canonical row whose
-    // external_id is either the bare session ID or its deterministic scoped
-    // variant, keep that exact identity even if the sibling folder is later
-    // removed. Legacy path-derived external IDs fall through to Step 2 so the
-    // existing in-place rekey path still runs.
-    let source_path_str = path_to_string(&conv.source_path);
-    let path_rows: Vec<Option<String>> = tx.query_map_collect(
-        "SELECT external_id
-         FROM conversations
-         WHERE source_id = ?1 AND agent_id = ?2 AND source_path = ?3
-         ORDER BY id ASC
-         LIMIT 2",
-        fparams![conv.source_id.as_str(), agent_id, source_path_str.as_str()],
-        |row| row.get_typed(0),
+    let copy_id = franken_pi_family_copy_id(
+        tx,
+        &conv.agent_slug,
+        agent_id,
+        &conv.source_id,
+        native,
+        &conv.source_path,
+        conv.messages
+            .iter()
+            .map(|message| (message.idx, Cow::Borrowed(message.content.as_str()))),
     )?;
-    if let [Some(existing_external_id)] = path_rows.as_slice() {
-        if existing_external_id == raw_external_id {
-            return Ok(Cow::Borrowed(conv));
+    Ok(match copy_id {
+        Some(id) if id != native => {
+            let mut copy = conv.clone();
+            copy.external_id = Some(id);
+            Cow::Owned(copy)
         }
-        if existing_external_id == &scoped_external_id {
-            let mut disambiguated = conv.clone();
-            disambiguated.external_id = Some(scoped_external_id);
-            return Ok(Cow::Owned(disambiguated));
-        }
-    }
-
-    // Step 2: Check whether the bare session ID already belongs to a
-    // conversation in a different project folder or profile.
-    let existing_owner: Option<String> = tx
-        .query_row_map(
-            "SELECT source_path
-             FROM conversations
-             WHERE source_id = ?1 AND agent_id = ?2 AND external_id = ?3
-             LIMIT 1",
-            fparams![conv.source_id.as_str(), agent_id, raw_external_id],
-            |row| row.get_typed(0),
-        )
-        .optional()?;
-    let Some(existing_source_path) = existing_owner else {
-        return Ok(Cow::Borrowed(conv));
-    };
-    let existing_path = Path::new(&existing_source_path);
-    if existing_path == conv.source_path {
-        return Ok(Cow::Borrowed(conv));
-    }
-    if let (Ok(existing_physical), Ok(incoming_physical)) = (
-        dunce::canonicalize(existing_path),
-        dunce::canonicalize(&conv.source_path),
-    ) && existing_physical == incoming_physical
-    {
-        return Ok(Cow::Borrowed(conv));
-    }
-    let existing_scope = crate::connectors::omp::pi_family_session_folder_scope(existing_path);
-    if existing_scope.as_deref() != Some(incoming_scope.as_str()) {
-        let mut disambiguated = conv.clone();
-        disambiguated.external_id = Some(scoped_external_id);
-        return Ok(Cow::Owned(disambiguated));
-    }
-
-    Ok(Cow::Borrowed(conv))
+        _ => Cow::Borrowed(conv),
+    })
 }
 
 /// Recover the first ingest after a previously indexed transcript acquires a

@@ -619,18 +619,6 @@ fn path_parts(path: &Path) -> Option<Vec<String>> {
     Some(parts)
 }
 
-/// A copied transcript can retain the old cwd. The directory directly
-/// below sessions owns both the main transcript and its nested subagents.
-pub(crate) fn session_project(path: &Path) -> Option<String> {
-    path.to_str()?;
-    let parts = path_parts(path)?;
-    let index = parts.iter().rposition(|part| part == "sessions")?;
-    let [project, _, ..] = parts.get(index + 1..)? else {
-        return None;
-    };
-    Some(project.to_owned())
-}
-
 fn has_config_omp_layout_marker(parts: &[String]) -> bool {
     parts
         .windows(2)
@@ -1215,6 +1203,22 @@ pub(crate) fn pi_family_scoped_external_id(
     } else {
         Some(format!("{trimmed}{suffix}"))
     }
+}
+
+/// True when both paths lead to one session file, for example through a link.
+pub(crate) fn same_session_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || matches!(
+            (dunce::canonicalize(left), dunce::canonicalize(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
+}
+
+/// True when a session file was moved rather than copied: the file its
+/// conversation was indexed from is gone and `current` is there (GH #592).
+/// A path that cannot be inspected is never taken for a moved one.
+pub(crate) fn session_file_moved(previous: &Path, current: &Path) -> bool {
+    matches!(previous.try_exists(), Ok(false)) && matches!(current.try_exists(), Ok(true))
 }
 
 /// True when `canonical_external_id` matches `incoming_external_id` either

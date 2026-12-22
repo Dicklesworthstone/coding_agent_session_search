@@ -18147,7 +18147,7 @@ fn run_streaming_consumer(
                         if let Some(prefix) = &prefix {
                             align_source_prefix_metadata(conversation, prefix)?;
                         }
-                        resolve_omp_project_fork(storage, conversation)?;
+                        resolve_pi_family_copy(storage, conversation)?;
                     }
                     Ok(prefix)
                 })() {
@@ -33308,20 +33308,17 @@ fn ingest_batch_with_semantic_delta(
     Ok(batch_outcome)
 }
 
-/// Choose a key for the entire validated OMP source before retention,
+/// Choose a key for the entire validated Pi or OMP source before retention,
 /// persistence slicing, raw-mirror links and lexical projection can diverge.
-fn resolve_omp_project_fork(
+fn resolve_pi_family_copy(
     storage: &FrankenStorage,
     conversation: &mut NormalizedConversation,
 ) -> Result<()> {
     use std::borrow::Cow;
-    if conversation.agent_slug != "omp" {
+    if !matches!(conversation.agent_slug.as_str(), "omp" | "pi_agent") {
         return Ok(());
     }
     let Some(native) = conversation.external_id.as_deref() else {
-        return Ok(());
-    };
-    let Some(project) = crate::connectors::omp::session_project(&conversation.source_path) else {
         return Ok(());
     };
     if native.is_empty()
@@ -33344,14 +33341,14 @@ fn resolve_omp_project_fork(
         };
         (message.idx, text)
     });
-    if let Some(fork) = storage.omp_project_fork_id(
+    if let Some(id) = storage.pi_family_copy_id(
+        &conversation.agent_slug,
         &source,
         native,
-        &project,
         &conversation.source_path,
         messages,
     )? {
-        conversation.external_id = Some(fork);
+        conversation.external_id = Some(id);
     }
     Ok(())
 }
@@ -33382,7 +33379,7 @@ fn preflight_watch_codex_sources(
         }
         if ledger.may_publish_source(&conversation.source_path) {
             ledger.align_prefix_metadata(conversation)?;
-            resolve_omp_project_fork(storage, conversation)?;
+            resolve_pi_family_copy(storage, conversation)?;
         }
     }
     if !conversations.iter().any(|conv| conv.agent_slug == "codex") {
@@ -36324,9 +36321,9 @@ impl WatchConversationBatches {
     ) -> Result<Vec<NormalizedConversation>> {
         let mut batch = Vec::new();
         let mut retained_bytes = 0usize;
-        let mut omp_ids = HashSet::new();
+        let mut pi_family_ids = HashSet::new();
         while let Some(next) = self.entries.peek() {
-            // Resolve a copied OMP session against the previous project's
+            // Resolve a copied session against the previous project's
             // committed rows, even when both arrive in the first watch scan.
             if !batch.is_empty()
                 && (batch.len() >= self.count_limit
@@ -36334,7 +36331,7 @@ impl WatchConversationBatches {
                         .key
                         .external_id
                         .as_ref()
-                        .is_some_and(|id| omp_ids.contains(id))
+                        .is_some_and(|id| pi_family_ids.contains(id))
                     || retained_bytes.saturating_add(next.retained_bytes) > self.memory_limit)
             {
                 break;
@@ -36367,10 +36364,10 @@ impl WatchConversationBatches {
             for path in &entry.non_utf8_paths {
                 path.restore(&mut conversation);
             }
-            if conversation.agent_slug == "omp"
+            if matches!(conversation.agent_slug.as_str(), "omp" | "pi_agent")
                 && let Some(id) = entry.key.external_id
             {
-                omp_ids.insert(id);
+                pi_family_ids.insert(id);
             }
             retained_bytes = retained_bytes
                 .saturating_add(conversation_batch_footprint(&conversation).retained_bytes);
@@ -49092,6 +49089,111 @@ pub mod persist {
                     assert_eq!(resumed_docs, whole_docs, "{label}: resumed");
                     assert_eq!(outcomes[1].inserted_messages, 29, "{label}: resumed");
                 }
+            }
+        }
+
+        /// GH #592: a session copied to another project folder that differs
+        /// only in a later slice must not leave its first slices with the
+        /// original. The ID is chosen from the whole file, before slicing.
+        #[test]
+        #[serial]
+        fn gh592_copied_session_is_not_split_between_two_conversations() {
+            let _begin = set_env("CASS_INDEXER_BEGIN_CONCURRENT", "0");
+            let limits = PersistSliceLimits {
+                messages: 2,
+                content_bytes: usize::MAX,
+            };
+            for agent in ["pi_agent", "omp"] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let sessions = dir.path().join("agent/sessions");
+                let session = |project: &str, shared: i64, own: i64| {
+                    let path = sessions.join(project).join("2026-11-01_copied.jsonl");
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(&path, project).unwrap();
+                    let messages = (0..shared + own)
+                        .map(|idx| NormalizedMessage {
+                            idx,
+                            role: if idx % 2 == 0 { "user" } else { "assistant" }.into(),
+                            author: None,
+                            created_at: Some(1_700_000_000_000 + idx * 1000),
+                            content: if idx < shared {
+                                format!("shared turn {idx}")
+                            } else {
+                                format!("turn {idx} of {project}")
+                            },
+                            extra: serde_json::json!({}),
+                            snippets: Vec::new(),
+                            invocations: Vec::new(),
+                        })
+                        .collect();
+                    NormalizedConversation {
+                        agent_slug: agent.into(),
+                        external_id: Some("copied".into()),
+                        title: Some("Copied".into()),
+                        workspace: None,
+                        source_path: path,
+                        started_at: Some(1_700_000_000_000),
+                        ended_at: Some(1_700_000_000_000 + (shared + own - 1) * 1000),
+                        metadata: serde_json::json!({"session_id": "copied"}),
+                        messages,
+                    }
+                };
+                let storage = create_franken_db(&dir.path().join("agent_search.db"));
+                let persist = |mut conversation: NormalizedConversation| {
+                    crate::indexer::resolve_pi_family_copy(&storage, &mut conversation).unwrap();
+                    persist_conversations_batched_sliced(
+                        &storage,
+                        None,
+                        &[conversation],
+                        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                        false,
+                        false,
+                        None,
+                        PersistHeartbeat::NONE,
+                        None,
+                        limits,
+                    )
+                    .unwrap();
+                };
+                let stored = || -> Vec<(String, i64)> {
+                    storage
+                        .raw()
+                        .query_map_collect(
+                            "SELECT c.source_path, COUNT(m.id) FROM conversations c
+                             JOIN messages m ON m.conversation_id = c.id
+                             GROUP BY c.id ORDER BY c.id",
+                            &[],
+                            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                        )
+                        .unwrap()
+                };
+                let original = session("alpha", 5, 1);
+                let alpha = original.source_path.display().to_string();
+                persist(original);
+
+                // The first two slices of this copy equal the original's.
+                let copy = session("beta", 5, 3);
+                let beta = copy.source_path.display().to_string();
+                persist(copy.clone());
+                let expected = [(alpha.clone(), 6), (beta, 8)];
+                assert_eq!(stored(), expected, "{agent}");
+                persist(copy);
+                assert_eq!(stored(), expected, "{agent}: replay");
+
+                // A shorter exact copy adds nothing.
+                persist(session("mirror", 5, 0));
+                assert_eq!(stored(), expected, "{agent}: mirror");
+
+                // The file moved and went on: still the same conversation.
+                std::fs::rename(&alpha, dir.path().join("set-aside")).unwrap();
+                let mut moved = session("renamed", 5, 4);
+                moved.messages[5].content = "turn 5 of alpha".into();
+                persist(moved);
+                let rows = stored();
+                let [(path, 9), (_, 8)] = rows.as_slice() else {
+                    panic!("{agent}: a moved session was stored twice: {rows:?}");
+                };
+                assert_eq!(*path, alpha, "{agent}");
             }
         }
 
