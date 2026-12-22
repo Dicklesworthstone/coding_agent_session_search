@@ -26,6 +26,10 @@ fn advisory_probe_preserves_regular_file_locks_and_symlinks() -> io::Result<()> 
     owner.unlock()?;
     assert!(!source_file_has_active_advisory_lock(&path));
     assert!(!source_file_has_active_advisory_lock(&alias));
+    // A second reader asking at the same moment is not a writer.
+    owner.lock_shared()?;
+    assert!(!source_file_has_active_advisory_lock(&path));
+    owner.unlock()?;
     assert!(!source_file_has_active_advisory_lock(root.path()));
     assert!(!source_file_has_active_advisory_lock(
         &root.path().join("rollout-missing.jsonl")

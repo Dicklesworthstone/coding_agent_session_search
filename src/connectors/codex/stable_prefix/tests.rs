@@ -370,6 +370,11 @@ fn advisory_lock_revokes_prefix_admission_and_delivery() -> Result<()> {
     assert!(captured.validate(None).is_err());
     lock.unlock()?;
     assert!(guarded_prefix_delivery(&path));
+    // A second reader asking at the same moment is not a writer.
+    lock.try_lock_shared()?;
+    assert!(can_attempt(&path, 1024));
+    assert!(guarded_prefix_delivery(&path));
+    captured.validate(None)?;
     Ok(())
 }
 

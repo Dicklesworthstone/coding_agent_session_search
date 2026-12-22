@@ -316,8 +316,11 @@ fn identity(metadata: &Metadata) -> Result<(u64, u64)> {
     }
 }
 
+/// Asks with a shared lock: a writer's lock refuses it, another reader's does
+/// not. Several connectors scan a configured folder at the same time, and with
+/// exclusive locks they took each other for a writer.
 fn require_unlocked(file: &File) -> Result<()> {
-    file.try_lock()
+    file.try_lock_shared()
         .context("Codex prefix source is advisory-locked")?;
     file.unlock().context("release Codex prefix admission lock")
 }

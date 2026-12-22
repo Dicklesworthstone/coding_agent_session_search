@@ -264,7 +264,9 @@ pub(super) fn source_file_has_active_advisory_lock(path: &Path) -> bool {
     // platform; with fs2, Windows contention was a raw ERROR_LOCK_VIOLATION
     // that matched nothing here, so a file a writer held looked unlocked
     // (2l1b0.74).
-    match file.try_lock() {
+    // Shared, because several connectors can ask about one file at once: an
+    // exclusive attempt made them report each other as its writer.
+    match file.try_lock_shared() {
         Ok(()) => {
             let _ = file.unlock();
             false

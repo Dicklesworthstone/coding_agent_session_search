@@ -63,6 +63,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   which starts over. A plain `cass index` keeps the sessions already stored, but
   on an archive over 1 GiB it put off the missing search index and failed. It now
   rebuilds a missing index at any size, and cass recommends and starts that run.
+- **Two readers of one session file no longer block each other.** All readers
+  look into a folder from `sources.toml` and into synced remote folders at the
+  same time. Each checked for a writer by locking the file, so two of them could
+  take each other for one. The run then exited 9, or left the session for the
+  next run.
 - **Copies of a Pi or OMP session in two project folders both stay searchable
   (#592).** A copy that went its own way was refused on every run, which then
   exited 9. It is now a conversation of its own. A renamed project folder or an
