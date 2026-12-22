@@ -24488,7 +24488,7 @@ impl CanonicalSemanticDocuments {
 
     fn from_storage_missing_from(
         storage: &FrankenStorage,
-        existing_doc_ids: Option<&HashSet<String>>,
+        existing_doc_ids: Option<&HashSet<&str>>,
     ) -> Result<Self> {
         let mut documents = Vec::new();
         let mut doc_ids = HashSet::new();
@@ -24504,7 +24504,7 @@ impl CanonicalSemanticDocuments {
                     "canonical DB produced duplicate semantic document identity {doc_id}"
                 );
             }
-            if existing_doc_ids.is_none_or(|existing| !existing.contains(&doc_id)) {
+            if existing_doc_ids.is_none_or(|existing| !existing.contains(doc_id.as_str())) {
                 documents.push((doc_id, input));
             }
             Ok(())
@@ -24517,16 +24517,18 @@ impl CanonicalSemanticDocuments {
     }
 }
 
+/// Borrows its identities from the mapped index (GH #525): an owned copy of
+/// every one took about 150 bytes per vector.
 #[derive(Debug)]
-struct SemanticArtifactInventory {
-    reusable_main_doc_ids: HashSet<String>,
+struct SemanticArtifactInventory<'a> {
+    reusable_main_doc_ids: HashSet<&'a str>,
     main_record_count: usize,
     tombstone_count: usize,
     wal_record_count: usize,
-    duplicate_live_doc_ids: HashSet<String>,
+    duplicate_live_doc_ids: HashSet<&'a str>,
 }
 
-impl SemanticArtifactInventory {
+impl SemanticArtifactInventory<'_> {
     fn live_record_count(&self) -> usize {
         self.main_record_count
             .saturating_sub(self.tombstone_count)
@@ -24538,6 +24540,12 @@ impl SemanticArtifactInventory {
             && self.wal_record_count == 0
             && self.duplicate_live_doc_ids.is_empty()
             && self.reusable_main_doc_ids.len() == self.main_record_count
+    }
+
+    fn reusable_all_in(&self, doc_ids: &HashSet<String>) -> bool {
+        self.reusable_main_doc_ids
+            .iter()
+            .all(|doc_id| doc_ids.contains(*doc_id))
     }
 }
 
@@ -24743,13 +24751,16 @@ fn validate_semantic_watch_once_artifact(
     Ok(index_path)
 }
 
-fn inspect_semantic_artifact(index_path: &Path) -> Result<SemanticArtifactInventory> {
-    let index = FsVectorIndex::open_read_only(index_path).map_err(|err| {
+fn open_semantic_artifact(index_path: &Path) -> Result<FsVectorIndex> {
+    FsVectorIndex::open_read_only(index_path).map_err(|err| {
         anyhow::anyhow!(
             "semantic watch-once cannot inventory vector artifact {}: {err}",
             index_path.display()
         )
-    })?;
+    })
+}
+
+fn inspect_semantic_artifact(index: &FsVectorIndex) -> Result<SemanticArtifactInventory<'_>> {
     let main_record_count = index.record_count();
     let wal_record_count = index.wal_record_count();
     let mut tombstone_count = 0usize;
@@ -24763,15 +24774,15 @@ fn inspect_semantic_artifact(index_path: &Path) -> Result<SemanticArtifactInvent
         let doc_id = index.doc_id_at(record_index).map_err(|err| {
             anyhow::anyhow!(
                 "semantic watch-once cannot read document {record_index} from {}: {err}",
-                index_path.display()
+                index.path().display()
             )
         })?;
         if duplicate_live_doc_ids.contains(doc_id) {
             continue;
         }
-        if !reusable_main_doc_ids.insert(doc_id.to_owned()) {
+        if !reusable_main_doc_ids.insert(doc_id) {
             reusable_main_doc_ids.remove(doc_id);
-            duplicate_live_doc_ids.insert(doc_id.to_owned());
+            duplicate_live_doc_ids.insert(doc_id);
         }
     }
     Ok(SemanticArtifactInventory {
@@ -24870,15 +24881,15 @@ fn select_targeted_semantic_watch_once_inputs(
         )
     })?;
     let index_path = validate_semantic_watch_once_artifact(data_dir, &artifact, indexer, tier)?;
-    let inventory = inspect_semantic_artifact(&index_path)?;
+    let index = open_semantic_artifact(&index_path)?;
+    let inventory = inspect_semantic_artifact(&index)?;
     let canonical_documents = CanonicalSemanticDocuments::from_storage_missing_from(
         storage,
         Some(&inventory.reusable_main_doc_ids),
     )?;
     let exact_coverage = inventory.is_compacted_unique_main()
-        && inventory
-            .reusable_main_doc_ids
-            .eq(&canonical_documents.doc_ids);
+        && inventory.reusable_main_doc_ids.len() == canonical_documents.doc_ids.len()
+        && inventory.reusable_all_in(&canonical_documents.doc_ids);
     if exact_coverage {
         return Ok(TargetedSemanticWatchOnceSelection {
             mode: TargetedSemanticWatchOnceMode::AlreadyCovered,
@@ -24921,7 +24932,7 @@ fn select_targeted_semantic_watch_once_inputs(
     };
     let can_append = inventory.is_compacted_unique_main()
         && manifest_matches_inventory
-        && inventory.reusable_main_doc_ids.is_subset(&doc_ids)
+        && inventory.reusable_all_in(&doc_ids)
         && append_only_prefix;
     if can_append {
         return Ok(TargetedSemanticWatchOnceSelection {
@@ -25063,7 +25074,8 @@ fn run_targeted_semantic_watch_once_publish(
                 })?;
             }
             drop(index);
-            let inventory = inspect_semantic_artifact(&selection.index_path)?;
+            let index = open_semantic_artifact(&selection.index_path)?;
+            let inventory = inspect_semantic_artifact(&index)?;
             if !inventory.is_compacted_unique_main() {
                 anyhow::bail!(
                     "semantic watch-once append did not publish a compact unique FSVI artifact"
@@ -55220,7 +55232,8 @@ mod tests {
             )?,
             index_path
         );
-        let inventory = inspect_semantic_artifact(&index_path)?;
+        let artifact = open_semantic_artifact(&index_path)?;
+        let inventory = inspect_semantic_artifact(&artifact)?;
         assert_eq!(inventory.live_record_count(), 1);
         assert!(inventory.reusable_main_doc_ids.contains("retained-reader"));
         assert_eq!(fs::read(&index_path)?, bytes_before);
@@ -55266,7 +55279,7 @@ mod tests {
             1
         );
         assert_eq!(
-            inspect_semantic_artifact(&index_path)?.live_record_count(),
+            inspect_semantic_artifact(&open_semantic_artifact(&index_path)?)?.live_record_count(),
             1
         );
         assert_eq!(
@@ -55304,7 +55317,7 @@ mod tests {
             Some(9)
         );
         assert_eq!(
-            inspect_semantic_artifact(&index_path)?.live_record_count(),
+            inspect_semantic_artifact(&open_semantic_artifact(&index_path)?)?.live_record_count(),
             1
         );
         Ok(())

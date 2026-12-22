@@ -141,6 +141,16 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   A refused copy also no longer counts against the next session in the same
   run, which could be refused although its copy would have fitted.
 
+### Semantic search
+
+- **Refreshing a few sessions no longer loads every vector (#525).** `cass index
+  --semantic --watch-once <path>` read all vectors of the index into memory to
+  write the new one, over 22 GiB for one session among 16.5 million vectors.
+  When at most an eighth of the vectors change, cass now copies the index file,
+  replaces only what changed, and compacts the copy. The published file is the
+  same. While it is written, the disk needs room for two more copies of the
+  index instead of one.
+
 ### Remote sources (SSH)
 
 - **`cass sources setup` no longer adds a host it cannot sync.** A host whose

@@ -57,6 +57,8 @@ fn vectors(index: &VectorIndex) -> Result<BTreeMap<String, Vec<u32>>> {
     Ok(values)
 }
 
+const MERGED: std::ops::Range<usize> = 6..10;
+
 struct Fixture {
     root: tempfile::TempDir,
     path: PathBuf,
@@ -70,7 +72,11 @@ struct Fixture {
 impl Fixture {
     // 0: first build, 1: full replacement, 2: delta, 3: WAL delta,
     // 4: unchanged (including opaque recovery protection), 5: delete all.
+    // From MERGED on, a change small enough to be merged into a copy.
     fn new(indexer: &SemanticIndexer, scenario: usize) -> Result<Self> {
+        if MERGED.contains(&scenario) {
+            return Self::merged(indexer, scenario);
+        }
         let root = tempfile::tempdir()?;
         let path = vector_index_path(root.path(), indexer.embedder_id());
         let original = indexer.embed_messages(&[
@@ -112,6 +118,57 @@ impl Fixture {
             5 => (Vec::new(), Vec::new()),
             _ => unreachable!(),
         };
+        Ok(Self {
+            before: bytes(&path)?,
+            wal_before: bytes(&wal_path_for(&path))?,
+            current: expected.iter().map(id).collect(),
+            root,
+            path,
+            replacements,
+            expected,
+        })
+    }
+
+    // 6: one edit, one new and one deleted row among 40, 7: the same with two
+    // rows in the WAL, one of them deleted, 8: only a deletion, 9: only a WAL.
+    fn merged(indexer: &SemanticIndexer, scenario: usize) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let path = vector_index_path(root.path(), indexer.embedder_id());
+        let texts: Vec<_> = (1..=40).map(|n| format!("retained message {n}")).collect();
+        let inputs: Vec<_> = texts
+            .iter()
+            .zip(1..)
+            .map(|(text, n)| EmbeddingInput::new(n, text))
+            .collect();
+        let mut expected = indexer.embed_messages(&inputs)?;
+        drop(indexer.build_and_save_index(expected.clone(), root.path())?);
+        if matches!(scenario, 7 | 9) {
+            for row in &mut expected[10..12] {
+                for value in &mut row.embedding {
+                    *value = -*value;
+                }
+            }
+            let pending: Vec<_> = expected[10..12]
+                .iter()
+                .map(|row| (id(row), row.embedding.clone()))
+                .collect();
+            let mut writer = VectorIndex::open_writer(&path)?;
+            writer.append_batch(&pending)?;
+            assert_eq!(writer.wal_record_count(), 2);
+        }
+        let mut replacements = Vec::new();
+        if matches!(scenario, 6 | 7) {
+            replacements = indexer.embed_messages(&[
+                EmbeddingInput::new(3, "edited message 3"),
+                EmbeddingInput::new(90, "new message"),
+            ])?;
+            expected[2] = replacements[0].clone();
+            expected.push(replacements[1].clone());
+        }
+        if scenario != 9 {
+            // Row 11 of the WAL scenario, so that its log entry is obsolete too.
+            expected.remove(11);
+        }
         Ok(Self {
             before: bytes(&path)?,
             wal_before: bytes(&wal_path_for(&path))?,
@@ -183,7 +240,7 @@ impl Fixture {
 #[test]
 fn every_canonical_cancellation_boundary_preserves_main_wal_and_readers() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in 0..6 {
+    for scenario in 0..MERGED.end {
         let control = Fixture::new(&indexer, scenario)?;
         let mut probes = 0usize;
         let output = control.run(&indexer, || {
@@ -199,6 +256,9 @@ fn every_canonical_cancellation_boundary_preserves_main_wal_and_readers() -> Res
             indexer.embedder_dimension(),
             Quantization::F16,
         )?;
+        if MERGED.contains(&scenario) {
+            oracle = oracle.with_generation(VectorIndex::peek_compaction_gen(&control.path)?);
+        }
         for row in &control.expected {
             oracle.write_record(&id(row), &row.embedding)?;
         }
@@ -207,6 +267,13 @@ fn every_canonical_cancellation_boundary_preserves_main_wal_and_readers() -> Res
             vectors(&output)?,
             vectors(&VectorIndex::open_read_only(&oracle_path)?)?
         );
+        if MERGED.contains(&scenario) {
+            // Unchanged, edited, logged and new rows: the merge leaves the very
+            // bytes that the writer leaves when it is handed every row.
+            drop(output);
+            assert_eq!(fs::read(&control.path)?, fs::read(&oracle_path)?);
+            assert!(!wal_path_for(&control.path).exists());
+        }
         assert!(probes >= 4);
         for fail_at in 1..=probes {
             let fixture = Fixture::new(&indexer, scenario)?;
@@ -248,7 +315,7 @@ fn every_canonical_cancellation_boundary_preserves_main_wal_and_readers() -> Res
 #[test]
 fn cancellation_after_native_finish_does_not_install_complete_candidate() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in [0, 1, 2, 3, 5] {
+    for scenario in [0, 1, 2, 3, 5].into_iter().chain(MERGED) {
         let fixture = Fixture::new(&indexer, scenario)?;
         let mut observed_candidate = false;
         let error = fixture
@@ -305,7 +372,7 @@ fn cancellation_after_native_finish_does_not_install_complete_candidate() -> Res
 #[test]
 fn canonical_success_has_no_post_publication_cancellation_verdict() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in [0, 1, 2, 3, 5] {
+    for scenario in [0, 1, 2, 3, 5].into_iter().chain(MERGED) {
         let fixture = Fixture::new(&indexer, scenario)?;
         let result = fixture.run(&indexer, || {
             if bytes(&fixture.path)? != fixture.before {
@@ -507,7 +574,7 @@ fn cancelled_handoff_never_finishes_a_partial_replacement() -> Result<()> {
 #[test]
 fn streamed_reconciliation_matches_eager_for_reuse_wal_deletion_and_noop() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in 1..6 {
+    for scenario in 1..MERGED.end {
         let eager = Fixture::new(&indexer, scenario)?;
         let expected = vectors(&eager.run(&indexer, || Ok(()))?)?;
         let streamed = Fixture::new(&indexer, scenario)?;
@@ -646,7 +713,7 @@ fn streamed_rejections_preserve_live_wal_and_unrelated_recovery_scratch() -> Res
 #[test]
 fn every_streamed_cancellation_boundary_preserves_main_wal_and_readers() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in 1..6 {
+    for scenario in 1..MERGED.end {
         let control = Fixture::new(&indexer, scenario)?;
         let mut probes = 0usize;
         let output = control.run_streamed(&indexer, || {
@@ -687,7 +754,7 @@ fn every_streamed_cancellation_boundary_preserves_main_wal_and_readers() -> Resu
 #[test]
 fn streaming_checks_cancellation_after_native_finish_and_never_after_install() -> Result<()> {
     let indexer = SemanticIndexer::new("hash", None)?;
-    for scenario in [1, 2, 3, 5] {
+    for scenario in [1, 2, 3, 5].into_iter().chain(MERGED) {
         let fixture = Fixture::new(&indexer, scenario)?;
         let mut finished = false;
         let error = fixture
@@ -727,4 +794,43 @@ fn streaming_checks_cancellation_after_native_finish_and_never_after_install() -
         assert_ne!(bytes(&fixture.path)?, fixture.before);
     }
     Ok(())
+}
+
+/// Which way a change is assembled decides whether every vector of the index is
+/// held in memory, so the fixtures must cover both, and a large change must not
+/// be appended.
+#[test]
+fn only_a_small_change_is_merged() -> Result<()> {
+    let indexer = SemanticIndexer::new("hash", None)?;
+    for scenario in (1..6).chain(MERGED) {
+        let fixture = Fixture::new(&indexer, scenario)?;
+        let source = VectorIndex::open_read_only(&fixture.path)?;
+        let changed = fixture.replacements.len() + source.wal_record_count();
+        assert_eq!(
+            assembly::merges(changed, fixture.current.len()),
+            MERGED.contains(&scenario) || matches!(scenario, 4 | 5),
+            "scenario {scenario}"
+        );
+    }
+    assert!(assembly::merges(120_071, 16_500_000));
+    assert!(assembly::merges(1, 8) && !assembly::merges(1, 7));
+    assert!(!assembly::merges(usize::MAX, usize::MAX - 1));
+    Ok(())
+}
+
+/// A document that is in neither the change nor the source must stop a merge,
+/// as it stops a rewrite.
+#[test]
+fn a_merge_refuses_missing_coverage_and_leaves_the_source_alone() -> Result<()> {
+    let indexer = SemanticIndexer::new("hash", None)?;
+    let mut fixture = Fixture::new(&indexer, 6)?;
+    fixture.current.insert("m|999|0|0|0|0|0|0".to_owned());
+    let error = fixture.run(&indexer, || Ok(())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lacks vectors for 1 current documents"),
+        "{error:#}"
+    );
+    fixture.assert_preserved()
 }

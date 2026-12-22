@@ -2,11 +2,16 @@
 //!
 //! The canonical identity set remains caller-owned. Eager inputs retain their
 //! complete preflight; fallible producers validate and hand off one vector at a
-//! time without collecting the replacement set. Retained source/WAL storage,
-//! native writer buffering and identity tables still scale with the result set;
-//! this is not a process memory ceiling.
+//! time. The identity tables scale with the result set. So do the vectors in
+//! memory when much of the index changes; a small change to a large index holds
+//! only the vectors that changed (see [`assembly`]). This is not a process
+//! memory ceiling.
+
+mod assembly;
 
 use super::*;
+use assembly::Assembly;
+use std::borrow::Cow;
 
 pub(super) fn run(
     indexer: &SemanticIndexer,
@@ -241,21 +246,34 @@ where
     check_cancelled()?;
     let scratch = artifacts.scratch()?;
     let candidate_path = scratch.path().join("candidate.fsvi");
-    let mut writer = VectorIndex::create_with_revision(
-        &candidate_path,
-        indexer.embedder_id(),
-        revision,
-        indexer.embedder_dimension(),
-        if complete_replacement {
-            Quantization::F16
-        } else {
-            source
-                .as_ref()
-                .context("canonical partial reuse requires a source index")?
-                .quantization()
-        },
-    )?
-    .with_generation(previous.generation.map_or(1, next_generation));
+    let mut assembly = match source.as_ref().filter(|source| {
+        !complete_replacement
+            // The library refuses to change an identity-bound file in place.
+            && source.metadata().identity_v2.is_none()
+            && assembly::merges(
+                replacement_count.saturating_add(source.wal_record_count()),
+                current_doc_ids.len(),
+            )
+    }) {
+        Some(source) => Assembly::merge(source, &destination),
+        None => Assembly::Rewrite(Box::new(
+            VectorIndex::create_with_revision(
+                &candidate_path,
+                indexer.embedder_id(),
+                revision,
+                indexer.embedder_dimension(),
+                if complete_replacement {
+                    Quantization::F16
+                } else {
+                    source
+                        .as_ref()
+                        .context("canonical partial reuse requires a source index")?
+                        .quantization()
+                },
+            )?
+            .with_generation(previous.generation.map_or(1, next_generation)),
+        )),
+    };
     let mut remaining = HashSet::new();
     remaining.try_reserve(current_doc_ids.len())?;
     fill_remaining(&mut remaining, current_doc_ids, &mut check_cancelled)?;
@@ -282,7 +300,7 @@ where
                     replacement_ids.insert(id),
                     "duplicate canonical replacement document"
                 );
-                writer.write_record(id, &vector)?;
+                assembly.write(id, Cow::Owned(vector))?;
                 remaining.remove(id);
                 check_cancelled()
             })();
@@ -313,7 +331,7 @@ where
             check_cancelled()?;
             ensure!(wal_ids.insert(id), "duplicate retained WAL identity");
             if remaining.remove(id) {
-                writer.write_record(id, vector)?;
+                assembly.write(id, Cow::Borrowed(vector))?;
             }
         }
         for row in 0..source.record_count() {
@@ -322,15 +340,18 @@ where
                 continue;
             }
             let id = source.doc_id_at(row)?;
-            if !current_doc_ids.contains(id) || replacement_ids.contains(id) || wal_ids.contains(id)
-            {
+            if !current_doc_ids.contains(id) {
+                assembly.retire(id);
+                continue;
+            }
+            if replacement_ids.contains(id) || wal_ids.contains(id) {
                 continue;
             }
             ensure!(
                 remaining.remove(id),
                 "duplicate current document in the source index"
             );
-            writer.write_record(id, &source.vector_at_f32(row)?)?;
+            assembly.keep(source, row)?;
         }
     }
     ensure!(
@@ -339,8 +360,8 @@ where
         remaining.len()
     );
     check_cancelled()?;
-    writer
-        .finish()
+    assembly
+        .finish(&candidate_path, &mut check_cancelled)
         .context("finish unpublished canonical generation")?;
 
     check_cancelled()?;
