@@ -721,6 +721,7 @@ pub(crate) fn run_lexical_conversation_reconcile(
     // that a later scoped retry cannot distinguish from a damaged generation.
     // Document publication still follows the durable checkpoint below.
     let mut index = TantivyIndex::open_or_create(&index_path)?;
+    index.retire_unclaimed_manifest()?;
     let doc_count_before = index.doc_count()?;
 
     // 2. Durable checkpoint BEFORE publication. Retry keeps an identical

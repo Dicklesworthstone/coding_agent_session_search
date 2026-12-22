@@ -1462,6 +1462,61 @@ impl QuillCassIndex {
         })
     }
 
+    /// Move aside a MANIFEST proposal that an interrupted commit left behind.
+    ///
+    /// Quill writes `.tmp-manifest-{next}` before it claims that generation.
+    /// Opening a writer retires a claimed leftover. One without a claim stays,
+    /// and because a proposal carries its publish time, every new commit to the
+    /// generation differs from it and fails, until the leftover is old enough
+    /// for Quill's own sweep. This writer holds the index's exclusive lock, so
+    /// no other live writer can own an unclaimed proposal.
+    ///
+    /// The file gets the name Quill gives a claimed leftover, which that sweep
+    /// collects later. Call this before the writer's first commit.
+    pub(crate) fn retire_unclaimed_manifest(&self) -> Result<()> {
+        let is_file = |path: &Path| match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+        };
+        let generation = self
+            .committed_snapshot()?
+            .loaded_manifest()
+            .manifest
+            .generation;
+        let Some(next) = generation.checked_add(1) else {
+            return Ok(());
+        };
+        if is_file(&self.directory.join(format!("gen-{next}.claim")))? {
+            return Ok(());
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        // The sidecar goes first: stopping between the two renames must not
+        // leave it attached to a later proposal for the same generation.
+        for suffix in [".fec", ""] {
+            let proposal = self.directory.join(format!(".tmp-manifest-{next}{suffix}"));
+            if !is_file(&proposal)? {
+                continue;
+            }
+            let retired = self.directory.join(format!(
+                ".tmp-abandoned-manifest-{next}-{nonce:016x}{suffix}"
+            ));
+            std::fs::rename(&proposal, &retired).with_context(|| {
+                format!(
+                    "moving the interrupted commit's {} aside",
+                    proposal.display()
+                )
+            })?;
+            tracing::warn!(
+                path = %retired.display(),
+                "moved an interrupted commit's unclaimed manifest aside"
+            );
+        }
+        Ok(())
+    }
+
     /// Durable directory backing this index.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -3897,6 +3952,113 @@ mod tests {
             .expect("index documents");
         index.commit().expect("commit");
         assert_eq!(index.doc_count().expect("doc count"), 2);
+    }
+
+    /// A commit stopped between writing its MANIFEST proposal and claiming the
+    /// generation leaves a file that no later commit can match.
+    #[test]
+    fn an_unclaimed_manifest_proposal_no_longer_blocks_the_next_commit() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let path = directory.path();
+        let mut index = QuillCassIndex::open_or_create(path).expect("open or create");
+        index
+            .add_cass_documents(&[sample("alpha", 0, "published document")])
+            .expect("index one document");
+        index.commit().expect("commit");
+        drop(index);
+        let next = frankensearch::quill::load_manifest_pair(path)
+            .expect("published manifest")
+            .manifest
+            .generation
+            + 1;
+        let proposal = path.join(format!(".tmp-manifest-{next}"));
+        let sidecar = path.join(format!(".tmp-manifest-{next}.fec"));
+        let unrelated = path.join(format!(".tmp-manifest-{}", next + 1));
+        for (file, bytes) in [
+            (&proposal, "interrupted proposal"),
+            (&sidecar, "its sidecar"),
+            (&unrelated, "another generation"),
+        ] {
+            std::fs::write(file, bytes).expect("plant a leftover");
+        }
+
+        // Control: opening the writer does not recover this by itself.
+        let mut blocked = QuillCassIndex::open_or_create(path).expect("reopen");
+        blocked
+            .add_cass_documents(&[sample("beta", 1, "blocked document")])
+            .expect("accumulate a document");
+        let error = blocked.commit().expect_err("the leftover blocks a commit");
+        assert!(
+            error.to_string().contains("temp conflicts"),
+            "unexpected failure: {error}"
+        );
+        drop(blocked);
+
+        let mut index = QuillCassIndex::open_or_create(path).expect("reopen");
+        index
+            .retire_unclaimed_manifest()
+            .expect("move the leftover aside");
+        assert!(!proposal.exists() && !sidecar.exists());
+        assert_eq!(
+            std::fs::read(&unrelated).expect("other generation"),
+            b"another generation"
+        );
+        let mut retired: Vec<_> = std::fs::read_dir(path)
+            .expect("index directory")
+            .map(|entry| entry.expect("index entry").path())
+            .filter(|file| {
+                file.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with(&format!(".tmp-abandoned-manifest-{next}-"))
+                    })
+            })
+            .map(|file| std::fs::read_to_string(file).expect("retired bytes"))
+            .collect();
+        retired.sort();
+        assert_eq!(retired, ["interrupted proposal", "its sidecar"]);
+
+        index
+            .add_cass_documents(&[sample("beta", 1, "second published document")])
+            .expect("index another document");
+        index.commit().expect("commit after recovery");
+        assert_eq!(index.doc_count().expect("doc count"), 2);
+    }
+
+    /// A claimed generation belongs to Quill's own recovery, and only a regular
+    /// file can be an interrupted proposal.
+    #[test]
+    fn only_an_unclaimed_regular_manifest_proposal_is_retired() {
+        let directory = tempfile::tempdir().expect("bridge index directory");
+        let path = directory.path();
+        let index = QuillCassIndex::open_or_create(path).expect("open or create");
+        index
+            .retire_unclaimed_manifest()
+            .expect("nothing to retire is not an error");
+        let next = frankensearch::quill::load_manifest_pair(path)
+            .expect("published manifest")
+            .manifest
+            .generation
+            + 1;
+        let proposal = path.join(format!(".tmp-manifest-{next}"));
+        let sidecar = path.join(format!(".tmp-manifest-{next}.fec"));
+        std::fs::create_dir(&sidecar).expect("a directory in the sidecar's place");
+        index
+            .retire_unclaimed_manifest()
+            .expect("a directory is left alone");
+        assert!(sidecar.is_dir());
+
+        std::fs::write(&proposal, "claimed proposal").expect("plant a proposal");
+        let claim = path.join(format!("gen-{next}.claim"));
+        std::fs::write(&claim, "").expect("plant a claim");
+        index
+            .retire_unclaimed_manifest()
+            .expect("a claimed generation is left alone");
+        assert_eq!(
+            std::fs::read(&proposal).expect("claimed proposal"),
+            b"claimed proposal"
+        );
+        assert!(claim.is_file());
     }
 
     /// Counting documents on a writer reads its verified snapshot. A reader

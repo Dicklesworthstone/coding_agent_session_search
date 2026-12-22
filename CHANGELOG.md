@@ -110,6 +110,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   indexed part was rewritten is now read again, and accepted if every message
   indexed before is still there, unchanged and in the same place. A file in
   which one has changed is still refused, and still needs that command.
+- **A stopped index write no longer blocks the runs after it.** When cass was
+  killed or crashed at one point of writing the search index, it left a file
+  that no later write could get past. For up to five minutes `cass index
+  --watch-once` failed, a plain `cass index` failed once, and a running watcher
+  found new messages but could not make them searchable. cass now moves that
+  file aside when it opens the index for writing.
 - **The nightly job no longer parses every session again (#472).** Since
   v0.12.0 every `cass index --full` reread every source, including the
   nightly job's source census, so each night parsed the whole history. The

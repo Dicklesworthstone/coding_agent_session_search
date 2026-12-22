@@ -1727,6 +1727,11 @@ impl TantivyIndex {
         self.inner.commit()
     }
 
+    /// See [`crate::search::quill_bridge::QuillCassIndex::retire_unclaimed_manifest`].
+    pub(crate) fn retire_unclaimed_manifest(&self) -> Result<()> {
+        self.inner.retire_unclaimed_manifest()
+    }
+
     /// GH #446: route the stall watchdog's liveness signal into the Quill
     /// sink so accumulate / commit / merge work ticks `activity` — see
     /// `quill_bridge::EngineLivenessProbe`.

@@ -1743,6 +1743,59 @@ mod deferred_watch_sources {
         assert_eq!(snapshot_mirror(&data), preserved_mirror);
     }
 
+    /// A writer killed between writing its manifest proposal and claiming the
+    /// generation leaves the proposal behind. With no message waiting, nothing
+    /// rebuilds the index, so the next writer has to commit past the leftover.
+    #[test]
+    fn an_interrupted_index_commit_does_not_block_the_next_writers() {
+        fn leave_interrupted_proposal(data: &Path) -> std::path::PathBuf {
+            let index = coding_agent_search::search::tantivy::expected_index_dir(data);
+            let mut proposed = frankensearch::quill::load_manifest_pair(&index)
+                .expect("published manifest")
+                .manifest;
+            proposed.generation += 1;
+            let leftover = index.join(format!(".tmp-manifest-{}", proposed.generation));
+            fs::write(&leftover, proposed.to_bytes().expect("encode proposal"))
+                .expect("leave an interrupted proposal");
+            leftover
+        }
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let source = home.path().join(".codex/sessions/rollout-baseline.jsonl");
+        let environment = [("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")];
+
+        let leftover = leave_interrupted_proposal(&data);
+        append_user(&source, "oncepastleftover");
+        assert_cmd::Command::from_std(cass(home.path(), &data))
+            .args(["index", "--json", "--watch-once"])
+            .arg(&source)
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .timeout(Duration::from_secs(120))
+            .assert()
+            .success();
+        assert!(!leftover.exists(), "the leftover still holds its name");
+        assert_eq!(
+            content_hit_count(
+                &search(home.path(), &data, "oncepastleftover"),
+                "oncepastleftover"
+            ),
+            1
+        );
+
+        leave_interrupted_proposal(&data);
+        let (mut child, log) = start_watch_with_env(home.path(), &data, true, &environment);
+        append_user(&source, "watchpastleftover");
+        wait_for_hit(&mut child, home.path(), &data, &log, "watchpastleftover");
+        for needle in ["baselinewatch", "oncepastleftover"] {
+            assert_eq!(
+                content_hit_count(&search(home.path(), &data, needle), needle),
+                1,
+                "earlier content must stay searchable once: {needle}"
+            );
+        }
+    }
+
     /// A real contended filesystem lease must remain diagnosable and abortable,
     /// then leave the next watcher able to recover the unfinished source. This
     /// exercises the production watcher/watchdog/lock path, not a timer that

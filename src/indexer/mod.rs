@@ -2812,8 +2812,21 @@ fn install_lexical_index_heartbeat(
 }
 
 /// Open the live lexical index with the stall watchdog's liveness signal
-/// already routed into its sink (GH #446).
+/// already routed into its sink (GH #446), ready to commit even if the last
+/// writer was killed during a commit.
 fn open_lexical_index_with_heartbeat(
+    index_path: &Path,
+    progress: Option<&Arc<IndexingProgress>>,
+) -> Result<TantivyIndex> {
+    let t_index = open_lexical_candidate_with_heartbeat(index_path, progress)?;
+    t_index.retire_unclaimed_manifest()?;
+    Ok(t_index)
+}
+
+/// [`open_lexical_index_with_heartbeat`] for an off-live rebuild candidate,
+/// whose interrupted commit [`lexical_publish::retain_unclaimed_manifest`]
+/// keeps outside the candidate.
+fn open_lexical_candidate_with_heartbeat(
     index_path: &Path,
     progress: Option<&Arc<IndexingProgress>>,
 ) -> Result<TantivyIndex> {
@@ -35294,6 +35307,7 @@ fn targeted_quarantine_retry_inner(
     );
     let conversations = [conversation];
     let mut lexical = TantivyIndex::open_or_create(&index_path)?;
+    lexical.retire_unclaimed_manifest()?;
     let outcome = ingest_watch_batch_with_oom_split_inner(
         &storage,
         &mut lexical,

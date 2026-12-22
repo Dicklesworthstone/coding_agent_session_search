@@ -1215,10 +1215,10 @@ fn run_inner(
         crate::search::quill_bridge::run_with_liveness_ticks(
             vec![candidate_path.clone()],
             heartbeat,
-            || super::open_lexical_index_with_heartbeat(&candidate_path, progress.as_ref()),
+            || super::open_lexical_candidate_with_heartbeat(&candidate_path, progress.as_ref()),
         )?
     } else {
-        super::open_lexical_index_with_heartbeat(&candidate_path, progress.as_ref())?
+        super::open_lexical_candidate_with_heartbeat(&candidate_path, progress.as_ref())?
     };
     if let Some(progress) = &progress {
         progress.check_stop()?;
