@@ -64,6 +64,7 @@ fn cass_cmd(test_home: &std::path::Path) -> Command {
         )
         .env_remove("ZCODE_SESSION_DB")
         .env_remove("ZCODE_STORAGE_DIR")
+        .env("CRAFT_CONFIG_DIR", test_home.join(".craft-agent-missing"))
         .env("DSH_HOME", test_home.join(".dsh-missing"))
         .env("CASS_AIDER_DATA_ROOT", aider_root)
         // WS-A.6: the Pi family connectors honor these overrides ahead of

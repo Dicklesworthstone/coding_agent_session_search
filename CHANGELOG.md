@@ -37,6 +37,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Connectors
 
+- **Craft Agents sessions are indexed (#571).** The new `craft_agent` connector
+  reads the sessions of every workspace registered in
+  `~/.craft-agent/config.json` (or `$CRAFT_CONFIG_DIR/config.json`), also
+  workspaces outside that folder, and watch mode follows them. Hidden
+  sessions, unsent drafts and sign-in requests are left out, and credentials
+  are not read.
 - **DeepSeek Harness sessions are indexed (#569).** The new `dsh` connector
   reads `~/.dsh/sessions` (or `$DSH_HOME/sessions`), plain or compressed, log
   formats 0 to 4. A session in use is read up to its last finished write, and

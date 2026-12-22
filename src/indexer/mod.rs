@@ -80,10 +80,11 @@ use crate::connectors::{
     amp::AmpConnector, antigravity::AntigravityConnector, chatgpt::ChatGptConnector,
     claude_code::ClaudeCodeConnector, clawdbot::ClawdbotConnector, cline::ClineConnector,
     codex::CodexConnector, copilot::CopilotConnector, copilot_cli::CopilotCliConnector,
-    cursor::CursorConnector, dsh::DshConnector, factory::FactoryConnector, gemini::GeminiConnector,
-    grok::GrokConnector, kimi::KimiConnector, muse::MuseConnector, omp::OmpConnector,
-    openclaw::OpenClawConnector, opencode::OpenCodeConnector, pi_agent::PiAgentConnector,
-    qwen::QwenConnector, vibe::VibeConnector, zcode::ZCodeConnector,
+    craft_agent::CraftAgentConnector, cursor::CursorConnector, dsh::DshConnector,
+    factory::FactoryConnector, gemini::GeminiConnector, grok::GrokConnector, kimi::KimiConnector,
+    muse::MuseConnector, omp::OmpConnector, openclaw::OpenClawConnector,
+    opencode::OpenCodeConnector, pi_agent::PiAgentConnector, qwen::QwenConnector,
+    vibe::VibeConnector, zcode::ZCodeConnector,
 };
 use crate::connectors::{NormalizedConversation, NormalizedMessage, NormalizedSnippet};
 use crate::model::conversation_packet::{
@@ -19768,6 +19769,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             "antigravity" | "antigravity-cli" => Some(&["antigravity"][..]),
             ".vibe" => Some(&["vibe"][..]),
             ".continue" => Some(&["continue"][..]),
+            ".craft-agent" => Some(&["craft_agent"][..]),
             ".dsh" => Some(&["dsh"][..]),
             ".zcode" => Some(&["zcode"][..]),
             ".goose" => Some(&["goose"][..]),
@@ -35890,6 +35892,7 @@ impl ConnectorKind {
             "copilot" => Some(Self::Copilot),
             "kimi" => Some(Self::Kimi),
             "copilot_cli" => Some(Self::CopilotCli),
+            "craft_agent" => Some(Self::CraftAgent),
             "qwen" => Some(Self::Qwen),
             "grok" => Some(Self::Grok),
             "muse" => Some(Self::Muse),
@@ -35952,6 +35955,7 @@ impl ConnectorKind {
             Self::Copilot => "copilot",
             Self::Kimi => "kimi",
             Self::CopilotCli => "copilot_cli",
+            Self::CraftAgent => "craft_agent",
             Self::Qwen => "qwen",
             Self::Grok => "grok",
             Self::Muse => "muse",
@@ -35998,6 +36002,7 @@ impl ConnectorKind {
             Self::Copilot => Box::new(CopilotConnector::new()),
             Self::Kimi => Box::new(KimiConnector::new()),
             Self::CopilotCli => Box::new(CopilotCliConnector::new()),
+            Self::CraftAgent => Box::new(CraftAgentConnector::new()),
             Self::Qwen => Box::new(QwenConnector::new()),
             Self::Grok => Box::new(GrokConnector::new()),
             Self::Muse => Box::new(MuseConnector::new()),
@@ -42273,6 +42278,9 @@ enum ConnectorKind {
     Kimi,
     #[serde(rename = "cc", alias = "CopilotCli")]
     CopilotCli,
+    /// Craft Agents workspace sessions (GH #571).
+    #[serde(rename = "cf", alias = "CraftAgent")]
+    CraftAgent,
     #[serde(rename = "qw", alias = "Qwen")]
     Qwen,
     #[serde(rename = "gk", alias = "Grok")]
@@ -86676,7 +86684,7 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 26] = [
+        let cases: [(&str, &[&str]); 28] = [
             ("~/.clawdbot/sessions", &["clawdbot"]),
             ("~/.kimi/sessions", &["kimi"]),
             ("~/.kimi-code/sessions", &["kimi"]),
@@ -86702,6 +86710,11 @@ c.close()
                 &["cline"],
             ),
             (r"C:\Users\u\.claude\projects", &["claude"]),
+            ("~/.craft-agent/workspaces/main", &["craft_agent"]),
+            (
+                "~/.craft-agent/workspaces.noindex/main/sessions",
+                &["craft_agent"],
+            ),
             ("~/.dsh/sessions", &["dsh"]),
             ("/home/u/.dsh/sessions/--work-project--", &["dsh"]),
             ("~/.zcode/cli/db/db.sqlite", &["zcode"]),

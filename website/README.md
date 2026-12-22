@@ -78,7 +78,7 @@ Run `bun run wasm` in the website directory as a DSR build step. RCH sends the r
 | --- | --- |
 | `src/facts.ts` | Numbers read from the repository |
 | `src/captured.json`, `src/captured.ts` | Real cass output from `bun run capture` |
-| `src/agents.ts` | The 36 connectors with their locations, formats, colors and glyphs |
+| `src/agents.ts` | The 37 connectors with their locations, formats, colors and glyphs |
 | `src/home.ts`, `src/chapters/` | The home page |
 | `src/figures/` | Each figure's data and view, plus the script that drives it |
 | `src/docs.ts` | The README split into pages, with links rewritten |

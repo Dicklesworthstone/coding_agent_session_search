@@ -206,9 +206,10 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#621 lets CASS raise the Pi/OMP JSONL session read budget.
         // GH#618 reads only the Hermes sessions whose digest changed.
         // GH#569 reads DeepSeek Harness session logs (dsh).
+        // GH#571 reads Craft Agents workspace sessions (connectors).
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "af0515220d23caaa0e1ffa8c89f9266ad02cd60f",
+        expected_rev: "846f006aa68c45df313bee3828c701e7456f3b2f",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.

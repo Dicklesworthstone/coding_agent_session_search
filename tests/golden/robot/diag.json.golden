@@ -146,6 +146,11 @@
       "found": false
     },
     {
+      "name": "craft_agent",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "qwen",
       "path": "(not detected)",
       "found": false

@@ -304,6 +304,7 @@ pub mod codex;
 pub mod continue_dev;
 pub mod copilot;
 pub mod copilot_cli;
+pub mod craft_agent;
 pub mod crush;
 pub mod cursor;
 pub mod devin;

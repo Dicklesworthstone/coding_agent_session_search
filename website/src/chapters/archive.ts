@@ -16,7 +16,7 @@ export const archive: Chapter = {
   thesis:
     "Every coding agent logs what you asked and what it did, each in its own folder and format. cass reads them all into one archive with one index, so last month's fix is milliseconds away, whichever agent wrote it.",
   sections: [
-    ["formats", "Thirty-six formats"],
+    ["formats", "Thirty-seven formats"],
     ["query", "Query syntax"],
     ["modes", "Search modes"],
   ],
@@ -43,7 +43,7 @@ const storage = (() => {
   return counts.filter((c) => c.who.length).sort((a, b) => order.indexOf(a.name) - order.indexOf(b.name));
 })();
 
-/** All 36 connectors at a glance: how their agents store sessions, and where each one looks. */
+/** All 37 connectors at a glance: how their agents store sessions, and where each one looks. */
 const overview = () => {
   const kind = new Map(storage.flatMap((k) => k.who.map((name) => [name, k] as const)));
   const sample = new Set(SAMPLE_ORDER);

@@ -139,6 +139,7 @@ fn connector_factories_all_instantiate_and_detect() {
         "openclaw",
         "continue",
         "copilot",
+        "craft_agent",
         "grok",
         "muse",
         "prime_agent",
@@ -167,7 +168,7 @@ fn feature_gated_connectors_available() {
              Check Cargo.toml enables the feature for franken-agent-detection"
         );
     }
-    assert_eq!(slugs.len(), 36, "Expected 36 connector factories");
+    assert_eq!(slugs.len(), 37, "Expected 37 connector factories");
 }
 
 // ---------------------------------------------------------------------------
@@ -222,12 +223,14 @@ fn probe_paths_cover_all_factory_connectors() {
 fn probe_paths_are_tilde_relative() {
     let paths = franken_agent_detection::default_probe_paths_tilde();
     for (slug, paths) in &paths {
-        if matches!(*slug, "shelley" | "pi_durable" | "zcode") {
+        if matches!(*slug, "shelley" | "pi_durable" | "zcode" | "craft_agent") {
             // A live SQLite database and WAL cannot yet be copied as a
             // consistent remote bundle (GH #415; Pi durable stores, FAD #28).
             // ZCode also co-locates credentials and runtime prompt snapshots
-            // with transcripts (GH #573). Local detection remains available,
-            // but advertising these containers as remote paths is unsafe.
+            // with transcripts (GH #573), and the Craft Agents configuration
+            // folder holds its credentials (GH #571). Local detection remains
+            // available, but advertising these containers as remote paths is
+            // unsafe.
             assert!(
                 paths.is_empty(),
                 "{slug} remote probes must remain disabled"

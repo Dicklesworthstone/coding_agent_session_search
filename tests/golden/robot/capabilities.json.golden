@@ -72,6 +72,7 @@
     "openhands",
     "copilot",
     "copilot_cli",
+    "craft_agent",
     "qwen",
     "grok",
     "devin",
@@ -4556,6 +4557,11 @@
       "name": "ZCODE_STORAGE_DIR",
       "default": "~/.zcode",
       "description": "ZCode storage base. cli/config.json storage.sessionDbPath takes precedence over the default cli/db/db.sqlite beneath this base."
+    },
+    {
+      "name": "CRAFT_CONFIG_DIR",
+      "default": "~/.craft-agent",
+      "description": "Craft Agents configuration folder. Its registered workspaces are read wherever they are."
     },
     {
       "name": "DSH_HOME",

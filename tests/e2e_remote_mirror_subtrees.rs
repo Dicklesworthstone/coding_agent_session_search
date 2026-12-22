@@ -89,7 +89,13 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
         .unwrap();
     }
     let mut rows = Vec::new();
-    if agent == "dsh" {
+    if agent == "craft_agent" {
+        rows.push(
+            json!({"id": id, "workspaceRootPath": "~/.craft-agent/workspaces/main",
+                         "workingDirectory": "/remote/project", "createdAt": 1_700_000_000_000_i64,
+                         "lastUsedAt": 1_700_000_001_000_i64}),
+        );
+    } else if agent == "dsh" {
         rows.push(
             json!({"type": "session", "version": 4, "id": id, "createdAt": 1_700_000_000_000_i64,
                          "cwd": "/remote/project", "isSeeded": false, "delegationDepth": 0}),
@@ -102,7 +108,9 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
     }
     for (index, (role, content)) in messages.into_iter().enumerate() {
         let time = 1_700_000_000_000_i64 + i64::try_from(index).unwrap() * 1000;
-        rows.push(if matches!(agent, "vibe" | "clawdbot") {
+        rows.push(if agent == "craft_agent" {
+            json!({"id": format!("m{index}"), "type": role, "content": content, "timestamp": time})
+        } else if matches!(agent, "vibe" | "clawdbot") {
             json!({"role": role, "content": content, "timestamp": time})
         } else if agent == "kiro" {
             json!({"version": "v1", "kind": if role == "user" { "Prompt" } else { "AssistantMessage" },
@@ -182,6 +190,12 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
             "~/.kimi-code/sessions",
             "project/modern/agents/main/wire.jsonl",
             "modern",
+        ),
+        (
+            "craft_agent",
+            "~/.craft-agent/workspaces/main",
+            "sessions/craft-subtree/session.jsonl",
+            "craft-subtree",
         ),
         (
             "dsh",
@@ -370,6 +384,7 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         ("clawdbot", 1),
         ("kiro", 1),
         ("kimi", 2),
+        ("craft_agent", 1),
         ("dsh", 1),
         ("factory", 1),
         ("prime_agent", 1),

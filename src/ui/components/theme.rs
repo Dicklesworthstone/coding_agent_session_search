@@ -480,6 +480,7 @@ impl ThemePalette {
             "qwen" => (colors::AGENT_QWEN_BG, PackedRgba::rgb(80, 210, 180)), // Mint
             "zcode" => (PackedRgba::rgb(18, 29, 48), PackedRgba::rgb(120, 180, 255)), // Light blue
             "dsh" => (PackedRgba::rgb(16, 20, 50), PackedRgba::rgb(77, 107, 254)), // Royal blue
+            "craft_agent" => (PackedRgba::rgb(12, 36, 40), PackedRgba::rgb(64, 196, 208)), // Turquoise
             _ => (colors::BG_DEEP, colors::ACCENT_PRIMARY),
         };
 
@@ -521,6 +522,7 @@ impl ThemePalette {
             "qwen" => "◒",
             "zcode" => "Z",
             "dsh" => "◎",
+            "craft_agent" => "◧",
             _ => "•",
         }
     }
@@ -1669,6 +1671,7 @@ mod tests {
         "qwen",
         "zcode",
         "dsh",
+        "craft_agent",
     ];
 
     #[test]
