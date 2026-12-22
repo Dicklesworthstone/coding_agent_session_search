@@ -197,6 +197,16 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   (#542).** `cass doctor --fix` keeps the shorter copy it has. Its warning now
   names the command that stores the current file beside it,
   `cass index --full`.
+- **cass's own metadata no longer blocks a website export.** `cass pages
+  --export-only --json` and config-driven exports refused every indexed archive,
+  because their secret scan took cass's own checksums in the conversation
+  metadata for credentials. A site no longer contains those notes. They also
+  held each session's path, so `--path-mode hash` and `basename` did not hide
+  it: all of it with the `personal` share profile, the part below the home
+  folder with the others. A value that cass masked itself is no longer a finding
+  either. The other rules are the same: long paths and random-looking IDs in the
+  sessions can still be findings, to be allowed with `--secrets-allow` after a
+  review.
 - **Text that was masked at indexing is shown as it is stored.** cass checks
   archived text for credentials again before it shows it. That check masked
   `Authorization: [REDACTED]` a second time, so answer packs, and exports of a

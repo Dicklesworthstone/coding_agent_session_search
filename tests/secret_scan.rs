@@ -1201,6 +1201,26 @@ mod tests {
         Ok(())
     }
 
+    /// An export leaves cass's own notes out, so the scan of the archive does
+    /// not report their checksums. The provider's part beside them is scanned.
+    #[test]
+    fn archive_scan_skips_only_the_metadata_cass_wrote_itself() -> Result<()> {
+        let digest = "a3d9fd443dc571954fe5854aa3f19dd78a25d0fba1429d4869936adfc353db70";
+        for (provider, expected) in [("rollout", 0), (digest, 1)] {
+            let temp_dir = TempDir::new()?;
+            let db_path = temp_dir.path().join("scan.db");
+            let metadata_bin = rmp_serde::to_vec(&serde_json::json!({
+                "source": provider,
+                "cass": {"raw_mirror": {"blob_blake3": digest}},
+            }))?;
+            let extra = rmp_serde::to_vec(&serde_json::json!({}))?;
+            setup_db_with_binary_metadata(&db_path, "{}", &metadata_bin, "{}", &extra)?;
+            let report = scan(&db_path)?;
+            assert_eq!(report.findings.len(), expected, "{:?}", report.findings);
+        }
+        Ok(())
+    }
+
     #[test]
     fn malformed_nonempty_metadata_bin_fails_closed() -> Result<()> {
         let temp = TempDir::new()?;

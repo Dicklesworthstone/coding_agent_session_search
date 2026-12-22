@@ -703,8 +703,15 @@ impl ExportEngine {
                         let shared_title = title.as_deref().map(|value| {
                             self.share_redact(value, false, &mut redactions).into_owned()
                         });
-                        let canonical = canonical.map(|value| value.to_string());
-                        let shared_metadata = canonical.as_deref().or(metadata_json.as_deref())
+                        let published = match canonical {
+                            Some(value) => Some(super::publishable_metadata(value).to_string()),
+                            None => metadata_json
+                                .as_deref()
+                                .map(super::publishable_metadata_text)
+                                .transpose()?,
+                        };
+                        let shared_metadata = published
+                            .as_deref()
                             .map(|value| self.share_redact_json(value, &mut redactions))
                             .transpose()?;
                         (shared_title, shared_metadata)

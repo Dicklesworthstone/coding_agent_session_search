@@ -716,11 +716,14 @@ mod tests {
             ALTER TABLE messages ADD COLUMN extra_json TEXT;
             ALTER TABLE messages ADD COLUMN extra_bin BLOB;
             UPDATE conversations SET metadata_json = '{"old":"stale-conversation"}' WHERE id = 1;
-            UPDATE conversations SET metadata_bin = X'', metadata_json = '{"legacy":true}' WHERE id = 2;
+            UPDATE conversations SET metadata_bin = X'', metadata_json = '{"legacy":true,"cass":{"raw_mirror":{}}}' WHERE id = 2;
             UPDATE messages SET extra_json = '{"model":"stale-model","attachments":["stale-ref"]}';
             "#,
         )?;
-        let metadata = serde_json::json!({"current": "alice@example.com"});
+        let metadata = serde_json::json!({
+            "current": "alice@example.com",
+            "cass": {"raw_mirror": {"blob_blake3": "a3d9fd443dc571954fe5854aa3f19dd7"}},
+        });
         let extra = serde_json::json!({"model": "current-model", "attachments": ["current-ref"]});
         conn.execute_compat(
             "UPDATE conversations SET metadata_bin = ?1 WHERE id = 1",

@@ -16,7 +16,7 @@
 //! cargo test --test e2e_pages test_full_export_pipeline_password_only
 //! ```
 
-use coding_agent_search::franken_sync::compat::ConnectionExt;
+use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
 use coding_agent_search::franken_sync::{Connection, params as fparams};
 use coding_agent_search::model::types::{Agent, AgentKind};
 use coding_agent_search::pages::bundle::{BundleBuilder, BundleResult};
@@ -1206,6 +1206,107 @@ fn test_robot_export_only_rejects_secret_before_replacing_prior_output() {
         b"previous approved generation",
         "failed secret approval must preserve the prior output generation"
     );
+}
+
+/// What cass itself stores while indexing must get past the export's secret
+/// scan. Its checksums in the metadata used to refuse every scripted export of
+/// an indexed archive, and the exact path beside them undid `--path-mode`.
+#[test]
+fn robot_export_of_an_indexed_session_leaves_out_what_cass_noted() {
+    let temp = TempDir::new().expect("temp dir");
+    let (codex, data) = (temp.path().join("codex"), temp.path().join("data"));
+    let folder = codex.join("sessions/2026/04/23");
+    fs::create_dir_all(&folder).expect("create session folder");
+    let session = folder.join("rollout-0.jsonl");
+    let text = |role: &str, kind: &str, text: &str| {
+        serde_json::json!({
+            "timestamp": "2026-04-23T00:00:01Z",
+            "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]},
+        })
+    };
+    let rows = [
+        serde_json::json!({
+            "timestamp": "2026-04-23T00:00:00Z",
+            "type": "session_meta",
+            "payload": {"id": "s0", "cwd": "/tmp/project", "cli_version": "0.42.0"},
+        }),
+        text("user", "input_text", "How to debug this"),
+        text(
+            "assistant",
+            "output_text",
+            "Send Authorization: Bearer abcdefghijklmnopqrst",
+        ),
+    ];
+    fs::write(&session, rows.map(|row| format!("{row}\n")).concat()).expect("write session");
+
+    let db_path = data.join("agent_search.db");
+    let output_path = temp.path().join("export.db");
+    let run = |args: &[&str]| {
+        std::process::Command::new(cass_bin_path())
+            .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("HOME", temp.path())
+            .env("XDG_DATA_HOME", temp.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg-config"))
+            .env("CODEX_HOME", &codex)
+            .env("CASS_DATA_DIR", &data)
+            .arg("--db")
+            .arg(&db_path)
+            .args(args)
+            .output()
+            .expect("run cass")
+    };
+    let data_arg = data.to_str().expect("UTF-8 path");
+    let index = run(&["index", "--full", "--json", "--data-dir", data_arg]);
+    assert!(index.status.success(), "{index:?}");
+    let export_args = [
+        "pages",
+        "--export-only",
+        output_path.to_str().expect("UTF-8 path"),
+        "--path-mode",
+        "basename",
+        "--share-profile",
+        "personal",
+        "--json",
+    ];
+    let export = run(&export_args);
+    assert!(export.status.success(), "{export:?}");
+    let report: Value = serde_json::from_slice(&export.stdout).expect("export report");
+    assert_eq!(report["secret_scan"]["approval_state"], "clean", "{report}");
+
+    let conn = Connection::open(output_path.to_string_lossy().as_ref()).expect("open export");
+    let rows = conn
+        .query("SELECT source_path, metadata_json FROM conversations")
+        .expect("read exported conversations");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].get_typed::<String>(0).expect("path"),
+        "rollout-0.jsonl"
+    );
+    let metadata: Value =
+        serde_json::from_str(&rows[0].get_typed::<String>(1).expect("metadata")).expect("JSON");
+    assert_eq!(metadata["source"], "rollout", "the provider's part stays");
+    assert!(metadata.get("cass").is_none(), "{metadata}");
+    let stored = conn
+        .query("SELECT content FROM messages ORDER BY idx DESC")
+        .expect("read exported message");
+    assert_eq!(
+        stored[0].get_typed::<String>(0).expect("content"),
+        "Send Authorization: [REDACTED]"
+    );
+    conn.close().expect("close export");
+
+    // A live credential still refuses the export and keeps the last good one.
+    let published = fs::read(&output_path).expect("read export");
+    inject_test_secret(&db_path);
+    let refused = run(&export_args);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("1 potential secret(s)"),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read(&output_path).expect("read export"), published);
 }
 
 /// Test the real interactive wizard in a PTY.

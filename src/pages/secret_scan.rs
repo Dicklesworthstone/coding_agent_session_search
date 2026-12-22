@@ -8,7 +8,7 @@ use crate::indexer::redact_secrets::{
     GENERIC_SECRET_ASSIGNMENT_PATTERN, GITHUB_TOKEN_PATTERN, HTTP_AUTHORIZATION_PATTERN,
     HTTP_COOKIE_PATTERN, JWT_PATTERN, JsonPrivacyEvent, JsonSourceSpan, OPENAI_API_KEY_PATTERN,
     PRIVATE_KEY_BLOCK_PATTERN, SLACK_TOKEN_PATTERN, STRIPE_KEY_PATTERN, URL_USERINFO_PATTERN,
-    inspect_json_content, yaml_secret_spans,
+    inspect_json_content, is_masked_assignment, yaml_secret_spans,
 };
 use anyhow::{Context, Result, bail};
 use console::{Term, style};
@@ -751,6 +751,9 @@ fn scan_database_snapshot(
                 "conversations.metadata_bin",
                 "conversations.metadata_json",
                 conv_id,
+                // An export leaves cass's own notes out. It has no binary
+                // column, so all of its metadata is still scanned.
+                super::publishable_metadata,
             )? {
                 scan_structured_metadata(
                     &meta,
@@ -916,6 +919,7 @@ fn scan_database_snapshot(
                     "messages.extra_bin",
                     "messages.extra_json",
                     msg_id,
+                    std::convert::identity,
                 )? {
                     scan_structured_metadata(
                         &extra,
@@ -1147,8 +1151,10 @@ fn structured_metadata_scan_text(
     binary_column: &str,
     legacy_column: &str,
     row_id: i64,
+    published: fn(serde_json::Value) -> serde_json::Value,
 ) -> Result<Option<StructuredMetadataScan>> {
-    if let Some(value) = super::decode_metadata_blob(binary, binary_column, row_id)? {
+    if let Some(value) = super::decode_metadata_blob(binary, binary_column, row_id)?.map(published)
+    {
         return serde_json::to_string(&value)
             .with_context(|| {
                 format!("Failed to serialize decoded {binary_column} value for row {row_id}")
@@ -1704,6 +1710,11 @@ fn visit_text_candidates<'a>(
         for mat in pattern.regex.find_iter(text) {
             let matched = &text[mat.start()..mat.end()];
             if is_allowlisted(matched, config) {
+                continue;
+            }
+            // `password=[REDACTED]` holds nothing but the mask cass put there.
+            if pattern.id == "generic_api_key" && is_masked_assignment(text, mat.start(), mat.end())
+            {
                 continue;
             }
             if !visit(FindingCandidate {
@@ -4080,6 +4091,29 @@ mod tests {
             "nested parent floors must not multiply an ambiguity finding"
         );
         assert_eq!(findings[0].kind, "uninspectable_json");
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_mask_is_no_finding_but_anything_beyond_it_is() -> Result<()> {
+        let config = SecretScanConfig::from_inputs_with_env(&[], &[], false)?;
+        for text in [
+            "header was Authorization: [REDACTED]",
+            "password=[REDACTED], next field",
+            r#"run with password="[REDACTED]" set"#,
+        ] {
+            let (findings, _) = scan_json_test_field(text, &config);
+            assert!(findings.is_empty(), "{text}: {findings:?}");
+        }
+        for text in [
+            "header was Authorization: [REDACTED]hunter2",
+            r#"run with password="[REDACTED] hunter2" set"#,
+            "password=[REDACTED], token=hunter2hunter2",
+        ] {
+            let (findings, _) = scan_json_test_field(text, &config);
+            assert_eq!(findings.len(), 1, "{text}: {findings:?}");
+            assert_eq!(findings[0].kind, "generic_api_key", "{text}");
+        }
         Ok(())
     }
 

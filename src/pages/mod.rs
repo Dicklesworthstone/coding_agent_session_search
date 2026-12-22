@@ -61,6 +61,31 @@ fn is_injected_json(value: &serde_json::Value) -> bool {
     visit(value, &mut possible_hook) || (possible_hook && is_skill_injection(&value.to_string()))
 }
 
+/// The part of a conversation's metadata that a site may publish. Under `cass`
+/// the archive keeps its own notes: checksums, the names of its copies, and the
+/// session's exact path, which the path mode may hide everywhere else. No page
+/// reads them, and the secret scan takes the checksums for credentials.
+fn publishable_metadata(mut metadata: serde_json::Value) -> serde_json::Value {
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.remove("cass");
+    }
+    metadata
+}
+
+/// The same for metadata that is only stored as JSON text.
+fn publishable_metadata_text(text: &str) -> Result<String> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        // With duplicate keys the text stays whole, and the export refuses it.
+        Ok(metadata)
+            if metadata.get("cass").is_some()
+                && !crate::indexer::redact_secrets::json_has_duplicate_keys(text)? =>
+        {
+            Ok(publishable_metadata(metadata).to_string())
+        }
+        _ => Ok(text.to_owned()),
+    }
+}
+
 /// A nonempty archive MessagePack column supersedes its legacy JSON shadow.
 fn decode_metadata_blob(
     binary: Option<&[u8]>,
