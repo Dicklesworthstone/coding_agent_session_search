@@ -36,7 +36,7 @@ impl ExportPrivacy {
 
     pub(crate) fn redact_message(&mut self, message: &mut Value) {
         if !self.include_secrets {
-            let redacted = crate::indexer::redact_secrets::redact_json(message);
+            let redacted = crate::indexer::redact_secrets::redact_archived_json(message);
             self.redaction_applied |= redacted != *message;
             *message = redacted;
         }
@@ -51,7 +51,7 @@ impl ExportPrivacy {
     pub(crate) fn redact_text(&mut self, text: &mut String) {
         if !self.include_secrets
             && let Value::String(redacted) =
-                crate::indexer::redact_secrets::redact_json(&Value::String(text.clone()))
+                crate::indexer::redact_secrets::redact_archived_json(&Value::String(text.clone()))
             && redacted != *text
         {
             // Titles and text metadata can contain JSON-encoded credentials,
@@ -1991,6 +1991,22 @@ mod tests {
             return Err("explicit cookie include-secrets policy was not preserved".into());
         }
         Ok(())
+    }
+
+    #[test]
+    fn export_keeps_labels_that_were_masked_at_indexing() {
+        let original = serde_json::json!({
+            "role": "tool",
+            "content": "header was Authorization: [REDACTED]\ntail",
+        });
+        let mut messages = [original.clone()];
+        let mut title = "password=[REDACTED]".to_string();
+        let mut privacy = ExportPrivacy::new(false);
+        privacy.redact_messages(&mut messages);
+        privacy.redact_text(&mut title);
+        assert_eq!(messages[0], original);
+        assert_eq!(title, "password=[REDACTED]");
+        assert_eq!(privacy.metadata()["redaction_applied"], false);
     }
 
     #[test]

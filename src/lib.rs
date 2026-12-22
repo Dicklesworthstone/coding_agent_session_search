@@ -113693,8 +113693,9 @@ fn serialize_indexed_view_lines(
     view.messages
         .iter()
         .map(|message| {
-            let msg =
-                crate::indexer::redact_secrets::redact_json(&archived_export_message(message));
+            let msg = crate::indexer::redact_secrets::redact_archived_json(
+                &archived_export_message(message),
+            );
             serde_json::to_string(&msg).map_err(|e| CliError {
                 code: 9,
                 kind: CliErrorKind::SerializeMessage.kind_str(),

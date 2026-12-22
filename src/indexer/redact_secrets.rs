@@ -422,12 +422,26 @@ fn yaml_secret_blocks(input: &str) -> impl Iterator<Item = YamlSecretBlock> + '_
 /// Redact secrets from a plain-text string.
 ///
 /// Returns the input unchanged if no secrets are detected.
+///
+/// Indexed rows and their source checks depend on this exact projection, so it
+/// also masks `password: [REDACTED]` again. Use [`redact_archived_text`] for
+/// text that may have been masked before.
 pub fn redact_text(input: &str) -> Cow<'_, str> {
+    redact_text_with_mode(input, false)
+}
+
+/// Like [`redact_text`], but an assignment whose whole value is already the
+/// marker keeps its label. For showing archived text, never for indexing.
+pub(crate) fn redact_archived_text(input: &str) -> Cow<'_, str> {
+    redact_text_with_mode(input, true)
+}
+
+fn redact_text_with_mode(input: &str, keep_masked: bool) -> Cow<'_, str> {
     let matches = SECRET_REGEX_SET.matches(input);
     if !matches.matched_any() && !(input.contains('\n') && input.contains(['|', '>'])) {
         return Cow::Borrowed(input);
     }
-    apply_replacements(input, &matches)
+    apply_replacements(input, &matches, keep_masked)
 }
 
 /// Redact the union of canonical credentials and caller-supplied original
@@ -443,18 +457,47 @@ pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
         &matches,
         additional_patterns,
         yaml_secret_blocks(input),
+        false,
         &mut replacement,
     )
 }
 
-fn apply_replacements<'a>(input: &'a str, matches: &regex::SetMatches) -> Cow<'a, str> {
+fn apply_replacements<'a>(
+    input: &'a str,
+    matches: &regex::SetMatches,
+    keep_masked: bool,
+) -> Cow<'a, str> {
     apply_match_streams(
         input,
         matches,
         std::iter::empty(),
         yaml_secret_blocks(input),
+        keep_masked,
         &mut |_| REDACTED,
     )
+}
+
+/// Whether the whole value of this assignment is the marker, because the text
+/// was masked before. The unquoted pattern stops in front of the marker's `]`,
+/// so replacing that match would drop the label and leave the bracket behind.
+pub(crate) fn is_masked_assignment(input: &str, start: usize, end: usize) -> bool {
+    let Some((_, value)) = input[start..end].split_once([':', '=']) else {
+        return false;
+    };
+    let value = value.trim_start();
+    if let Some(quote) = ['"', '\'']
+        .into_iter()
+        .find(|&quote| value.starts_with(quote))
+    {
+        return value[1..].strip_suffix(quote) == Some(REDACTED);
+    }
+    Some(value) == REDACTED.strip_suffix(']')
+        && input[end..].strip_prefix(']').is_some_and(|rest| {
+            rest.chars().next().is_none_or(|next| {
+                next.is_whitespace()
+                    || matches!(next, ',' | ';' | '}' | ']' | ')' | '"' | '\'' | '`')
+            })
+        })
 }
 
 /// Replace strictly overlapping original matches with one marker. Keep only
@@ -465,6 +508,7 @@ fn apply_match_streams<'a, 'r>(
     matches: &regex::SetMatches,
     additional_patterns: impl IntoIterator<Item = &'r Regex>,
     yaml_blocks: impl Iterator<Item = YamlSecretBlock>,
+    keep_masked: bool,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
     let mut streams: Vec<_> = additional_patterns
@@ -518,6 +562,9 @@ fn apply_match_streams<'a, 'r>(
                     .peek()
                     .is_some_and(|block| block.key_start == start && end <= block.properties_end)
             {
+                continue;
+            }
+            if keep_masked && is_masked_assignment(input, start, end) {
                 continue;
             }
             (start, end)
@@ -728,6 +775,16 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
     redact_json_with_text_redactor(value, &mut |input| redact_text(input).into_owned())
 }
 
+/// [`redact_json`] for values read back from the archive or already masked.
+pub fn redact_archived_json(value: &serde_json::Value) -> serde_json::Value {
+    redact_json_with_text_redactor(value, &mut |input| redact_archived_text(input).into_owned())
+}
+
+/// [`redact_content`] for text read back from the archive or already masked.
+pub(crate) fn redact_archived_content(input: &str) -> String {
+    redact_content_with_text_redactor(input, &mut |text| redact_archived_text(text).into_owned())
+}
+
 /// Redact transcript text with the same credential-field and encoded-JSON
 /// policy as metadata, without wrapping the input in a temporary JSON value.
 pub(crate) fn redact_content(input: &str) -> String {
@@ -744,6 +801,7 @@ pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
             &SECRET_REGEX_SET.matches(text),
             std::iter::empty(),
             std::iter::empty(),
+            false,
             &mut |_| REDACTED,
         )
         .into_owned()
@@ -755,8 +813,8 @@ pub(crate) fn project_v012_for_archive_proof(content: &mut String) {
 /// Call before truncation or highlighting can separate a label and value.
 pub(crate) fn protect_archived_text(text: &mut String) -> bool {
     let protected = if text.contains(['{', '[', '"']) {
-        redact_content(text)
-    } else if let Cow::Owned(replacement) = redact_text(text) {
+        redact_archived_content(text)
+    } else if let Cow::Owned(replacement) = redact_archived_text(text) {
         replacement
     } else {
         return false;
@@ -1508,7 +1566,10 @@ impl MemoizingRedactor {
         // construction — both run apply_replacements on the same
         // matches.
         if input.len() > Self::MAX_MEMOIZED_INPUT_BYTES {
-            return (apply_replacements(input, &matches).into_owned(), Vec::new());
+            return (
+                apply_replacements(input, &matches, false).into_owned(),
+                Vec::new(),
+            );
         }
         let key = self.key_for(input);
         let (lookup, lookup_audit) = self.text_cache.get_with_audit(&key);
@@ -1526,11 +1587,11 @@ impl MemoizingRedactor {
                     algorithm = %self.algorithm_fingerprint,
                     "redaction memo entry is quarantined; falling back to direct regex pass"
                 );
-                let redacted = apply_replacements(input, &matches).into_owned();
+                let redacted = apply_replacements(input, &matches, false).into_owned();
                 (redacted, vec![lookup_audit])
             }
             crate::indexer::memoization::MemoLookup::Miss => {
-                let redacted = apply_replacements(input, &matches).into_owned();
+                let redacted = apply_replacements(input, &matches, false).into_owned();
                 let insert_audit = self.text_cache.insert_with_audit(key, redacted.clone());
                 Self::trace_audit(&insert_audit);
                 (redacted, vec![lookup_audit, insert_audit])
@@ -1664,6 +1725,84 @@ mod tests {
     use super::*;
     use serde_json::json;
     use serial_test::serial;
+
+    #[test]
+    fn archived_text_keeps_the_labels_of_values_that_are_already_masked() {
+        for label in [
+            "Authorization",
+            "password",
+            "DB_PASSWORD",
+            "passwd",
+            "passphrase",
+            "api key",
+            "apiToken",
+            "auth_token",
+            "accessKey",
+            "secret-key",
+            "session token",
+            "aws_session_token",
+            "client_secret",
+            "token",
+        ] {
+            for delimiter in [":", ": ", "=", " = ", ":\n  "] {
+                for value in ["[REDACTED]", "\"[REDACTED]\"", "'[REDACTED]'"] {
+                    for tail in [
+                        "",
+                        " tail",
+                        "\nnext: line",
+                        ", more",
+                        "; x",
+                        "' url",
+                        "` text",
+                    ] {
+                        let masked = format!("see {label}{delimiter}{value}{tail}");
+                        let mut shown = masked.clone();
+                        assert!(
+                            !protect_archived_text(&mut shown),
+                            "{masked:?} -> {shown:?}"
+                        );
+                        assert_eq!(shown, masked);
+                        let value = json!({"note": masked});
+                        assert_eq!(redact_archived_json(&value), value);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn archived_text_still_masks_everything_beyond_a_finished_mask() {
+        for text in [
+            "Authorization: Bearer abcdefghijklmnopqrst",
+            "password=hunter2:[REDACTED]",
+            "password=[REDACTED]x",
+            "password=[REDACTED]-hunter2",
+            "password: \"[REDACTED] hunter2\"",
+            "password: '[REDACTED]hunter2'",
+            "password: \"[REDACTED]",
+            "password: [REDACTED_PATH]",
+            "DB_PASSWORD: |\n  opaque-first\n  opaque-second",
+        ] {
+            let masked = redact_text(text);
+            assert_ne!(masked, text);
+            assert_eq!(redact_archived_text(text), masked, "{text:?}");
+        }
+        let mut mixed = "Authorization: [REDACTED] password=hunter2hunter2".to_string();
+        assert!(protect_archived_text(&mut mixed));
+        assert_eq!(mixed, "Authorization: [REDACTED] [REDACTED]");
+    }
+
+    /// Stored rows are compared with this projection of their source, so it
+    /// may only change together with the fingerprint and a transition.
+    #[test]
+    fn the_indexing_projection_still_masks_a_literal_marker_again() {
+        assert_eq!(redact_text("Authorization: [REDACTED]"), "[REDACTED]]");
+        assert_eq!(redact_content("password=[REDACTED] x"), "[REDACTED]] x");
+        assert_eq!(
+            redact_json(&json!({"note": "token: '[REDACTED]'"})),
+            json!({"note": "[REDACTED]"})
+        );
+    }
 
     #[test]
     fn yaml_block_scalar_redacts_complete_body_and_preserves_siblings() {

@@ -247,6 +247,16 @@ fn protected_window_or_late_batch_member_refuses_the_complete_request() -> Resul
 }
 
 #[test]
+fn text_masked_at_indexing_is_returned_exactly() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let masked = "header was Authorization: [REDACTED]\npassword=[REDACTED]";
+    fixture.content(12, masked)?;
+    let window = read(&fixture.db, &fixture.view(0))?;
+    assert_eq!(window["messages"][0]["content"], masked);
+    Ok(())
+}
+
+#[test]
 fn content_budget_counts_utf8_and_embedded_nuls_without_partial_success() -> Result<()> {
     let fixture = Fixture::new()?;
     let exact = "\0é".repeat(MAX_CONTENT_BYTES / 3) + "x";

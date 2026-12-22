@@ -730,11 +730,11 @@ pub fn load_conversation_for_hit(
     // The detail pane reads the entire conversation again, including older
     // turns and the raw provider envelopes shown on the JSON tab. Protect
     // only the owned view, after resolving identity against the archive.
-    use crate::indexer::redact_secrets::{protect_archived_text, redact_json};
+    use crate::indexer::redact_secrets::{protect_archived_text, redact_archived_json};
     if let Some(title) = &mut view.convo.title {
         protect_archived_text(title);
     }
-    view.convo.metadata_json = redact_json(&view.convo.metadata_json);
+    view.convo.metadata_json = redact_archived_json(&view.convo.metadata_json);
     for message in &mut view.messages {
         // A title derived from the body can consist of only a secret value.
         // Keep independent titles and fragments that survived protection.
@@ -760,7 +760,7 @@ pub fn load_conversation_for_hit(
         if let Some(author) = &mut message.author {
             protect_archived_text(author);
         }
-        message.extra_json = redact_json(&message.extra_json);
+        message.extra_json = redact_archived_json(&message.extra_json);
         for snippet in &mut message.snippets {
             if changed {
                 // An excerpt can omit the key that identified the sensitive value.
@@ -1885,6 +1885,27 @@ mod tests {
         hit.line_number = Some(3);
         assert!(load_conversation_for_hit(&storage, &hit)?.is_none());
         assert_eq!(storage.fetch_messages(1)?[0].content, body);
+        Ok(())
+    }
+
+    #[test]
+    fn archived_detail_keeps_labels_masked_at_indexing() -> Result<()> {
+        let (_root, storage, hit) = gh493_sparse_view_fixture();
+        let body = "header was Authorization: [REDACTED]\ntail";
+        let title = "header was Authorization: [REDACTED]";
+        let extra = serde_json::json!({"note": "api_key=[REDACTED]"});
+        storage.raw().execute_compat(
+            "UPDATE messages SET content = ?1, extra_json = ?2 WHERE id = 1",
+            crate::franken_sync::params![body, extra.to_string()],
+        )?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET title = ?1 WHERE id = 1",
+            crate::franken_sync::params![title],
+        )?;
+        let view = load_conversation_for_hit(&storage, &hit)?.expect("detail");
+        assert_eq!(view.convo.title.as_deref(), Some(title));
+        assert_eq!(view.messages[0].content, body);
+        assert_eq!(view.messages[0].extra_json, extra);
         Ok(())
     }
 

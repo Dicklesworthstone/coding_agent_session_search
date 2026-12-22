@@ -12,7 +12,7 @@ use coding_agent_search::franken_sync::compat::{
     ConnectionExt, OpenFlags, RowExt, open_with_flags,
 };
 use coding_agent_search::franken_sync::{Connection, params};
-use coding_agent_search::indexer::redact_secrets::redact_json;
+use coding_agent_search::indexer::redact_secrets::redact_archived_json;
 use serde_json::{Value, json};
 
 use super::protocol::MAX_IDENTITY_BYTES;
@@ -107,7 +107,7 @@ pub(super) fn error_kind(error: &anyhow::Error) -> &'static str {
 /// Returning rewritten bytes here would make those coordinates misleading.
 fn admit_exact_text(text: String) -> Result<String> {
     let original = Value::String(text);
-    match redact_json(&original) {
+    match redact_archived_json(&original) {
         Value::String(checked) if original == checked => Ok(checked),
         _ => Err(Refusal::ProtectedContent.into()),
     }

@@ -197,6 +197,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   (#542).** `cass doctor --fix` keeps the shorter copy it has. Its warning now
   names the command that stores the current file beside it,
   `cass index --full`.
+- **Text that was masked at indexing is shown as it is stored.** cass checks
+  archived text for credentials again before it shows it. That check masked
+  `Authorization: [REDACTED]` a second time, so answer packs, and exports of a
+  session whose source file is gone, showed `[REDACTED]]` without the label. A
+  search result with such text also lost its title, and the search service
+  refused to return the message; neither of those two was in a release.
 - **`cass introspect` describes every field these commands emit.** The cursor
   manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
   memory block that `cass health` reports, were missing or had no type.

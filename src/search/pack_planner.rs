@@ -14,7 +14,7 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::indexer::redact_secrets::{redact_content, redact_text};
+use crate::indexer::redact_secrets::{redact_archived_content, redact_text};
 use crate::robot_budget_envelope::BudgetBlock;
 
 use super::query::{MatchType, SearchHit};
@@ -2544,7 +2544,7 @@ fn redact_pack_output_text(input: &str, redactions: &mut Vec<RenderedRedaction>)
         );
     }
 
-    let mut output = redact_content(&encrypted_redacted);
+    let mut output = redact_archived_content(&encrypted_redacted);
     if output != encrypted_redacted.as_ref() {
         push_full_redaction(
             redactions,
@@ -5944,6 +5944,19 @@ mod tests {
         let value =
             render_answer_pack_value(&plan, &render_request(PackRenderFormat::Json)).unwrap();
         assert_eq!(value["privacy"]["redaction_counts"]["secret"], 1);
+    }
+
+    #[test]
+    fn pack_shows_text_masked_at_indexing_without_masking_it_again() {
+        let mut item = candidate("masked", "local", "/s/masked.jsonl", 10.0);
+        item.excerpt = "header was Authorization: [REDACTED] in the log".into();
+        let expected = item.excerpt.clone();
+        let plan = plan_answer_pack(request(vec![item])).unwrap();
+        assert_eq!(plan.evidence[0].excerpt, expected);
+        let value =
+            render_answer_pack_value(&plan, &render_request(PackRenderFormat::Json)).unwrap();
+        assert_eq!(value["evidence"][0]["excerpt"], expected);
+        assert!(value["privacy"]["redaction_counts"].get("secret").is_none());
     }
 
     #[test]

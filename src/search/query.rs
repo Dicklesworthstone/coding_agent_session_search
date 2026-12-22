@@ -13487,6 +13487,26 @@ public: sibling' WHERE id = 13;"#,
         }
     }
 
+    #[test]
+    fn a_hit_on_text_masked_at_indexing_keeps_its_title_and_excerpt() {
+        let mut hit = projected_minimal_fields_search_hit("Debug the failing request", "/archive");
+        hit.content = "header was Authorization: [REDACTED]\ntail".into();
+        hit.snippet = "**header** was Authorization: [REDACTED]".into();
+        let shown = project_hit_content(hit.clone(), FieldMask::FULL);
+        assert_eq!(shown.title, hit.title);
+        assert_eq!(shown.content, hit.content);
+        assert_eq!(shown.snippet, hit.snippet);
+
+        // A credential that an older archive still holds hides the title too.
+        hit.content.push_str(" password=hunter2hunter2");
+        let shown = project_hit_content(hit, FieldMask::FULL);
+        assert_eq!(shown.title, "[REDACTED]");
+        assert_eq!(
+            shown.content,
+            "header was Authorization: [REDACTED]\ntail [REDACTED]"
+        );
+    }
+
     /// Bead bd-q6xf9 regression: `cass search --fields minimal` silently
     /// returned zero hits on demo data because `hit_is_noise` classified
     /// every hit whose content/snippet had been elided by the requested
