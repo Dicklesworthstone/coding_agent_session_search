@@ -224,6 +224,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   first row. The conversation and cutoff filters are now applied by cass.
   Finding each conversation's token rows, and counting the conversations in
   each matched file, read a whole index every time; both now seek.
+- **An edited message no longer costs a new embedding of everything (#622).**
+  After a single stored message had been replaced, or a conversation had moved
+  to another workspace, `cass models backfill` embedded the whole archive again.
+  It now keeps every vector whose message, text, agent, workspace, source and
+  time are unchanged and embeds only the others.
 
 ### Security and redaction
 

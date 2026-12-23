@@ -897,19 +897,37 @@ fn semantic_staging_index_path(
     ))
 }
 
-/// Content growth may reuse vectors, but identity migrations belong to a
+/// The identity generation of a canonical fingerprint, empty for the first one.
+fn semantic_backfill_identity(fingerprint: &str) -> Option<&str> {
+    if fingerprint.starts_with("content-v1:") {
+        Some("")
+    } else {
+        let rest = fingerprint.strip_prefix("identity-v1:")?;
+        let (generation, content) = rest.split_once(':')?;
+        (!generation.is_empty() && content.starts_with("content-v1:")).then_some(generation)
+    }
+}
+
+/// Content growth may reuse a selection, but identity migrations belong to a
 /// different archive identity generation even when row counts are unchanged.
 fn semantic_backfill_identity_matches(saved: &str, current: &str) -> bool {
-    fn identity(fingerprint: &str) -> Option<&str> {
-        if fingerprint.starts_with("content-v1:") {
-            Some("")
-        } else {
-            let rest = fingerprint.strip_prefix("identity-v1:")?;
-            let (generation, content) = rest.split_once(':')?;
-            (!generation.is_empty() && content.starts_with("content-v1:")).then_some(generation)
-        }
-    }
-    saved == current || matches!((identity(saved), identity(current)), (Some(a), Some(b)) if a == b)
+    saved == current
+        || matches!(
+            (semantic_backfill_identity(saved), semantic_backfill_identity(current)),
+            (Some(a), Some(b)) if a == b
+        )
+}
+
+/// Whether an index built for `saved` may offer its vectors for `current`. An
+/// edited message or a moved conversation starts a new identity generation, and
+/// so ends every cursor and selection. It does not spoil the other vectors:
+/// message, agent, workspace, source, role, time and text hash are all part of
+/// a document's identity, and reconciliation keeps a vector only if that whole
+/// identity is still canonical. One edit must not re-embed an archive (GH #622).
+fn semantic_backfill_vectors_are_comparable(saved: &str, current: &str) -> bool {
+    saved == current
+        || (semantic_backfill_identity(saved).is_some()
+            && semantic_backfill_identity(current).is_some())
 }
 
 /// Revoke shard-sidecar serving authority after a canonical identity rebuild.
@@ -4260,7 +4278,7 @@ impl SemanticIndexer {
                 && checkpoint.embedder_id == self.embedder_id()
                 && checkpoint.schema_version == SEMANTIC_SCHEMA_VERSION
                 && checkpoint.chunking_version == CHUNKING_STRATEGY_VERSION
-                && semantic_backfill_identity_matches(
+                && semantic_backfill_vectors_are_comparable(
                     &checkpoint.db_fingerprint,
                     &plan.db_fingerprint,
                 )
@@ -4292,7 +4310,10 @@ impl SemanticIndexer {
             && artifact.schema_version == SEMANTIC_SCHEMA_VERSION
             && artifact.chunking_version == CHUNKING_STRATEGY_VERSION
             && artifact.dimension == self.embedder_dimension()
-            && semantic_backfill_identity_matches(&artifact.db_fingerprint, &plan.db_fingerprint)
+            && semantic_backfill_vectors_are_comparable(
+                &artifact.db_fingerprint,
+                &plan.db_fingerprint,
+            )
             && (recorded_path == path || certified)
             && candidate_path.is_file())
         .then_some(candidate_path.clone())
@@ -8578,7 +8599,7 @@ mod tests {
     }
 
     #[test]
-    fn gh458_backfill_keeps_identity_generation_and_vector_space_fences() -> Result<()> {
+    fn gh458_backfill_keeps_vector_space_fences_across_identity_generations() -> Result<()> {
         let temp = tempdir()?;
         let storage = FrankenStorage::open(&temp.path().join("agent_search.db"))?;
         let agent_id = storage.ensure_agent(&Agent {
@@ -8602,10 +8623,10 @@ mod tests {
                 tier: TierKind::Fast,
                 db_fingerprint: fingerprint.clone(),
                 model_revision: "hash".into(),
-                max_conversations: 2,
+                max_conversations: 1,
             },
         )?;
-        assert_eq!(first.embedded_docs, 2);
+        assert_eq!(first.embedded_docs, 1);
         assert!(first.checkpoint_saved);
         let prior_bytes = fs::read(&first.index_path)?;
         let migrated_plan = SemanticBackfillStoragePlan {
@@ -8614,9 +8635,18 @@ mod tests {
             model_revision: "hash".into(),
             max_conversations: 1,
         };
+        assert_eq!(
+            indexer.reusable_backfill_candidate(temp.path(), &manifest, &migrated_plan),
+            Some(first.index_path.clone())
+        );
+        // A fingerprint of another kind says nothing about the canonical rows.
+        let foreign_plan = SemanticBackfillStoragePlan {
+            db_fingerprint: "legacy-fingerprint".into(),
+            ..migrated_plan.clone()
+        };
         assert!(
             indexer
-                .reusable_backfill_candidate(temp.path(), &manifest, &migrated_plan)
+                .reusable_backfill_candidate(temp.path(), &manifest, &foreign_plan)
                 .is_none()
         );
         let migrated = indexer.run_backfill_from_storage(
@@ -8626,7 +8656,7 @@ mod tests {
             migrated_plan.clone(),
         )?;
         assert_eq!(migrated.embedded_docs, 1);
-        assert_eq!(manifest.checkpoint.as_ref().unwrap().docs_embedded, 1);
+        assert_eq!(manifest.checkpoint.as_ref().unwrap().docs_embedded, 2);
         assert_eq!(fs::read(&first.index_path)?, prior_bytes);
         let manifest_before = fs::read(SemanticManifest::path(temp.path()))?;
         let index = FsVectorIndex::open(&migrated.index_path)?;
@@ -8655,6 +8685,108 @@ mod tests {
             manifest_before
         );
         assert!(manifest.fast_tier.is_none());
+        Ok(())
+    }
+
+    /// GH #622: 30 edited messages of 684,328 cost a re-embed of all of them.
+    #[test]
+    fn gh622_a_new_identity_generation_embeds_only_what_changed() -> Result<()> {
+        let temp = tempdir()?;
+        let storage = FrankenStorage::open(&temp.path().join("agent_search.db"))?;
+        let agent = |slug: &str| {
+            storage.ensure_agent(&Agent {
+                id: None,
+                slug: slug.into(),
+                name: slug.into(),
+                version: None,
+                kind: AgentKind::Cli,
+            })
+        };
+        let agent_id = agent("codex")?;
+        for name in ["edited", "moved", "third", "fourth", "fifth"] {
+            storage.insert_conversation_tree(agent_id, None, &test_conversation(name, name))?;
+        }
+        let indexer = SemanticIndexer::new("hash", None)?;
+        let mut manifest = SemanticManifest::default();
+        let content = crate::indexer::lexical_storage_fingerprint_for_storage(&storage)?;
+        let run = |manifest: &mut SemanticManifest, generation: &str, max_conversations| {
+            indexer.run_backfill_from_storage(
+                &storage,
+                temp.path(),
+                manifest,
+                SemanticBackfillStoragePlan {
+                    tier: TierKind::Fast,
+                    db_fingerprint: format!("{generation}{content}"),
+                    model_revision: "hash".into(),
+                    max_conversations,
+                },
+            )
+        };
+        let edit = |conversation: i64, text: &str| {
+            storage.raw().execute_compat(
+                "UPDATE messages SET content = ?1 WHERE conversation_id = ?2",
+                &[ParamValue::from(text), ParamValue::from(conversation)],
+            )
+        };
+        let vectors = |path: &Path| -> Result<HashMap<String, Vec<f32>>> {
+            let index = FsVectorIndex::open(path)?;
+            (0..index.record_count())
+                .map(|row| Ok((index.doc_id_at(row)?.to_owned(), index.vector_at_f32(row)?)))
+                .collect()
+        };
+        let canonical = || -> Result<HashSet<String>> {
+            Ok(packet_embedding_inputs_from_storage(&storage)?
+                .iter()
+                .filter_map(semantic_doc_id_for_input)
+                .collect())
+        };
+        let first = run(&mut manifest, "", 9)?;
+        assert!(first.published);
+        assert_eq!(first.embedded_docs, 5);
+        let before = vectors(&first.index_path)?;
+
+        // An edited text and another agent. The counts of the archive stay.
+        edit(1, "replacement")?;
+        storage.raw().execute_compat(
+            "UPDATE conversations SET agent_id = ?1 WHERE id = 2",
+            &[ParamValue::from(agent("claude_code")?)],
+        )?;
+        assert_eq!(
+            crate::indexer::lexical_storage_fingerprint_for_storage(&storage)?,
+            content
+        );
+        let changed = run(&mut manifest, "identity-v1:second:", 9)?;
+        assert!(changed.published);
+        assert_eq!(changed.embedded_docs, 2, "three vectors are still exact");
+        let after = vectors(&changed.index_path)?;
+        assert_eq!(after.keys().cloned().collect::<HashSet<_>>(), canonical()?);
+        let kept = before
+            .iter()
+            .filter(|&(id, vector)| after.get(id) == Some(vector))
+            .count();
+        assert_eq!(kept, 3);
+
+        // The generation changes again while its index is built in two parts, and
+        // the message whose vector is already in the first part changes too.
+        edit(1, "first part")?;
+        edit(2, "second part")?;
+        let part = run(&mut manifest, "identity-v1:third:", 1)?;
+        assert!(!part.published);
+        assert_eq!(part.embedded_docs, 1);
+        edit(1, "after the first part")?;
+        let part = run(&mut manifest, "identity-v1:fourth:", 1)?;
+        assert!(!part.published);
+        assert_eq!(part.embedded_docs, 1);
+        let last = run(&mut manifest, "identity-v1:fourth:", 1)?;
+        assert!(last.published);
+        assert_eq!(last.embedded_docs, 1);
+        assert_eq!(
+            vectors(&last.index_path)?
+                .into_keys()
+                .collect::<HashSet<_>>(),
+            canonical()?,
+            "no vector of a replaced text may survive"
+        );
         Ok(())
     }
 
