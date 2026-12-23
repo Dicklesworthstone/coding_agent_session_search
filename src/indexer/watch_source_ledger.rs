@@ -34,6 +34,9 @@ struct Completion {
     /// when the live parsing policy cannot be encoded for durable reuse.
     /// Such proof authorizes this scan only, never a reusable source receipt.
     can_publish_receipt: bool,
+    /// The scan left the earlier messages of this rewritten source to the
+    /// archive. Its saved receipt stays until the archive has taken them.
+    history_unchecked: bool,
     owed_captures: Vec<PendingCapture>,
     budget_bytes: usize,
 }
@@ -677,6 +680,9 @@ impl WatchSourceLedger {
                     partial: partial || store_moved,
                     certified: true,
                     can_publish_receipt: source_reuse_enabled,
+                    history_unchecked: crate::connectors::codex::stable_prefix::history_unchecked(
+                        &completion.source.source_path,
+                    ),
                     owed_captures: Vec::new(),
                     budget_bytes: bytes,
                 },
@@ -751,6 +757,10 @@ impl WatchSourceLedger {
                             partial: true,
                             certified: false,
                             can_publish_receipt: false,
+                            history_unchecked:
+                                crate::connectors::codex::stable_prefix::history_unchecked(
+                                    &source.source_path,
+                                ),
                             owed_captures: Vec::new(),
                             budget_bytes: bytes,
                         },
@@ -861,6 +871,16 @@ impl WatchSourceLedger {
                 }
                 for completion in self.completions.values() {
                     if !completion.certified {
+                        continue;
+                    }
+                    // The archive has yet to take the earlier messages of this
+                    // source. Until it has, the saved receipt written above is
+                    // the overlap to keep (`publish_batch` replaces it).
+                    if completion.history_unchecked
+                        && self
+                            .prefix_invalidations
+                            .contains_key(&completion.entry.key)
+                    {
                         continue;
                     }
                     let Some(observation) =
@@ -997,6 +1017,20 @@ impl WatchSourceLedger {
                         // Keep the invalidated write-ahead overlap proof. It
                         // protects a later parse after a crash or source growth
                         // but cannot authorize source reuse under this policy.
+                        // A source whose history only the archive could check
+                        // gets its proof now that the archive has taken it.
+                        if completion.history_unchecked
+                            && let Some(observation) =
+                                invalidated_prefix_observation(&completion.entry.observation)?
+                        {
+                            tx.execute_compat(
+                                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+                                &[
+                                    ParamValue::from(completion.entry.key.as_str()),
+                                    ParamValue::from(observation.as_str()),
+                                ],
+                            )?;
+                        }
                         continue;
                     }
                     let observation = completion.published_observation()?;
@@ -1158,6 +1192,7 @@ mod canonical_refusal_tests {
             partial: false,
             certified: true,
             can_publish_receipt: true,
+            history_unchecked: false,
             owed_captures: Vec::new(),
             budget_bytes: 0,
         }
@@ -1217,6 +1252,52 @@ mod canonical_refusal_tests {
                 .map(String::as_str),
             Some(proof)
         );
+        Ok(())
+    }
+
+    /// GH #593: omp shortens earlier messages in place, so the scan of such a
+    /// rewritten session leaves them to the archive. Its saved receipt stays
+    /// until the archive has taken the session; only then does the new one
+    /// replace it.
+    #[test]
+    fn unchecked_history_keeps_the_saved_receipt_until_the_archive_takes_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let storage = FrankenStorage::open(&temp.path().join("archive.db"))?;
+        let path = temp.path().join("session.jsonl");
+        let key = "source_ingest_v1:unchecked-history";
+        let saved = "{\"omp_prefix\":{\"message_count\":2},\
+                     \"watch_published\":false,\"publication_invalidated\":true}";
+        storage.raw().execute_compat(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)",
+            &[ParamValue::from(key), ParamValue::from(saved)],
+        )?;
+        let receipt = || -> Result<Option<String>> {
+            Ok(storage.source_ingest_ledger_entries()?.remove(key))
+        };
+        let mut ledger = WatchSourceLedger::default();
+        ledger.admitted_keys.insert(key.to_owned());
+        ledger
+            .prefix_invalidations
+            .insert(key.to_owned(), saved.to_owned());
+        let mut unchecked = completion(key, 1);
+        unchecked.entry.observation = "{\"omp_prefix\":{\"message_count\":3}}".to_owned();
+        unchecked.can_publish_receipt = false;
+        unchecked.history_unchecked = true;
+        ledger.completions.insert(path.clone(), unchecked);
+        let root = ScanRoot::local(temp.path().to_path_buf());
+        let debt = WatchLexicalReplayDebt::for_root(ConnectorKind::Omp, &root);
+        ledger.begin_publication(&storage, &debt, None)?;
+        assert_eq!(
+            receipt()?.as_deref(),
+            Some(saved),
+            "the archive has not taken the session yet"
+        );
+        ledger.publish_batch(&storage, &[packet(&path)], &[])?;
+        let published: serde_json::Value =
+            serde_json::from_str(&receipt()?.context("the receipt is gone")?)?;
+        assert_eq!(published["omp_prefix"]["message_count"], 3);
+        assert_eq!(published["publication_invalidated"], true);
+        assert_eq!(published["watch_published"], false);
         Ok(())
     }
 

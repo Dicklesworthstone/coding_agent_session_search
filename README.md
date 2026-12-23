@@ -1894,6 +1894,10 @@ needs none of this. The next run that reads its session replaces the message in
 place, and `cass index --full` reads every session. The session file must still
 contain what the archived message shows.
 
+omp removes old tool results from its session files to save context. cass keeps
+the archived text of such a message and counts it as a match, and a replacement
+keeps it too.
+
 A session that is still being written is left out of the replacement, and until
 it is replaced, ordinary runs keep deferring it and exit 9. If a session stays
 open for days, run `--watch-once` with its file and `--reconcile-sources` during

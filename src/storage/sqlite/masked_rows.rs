@@ -185,7 +185,7 @@ fn current_extra(stored: &serde_json::Value, incoming: &serde_json::Value) -> se
     extra
 }
 
-fn decode_extra(json: Option<&str>, bin: Option<&[u8]>) -> Result<serde_json::Value> {
+pub(super) fn decode_extra(json: Option<&str>, bin: Option<&[u8]>) -> Result<serde_json::Value> {
     if let Some(bytes) = bin.filter(|bytes| !bytes.is_empty()) {
         rmp_serde::from_slice(bytes).context("invalid message MessagePack")
     } else if let Some(text) = json {

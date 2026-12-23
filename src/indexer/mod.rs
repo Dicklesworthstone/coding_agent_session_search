@@ -15374,6 +15374,9 @@ pub enum IndexMessage {
         conversations: Vec<NormalizedConversation>,
         completion: crate::storage::sqlite::SourceIngestLedgerEntry,
         byte_reservation: usize,
+        /// The scan left the earlier messages of this rewritten source to the
+        /// archive, so its saved receipt stays until the archive takes them.
+        history_unchecked: bool,
     },
     /// A changed source whose every session is already archived (#618). Only
     /// its record needs writing.
@@ -16910,7 +16913,10 @@ fn scan_with_durable_source_boundaries(
                 .push(completion.source.source_path.clone());
             sender.record_unchanged_source(entry)
         } else {
-            sender.complete_source(entry)
+            let unchecked = crate::connectors::codex::stable_prefix::history_unchecked(
+                &completion.source.source_path,
+            );
+            sender.complete_source(entry, unchecked)
         }
     };
     let mut hooks = franken_agent_detection::connectors::SourceScanHooks {
@@ -17099,6 +17105,7 @@ impl<'a> StreamingBatchSender<'a> {
     fn complete_source(
         &mut self,
         completion: crate::storage::sqlite::SourceIngestLedgerEntry,
+        history_unchecked: bool,
     ) -> Result<()> {
         self.pending_prefix_source = None;
         if self.conversations.is_empty() {
@@ -17114,6 +17121,7 @@ impl<'a> StreamingBatchSender<'a> {
             conversations,
             completion,
             byte_reservation,
+            history_unchecked,
         }) {
             drop(error);
             self.flow_limiter.release(byte_reservation);
@@ -18308,6 +18316,7 @@ fn run_streaming_consumer(
                 mut conversations,
                 mut completion,
                 byte_reservation,
+                history_unchecked,
             }) => {
                 let count = conversations.len();
                 let messages = conversations
@@ -18383,7 +18392,12 @@ fn run_streaming_consumer(
                     ingest_outcome.incomplete_remote_sources |=
                         observation["source_origin_remote"].as_bool() != Some(false);
                 }
-                if let Some(observation) = invalidated_prefix_observation(&completion.observation)?
+                // The archive has yet to take the earlier messages of a source
+                // whose scan left them to it. Its saved receipt is the overlap
+                // to keep; the completion written with the ingest replaces it.
+                if !history_unchecked
+                    && let Some(observation) =
+                        invalidated_prefix_observation(&completion.observation)?
                 {
                     // Establish overlap before any canonical mutation, even
                     // when a previous source failed or OOM recovery splits
@@ -20139,6 +20153,8 @@ pub(crate) fn preview_source_reconciliation(
                     return Ok(());
                 }
                 prepare_conversation_metadata_for_ingest(name, origin, root, &mut conv);
+                // As the repair itself will see it.
+                resolve_pi_family_copy(&storage, &mut conv)?;
                 let batch = std::slice::from_ref(&conv);
                 let keep = persist::preflight_conversation_retention(&storage, batch)?;
                 if keep.first() == Some(&true) {
@@ -33550,16 +33566,29 @@ fn ingest_batch_with_semantic_delta(
 
 /// Choose a key for the entire validated Pi or OMP source before retention,
 /// persistence slicing, raw-mirror links and lexical projection can diverge.
+/// Under that key, take back the text that OMP has since removed from it.
 fn resolve_pi_family_copy(
     storage: &FrankenStorage,
     conversation: &mut NormalizedConversation,
 ) -> Result<()> {
-    use std::borrow::Cow;
     if !matches!(conversation.agent_slug.as_str(), "omp" | "pi_agent") {
         return Ok(());
     }
+    let (source, _) = persist::extract_provenance(&conversation.metadata);
+    if let Some(id) = pi_family_copy_id(storage, conversation, &source)? {
+        conversation.external_id = Some(id);
+    }
+    storage.restore_shortened_messages(&source, conversation)
+}
+
+fn pi_family_copy_id(
+    storage: &FrankenStorage,
+    conversation: &NormalizedConversation,
+    source: &str,
+) -> Result<Option<String>> {
+    use std::borrow::Cow;
     let Some(native) = conversation.external_id.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     if native.is_empty()
         || conversation
@@ -33569,9 +33598,8 @@ fn resolve_pi_family_copy(
             .map(str::trim)
             != Some(native)
     {
-        return Ok(());
+        return Ok(None);
     }
-    let (source, _) = persist::extract_provenance(&conversation.metadata);
     let redact = redact_secrets::redaction_enabled();
     let messages = conversation.messages.iter().map(|message| {
         let text = if redact {
@@ -33581,16 +33609,13 @@ fn resolve_pi_family_copy(
         };
         (message.idx, text)
     });
-    if let Some(id) = storage.pi_family_copy_id(
+    storage.pi_family_copy_id(
         &conversation.agent_slug,
-        &source,
+        source,
         native,
         &conversation.source_path,
         messages,
-    )? {
-        conversation.external_id = Some(id);
-    }
-    Ok(())
+    )
 }
 
 #[derive(Default)]
@@ -49603,6 +49628,126 @@ pub mod persist {
                 };
                 assert_eq!(*path, alpha, "{agent}");
             }
+        }
+
+        /// omp shortens old tool results and writes the file again. The first
+        /// slice of a repair clears the archived rows, so the text that a later
+        /// slice needs must already be back.
+        #[test]
+        #[serial]
+        fn gh593_text_that_omp_removed_survives_a_repair_in_slices() {
+            use crate::connectors::{Connector as _, ScanContext, ScanRoot, omp::OmpConnector};
+            let _begin = set_env("CASS_INDEXER_BEGIN_CONCURRENT", "0");
+            let limits = PersistSliceLimits {
+                messages: 2,
+                content_bytes: usize::MAX,
+            };
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir
+                .path()
+                .join(".omp/agent/sessions/-work/2026-12-20_pruned593.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let output = "everything the tool said";
+            let result = |text: &str| {
+                serde_json::json!({
+                    "role": "toolResult", "toolCallId": "call", "toolName": "read",
+                    "content": [{"type": "text", "text": text}], "isError": false
+                })
+            };
+            let mut pruned = result("[Output truncated - 420 tokens]");
+            pruned["prunedAt"] = serde_json::json!(1_787_195_000_000_i64);
+            // The result is in the second slice, the question in the first.
+            let read = |question: &str, result: &serde_json::Value| {
+                let mut lines = vec![serde_json::json!({
+                    "type": "session", "version": 3, "id": "pruned593",
+                    "timestamp": "2026-12-20T03:00:00Z", "cwd": "/work"
+                })];
+                for (at, message) in [
+                    serde_json::json!({"role": "user", "content": question}),
+                    serde_json::json!({"role": "assistant", "content": "a short answer"}),
+                    serde_json::json!({"role": "user", "content": "now read the file"}),
+                    result.clone(),
+                    serde_json::json!({"role": "assistant", "content": "it is long"}),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    lines.push(serde_json::json!({
+                        "type": "message", "id": format!("entry{at}"),
+                        "timestamp": format!("2026-12-20T03:00:{:02}Z", at + 1),
+                        "message": message
+                    }));
+                }
+                let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                // Only an idle file counts as complete.
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+                    .unwrap();
+                let roots = vec![ScanRoot::local(path.clone())];
+                let context = ScanContext::with_roots(dir.path().join("cass"), roots, None);
+                let mut found = OmpConnector::new().scan(&context).unwrap();
+                assert_eq!(found.len(), 1);
+                found.remove(0)
+            };
+            let storage = create_franken_db(&dir.path().join("agent_search.db"));
+            let persist = |mut conversation: NormalizedConversation| -> Result<()> {
+                crate::indexer::resolve_pi_family_copy(&storage, &mut conversation)?;
+                persist_conversations_batched_sliced(
+                    &storage,
+                    None,
+                    &[conversation],
+                    LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                    false,
+                    false,
+                    Some(dir.path()),
+                    PersistHeartbeat::NONE,
+                    None,
+                    limits,
+                )?;
+                Ok(())
+            };
+            let stored = || -> Vec<String> {
+                storage
+                    .raw()
+                    .query_map_collect("SELECT content FROM messages ORDER BY idx", &[], |row| {
+                        row.get_typed(0)
+                    })
+                    .unwrap()
+            };
+            let with_question = |question: &str| {
+                [
+                    question,
+                    "a short answer",
+                    "now read the file",
+                    output,
+                    "it is long",
+                ]
+                .map(str::to_owned)
+            };
+
+            persist(read("a question", &result(output))).unwrap();
+            assert_eq!(stored(), with_question("a question"));
+            persist(read("a question", &pruned)).unwrap();
+            assert_eq!(stored(), with_question("a question"));
+
+            // An edited message is a conflict, and its repair keeps the output.
+            let edited = read("an edited question", &pruned);
+            assert!(persist(edited.clone()).is_err());
+            assert_eq!(stored(), with_question("a question"));
+            crate::storage::sqlite::with_source_prefix_reconciliation_authorized(true, || {
+                persist(edited)
+            })
+            .unwrap();
+            assert_eq!(stored(), with_question("an edited question"));
+
+            // omp does not say that it has shortened this one.
+            let unmarked = result("[Output truncated - 420 tokens]");
+            assert!(persist(read("an edited question", &unmarked)).is_err());
+            assert_eq!(stored(), with_question("an edited question"));
         }
 
         /// An inline rebuild of one batch that holds a giant conversation must
@@ -66285,6 +66430,7 @@ mod tests {
                             observation: "{}".into(),
                         },
                         byte_reservation: 0,
+                        history_unchecked: false,
                     })
                     .unwrap();
                 } else {

@@ -119,6 +119,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   complete file. `--dry-run` first shows how many archived messages would have
   no match. It also covers Codex rollouts compressed to `.jsonl.zst`, which
   stayed deferred until now. Nothing is replaced without the flag.
+- **An omp session stays indexed after omp has removed old text from it
+  (#593).** To save context, omp replaces old tool results with a placeholder
+  and writes the session file again. Since v0.12.0 every `cass index` then
+  refused the session and exited 9, and what was said afterwards was missing
+  from the archive. The archived text now stays, and the session goes on. This
+  also holds for `--reconcile-sources`, and for the long blocks that omp before
+  19.5.0 removed from other messages.
 - **A resumed Claude Code session is indexed again without a manual repair
   (#616).** Claude Code writes a new header into a session file when it resumes
   the session. Since v0.12.0 every `cass index` then refused the file and exited

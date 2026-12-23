@@ -951,6 +951,7 @@ fn consume_codex_prefix_for_test(
         conversations,
         completion,
         byte_reservation: 0,
+        history_unchecked: false,
     })?;
     tx.send(IndexMessage::Done {
         connector_name: "codex",
@@ -2817,6 +2818,7 @@ fn send_canonical_refusal_packet(
         conversations: vec![packet],
         completion,
         byte_reservation,
+        history_unchecked: false,
     })?;
     Ok(())
 }

@@ -22420,6 +22420,10 @@ fn franken_pi_family_copy_id<'a>(
         if agent_slug != "omp" {
             return Ok(scoped);
         }
+        // omp has only shortened this message in its file.
+        if shortened_rows::shows_shortened(tx, original_id, idx, &text)? {
+            continue;
+        }
         // The first different turn is stable across later appends and
         // directory renames.
         let mut digest = blake3::Hasher::new_derive_key("cass omp project fork v1");
@@ -23799,7 +23803,9 @@ impl CodexCanonicalRefusal {
 mod codex_compression;
 mod codex_recovery;
 mod masked_rows;
+mod shortened_rows;
 pub(crate) use masked_rows::MaskedRowApproval;
+pub(crate) use shortened_rows::may_be_shortened;
 
 fn source_prefix_packet(conv: &Conversation) -> bool {
     conv.metadata_json.pointer("/cass").is_some_and(|cass| {

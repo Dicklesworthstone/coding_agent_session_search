@@ -171,6 +171,176 @@ fn gh592_omp_divergent_projects_survive_repeated_index_and_append() -> anyhow::R
     Ok(())
 }
 
+/// omp replaces old tool results, and in older versions long blocks of other
+/// messages, with a placeholder and writes the session file again. cass has to
+/// keep the text it archived and go on with the session.
+#[test]
+fn gh593_text_that_omp_removed_from_a_session_stays_archived() -> anyhow::Result<()> {
+    use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
+    use coding_agent_search::storage::sqlite::SqliteStorage;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path();
+    let data = home.join("data");
+    let sessions = home.join(".omp/agent/sessions");
+    fs::create_dir_all(sessions.join("-work"))?;
+    fs::create_dir_all(&data)?;
+    let session = sessions.join("-work/2026-12-20T03-00-00_shortened593.jsonl");
+
+    let output = (0..60)
+        .map(|line| format!("walrusline{line} of the file"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let question = "read this\n```\nfencedneedle one\nfencedneedle two\n```\nplease";
+    let result = |text: &str| {
+        json!({"role":"toolResult", "toolCallId":"call", "toolName":"read",
+        "content":[{"type":"text", "text":text}], "isError":false})
+    };
+    let mut pruned = result("[Output truncated - 420 tokens]");
+    pruned["prunedAt"] = json!(1_787_195_000_000_i64);
+    let write = |hours: u64, messages: &[serde_json::Value]| -> anyhow::Result<()> {
+        let mut lines = vec![
+            json!({"type":"session", "version":3, "id":"shortened593",
+                "timestamp":"2026-12-20T03:00:00Z", "cwd":"/work"})
+            .to_string(),
+        ];
+        for (at, message) in messages.iter().enumerate() {
+            lines.push(
+                json!({"type":"message", "id":format!("entry{at}"),
+                    "timestamp":format!("2026-12-20T03:00:{:02}Z", at + 1), "message":message})
+                .to_string(),
+            );
+        }
+        fs::write(&session, lines.join("\n") + "\n")?;
+        fs::File::options()
+            .write(true)
+            .open(&session)?
+            .set_modified(SystemTime::now() - Duration::from_secs(hours * 3_600))?;
+        Ok(())
+    };
+    let run = |args: &[&str]| -> anyhow::Result<std::process::Output> {
+        Ok(Command::new(assert_cmd::cargo::cargo_bin!("cass"))
+            .env_clear()
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("CASS_IGNORE_SOURCES_CONFIG", "1")
+            .env("CASS_AUTO_REFRESH", "0")
+            .env("RUST_MIN_STACK", "134217728")
+            .current_dir(home)
+            .args(args)
+            .arg("--data-dir")
+            .arg(&data)
+            .output()?)
+    };
+    let index = |args: &[&str], code: i32| -> anyhow::Result<()> {
+        let done = run(&[&["index", "--json"], args].concat())?;
+        anyhow::ensure!(
+            done.status.code() == Some(code),
+            "index {args:?} exited {}: {}",
+            done.status,
+            String::from_utf8_lossy(&done.stdout)
+        );
+        Ok(())
+    };
+    let archived = || -> anyhow::Result<Vec<(i64, String)>> {
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))?;
+        let rows = storage.raw().query_map_collect(
+            "SELECT conversation_id, content FROM messages ORDER BY conversation_id, idx",
+            &[],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?;
+        storage.close()?;
+        Ok(rows)
+    };
+    let receipts = || -> anyhow::Result<Vec<(String, String)>> {
+        let storage = SqliteStorage::open_readonly(&data.join("agent_search.db"))?;
+        let rows = storage.raw().query_map_collect(
+            "SELECT key, value FROM meta \
+             WHERE key > 'source_ingest_v1:' AND key < 'source_ingest_v1;' ORDER BY key",
+            &[],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+        )?;
+        storage.close()?;
+        Ok(rows)
+    };
+    let finds = |word: &str| -> anyhow::Result<bool> {
+        let done = run(&["search", word, "--agent", "omp", "--robot", "--limit", "5"])?;
+        anyhow::ensure!(
+            done.status.success(),
+            "search {word} exited {}",
+            done.status
+        );
+        let payload: serde_json::Value = serde_json::from_slice(&done.stdout)?;
+        let hits = payload.get("hits").and_then(serde_json::Value::as_array);
+        Ok(!hits.context("no hits field")?.is_empty())
+    };
+
+    let user = |text: &str| json!({"role":"user", "content":text});
+    let text = json!({"type":"text", "text":"it is about walruses"});
+    let answer = json!({"role":"assistant",
+        "content":[{"type":"thinking", "thinking":"what is\notterneedle?"}, text]});
+    write(9, &[user(question), result(&output), answer])?;
+    index(&["--full"], 0)?;
+    let first = archived()?;
+    let first_receipts = receipts()?;
+    let [(id, _), (_, kept), _] = first.as_slice() else {
+        anyhow::bail!("expected three messages: {first:?}");
+    };
+    let id = *id;
+    anyhow::ensure!(*kept == output);
+
+    // omp removes both texts and the thinking, and the session goes on. Only
+    // the tool result gets a mark.
+    let mut messages = vec![
+        user("read this\n[shaken ~420 tokens]\nplease"),
+        pruned,
+        json!({"role":"assistant", "content":[text]}),
+        user("a giraffe question"),
+    ];
+    write(8, &messages)?;
+    index(&[], 0)?;
+    let mut expected = first;
+    expected.push((id, "a giraffe question".into()));
+    anyhow::ensure!(archived()? == expected, "{:?}", archived()?);
+    let taken = receipts()?;
+    anyhow::ensure!(
+        !taken.is_empty() && taken != first_receipts,
+        "the receipt follows the session the archive took: {taken:?}"
+    );
+    for word in ["walrusline7", "fencedneedle", "otterneedle", "giraffe"] {
+        anyhow::ensure!(finds(word)?, "{word} is gone");
+    }
+    index(&[], 0)?;
+    anyhow::ensure!(archived()? == expected);
+
+    // An edit that omp does not mark is a conflict. The explicit repair takes
+    // it over and still keeps what omp removed.
+    messages[2] = json!({"role":"assistant", "content":"an edited answer"});
+    write(7, &messages)?;
+    index(&[], 9)?;
+    anyhow::ensure!(archived()? == expected);
+    anyhow::ensure!(
+        receipts()? == taken,
+        "a refused edit must keep the last receipt the archive took"
+    );
+    index(&["--full", "--reconcile-sources"], 0)?;
+    expected[2].1 = "an edited answer".into();
+    anyhow::ensure!(archived()? == expected, "{:?}", archived()?);
+    for word in ["walrusline7", "fencedneedle", "edited"] {
+        anyhow::ensure!(finds(word)?, "{word} is gone after the repair");
+    }
+
+    // A moved session stays one conversation, although its texts differ.
+    fs::rename(sessions.join("-work"), sessions.join("-moved"))?;
+    index(&["--full"], 0)?;
+    anyhow::ensure!(archived()? == expected, "{:?}", archived()?);
+    Ok(())
+}
+
 #[test]
 fn gh424_deferred_omp_analytics_cli_maintenance_preserves_published_search() -> anyhow::Result<()> {
     use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};

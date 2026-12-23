@@ -129,6 +129,23 @@ fn scan_prefix_source(
         .map(str::to_owned);
     // The session ID and profile adapters operate on the restored original
     // path in the common delivery callback, just as on the strict path.
+    // omp shortens old messages in place, so the digest of the earlier ones no
+    // longer matches (GH #593). The archive gives them their text back and then
+    // compares every row, which still refuses any other edit. Until it has,
+    // the saved receipt stays: it is the last history the archive took.
+    let unchecked = provider == StablePrefixProvider::Omp
+        && stable_prefix::indexed_bytes_were_rewritten(&source.source_path)
+        && previous.as_ref().is_some_and(|previous| {
+            conversation
+                .messages
+                .iter()
+                .take(previous.message_count)
+                .any(crate::storage::sqlite::may_be_shortened)
+        });
+    let previous = previous.filter(|_| !unchecked);
+    if unchecked {
+        stable_prefix::note_unchecked_history(&source.source_path);
+    }
     let receipt = snapshot.receipt_for(Some(&conversation), previous.as_ref())?;
     conversation
         .metadata

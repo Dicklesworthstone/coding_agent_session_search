@@ -973,6 +973,7 @@ thread_local! {
     static CURRENT: RefCell<Option<(StablePrefixReceipt, bool)>> = const { RefCell::new(None) };
     static PREVIOUS: RefCell<Option<StablePrefixReceipt>> = const { RefCell::new(None) };
     static REWRITTEN: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static UNCHECKED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PARSER_VIEW: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
@@ -1107,6 +1108,18 @@ pub(crate) fn indexed_bytes_were_rewritten(path: &Path) -> bool {
     REWRITTEN.with(|rewritten| rewritten.borrow().as_deref() == Some(path))
 }
 
+/// Note that this scan of a rewritten source did not compare its earlier
+/// messages with the saved receipt. Only the archive can confirm them, so the
+/// saved receipt stays in place until the archive has taken the session.
+pub(crate) fn note_unchecked_history(path: &Path) {
+    UNCHECKED.with(|unchecked| *unchecked.borrow_mut() = Some(path.to_path_buf()));
+}
+
+/// Whether this scan of the source left its earlier messages to the archive.
+pub(crate) fn history_unchecked(path: &Path) -> bool {
+    UNCHECKED.with(|unchecked| unchecked.borrow().as_deref() == Some(path))
+}
+
 /// The host supplies the last durable observation before admission. Invalidated
 /// publication receipts retain overlap evidence; they grant no reuse authority.
 #[cfg(test)]
@@ -1137,6 +1150,7 @@ pub(crate) fn set_previous_prefix_receipt_for(
 pub(crate) fn clear_previous_prefix_receipt() {
     PREVIOUS.with(|previous| *previous.borrow_mut() = None);
     REWRITTEN.with(|rewritten| *rewritten.borrow_mut() = None);
+    UNCHECKED.with(|unchecked| *unchecked.borrow_mut() = None);
 }
 
 pub(crate) fn take_previous_prefix_receipt(path: &Path) -> Result<Option<StablePrefixReceipt>> {
@@ -1148,6 +1162,7 @@ pub(crate) fn take_previous_prefix_receipt_for(
     path: &Path,
 ) -> Result<Option<StablePrefixReceipt>> {
     let previous = PREVIOUS.with(|previous| previous.borrow_mut().take());
+    UNCHECKED.with(|unchecked| *unchecked.borrow_mut() = None);
     anyhow::ensure!(
         previous
             .as_ref()
