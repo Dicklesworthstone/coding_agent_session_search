@@ -32672,8 +32672,25 @@ fn search_lexical_self_heal_diagnosis_admitting(
             ));
         }
     };
+    if let Some(hollow) = search_hollow_index_diagnosis(index_path, db_path) {
+        return Ok((Some(hollow), None));
+    }
     let diagnosis = search_lexical_checkpoint_diagnosis(index_path, db_path)?;
     Ok((diagnosis, Some(opened)))
+}
+
+/// A damaged MANIFEST makes the engine serve the previous generation. After a
+/// build from zero that one is empty, and a search would report "nothing
+/// found" for a full archive. Readiness calls such an index hollow (GH #457).
+fn search_hollow_index_diagnosis(
+    index_path: &Path,
+    db_path: &Path,
+) -> Option<SearchLexicalSelfHealDiagnosis> {
+    crate::search::asset_state::lexical_generation_hollow_verdict(
+        crate::search::asset_state::completed_lexical_checkpoint_indexed_docs(index_path, db_path),
+        crate::search::tantivy::searchable_index_live_doc_count(index_path),
+    )
+    .map(|verdict| SearchLexicalSelfHealDiagnosis::rebuild(verdict.reason()))
 }
 
 /// The part of [`search_lexical_self_heal_diagnosis`] after the index
@@ -33120,6 +33137,9 @@ fn search_lexical_read_only_diagnosis(
         return Ok(Some(SearchLexicalSelfHealDiagnosis::rebuild(format!(
             "lexical artifact contract is unusable: {err:#}"
         ))));
+    }
+    if let Some(hollow) = search_hollow_index_diagnosis(index_path, db_path) {
+        return Ok(Some(hollow));
     }
 
     let checkpoint =
@@ -35310,6 +35330,101 @@ mod search_lexical_self_heal_tests {
             )
             .expect("query rebuilt index");
         assert_eq!(hits.len(), 1);
+    }
+
+    /// An empty MANIFEST makes the engine serve the previous generation. After
+    /// a build from zero that generation holds nothing.
+    #[test]
+    fn search_self_heal_rebuilds_a_generation_that_lost_its_documents() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let heal = || {
+            ensure_lexical_assets_for_search(
+                data_dir,
+                &db_path,
+                &index_path,
+                None,
+                Instant::now(),
+                false,
+                false,
+            )
+            .expect("self-heal")
+        };
+        assert_eq!(heal().indexed_docs, Some(1));
+
+        std::fs::write(index_path.join("MANIFEST"), b"").expect("damage the MANIFEST");
+        assert_eq!(
+            crate::search::tantivy::searchable_index_live_doc_count(&index_path),
+            Some(0),
+            "the previous generation must be readable and empty"
+        );
+        let refused = inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
+            .map(|(verdict, _)| verdict)
+            .expect_err("--no-maintenance must not search an empty generation");
+        assert_eq!(refused.kind, "maintenance-required");
+
+        let repair = heal();
+        assert_eq!(repair.action, "rebuilt-from-canonical-db");
+        assert_eq!(repair.indexed_docs, Some(1));
+        assert!(
+            repair
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("HOLLOW")),
+            "{repair:?}"
+        );
+        let client = SearchClient::open(&index_path, Some(&db_path))
+            .expect("open search client")
+            .expect("repaired index should open");
+        let hits = client
+            .search(
+                "autohealneedle",
+                SearchFilters::default(),
+                5,
+                0,
+                FieldMask::FULL,
+            )
+            .expect("query rebuilt index");
+        assert_eq!(hits.len(), 1);
+    }
+
+    /// The same damage after a small later commit loses only that commit. The
+    /// previous generation still serves what the checkpoint certified.
+    #[test]
+    fn search_self_heal_keeps_a_previous_generation_that_is_still_full() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path();
+        let db_path = seed_canonical_search_db(data_dir);
+        let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+        let heal = || {
+            ensure_lexical_assets_for_search(
+                data_dir,
+                &db_path,
+                &index_path,
+                None,
+                Instant::now(),
+                false,
+                false,
+            )
+            .expect("self-heal")
+        };
+        assert_eq!(heal().indexed_docs, Some(1));
+        build_standalone_lexical_index_without_checkpoint(data_dir, "a later commit");
+        let live = || crate::search::tantivy::searchable_index_live_doc_count(&index_path);
+        assert_eq!(live(), Some(2));
+
+        std::fs::write(index_path.join("MANIFEST"), b"").expect("damage the MANIFEST");
+        assert_eq!(live(), Some(1));
+        let (strict, _) =
+            inspect_lexical_assets_for_search_read_only(data_dir, &db_path, &index_path)
+                .expect("--no-maintenance may search this generation");
+        assert_eq!(strict.action, "no-maintenance-searching-existing-index");
+
+        let deferred = heal();
+        assert_eq!(deferred.action, "deferred-repair-searching-existing-index");
+        assert_eq!(live(), Some(1), "search must leave this generation alone");
     }
 
     #[test]

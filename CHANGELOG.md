@@ -340,6 +340,11 @@ gives the test evidence recorded at the release commit.
 
 ### Search and indexing correctness
 
+- **A damaged index no longer answers "0 hits" for a full archive.** When the
+  lexical `MANIFEST` was unreadable, `cass search` used the previous
+  generation. After a rebuild from zero that one is empty, so the search
+  succeeded and found nothing until the background refresh had repaired it.
+  Search now applies the check `cass health` already had, and rebuilds first.
 - **`CASS_PARALLEL_SEARCH` now controls the vector search.** The variable was
   documented and shown by `cass health`, but no search read it. `0` keeps every
   exact vector scan on one thread. `CASS_SIMD_DOT` and `CASS_F16_PRECONVERT`

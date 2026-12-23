@@ -208,11 +208,16 @@ fn gh457_hollow_generation_fails_readiness_and_the_next_index_run_rebuilds_it() 
         checkpoint_completed(&index_path),
         "the rebuild checkpoint must still certify the (now hollow) generation"
     );
-    assert_eq!(
-        lexical_matches(home, &data_dir),
-        0,
-        "the hollow generation answers the probe with nothing"
+    // A search would rebuild the index before it answers. One that may not
+    // repair anything has to refuse, not report that nothing was found.
+    let (answered, refusal, _) = run(
+        cass(home)
+            .args(["search", PROBE, "--json", "--mode", "lexical"])
+            .args(["--no-maintenance", "--data-dir"])
+            .arg(&data_dir),
+        "cass search --no-maintenance",
     );
+    assert!(!answered, "no answer from a hollow index: {refusal}");
 
     // status: its own status, the served count, the checkpoint still
     // matching — the silent-healthy shape is now named.
