@@ -53,6 +53,21 @@ fn isolated_health_json(test_home: Arc<tempfile::TempDir>) -> String {
 /// Scrub dynamic values. Mirrors the union of scrubs used by
 /// tests/golden_robot_json.rs::scrub_robot_json. Kept local so this test
 /// file is independent of the robot-json file's private helpers.
+/// The governor reports its memory sample only after its sampler has run, so
+/// one of several readings at the same moment may lack it.
+fn scrub_memory_sample(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key("recent_decisions") && map.contains_key("calibration") {
+                map.insert("memory".to_string(), json!("[LIVE_SAMPLE]"));
+            }
+            map.values_mut().for_each(scrub_memory_sample);
+        }
+        Value::Array(values) => values.iter_mut().for_each(scrub_memory_sample),
+        _ => {}
+    }
+}
+
 fn sort_example_paths(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -200,6 +215,7 @@ fn scrub(input: &str, test_home: &Path) -> String {
         .to_string();
     if let Ok(mut parsed) = serde_json::from_str::<Value>(&out) {
         sort_example_paths(&mut parsed);
+        scrub_memory_sample(&mut parsed);
         if let Ok(canonical) = serde_json::to_string_pretty(&parsed) {
             out = canonical;
         }
