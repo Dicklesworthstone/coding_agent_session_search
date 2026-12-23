@@ -9,6 +9,7 @@ use super::{
     FsSearchFilter, FsVectorIndex, SemanticDocId, SemanticIndexArtifact, VectorSearchResult,
     parse_semantic_doc_id,
 };
+use crate::search::runtime_optimizations::parallel_search_enabled;
 use anyhow::{Result, anyhow, ensure};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -202,7 +203,7 @@ pub(super) fn try_collect_exact_messages(
         let rows = index.record_count();
         let workers = if rows < 2 * MIN_ROWS_PER_WORKER
             || limit > MAX_PARALLEL_SELECTION_KEYS / 2
-            || !frankensearch::index::SearchParams::default().parallel_enabled
+            || !parallel_search_enabled()
         {
             1
         } else {

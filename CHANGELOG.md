@@ -340,6 +340,11 @@ gives the test evidence recorded at the release commit.
 
 ### Search and indexing correctness
 
+- **`CASS_PARALLEL_SEARCH` now controls the vector search.** The variable was
+  documented and shown by `cass health`, but no search read it. `0` keeps every
+  exact vector scan on one thread. `CASS_SIMD_DOT` and `CASS_F16_PRECONVERT`
+  have nothing left to switch: health now reports what the search does and
+  warns when one of them asks for something else.
 - **Cyrillic and other Unicode words are searchable (#586).** The ASCII/CJK
   tokenizer discarded Cyrillic and split Greek, Arabic, Hebrew and accented
   Latin words into fragments. With the pinned Frankensearch Unicode backport

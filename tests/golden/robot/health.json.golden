@@ -373,7 +373,7 @@
   "runtime_optimizations": {
     "simd_dot": true,
     "parallel_search": true,
-    "preconvert_f16": true,
+    "preconvert_f16": false,
     "config_source": "default"
   },
   "state": {

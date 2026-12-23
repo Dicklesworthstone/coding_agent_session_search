@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# waijq_f16_preconvert_e2e.sh — exercise CASS_F16_PRECONVERT env-toggle.
+# waijq_f16_preconvert_e2e.sh — CASS_F16_PRECONVERT has no effect, and cass says so.
 #
-# Per coding_agent_session_search-waijq. The runtime_optimizations infrastructure
-# (shared with yvv7r) caches the env value; this script verifies the surface
-# updates correctly under each env-var combination.
+# The search engine reads half-precision vectors as they are stored. Whatever the
+# variable holds, cass health must report preconvert_f16=false.
 
 set -euo pipefail
 
@@ -77,24 +76,14 @@ scenario() {
     fi
     rm -rf "$data_dir"
     local got
-    got="$(echo "$out" | jq -r '.runtime_optimizations.preconvert_f16 // "missing"')"
+    got="$(echo "$out" | jq -r '.runtime_optimizations.preconvert_f16 | tostring')"
     expect_value "scenario=$name CASS_F16_PRECONVERT=$env_value" "$got" "$expected"
 }
 
-# Default (unset) → enabled.
-scenario "default_unset" "__UNSET__" "true"
-# Explicit truthy.
-scenario "explicit_1" "1" "true"
-scenario "explicit_true" "true" "true"
-scenario "explicit_yes" "yes" "true"
-scenario "explicit_on" "ON" "true"
-# Explicit falsy.
-scenario "explicit_0" "0" "false"
-scenario "explicit_false" "false" "false"
-scenario "explicit_no" "no" "false"
-scenario "explicit_off" "OFF" "false"
-# Invalid value → defaults to enabled.
-scenario "invalid_banana" "banana" "true"
+scenario "default_unset" "__UNSET__" "false"
+scenario "asked_on" "1" "false"
+scenario "asked_off" "0" "false"
+scenario "invalid_banana" "banana" "false"
 
 echo ""
 echo "[waijq_e2e] SUMMARY: PASS=$PASS FAIL=$FAIL"

@@ -1,12 +1,8 @@
-//! Tests for the runtime-optimization toggle infrastructure.
+//! `cass health --json` reports what the vector search does, and names the
+//! switches that ask for something it does not do.
 //!
-//! Per `coding_agent_session_search-yvv7r` (CASS_SIMD_DOT, CASS_PARALLEL_SEARCH)
-//! and `coding_agent_session_search-waijq` (CASS_F16_PRECONVERT).
-//!
-//! These tests deliberately use `assert_cmd` to spawn fresh cass processes,
-//! because the env vars are read once and cached in OnceLock — re-reading
-//! within a single test process would not exercise the env-driven path.
-//! Each scenario gets a fresh process so the OnceLock starts empty.
+//! These tests spawn fresh cass processes, because the variables are read once
+//! per process.
 
 use assert_cmd::Command;
 use serial_test::serial;
@@ -28,6 +24,14 @@ fn fresh_data_dir(label: &str) -> PathBuf {
 fn cass_health_with_env(data_dir: &PathBuf, env_pairs: &[(&str, &str)]) -> serde_json::Value {
     let mut cmd = Command::cargo_bin("cass").expect("cass binary built");
     cmd.arg("health").arg("--json");
+    for name in [
+        "CASS_SIMD_DOT",
+        "CASS_PARALLEL_SEARCH",
+        "CASS_F16_PRECONVERT",
+        "FRANKENSEARCH_PARALLEL_SEARCH",
+    ] {
+        cmd.env_remove(name);
+    }
     cmd.env("CASS_DATA_DIR", data_dir);
     for (k, v) in env_pairs {
         cmd.env(k, v);
@@ -46,116 +50,107 @@ fn cass_health_with_env(data_dir: &PathBuf, env_pairs: &[(&str, &str)]) -> serde
     })
 }
 
-#[test]
-#[serial]
-fn health_surface_exposes_runtime_optimizations_with_default_values() {
-    tracing::info!(target: "yvv7r_test", scenario = "default_no_env");
-    let dir = fresh_data_dir("default");
-    let val = cass_health_with_env(&dir, &[]);
-    let opts = val.get("runtime_optimizations").unwrap_or_else(|| {
-        panic!("cass health --json must include runtime_optimizations; full payload was: {val}")
-    });
-    assert_eq!(opts.get("simd_dot").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(
-        opts.get("parallel_search").and_then(|v| v.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        opts.get("preconvert_f16").and_then(|v| v.as_bool()),
-        Some(true)
-    );
-    assert_eq!(
-        opts.get("config_source").and_then(|v| v.as_str()),
-        Some("default")
-    );
+fn switches(simd_dot: bool, parallel: bool, preconvert: bool, source: &str) -> serde_json::Value {
+    serde_json::json!({
+        "simd_dot": simd_dot,
+        "parallel_search": parallel,
+        "preconvert_f16": preconvert,
+        "config_source": source,
+    })
+}
+
+/// The warnings that name a switch. A fresh directory may add others.
+fn switch_warnings(health: &serde_json::Value) -> Vec<&str> {
+    health["warnings"]
+        .as_array()
+        .expect("health must list its warnings")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .filter(|warning| warning.starts_with("CASS_"))
+        .collect()
 }
 
 #[test]
 #[serial]
-fn health_surface_reports_cass_simd_dot_disabled_when_env_zero() {
-    tracing::info!(target: "yvv7r_test", scenario = "simd_dot_off");
-    let dir = fresh_data_dir("simd0");
-    let val = cass_health_with_env(&dir, &[("CASS_SIMD_DOT", "0")]);
-    let opts = val
-        .get("runtime_optimizations")
-        .expect("runtime_optimizations must be present");
-    assert_eq!(opts.get("simd_dot").and_then(|v| v.as_bool()), Some(false));
+fn health_reports_the_search_as_it_is_without_any_switch() {
+    let health = cass_health_with_env(&fresh_data_dir("default"), &[]);
     assert_eq!(
-        opts.get("config_source").and_then(|v| v.as_str()),
-        Some("env")
+        health["runtime_optimizations"],
+        switches(true, true, false, "default")
     );
+    assert!(switch_warnings(&health).is_empty());
 }
 
 #[test]
 #[serial]
-fn health_surface_reports_cass_parallel_search_disabled_when_env_zero() {
-    tracing::info!(target: "yvv7r_test", scenario = "parallel_off");
-    let dir = fresh_data_dir("par0");
-    let val = cass_health_with_env(&dir, &[("CASS_PARALLEL_SEARCH", "0")]);
-    let opts = val
-        .get("runtime_optimizations")
-        .expect("runtime_optimizations must be present");
-    assert_eq!(
-        opts.get("parallel_search").and_then(|v| v.as_bool()),
-        Some(false)
-    );
+fn cass_parallel_search_turns_parallel_scans_off_and_wins_over_the_engine_variable() {
+    let dir = fresh_data_dir("parallel");
+    for (env, parallel) in [
+        (vec![("CASS_PARALLEL_SEARCH", "0")], false),
+        (vec![("FRANKENSEARCH_PARALLEL_SEARCH", "0")], false),
+        (
+            vec![
+                ("CASS_PARALLEL_SEARCH", "on"),
+                ("FRANKENSEARCH_PARALLEL_SEARCH", "0"),
+            ],
+            true,
+        ),
+        (
+            vec![
+                ("CASS_PARALLEL_SEARCH", "No"),
+                ("FRANKENSEARCH_PARALLEL_SEARCH", "1"),
+            ],
+            false,
+        ),
+    ] {
+        let health = cass_health_with_env(&dir, &env);
+        assert_eq!(
+            health["runtime_optimizations"],
+            switches(true, parallel, false, "env"),
+            "{env:?}"
+        );
+        assert!(switch_warnings(&health).is_empty(), "{env:?}");
+    }
 }
 
+/// These two were reported as switched although nothing had changed.
 #[test]
 #[serial]
-fn health_surface_reports_cass_f16_preconvert_disabled_when_env_zero() {
-    tracing::info!(target: "yvv7r_test", scenario = "preconvert_off");
-    let dir = fresh_data_dir("pre0");
-    let val = cass_health_with_env(&dir, &[("CASS_F16_PRECONVERT", "0")]);
-    let opts = val
-        .get("runtime_optimizations")
-        .expect("runtime_optimizations must be present");
-    assert_eq!(
-        opts.get("preconvert_f16").and_then(|v| v.as_bool()),
-        Some(false)
-    );
-}
-
-#[test]
-#[serial]
-fn health_surface_handles_invalid_env_value_as_default() {
-    tracing::info!(target: "yvv7r_test", scenario = "invalid_value_falls_back");
-    let dir = fresh_data_dir("inv");
-    let val = cass_health_with_env(&dir, &[("CASS_SIMD_DOT", "banana")]);
-    let opts = val
-        .get("runtime_optimizations")
-        .expect("runtime_optimizations must be present");
-    // Unrecognized value should fall back to default (true) per the contract.
-    assert_eq!(opts.get("simd_dot").and_then(|v| v.as_bool()), Some(true));
-}
-
-#[test]
-#[serial]
-fn health_surface_combined_env_disables_multiple() {
-    tracing::info!(target: "yvv7r_test", scenario = "combined_disable");
-    let dir = fresh_data_dir("comb");
-    let val = cass_health_with_env(
+fn switches_without_effect_are_reported_as_such() {
+    let dir = fresh_data_dir("no-effect");
+    let health = cass_health_with_env(
         &dir,
-        &[
-            ("CASS_SIMD_DOT", "off"),
-            ("CASS_PARALLEL_SEARCH", "no"),
-            ("CASS_F16_PRECONVERT", "0"),
-        ],
-    );
-    let opts = val
-        .get("runtime_optimizations")
-        .expect("runtime_optimizations must be present");
-    assert_eq!(opts.get("simd_dot").and_then(|v| v.as_bool()), Some(false));
-    assert_eq!(
-        opts.get("parallel_search").and_then(|v| v.as_bool()),
-        Some(false)
+        &[("CASS_SIMD_DOT", "off"), ("CASS_F16_PRECONVERT", "1")],
     );
     assert_eq!(
-        opts.get("preconvert_f16").and_then(|v| v.as_bool()),
-        Some(false)
+        health["runtime_optimizations"],
+        switches(true, true, false, "default")
+    );
+    let warnings = switch_warnings(&health);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].starts_with("CASS_SIMD_DOT has no effect"));
+    assert!(warnings[1].starts_with("CASS_F16_PRECONVERT has no effect"));
+
+    // Asking for what happens anyway needs no warning.
+    let health = cass_health_with_env(
+        &dir,
+        &[("CASS_SIMD_DOT", "1"), ("CASS_F16_PRECONVERT", "0")],
+    );
+    assert!(switch_warnings(&health).is_empty());
+}
+
+#[test]
+#[serial]
+fn an_unknown_value_is_ignored_and_named() {
+    let health = cass_health_with_env(
+        &fresh_data_dir("unknown"),
+        &[("CASS_PARALLEL_SEARCH", "banana")],
     );
     assert_eq!(
-        opts.get("config_source").and_then(|v| v.as_str()),
-        Some("env")
+        health["runtime_optimizations"],
+        switches(true, true, false, "default")
     );
+    let warnings = switch_warnings(&health);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("CASS_PARALLEL_SEARCH has an unknown value"));
 }

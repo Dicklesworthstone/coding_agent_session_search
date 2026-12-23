@@ -72,6 +72,7 @@ use crate::franken_sync::compat::{ParamValue, RowExt, param_slice_to_values};
 #[cfg(test)]
 use crate::franken_sync::params;
 use crate::search::privacy::PrivacySnapshot;
+use crate::search::runtime_optimizations::{parallel_search_enabled, vector_search_params};
 use crate::storage::sqlite::keyed_rows::{
     DimensionColumns, Dimensions, dimension_text, integer, rows_by_id,
 };
@@ -6289,7 +6290,12 @@ impl SearchClient {
                         ceiling,
                     };
                     let hits = index
-                        .search_top_k(embedding, window.min(physical_count), Some(&filter))
+                        .search_top_k_with_params(
+                            embedding,
+                            window.min(physical_count),
+                            Some(&filter),
+                            vector_search_params(),
+                        )
                         .map_err(|error| anyhow!("exact semantic refill failed: {error}"))?;
                     hits.into_iter()
                         .map(|hit| {
@@ -6366,7 +6372,12 @@ impl SearchClient {
                 .saturating_add(index.wal_record_count());
             let candidate_limit = Self::semantic_exact_candidate_limit(fetch_limit, record_count);
             let fs_hits = index
-                .search_top_k(embedding, candidate_limit, fs_filter)
+                .search_top_k_with_params(
+                    embedding,
+                    candidate_limit,
+                    fs_filter,
+                    vector_search_params(),
+                )
                 .map_err(|err| anyhow!("frankensearch semantic search failed: {err}"))?;
             let mut best_by_message = HashMap::with_capacity(fs_hits.len());
             for hit in &fs_hits {
@@ -6417,7 +6428,7 @@ impl SearchClient {
                 continue;
             }
             let fs_hits = index
-                .search_top_k(embedding, shard_limit, fs_filter)
+                .search_top_k_with_params(embedding, shard_limit, fs_filter, vector_search_params())
                 .map_err(|err| anyhow!("frankensearch sharded semantic search failed: {err}"))?;
             if shard_limit < shard_record_count
                 && let Some(last_hit) = fs_hits.last()
@@ -7569,6 +7580,12 @@ impl SearchClient {
 
         if let Some(quality_embedder) = progressive_context.quality_embedder.as_ref() {
             searcher = searcher.with_quality_embedder(Arc::clone(quality_embedder));
+        }
+
+        // Explicit parameters also rule out a native graph for the fast phase.
+        // Pass them only where they change something.
+        if !parallel_search_enabled() {
+            searcher = searcher.with_search_params(vector_search_params());
         }
 
         if matches!(mode, SearchMode::Hybrid) {

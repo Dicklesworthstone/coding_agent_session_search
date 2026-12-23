@@ -94778,6 +94778,7 @@ fn run_health(
     if let Some(warning) = &raw_mirror_warning {
         warnings.push(warning.clone());
     }
+    warnings.extend_from_slice(crate::search::runtime_optimizations::switch_warnings());
 
     let db_degraded = db_exists && !db_opened;
     let db_read_only_directory = state_db_read_only_directory(&state);
@@ -95052,11 +95053,9 @@ fn run_health(
             .unwrap_or(serde_json::Value::Null),
             "responsiveness": responsiveness,
             "parallel_wal_shadow": parallel_wal_shadow,
-            // [coding_agent_session_search-yvv7r + waijq] Runtime optimization
-            // toggles. Operators can confirm env-var flips (CASS_SIMD_DOT,
-            // CASS_PARALLEL_SEARCH, CASS_F16_PRECONVERT) took effect by
-            // reading this object. config_source = "env" means at least one
-            // toggle is driven by an env var; "default" means none.
+            // What the vector search does in this process, not what the
+            // environment asked for. `config_source` belongs to
+            // `parallel_search`, the one value that can be switched.
             "runtime_optimizations": crate::search::runtime_optimizations::RuntimeOptimizationsSnapshot::current().to_json_value(),
             "state": state
         });

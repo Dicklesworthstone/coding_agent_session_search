@@ -185,7 +185,7 @@ through their own path and are not governed by this setting.
 | `CASS_CACHE_SHARD_CAP` | 256 | Max entries per cache shard |
 | `CASS_CACHE_TOTAL_CAP` | 2048 | Total cache entry limit |
 | `CASS_CACHE_BYTE_CAP` | available memory / 128, clamped to 64 MiB–2 GiB | Total cache byte limit; `0` disables the byte guard |
-| `CASS_PARALLEL_SEARCH` | `true` | Boolean: parallel vector search on or off |
+| `CASS_PARALLEL_SEARCH` | `true` | Boolean, read once at start: may an exact vector scan use several threads |
 | `CASS_WARM_DEBOUNCE_MS` | 120 | Debounce for warm worker |
 | `CASS_SEMANTIC_EMBEDDER` | auto | Force hash/ml embedder |
 | `CASS_STREAMING_INDEX` | true | Enable streaming indexer |

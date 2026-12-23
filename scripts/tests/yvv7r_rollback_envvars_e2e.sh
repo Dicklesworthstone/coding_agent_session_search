@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# yvv7r_rollback_envvars_e2e.sh — exercise rollback env vars via cass health.
+# yvv7r_rollback_envvars_e2e.sh — vector search switches as cass health shows them.
 #
 # Per coding_agent_session_search-yvv7r. Runs `cass health --json` under each
 # combination of (CASS_SIMD_DOT, CASS_PARALLEL_SEARCH, CASS_F16_PRECONVERT)
-# bool flags and asserts the runtime_optimizations field reflects the env-var
-# state. Also exercises invalid values to confirm the default-with-warn path.
+# and asserts that runtime_optimizations shows what the search does. Only
+# CASS_PARALLEL_SEARCH switches anything; the other two are constants.
 #
 # Output: structured one-line-per-scenario log + a final summary.
 
@@ -72,9 +72,9 @@ scenario() {
         return 1
     fi
     local simd parallel preconvert source
-    simd="$(echo "$out" | jq -r '.runtime_optimizations.simd_dot // "missing"')"
-    parallel="$(echo "$out" | jq -r '.runtime_optimizations.parallel_search // "missing"')"
-    preconvert="$(echo "$out" | jq -r '.runtime_optimizations.preconvert_f16 // "missing"')"
+    simd="$(echo "$out" | jq -r '.runtime_optimizations.simd_dot | tostring')"
+    parallel="$(echo "$out" | jq -r '.runtime_optimizations.parallel_search | tostring')"
+    preconvert="$(echo "$out" | jq -r '.runtime_optimizations.preconvert_f16 | tostring')"
     source="$(echo "$out" | jq -r '.runtime_optimizations.config_source // "missing"')"
     echo "[yvv7r_e2e] scenario=$name env=${env_pairs[*]} simd=$simd parallel=$parallel preconvert=$preconvert source=$source"
     # Caller asserts via grep over the log.
@@ -95,25 +95,22 @@ expect_grep() {
 }
 
 scenario "default_no_env"
-expect_grep "default scenario simd=true" "scenario=default_no_env env=  *simd=true parallel=true preconvert=true source=default"
+expect_grep "defaults" "scenario=default_no_env env= simd=true parallel=true preconvert=false source=default"
 
 scenario "simd_off" "CASS_SIMD_DOT=0"
-expect_grep "simd_off shows simd=false" "scenario=simd_off .*simd=false .*source=env"
+expect_grep "CASS_SIMD_DOT changes nothing" "scenario=simd_off .*simd=true parallel=true preconvert=false source=default"
 
 scenario "parallel_off" "CASS_PARALLEL_SEARCH=false"
-expect_grep "parallel_off shows parallel=false" "scenario=parallel_off .*parallel=false .*source=env"
+expect_grep "CASS_PARALLEL_SEARCH turns parallel scans off" "scenario=parallel_off .*simd=true parallel=false preconvert=false source=env"
 
-scenario "preconvert_off" "CASS_F16_PRECONVERT=no"
-expect_grep "preconvert_off shows preconvert=false" "scenario=preconvert_off .*preconvert=false .*source=env"
+scenario "preconvert_on" "CASS_F16_PRECONVERT=yes"
+expect_grep "CASS_F16_PRECONVERT changes nothing" "scenario=preconvert_on .*simd=true parallel=true preconvert=false source=default"
 
-scenario "all_off" "CASS_SIMD_DOT=0" "CASS_PARALLEL_SEARCH=off" "CASS_F16_PRECONVERT=no"
-expect_grep "all_off shows all three false" "scenario=all_off .*simd=false parallel=false preconvert=false source=env"
+scenario "invalid_value" "CASS_PARALLEL_SEARCH=banana"
+expect_grep "an unknown value is ignored" "scenario=invalid_value .*parallel=true .*source=default"
 
-scenario "invalid_value_defaults" "CASS_SIMD_DOT=banana"
-expect_grep "invalid value falls back to enabled" "scenario=invalid_value_defaults .*simd=true"
-
-scenario "case_insensitive" "CASS_SIMD_DOT=OFF" "CASS_PARALLEL_SEARCH=YES"
-expect_grep "case-insensitive parses correctly" "scenario=case_insensitive .*simd=false parallel=true"
+scenario "case_insensitive" "CASS_PARALLEL_SEARCH=OFF"
+expect_grep "values are read in any case" "scenario=case_insensitive .*parallel=false .*source=env"
 
 echo ""
 echo "[yvv7r_e2e] SUMMARY: PASS=$PASS FAIL=$FAIL"

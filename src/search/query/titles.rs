@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::search::privacy::{PrivacyError, PrivacySnapshot, state_path_for_database};
+use crate::search::runtime_optimizations::vector_search_params;
 use crate::search::title_fusion::{
     ConversationScore, TitleCoverage, TitleSearchConfig, TitleSearchMetadata, fuse_title_body,
 };
@@ -706,10 +707,11 @@ impl SearchClient {
                         admission.by_conversation.len() > config.title_candidates;
                     let started = Instant::now();
                     for shard in index.artifacts() {
-                        for hit in shard.search_top_k(
+                        for hit in shard.search_top_k_with_params(
                             &embedding.vector,
                             config.title_candidates,
                             Some(&admission),
+                            vector_search_params(),
                         )? {
                             let identity = TitleDocId::parse(&hit.doc_id)
                                 .context("invalid admitted title result")?;

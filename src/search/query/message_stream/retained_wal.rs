@@ -9,6 +9,7 @@ use super::{
     FsSearchFilter, FsVectorIndex, Selection, SemanticIndexArtifact, VectorSearchResult, Winner,
     parse_semantic_doc_id,
 };
+use crate::search::runtime_optimizations::parallel_search_enabled;
 use anyhow::{Context, Result, ensure};
 use frankensearch::index::{
     Quantization, dot_product_f16_bytes_f32, dot_product_f32_bytes_f32, dot_product_f32_f32,
@@ -164,7 +165,7 @@ fn scan_range(
 /// Selection is O(k) plus at most 65,536 parallel partial winners. Borrowed
 /// shadow references are shared within a shard and dropped before the next.
 /// Each worker retains at most one decoded vector plus its wire representation,
-/// never an entire decoded slab. Small cohorts and the backend parallel opt-out
+/// never an entire decoded slab. Small cohorts and `CASS_PARALLEL_SEARCH=0`
 /// remain serial; fan-out is capped at eight and by the active Rayon pool.
 /// This does not bound the pre-existing WAL/index owner or process RSS.
 pub(super) fn collect(
@@ -197,7 +198,7 @@ pub(super) fn collect(
         // The same worker/aggregate-candidate ceilings as the optimized lane
         // apply here. All workers borrow ONE shadow index, not one WAL copy each.
         let rows = index.record_count();
-        let workers = if frankensearch::index::SearchParams::default().parallel_enabled {
+        let workers = if parallel_search_enabled() {
             super::worker_count(rows, limit, rayon::current_num_threads())
         } else {
             1
