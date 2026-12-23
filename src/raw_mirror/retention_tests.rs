@@ -508,6 +508,48 @@ fn legacy_whole_blob_prefix_can_retire_without_a_format_migration() {
 }
 
 #[test]
+fn a_rewritten_file_retires_only_captures_its_successor_contains() {
+    let fixture = Fixture::new();
+    let capture = |contents: &[u8], time| {
+        fs::write(&fixture.source, contents).unwrap();
+        let record = capture_rewritten(
+            RawMirrorCaptureInput {
+                data_dir: &fixture.data,
+                provider: "craft_agent",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &fixture.source,
+                db_links: &[],
+            },
+            RawMirrorRetentionPolicy {
+                max_bytes: 32 * 1024 * 1024,
+                min_free_bytes: 0,
+            },
+        )
+        .unwrap();
+        fixture.edit(&record, |manifest| manifest.captured_at_ms = time);
+        assert_eq!(record.storage_kind, RAW_MIRROR_CONTENT_CHUNKS_KIND);
+        record
+    };
+    let log = |header: &str, messages: &[u8]| [header.as_bytes(), messages].concat();
+    let messages = varied_transcript(0, 700 * 1024);
+    // The first save changes the header line later; the second only grows.
+    let replaced = capture(&log("{\"saves\":9}\n", &messages), 1);
+    let grown = capture(&log("{\"saves\":10}\n", &messages), 2);
+    let mut longer = messages.clone();
+    for (round, time) in [(1, 3), (2, 4)] {
+        longer.extend(varied_transcript(round, 90 * 1024));
+        capture(&log("{\"saves\":10}\n", &longer), time);
+    }
+    let report = maintain(&fixture.data, &fixture.policy(), 1000).unwrap();
+    assert_eq!(report.retired_manifests, 1);
+    assert!(!fixture.exists(&grown));
+    assert!(fixture.exists(&replaced));
+    assert_eq!(fixture.bytes(&replaced), log("{\"saves\":9}\n", &messages));
+}
+
+#[test]
 fn gh538_retention_prefix_comparison_observes_cancellation_between_bounded_reads() {
     let fixture = Fixture::new();
     let original = transcript(0, 192 * 1024);

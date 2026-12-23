@@ -651,6 +651,8 @@ fn stage_source_chunk(
 struct CaptureSource<'a> {
     metadata: &'a fs::Metadata,
     prefix: Option<&'a crate::connectors::codex::StablePrefixReceipt>,
+    /// Cut chunks by content; the chunk size is then their upper limit.
+    rewritten: bool,
 }
 
 fn prepare_bounded(
@@ -666,7 +668,11 @@ fn prepare_bounded(
         chunk_size > 0 && chunk_size <= crate::raw_mirror::codec::MAX_DECODED_CHUNK_BYTES,
         "raw-mirror chunk size exceeds the bounded codec policy"
     );
-    let CaptureSource { metadata, prefix } = source;
+    let CaptureSource {
+        metadata,
+        prefix,
+        rewritten,
+    } = source;
     let source_bytes = prefix.map_or(metadata.len(), |receipt| receipt.committed_bytes);
     let chunked = source_bytes >= threshold;
     let count = source_bytes.div_ceil(chunk_size as u64);
@@ -694,39 +700,44 @@ fn prepare_bounded(
         usize::try_from(source_bytes).context("raw-mirror source does not fit memory")?
     };
     let mut buffer = vec![0_u8; buffer_size];
+    let mut buffered = 0_usize;
     let mut remaining = source_bytes;
     let mut hasher = blake3::Hasher::new();
     let mut seen = HashSet::new();
     let mut files = Vec::new();
     let mut chunks = Vec::new();
     loop {
-        let length = remaining.min(buffer_size as u64) as usize;
-        raw_mirror_io("read_source_chunk", input.source_path, || {
-            snapshot.read_exact(&mut buffer[..length])
-        })?;
-        hasher.update(&buffer[..length]);
+        let length = remaining.min((buffer_size - buffered) as u64) as usize;
+        if length > 0 || buffered == 0 {
+            raw_mirror_io("read_source_chunk", input.source_path, || {
+                snapshot.read_exact(&mut buffer[buffered..buffered + length])
+            })?;
+        }
+        remaining -= length as u64;
+        buffered += length;
+        let cut = if chunked && rewritten {
+            crate::raw_mirror::content_cut::next_chunk(&buffer[..buffered], chunk_size)
+        } else {
+            buffered
+        };
+        hasher.update(&buffer[..cut]);
         chunks.push(if chunked {
             stage_source_chunk(
                 root,
                 staging,
                 budget,
-                &buffer[..length],
+                &buffer[..cut],
                 &reusable,
                 &mut seen,
                 &mut files,
             )?
         } else {
-            stage_blob(
-                root,
-                staging,
-                budget,
-                &buffer[..length],
-                &mut seen,
-                &mut files,
-            )?
+            stage_blob(root, staging, budget, &buffer[..cut], &mut seen, &mut files)?
         });
-        remaining -= length as u64;
-        if remaining == 0 {
+        // Bytes after a content cut start the next chunk.
+        buffer.copy_within(cut..buffered, 0);
+        buffered -= cut;
+        if remaining == 0 && buffered == 0 {
             break;
         }
     }
@@ -749,7 +760,12 @@ fn prepare_bounded(
     }
     let (reference, content_storage) = if chunked {
         let storage = RawMirrorContentStorage {
-            kind: RAW_MIRROR_FIXED_CHUNKS_V2_KIND.to_string(),
+            kind: if rewritten {
+                RAW_MIRROR_CONTENT_CHUNKS_KIND
+            } else {
+                RAW_MIRROR_FIXED_CHUNKS_V2_KIND
+            }
+            .to_string(),
             content_hash_algorithm: RAW_MIRROR_HASH_ALGORITHM.to_string(),
             content_blake3: content_hash.clone(),
             content_size_bytes: source_bytes,
@@ -840,6 +856,7 @@ pub(super) fn prepare_for_test(
         CaptureSource {
             metadata,
             prefix: None,
+            rewritten: false,
         },
         threshold,
         chunk_size,
@@ -905,7 +922,17 @@ pub(crate) fn capture(
     chunk_size: usize,
     policy: RawMirrorRetentionPolicy,
 ) -> Result<RawMirrorCaptureRecord> {
-    capture_with_prefix(input, threshold, chunk_size, policy, None)
+    capture_with_prefix(input, threshold, chunk_size, policy, None, false)
+}
+
+/// Capture a file that its agent rewrites on every save. A capture shares the
+/// parts that did not change with the previous ones, wherever they moved.
+pub(crate) fn capture_rewritten(
+    input: RawMirrorCaptureInput<'_>,
+    policy: RawMirrorRetentionPolicy,
+) -> Result<RawMirrorCaptureRecord> {
+    let limit = crate::raw_mirror::content_cut::max_chunk_bytes(0);
+    capture_with_prefix(input, limit as u64 / 4, limit, policy, None, true)
 }
 
 pub(crate) fn capture_codex_prefix(
@@ -921,7 +948,7 @@ pub(crate) fn capture_codex_prefix(
         "prefix capture does not match its admitted provider and source"
     );
     receipt.validate_source()?;
-    capture_with_prefix(input, threshold, chunk_size, policy, Some(receipt))
+    capture_with_prefix(input, threshold, chunk_size, policy, Some(receipt), false)
 }
 
 fn capture_with_prefix(
@@ -930,6 +957,7 @@ fn capture_with_prefix(
     chunk_size: usize,
     policy: RawMirrorRetentionPolicy,
     prefix: Option<&crate::connectors::codex::StablePrefixReceipt>,
+    rewritten: bool,
 ) -> Result<RawMirrorCaptureRecord> {
     if crate::raw_mirror::is_sensitive_container_provider(input.provider) {
         anyhow::bail!(
@@ -1001,11 +1029,27 @@ fn capture_with_prefix(
         reserved: 0,
         inventoried: false,
     };
+    let chunk_size = if rewritten {
+        crate::raw_mirror::content_cut::max_chunk_bytes(metadata.len())
+    } else {
+        chunk_size
+    };
     let key = raw_mirror_blob_cache_key(&input, &metadata, threshold, chunk_size);
     // Publishing B bytes while the source has grown to N must not associate
     // the B-byte blob with N's full-file fingerprint, even on a later process.
     let cached = if prefix.is_none() {
-        cached_record(&root, &key)
+        cached_record(&root, &key).or_else(|| {
+            // An unchanged file keeps the capture made before its layout changed.
+            let earlier = rewritten.then(|| {
+                raw_mirror_blob_cache_key(
+                    &input,
+                    &metadata,
+                    RAW_MIRROR_CHUNK_THRESHOLD_BYTES,
+                    RAW_MIRROR_CHUNK_SIZE_BYTES,
+                )
+            })?;
+            cached_record(&root, &earlier)
+        })
     } else {
         None
     };
@@ -1022,6 +1066,7 @@ fn capture_with_prefix(
             CaptureSource {
                 metadata: reader_metadata,
                 prefix,
+                rewritten,
             },
             threshold,
             chunk_size,
@@ -1076,7 +1121,7 @@ fn capture_with_prefix(
             state: if record
                 .content_storage
                 .as_ref()
-                .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND)
+                .is_some_and(|storage| encodes_each_chunk(&storage.kind))
             {
                 "per_chunk"
             } else {

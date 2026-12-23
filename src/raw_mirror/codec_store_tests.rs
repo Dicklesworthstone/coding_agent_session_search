@@ -67,7 +67,7 @@ fn codec_fixture_manifest(
     let original_path_blake3 = raw_mirror_original_path_blake3(&original_path);
     let version_two = storage
         .as_ref()
-        .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
+        .is_some_and(|storage| encodes_each_chunk(&storage.kind));
     let mut manifest = RawMirrorManifestFile {
         schema_version: RAW_MIRROR_SCHEMA_VERSION,
         manifest_kind: RAW_MIRROR_MANIFEST_KIND.to_string(),
@@ -218,6 +218,40 @@ fn gh562_mixed_encoded_chunks_verify_logical_content_and_unique_physical_storage
     );
     assert_eq!(verified.source_size_bytes, source.len() as u64);
     cached_raw_mirror_blob_record_is_verified(&root, &codec_fixture_cache_record(&manifest))?;
+    Ok(())
+}
+
+#[test]
+fn content_chunks_of_different_sizes_restore_only_in_their_order() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let root = raw_mirror_root(&data);
+    let source: Vec<u8> = (0..9_000_u32).flat_map(u32::to_le_bytes).collect();
+    let mut storage = codec_fixture_storage(&root, &source[..4_096], 4_096, &[Some("zstd")])?;
+    for (part, encoding) in [(4_096..5_000, "none"), (5_000..36_000, "zstd")] {
+        let content = &source[part];
+        let more = codec_fixture_storage(&root, content, content.len(), &[Some(encoding)])?;
+        storage.chunks.extend(more.chunks);
+    }
+    storage.kind = RAW_MIRROR_CONTENT_CHUNKS_KIND.to_string();
+    storage.chunk_size_bytes = 64 * 1024;
+    storage.content_size_bytes = source.len() as u64;
+    storage.content_blake3 = blake3::hash(&source).to_hex().to_string();
+
+    let manifest = codec_fixture_manifest(&data, &source, Some(storage.clone()))?;
+    assert_eq!(read_source_bytes(&data, &manifest.manifest_id)?, source);
+    let verified = verify_source_capture(&data, &manifest.manifest_id)?;
+    assert_eq!(verified.storage_kind, RAW_MIRROR_CONTENT_CHUNKS_KIND);
+    assert_eq!(verified.chunk_count, 3);
+
+    // Every size, digest and manifest hash still agrees; only the order is wrong.
+    storage.chunks.swap(0, 1);
+    let swapped = codec_fixture_manifest(&data, &source, Some(storage))?;
+    let error = read_source_bytes(&data, &swapped.manifest_id).unwrap_err();
+    assert!(
+        error.to_string().contains("do not reconstruct"),
+        "{error:#}"
+    );
     Ok(())
 }
 

@@ -171,7 +171,7 @@ fn gh522_non_transcript_policy_and_old_whole_captures_remain_readable() {
     assert_eq!(chunked.storage_kind, "fixed_chunks_v2");
     assert_eq!(read_capture(&data, &legacy), content);
     assert_eq!(read_capture(&data, &chunked), content);
-    let container = dir.path().join("session.json");
+    let container = dir.path().join("session.db");
     fs::write(&container, &content).unwrap();
     assert_eq!(
         capture_source_file(input(&data, &container))

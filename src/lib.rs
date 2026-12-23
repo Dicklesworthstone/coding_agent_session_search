@@ -54598,7 +54598,7 @@ fn doctor_raw_mirror_compression_supported(
         ("whole_blob_v1" | "fixed_chunks_v1", "none") => compression
             .uncompressed_size_bytes
             .is_none_or(|size| source_size_bytes == Some(size)),
-        ("fixed_chunks_v2", "per_chunk") => {
+        ("fixed_chunks_v2" | "content_chunks_v1", "per_chunk") => {
             source_size_bytes.is_some() && compression.uncompressed_size_bytes == source_size_bytes
         }
         _ => false,
@@ -54628,11 +54628,11 @@ fn doctor_raw_mirror_layout_report() -> DoctorRawMirrorLayoutReport {
         manifest_path_template: "manifests/<manifest-id>.json".to_string(),
         verification_path_template: "verification/<manifest-id>.json".to_string(),
         temp_path_template: "tmp/<operation-id>/<file>.tmp".to_string(),
-        content_address_scope: "global within the cass data dir; identical whole files, chunk descriptors, and fixed-size source chunks share blobs across versions, providers, and sources".to_string(),
+        content_address_scope: "global within the cass data dir; identical whole files, chunk descriptors, and source chunks share blobs across versions, providers, and sources".to_string(),
         source_identity_scope: "manifest metadata records provider, source_id, origin_kind, origin_host, original path hash, and db_links back to archive conversations/messages".to_string(),
         db_link_contract: "db_links entries identify archived conversations without embedding raw session content in manifests".to_string(),
         case_insensitive_collision_behavior: "no original path segment is used as a storage directory; path identity is hashed from exact bytes, so case-folding filesystems cannot collide user paths".to_string(),
-        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; whole_blob_v1 and fixed_chunks_v1 captures remain readable without rewriting, while new chunked captures declare fixed_chunks_v2 with explicit per-chunk encoding and decoded content identity".to_string(),
+        migration_contract: "schema_version and raw-mirror/vN keep future layouts side-by-side; whole_blob_v1 and fixed_chunks_v1 captures remain readable without rewriting, while new chunked captures declare fixed_chunks_v2 (or content_chunks_v1 for files that are rewritten on every save) with explicit per-chunk encoding and decoded content identity".to_string(),
     }
 }
 
@@ -54646,7 +54646,7 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
         directory_mode_octal: DOCTOR_RAW_MIRROR_DIR_MODE,
         file_mode_octal: DOCTOR_RAW_MIRROR_FILE_MODE,
         enforce_private_files: true,
-        atomic_publish: "write whole-file or fixed-size chunk temps under tmp, verify the stable source, publish immutable content-addressed blobs, then publish the integrity-bound manifest".to_string(),
+        atomic_publish: "write whole-file or chunk temps under tmp, verify the stable source, publish immutable content-addressed blobs, then publish the integrity-bound manifest".to_string(),
         fsync_required: false,
         path_traversal_defense: "manifest blob paths must be relative normal components under raw-mirror/v1 and may not contain absolute paths, prefixes, dot-dot, or empty components".to_string(),
         symlink_defense: "doctor verification refuses symlinked blob or manifest paths and never follows symlinks while validating mirror evidence".to_string(),
@@ -54720,7 +54720,7 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
                 "algorithm",
                 "uncompressed_size_bytes",
             ],
-            raw_content_hash_scope: "blob_blake3 and blob_size_bytes always name stored bytes; fixed_chunks_v2 content_blake3 and content_size_bytes name decoded bytes, and full source verification hashes the reconstructed byte stream",
+            raw_content_hash_scope: "blob_blake3 and blob_size_bytes always name stored bytes; the content_blake3 and content_size_bytes of a chunk name decoded bytes, and full source verification hashes the reconstructed byte stream",
         },
         encryption_policy: DoctorRawMirrorEncryptionPolicyReport {
             default_state: "none",
@@ -54759,7 +54759,7 @@ fn doctor_raw_mirror_policy_report() -> DoctorRawMirrorPolicyReport {
             default_robot_json_includes_raw_content: false,
             public_artifact_contract: "Pages, HTML exports, robot logs, and default support bundles must not include raw mirror bytes, exact source paths, prompts, attachment payloads, or decrypted/encrypted evidence blobs".to_string(),
         },
-        compression_contract: "whole blobs and chunk descriptors remain plain; new fixed_chunks_v2 captures reuse verified plain chunks or store zstd when smaller, with per_chunk metadata and at most 4 MiB decoded per chunk; readers verify stored and decoded identities and preserve legacy capture bytes".to_string(),
+        compression_contract: "whole blobs and chunk descriptors remain plain; new chunked captures reuse verified plain chunks or store zstd when smaller, with per_chunk metadata and at most 4 MiB decoded per chunk; readers verify stored and decoded identities and preserve legacy capture bytes".to_string(),
         encryption_contract: "v1 stores unencrypted local evidence by default; future encryption must be explicit in the encryption envelope and must not weaken manifest integrity checks".to_string(),
         support_bundle_redaction_contract: "support bundles use redacted_original_path and original_path_blake3; raw bytes are not exported unless an operator explicitly asks for evidence export".to_string(),
         missing_upstream_semantics: "missing upstream provider files are distinct from missing cass mirror evidence; a verified mirror blob is preserved archive evidence even if the original source path was pruned".to_string(),
@@ -55601,6 +55601,8 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
         if chunks.is_empty() {
             return None;
         }
+        // Chunks cut by content differ in size, up to the declared limit.
+        let equal_sizes = storage_kind != "content_chunks_v1";
         let mut reconstructed_size_bytes = 0_u64;
         for (index, chunk) in chunks.iter().enumerate() {
             let chunk_blake3 = chunk
@@ -55619,7 +55621,9 @@ fn doctor_raw_mirror_amplification_version_from_manifest_path(
             let is_last = index + 1 == chunks.len();
             if chunk_blob_size_bytes == 0
                 || chunk_content_size_bytes > declared_chunk_size_bytes
-                || (!is_last && chunk_content_size_bytes != declared_chunk_size_bytes)
+                || (equal_sizes
+                    && !is_last
+                    && chunk_content_size_bytes != declared_chunk_size_bytes)
             {
                 return None;
             }
@@ -88085,6 +88089,52 @@ paths = ["~/.claude/projects"]
             std::fs::read(&source_path).expect("source untouched"),
             source
         );
+    }
+
+    #[test]
+    fn doctor_verifies_and_restores_a_capture_cut_by_content() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let data_dir = temp.path().join("cass-data");
+        let source_path = temp.path().join("session.json");
+        let messages: Vec<String> = (0..12_000_u64)
+            .map(|id| blake3::hash(&id.to_le_bytes()).to_hex().to_string())
+            .collect();
+        let source = serde_json::to_vec(&messages).expect("session JSON");
+        std::fs::write(&source_path, &source).expect("write session");
+        let captured =
+            crate::raw_mirror::capture_source_file(crate::raw_mirror::RawMirrorCaptureInput {
+                data_dir: &data_dir,
+                provider: "gemini",
+                source_id: "local",
+                origin_kind: "local",
+                origin_host: None,
+                source_path: &source_path,
+                db_links: &[],
+            })
+            .expect("capture session");
+        assert_eq!(captured.storage_kind, "content_chunks_v1");
+
+        let report = collect_doctor_raw_mirror_report_with_threshold(&data_dir, u64::MAX);
+        assert_eq!(report.status, "verified");
+        let manifest = report.manifests.first().expect("report of the capture");
+        assert_eq!(manifest.status, "verified");
+        assert_eq!(manifest.storage_kind, "content_chunks_v1");
+        assert_eq!(manifest.chunk_count, captured.chunk_count);
+        assert!(manifest.chunk_count > 4);
+        assert_eq!(
+            doctor_candidate_read_verified_raw_mirror_blob(&data_dir, manifest)
+                .expect("restore the session"),
+            source
+        );
+        // The inventory that reads metadata only accepts chunks of any size.
+        let root = doctor_raw_mirror_root(&data_dir);
+        let inventory = doctor_raw_mirror_amplification_version_from_manifest_path(
+            &data_dir,
+            &root,
+            &root.join(&captured.manifest_relative_path),
+        )
+        .expect("metadata inventory of the capture");
+        assert_eq!(inventory.stored_blobs.len(), captured.chunk_count + 1);
     }
 
     #[test]

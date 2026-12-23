@@ -21,6 +21,8 @@ const RAW_MIRROR_CHUNK_SIZE_BYTES: usize = 4 * 1024 * 1024;
 const RAW_MIRROR_CHUNK_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 const RAW_MIRROR_FIXED_CHUNKS_KIND: &str = "fixed_chunks_v1";
 const RAW_MIRROR_FIXED_CHUNKS_V2_KIND: &str = "fixed_chunks_v2";
+/// Chunks end where the content says so, for files that are rewritten.
+const RAW_MIRROR_CONTENT_CHUNKS_KIND: &str = "content_chunks_v1";
 const RAW_MIRROR_BLOB_CACHE_MAX_ENTRIES: usize = 16_384;
 const RAW_MIRROR_MUTATION_LOCK_FILE: &str = ".mutation.lock";
 
@@ -983,7 +985,7 @@ pub fn prune(data_dir: &Path, options: RawMirrorPruneOptions) -> Result<RawMirro
             if manifest
                 .content_storage
                 .as_ref()
-                .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND)
+                .is_some_and(|storage| encodes_each_chunk(&storage.kind))
             {
                 // A matching compressed-blob hash does not prove that its
                 // frame can reconstruct the source. Refuse before erasing
@@ -3138,10 +3140,18 @@ fn validate_raw_mirror_chunk_encoding(chunk: &RawMirrorChunkRef, version_two: bo
     }
 }
 
+/// Kinds whose chunks each declare an encoding and the digest of their content.
+fn encodes_each_chunk(kind: &str) -> bool {
+    matches!(
+        kind,
+        RAW_MIRROR_FIXED_CHUNKS_V2_KIND | RAW_MIRROR_CONTENT_CHUNKS_KIND
+    )
+}
+
 fn validate_raw_mirror_content_storage(storage: &RawMirrorContentStorage) -> Result<()> {
     let version_two = match storage.kind.as_str() {
         RAW_MIRROR_FIXED_CHUNKS_KIND => false,
-        RAW_MIRROR_FIXED_CHUNKS_V2_KIND => true,
+        kind if encodes_each_chunk(kind) => true,
         _ => return Err(anyhow!("unsupported raw mirror content-storage version")),
     };
     if storage.content_hash_algorithm != RAW_MIRROR_HASH_ALGORITHM
@@ -3155,6 +3165,8 @@ fn validate_raw_mirror_content_storage(storage: &RawMirrorContentStorage) -> Res
             "raw mirror fixed-chunk storage metadata is invalid"
         ));
     }
+    // Chunks cut by content differ in size; `chunk_size_bytes` is their limit.
+    let equal_sizes = storage.kind != RAW_MIRROR_CONTENT_CHUNKS_KIND;
     let mut content_size_bytes = 0_u64;
     for (index, chunk) in storage.chunks.iter().enumerate() {
         validate_raw_mirror_chunk_encoding(chunk, version_two)?;
@@ -3166,7 +3178,7 @@ fn validate_raw_mirror_content_storage(storage: &RawMirrorContentStorage) -> Res
             || chunk.blob_size_bytes == 0
             || size == 0
             || size > storage.chunk_size_bytes
-            || (!is_last && size != storage.chunk_size_bytes)
+            || (equal_sizes && !is_last && size != storage.chunk_size_bytes)
         {
             return Err(anyhow!("raw mirror fixed-chunk entry is invalid"));
         }
@@ -3196,7 +3208,7 @@ fn raw_mirror_manifest_blob_references(
     let version_two = manifest
         .content_storage
         .as_ref()
-        .is_some_and(|storage| storage.kind == RAW_MIRROR_FIXED_CHUNKS_V2_KIND);
+        .is_some_and(|storage| encodes_each_chunk(&storage.kind));
     let expected_compression = if version_two { "per_chunk" } else { "none" };
     if manifest.compression.state != expected_compression
         || manifest.compression.algorithm.is_some()

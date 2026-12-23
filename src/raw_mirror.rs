@@ -5,6 +5,7 @@
 //! exclusions here too, before source access, mirror creation, locks or caches.
 
 mod codec;
+mod content_cut;
 mod exclusions;
 #[path = "raw_mirror_cli.rs"]
 mod index_maintenance;
@@ -126,6 +127,16 @@ fn is_append_transcript(path: &std::path::Path) -> bool {
         })
 }
 
+/// Text files that their agent writes anew on every save: one JSON document, or
+/// a Craft Agents log, whose first line holds the session's running totals.
+fn is_rewritten_transcript(input: &RawMirrorCaptureInput<'_>) -> bool {
+    input
+        .source_path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+        || (input.provider == "craft_agent" && is_append_transcript(input.source_path))
+}
+
 /// Capture an admitted source using the existing raw-mirror storage policy.
 ///
 /// With capture switched off this returns [`RawMirrorCaptureDisabled`], and an
@@ -140,7 +151,9 @@ pub fn capture_source_file(
     }
     exclusions::ensure_allowed(input.source_path)?;
     let policy = RawMirrorRetentionPolicy::from_env()?;
-    let result = if is_append_transcript(input.source_path) {
+    let result = if is_rewritten_transcript(&input) {
+        store::policy::capture_rewritten(input.clone(), policy)
+    } else if is_append_transcript(input.source_path) {
         store::policy::capture(
             input.clone(),
             TRANSCRIPT_CHUNK_BYTES as u64,
@@ -218,6 +231,9 @@ mod append_tests;
 
 #[cfg(all(test, unix))]
 mod prefix_tests;
+
+#[cfg(test)]
+mod rewritten_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

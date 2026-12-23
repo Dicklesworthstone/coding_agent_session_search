@@ -8,7 +8,7 @@ CASS reads existing `whole_blob_v1` and `fixed_chunks_v1` captures without
 rewriting them. New chunked captures use `fixed_chunks_v2`, with a separate
 encoding and original-content digest for each chunk. JSONL and NDJSON transcripts
 use 256 KiB chunks once they reach 256 KiB. Other chunked sources retain their
-4 MiB chunk limit. New chunks use zstd at level 3 when it reduces their stored
+4 MiB chunk limit; the next section covers files that are rewritten. New chunks use zstd at level 3 when it reduces their stored
 size; incompressible chunks remain plain. An already-verified plain blob is
 reused before creating a compressed copy, so the first append after upgrading
 does not duplicate the old complete chunks.
@@ -19,12 +19,27 @@ stability and reads at most the source length admitted at the beginning, rather
 than chasing an actively appending writer to EOF. Unchanged cache hits keep their
 existing capture, and small whole-file captures remain `whole_blob_v1`.
 
+## Files that are rewritten on every save
+
+Some agents write the whole session file anew on every save: `.json` sessions
+(Gemini CLI, Cline and others) and the `.jsonl` logs of Craft Agents, whose
+first line holds running totals. At fixed offsets one changed length near the
+start moves every later chunk, so each save would be stored in full again.
+
+Such files are captured as `content_chunks_v1` from 64 KiB on. A chunk ends
+where a rolling hash of the preceding 64 bytes matches, so boundaries move with
+the text and only the chunks around a change are new. Chunks are about 64 KiB
+in files of up to 8 MiB and up to 1 MiB in larger ones; none exceeds four times
+that. `chunk_size_bytes` is the largest size allowed, and everything else is as
+in `fixed_chunks_v2`. A file that did not change keeps the capture an earlier
+version made of it. CASS 0.12.0 and older cannot recover these captures.
+
 ## Compression and recovery
 
 The manifest and its chunk descriptor retain distinct stored-byte and
 original-content identities. `blob_blake3` and `blob_size_bytes` always describe
-the bytes physically stored under the content address. In `fixed_chunks_v2`,
-each chunk also declares `encoding` (`none` or `zstd`), `content_blake3`, and
+the bytes physically stored under the content address. In `fixed_chunks_v2` and
+`content_chunks_v1`, each chunk also declares `encoding` (`none` or `zstd`), `content_blake3`, and
 `content_size_bytes` for the original bytes. The whole-source content digest is
 unchanged by compression. Descriptors themselves remain uncompressed; the
 manifest's compression envelope reports `state: "per_chunk"` and the original

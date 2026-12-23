@@ -201,7 +201,7 @@ fn ordinary_capture(manifest: &RawMirrorManifestFile) -> bool {
             .as_ref()
             .map(|storage| storage.kind.as_str())
         {
-            Some(RAW_MIRROR_FIXED_CHUNKS_V2_KIND) => {
+            Some(kind) if encodes_each_chunk(kind) => {
                 manifest.compression.state == "per_chunk"
                     && manifest.compression.algorithm.is_none()
             }

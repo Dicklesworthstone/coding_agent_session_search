@@ -158,6 +158,19 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   A refused copy also no longer counts against the next session in the same
   run, which could be refused although its copy would have fitted.
 
+### Raw mirror
+
+- **Sessions that an agent rewrites on every save no longer fill the raw
+  mirror.** Gemini CLI, Cline and others keep a session in one `.json` file,
+  and Craft Agents changes the first line of its log on every save. The mirror
+  stored such a file in full again after every change, below 8 MiB even
+  uncompressed, and automatic retirement never removes these copies, so an
+  active session could use up the mirror's budget. Captures from 64 KiB on are
+  now cut where the content says so, compressed, and share every part that did
+  not change. Unchanged files are not captured again, and existing captures
+  stay as they are. cass 0.12.0 and older cannot read the new captures
+  (`content_chunks_v1`).
+
 ### Semantic search
 
 - **A semantic search no longer reads the whole archive.** v0.12.0 looked up the

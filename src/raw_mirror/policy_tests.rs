@@ -636,6 +636,7 @@ fn growing_source_reads_only_the_admitted_length_and_publishes_nothing() {
         CaptureSource {
             metadata: &metadata,
             prefix: None,
+            rewritten: false,
         },
         1,
         CHUNK,
