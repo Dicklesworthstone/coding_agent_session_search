@@ -397,6 +397,7 @@ schemas: (auto-generated from contract)
         - page_size_matches: ?
         - present: boolean
         - schema_matches: ?
+      - content_audit_deferred: boolean
       - documents: ?
       - empty_with_messages: boolean
       - engine_incompatible: boolean
@@ -3085,6 +3086,7 @@ schemas: (auto-generated from contract)
         - activity_at: ?
         - age_seconds: ?
         - checkpoint: object
+        - content_audit_deferred: boolean
         - documents: ?
         - empty_with_messages: boolean
         - engine_incompatible: boolean
@@ -3665,6 +3667,7 @@ schemas: (auto-generated from contract)
         - page_size_matches: ?
         - present: boolean
         - schema_matches: ?
+      - content_audit_deferred: boolean
       - documents: ?
       - empty_with_messages: boolean
       - engine_incompatible: boolean
@@ -4111,6 +4114,7 @@ schemas: (auto-generated from contract)
         - page_size_matches: ?
         - present: boolean
         - schema_matches: ?
+      - content_audit_deferred: boolean
       - documents: ?
       - empty_with_messages: boolean
       - engine_incompatible: boolean
@@ -4428,6 +4432,7 @@ schemas: (auto-generated from contract)
         - activity_at: ?
         - age_seconds: ?
         - checkpoint: object
+        - content_audit_deferred: boolean
         - documents: ?
         - empty_with_messages: boolean
         - engine_incompatible: boolean

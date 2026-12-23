@@ -731,6 +731,7 @@
     "status": "missing",
     "reason": "lexical index metadata missing",
     "fresh": false,
+    "content_audit_deferred": false,
     "partial": false,
     "partial_reason": null,
     "last_indexed_at": null,

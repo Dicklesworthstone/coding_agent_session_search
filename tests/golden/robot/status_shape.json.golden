@@ -40,6 +40,9 @@
         "fresh": {
           "type": "boolean"
         },
+        "content_audit_deferred": {
+          "type": "boolean"
+        },
         "partial": {
           "type": "boolean"
         },

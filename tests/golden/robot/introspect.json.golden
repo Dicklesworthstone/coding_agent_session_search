@@ -6358,6 +6358,9 @@
             "fresh": {
               "type": "boolean"
             },
+            "content_audit_deferred": {
+              "type": "boolean"
+            },
             "partial": {
               "type": "boolean"
             },
@@ -30869,6 +30872,9 @@
                 "fresh": {
                   "type": "boolean"
                 },
+                "content_audit_deferred": {
+                  "type": "boolean"
+                },
                 "partial": {
                   "type": "boolean"
                 },
@@ -34302,6 +34308,9 @@
                     "fresh": {
                       "type": "boolean"
                     },
+                    "content_audit_deferred": {
+                      "type": "boolean"
+                    },
                     "partial": {
                       "type": "boolean"
                     },
@@ -35880,6 +35889,9 @@
               ]
             },
             "fresh": {
+              "type": "boolean"
+            },
+            "content_audit_deferred": {
               "type": "boolean"
             },
             "partial": {
@@ -38449,6 +38461,9 @@
             "fresh": {
               "type": "boolean"
             },
+            "content_audit_deferred": {
+              "type": "boolean"
+            },
             "partial": {
               "type": "boolean"
             },
@@ -41015,6 +41030,9 @@
                   ]
                 },
                 "fresh": {
+                  "type": "boolean"
+                },
+                "content_audit_deferred": {
                   "type": "boolean"
                 },
                 "partial": {

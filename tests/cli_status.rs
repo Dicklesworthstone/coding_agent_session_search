@@ -1037,9 +1037,17 @@ fn watch_once_publishes_settled_source_proof_and_respects_audit_budget() {
         let health = cass().args(["health", "--json"]).output().unwrap();
         assert_eq!(health.status.code(), Some(1), "{health:?}");
         assert_eq!(fs::read(&proof_path).unwrap(), proof_before);
+        // An index run that skips the audit vouches for the archive as it
+        // leaves it (GH #603). Health accepts that, and still says so.
         index(Some(&source), Some("1"));
         let health = cass().args(["health", "--json"]).output().unwrap();
-        assert_eq!(health.status.code(), Some(1), "{health:?}");
+        assert_eq!(health.status.code(), Some(0), "{health:?}");
+        let health: Value = serde_json::from_slice(&health.stdout).unwrap();
+        let state = &health["state"]["index"];
+        assert_eq!(state["content_audit_deferred"], true, "{health}");
+        assert_eq!(state["fresh"], false, "{health}");
+        assert_eq!(state["status"], "unverified", "{health}");
+        assert_ne!(health["warnings"].as_array().map(Vec::len), Some(0));
         let proof_after: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
         let proof_before: Value = serde_json::from_slice(&proof_before).unwrap();
         assert_eq!(

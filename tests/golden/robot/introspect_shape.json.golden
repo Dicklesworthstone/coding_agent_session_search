@@ -4170,6 +4170,14 @@
                             }
                           }
                         },
+                        "content_audit_deferred": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string"
+                            }
+                          }
+                        },
                         "partial": {
                           "type": "object",
                           "properties": {
@@ -56268,6 +56276,14 @@
                                     }
                                   }
                                 },
+                                "content_audit_deferred": {
+                                  "type": "object",
+                                  "properties": {
+                                    "type": {
+                                      "type": "string"
+                                    }
+                                  }
+                                },
                                 "partial": {
                                   "type": "object",
                                   "properties": {
@@ -64072,6 +64088,14 @@
                                             }
                                           }
                                         },
+                                        "content_audit_deferred": {
+                                          "type": "object",
+                                          "properties": {
+                                            "type": {
+                                              "type": "string"
+                                            }
+                                          }
+                                        },
                                         "partial": {
                                           "type": "object",
                                           "properties": {
@@ -67445,6 +67469,14 @@
                           }
                         },
                         "fresh": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "content_audit_deferred": {
                           "type": "object",
                           "properties": {
                             "type": {
@@ -72936,6 +72968,14 @@
                             }
                           }
                         },
+                        "content_audit_deferred": {
+                          "type": "object",
+                          "properties": {
+                            "type": {
+                              "type": "string"
+                            }
+                          }
+                        },
                         "partial": {
                           "type": "object",
                           "properties": {
@@ -78368,6 +78408,14 @@
                                   }
                                 },
                                 "fresh": {
+                                  "type": "object",
+                                  "properties": {
+                                    "type": {
+                                      "type": "string"
+                                    }
+                                  }
+                                },
+                                "content_audit_deferred": {
                                   "type": "object",
                                   "properties": {
                                     "type": {

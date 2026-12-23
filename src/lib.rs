@@ -25701,6 +25701,7 @@ fn state_meta_json_inner(
                 exists: lexical_index_initialized,
                 engine_incompatible: false,
                 fresh: false,
+                content_audit_deferred: false,
                 stale: true,
                 rebuilding: index_run
                     .mode
@@ -26057,6 +26058,10 @@ fn state_meta_json_inner(
             "status": lexical.status,
             "reason": lexical.status_reason,
             "fresh": lexical.fresh,
+            // GH #603: `unverified` only for want of the size-limited audit. A
+            // stronger verdict above has replaced that status.
+            "content_audit_deferred": lexical.content_audit_deferred
+                && lexical.status == "unverified",
             // [coding_agent_session_search #301] explicit incomplete-index
             // signal, distinct from age-staleness (`stale`).
             "partial": index_partial,
@@ -93274,6 +93279,10 @@ fn run_status(
     if let Some(warning) = &raw_mirror_warning {
         warnings.push(warning.clone());
     }
+    let only_the_audit_is_missing = state_index_lacks_only_the_audit(&state);
+    if only_the_audit_is_missing {
+        warnings.push(unaudited_index_warning());
+    }
 
     let db_available = db_opened || (db_exists && db_open_retryable);
     let lexical_index_initialized = cass_lexical_index_initialized(&data_dir);
@@ -93301,7 +93310,7 @@ fn run_status(
     let healthy = db_exists
         && db_available
         && index_exists
-        && index_fresh
+        && (index_fresh || only_the_audit_is_missing)
         && !rebuild_active
         && !index_empty_with_messages
         && !ingest_quarantine_critical
@@ -94215,10 +94224,11 @@ fn run_triage(
             .pointer("/database/integrity")
             .and_then(serde_json::Value::as_str)
             == Some("corrupt");
+    let only_the_audit_is_missing = state_index_lacks_only_the_audit(&state);
     let observed_healthy = db_exists
         && db_available
         && index_exists
-        && index_fresh
+        && (index_fresh || only_the_audit_is_missing)
         && !rebuild_active
         && !index_empty_with_messages
         && !ingest_quarantine_critical
@@ -94238,6 +94248,8 @@ fn run_triage(
     };
     let observed_explanation = if not_initialized {
         Some(cass_not_initialized_explanation(&data_dir))
+    } else if observed_healthy && only_the_audit_is_missing {
+        Some(unaudited_index_warning())
     } else {
         None
     };
@@ -94763,6 +94775,25 @@ fn state_index_status(state: &serde_json::Value) -> Option<&str> {
     state.get("index")?.get("status")?.as_str()
 }
 
+/// GH #603: whether the index is `unverified` only because the last index run
+/// skipped the content audit of a large archive, and nobody has written to the
+/// archive since. Search is as ready then as after any run, so the readiness
+/// commands call it healthy and add [`unaudited_index_warning`]. The index
+/// itself stays `unverified`: its content was not compared with the archive.
+fn state_index_lacks_only_the_audit(state: &serde_json::Value) -> bool {
+    state
+        .pointer("/index/content_audit_deferred")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn unaudited_index_warning() -> String {
+    format!(
+        "the last index run did not compare the search index with the archive's content, because the archive is larger than CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES; search is ready and the counts match. To have it checked, {}",
+        crate::indexer::LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION
+    )
+}
+
 /// Minimal health check (<50ms). Exit 0=healthy, 1=unhealthy.
 /// Designed for agent pre-flight checks before complex operations.
 ///
@@ -94893,6 +94924,10 @@ fn run_health(
     if let Some(warning) = &raw_mirror_warning {
         warnings.push(warning.clone());
     }
+    let only_the_audit_is_missing = state_index_lacks_only_the_audit(&state);
+    if only_the_audit_is_missing {
+        warnings.push(unaudited_index_warning());
+    }
     warnings.extend_from_slice(crate::search::runtime_optimizations::switch_warnings());
 
     let db_degraded = db_exists && !db_opened;
@@ -94915,7 +94950,7 @@ fn run_health(
     let healthy = db_exists
         && db_opened
         && index_exists
-        && index_fresh
+        && (index_fresh || only_the_audit_is_missing)
         && !rebuild_active
         && !index_empty_with_messages
         && !ingest_quarantine_critical
@@ -94995,10 +95030,12 @@ fn run_health(
         errors
             .push("index archive identity or projection configuration is incompatible".to_string());
     } else if state_index_status(&state) == Some("unverified") {
-        errors.push(
-            "index source freshness is unverified; the published generation remains searchable"
-                .to_string(),
-        );
+        if !only_the_audit_is_missing {
+            errors.push(
+                "index source freshness is unverified; the published generation remains searchable"
+                    .to_string(),
+            );
+        }
     } else if index_exists && !index_fresh && !not_initialized {
         errors.push("index stale".to_string());
     }
@@ -95177,6 +95214,9 @@ fn run_health(
         output_structured_value(payload, fmt)?;
     } else if healthy {
         println!("✓ Healthy ({latency_ms}ms)");
+        if only_the_audit_is_missing {
+            println!("  Note: {}", unaudited_index_warning());
+        }
         if pending_sessions > 0 {
             println!("  Note: {pending_sessions} sessions pending reindex");
         }
@@ -106613,6 +106653,7 @@ fn response_schema_index_state() -> serde_json::Value {
             "status": { "type": "string" },
             "reason": { "type": ["string", "null"] },
             "fresh": { "type": "boolean" },
+            "content_audit_deferred": { "type": "boolean" },
             "partial": { "type": "boolean" },
             "partial_reason": { "type": ["string", "null"] },
             "last_indexed_at": { "type": ["string", "null"] },

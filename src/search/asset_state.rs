@@ -486,6 +486,10 @@ pub(crate) struct LexicalAssetState {
     /// "empty"), but it is not searchable until a full lexical rebuild runs.
     pub engine_incompatible: bool,
     pub fresh: bool,
+    /// GH #603: the index is `unverified` only because the last index run
+    /// skipped the content audit of a large archive. Nothing has written to
+    /// the archive since, and the counts match.
+    pub content_audit_deferred: bool,
     pub stale: bool,
     pub rebuilding: bool,
     /// `true` when the rebuild is nominally active but the indexing
@@ -1745,6 +1749,8 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
                 state.fresh = false;
                 state.status = "unverified";
                 state.status_reason = Some(reason.to_string());
+                state.content_audit_deferred =
+                    crate::indexer::unchanged_since_unaudited_index_run(db_path, &index_path);
             }
             Some(LexicalCheckpointFreshness::Incompatible(reason)) => {
                 state.fresh = false;
@@ -2106,6 +2112,7 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         exists,
         engine_incompatible,
         fresh,
+        content_audit_deferred: false,
         stale,
         rebuilding,
         stalled,

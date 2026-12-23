@@ -1987,7 +1987,11 @@ run that found nothing new (it still writes its scan watermarks) leaves status
 database size and the limit), its plain output says so, and the status reason
 names the limit. `cass index --full`, or one `cass index` with
 `CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1`, re-audits the archive and
-re-certifies the index.
+re-certifies the index. Until then `cass health`, `cass status` and
+`cass triage` report `healthy: true` with a warning, and the index state has
+`content_audit_deferred: true`, as long as nothing has written to the archive
+since that run and the counts match. After any other write, `cass health` exits
+1 until the next index run.
 
 Newly indexed batches are committed and checkpointed durably. A further
 interruption preserves those batches too. Readers keep the prior published

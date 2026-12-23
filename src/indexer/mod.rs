@@ -14104,6 +14104,10 @@ struct ArchiveFingerprintCache {
     identity: ArchivePhysicalIdentity,
     fingerprint: String,
     computed_at_ms: i64,
+    /// This is the archive as an index run left it that skipped only the
+    /// content audit (GH #603).
+    #[serde(default)]
+    unaudited_index_run: bool,
 }
 
 fn lexical_storage_physical_identity(db_path: &Path) -> Option<ArchivePhysicalIdentity> {
@@ -14121,6 +14125,7 @@ fn write_archive_fingerprint_cache_for_identity(
     identity: &ArchivePhysicalIdentity,
     cache_dir: &Path,
     fingerprint: &str,
+    unaudited_index_run: bool,
 ) {
     if !fingerprint.starts_with("content-v1:") || !cache_dir.is_dir() {
         return;
@@ -14131,6 +14136,7 @@ fn write_archive_fingerprint_cache_for_identity(
         identity: identity.clone(),
         fingerprint: fingerprint.to_string(),
         computed_at_ms: semantic_indexing_now_ms(),
+        unaudited_index_run,
     };
     // Per-process temp name: concurrent one-shot searches may all miss at once.
     let tmp_path = cache_dir.join(format!(
@@ -14192,8 +14198,51 @@ fn prime_archive_fingerprint_cache_from_verified_checkpoint(
         &identity,
         index_path,
         &state.db.storage_fingerprint,
+        false,
     );
     Ok(true)
+}
+
+/// Remember the archive as this index run leaves it, when the run skipped the
+/// content audit for size (GH #603). It renews no proof: the lexical status
+/// stays `unverified`. It only lets [`unchanged_since_unaudited_index_run`]
+/// tell this run's own writes from those of anyone after it.
+fn record_unaudited_index_run(db_path: &Path, index_path: &Path) {
+    let Some(identity) = lexical_storage_physical_identity(db_path) else {
+        return;
+    };
+    match lexical_storage_fingerprint_for_db_strict(db_path) {
+        Ok(fingerprint)
+            if lexical_storage_physical_identity(db_path).as_ref() == Some(&identity) =>
+        {
+            write_archive_fingerprint_cache_for_identity(&identity, index_path, &fingerprint, true);
+        }
+        Ok(_) => tracing::debug!("archive changed while its unaudited state was recorded"),
+        Err(error) => {
+            tracing::debug!(%error, "could not record the archive after an unaudited index run");
+        }
+    }
+}
+
+/// Whether the archive is still exactly what the last index run left behind, a
+/// run that skipped only the content audit, and the search index covers as many
+/// conversations and messages. Reads small sidecars and file metadata, never
+/// the archive, so `cass health` can ask.
+pub(crate) fn unchanged_since_unaudited_index_run(db_path: &Path, index_path: &Path) -> bool {
+    let recorded = lexical_resume::read_completed_artifact::<ArchiveFingerprintCache>(
+        &index_path.join(ARCHIVE_FINGERPRINT_CACHE_FILE),
+    );
+    let Ok(Some(recorded)) = recorded else {
+        return false;
+    };
+    recorded.unaudited_index_run
+        && recorded.schema_version == ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION
+        && lexical_storage_physical_identity(db_path).as_ref() == Some(&recorded.identity)
+        && matches!(
+            load_lexical_rebuild_checkpoint(index_path),
+            Ok(Some(checkpoint))
+                if checkpoint.completed && checkpoint.storage_fingerprint == recorded.fingerprint
+        )
 }
 
 pub(crate) fn lexical_fingerprint_observation_changed(error: &anyhow::Error) -> bool {
@@ -14260,7 +14309,7 @@ fn lexical_storage_fingerprint_for_db_disk_cached_with_observer(
         return Err(lexical_resume::SourceChanged.into());
     }
     if !cache_hit {
-        write_archive_fingerprint_cache_for_identity(identity, cache_dir, &fingerprint);
+        write_archive_fingerprint_cache_for_identity(identity, cache_dir, &fingerprint, false);
     }
     Ok(fingerprint)
 }
@@ -23785,6 +23834,9 @@ fn run_index_with_storage_ownership(
             "lexical source freshness remains unverified after indexing; run 'cass index --full' for authoritative content verification"
         );
     }
+    if certification == lexical_resume::Certification::AuditSkipped {
+        record_unaudited_index_run(&opts.db_path, &index_path);
+    }
     prime_archive_fingerprint_cache_from_completed_checkpoint(&opts.db_path, &index_path);
     Ok(())
 }
@@ -23814,6 +23866,9 @@ fn certify_completed_watch_once_index(
             allow_full_audit,
             "watch-once lexical source freshness remains unverified; run 'cass index --full' for authoritative content verification"
         );
+    }
+    if certification == lexical_resume::Certification::AuditSkipped {
+        record_unaudited_index_run(&opts.db_path, index_path);
     }
     Ok(())
 }

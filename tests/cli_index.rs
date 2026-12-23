@@ -2598,13 +2598,16 @@ fn index_publishes_fresh_lexical_authority_after_full_incremental_noop_and_force
         .args(["health", "--json", "--stale-threshold", "3600"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // Search is as ready as after any other run (GH #603), but the index is
+    // still not called fresh.
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let state: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         index_block("health", &state)["status"],
         "unverified",
         "{state}"
     );
+    assert_eq!(index_block("health", &state)["fresh"], false, "{state}");
 
     // An explicit full index remains able to certify the same archive even
     // when automatic incremental auditing is disabled.
@@ -2671,10 +2674,14 @@ fn index_block<'a>(surface: &str, state: &'a serde_json::Value) -> &'a serde_jso
 /// GH #603: plain `cass index` skips the content audit on an archive over the
 /// automatic-audit limit, so even a run that finds nothing new (it still writes
 /// its scan watermarks) leaves status `unverified`. That is by design; the run
-/// and status must say why, and how to re-certify. A limit of 0 stands in for
-/// a large archive.
+/// and status must say why, and how to re-certify. It is no reason to call cass
+/// unhealthy, unless something else has written to the archive since. A limit
+/// of 0 stands in for a large archive.
 #[test]
 fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
+    use coding_agent_search::franken_sync::compat::ConnectionExt;
+    use coding_agent_search::storage::sqlite::FrankenStorage;
+
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     fs::write(home.join(".env"), "").unwrap();
@@ -2766,6 +2773,43 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
         "{payload}"
     );
 
+    // The first question after the run comes from `health`, which never opens
+    // the archive. It and `status` agree: ready to search, with a warning.
+    let readiness = |surface: &str| -> (Option<i32>, serde_json::Value) {
+        let output = command(Some("0"))
+            .args([surface, "--json", "--stale-threshold", "3600"])
+            .output()
+            .expect("read readiness");
+        let state = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), state)
+    };
+    let warns = |state: &serde_json::Value| {
+        state["warnings"].as_array().is_some_and(|warnings| {
+            warnings.iter().any(|warning| {
+                warning.as_str().is_some_and(|text| {
+                    text.contains("CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR=1")
+                })
+            })
+        })
+    };
+    for surface in ["health", "status", "health"] {
+        let (code, state) = readiness(surface);
+        assert_eq!(code, Some(0), "{surface}: {state}");
+        assert_eq!(state["healthy"], true, "{surface}: {state}");
+        assert!(warns(&state), "{surface}: {state}");
+        let index = index_block(surface, &state);
+        assert_eq!(index["status"], "unverified", "{surface}: {state}");
+        assert_eq!(index["fresh"], false, "{surface}: {state}");
+    }
+    let (_, state) = readiness("health");
+    assert_eq!(state["errors"], serde_json::json!([]), "{state}");
+    let (_, state) = readiness("triage");
+    assert_eq!(state["healthy"], true, "{state}");
+    assert_eq!(
+        state["readiness"]["index"]["content_audit_deferred"], true,
+        "{state}"
+    );
+
     // Status names the size limit and the remedy while the archive is over
     // the limit, and keeps the generic reason for an archive under it.
     let state = status(Some("0"));
@@ -2814,6 +2858,31 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     let state = status(Some("0"));
     assert_eq!(state["index"]["status"], "ready", "{state}");
     assert_eq!(state["index"]["fresh"], true, "{state}");
+
+    // After another ordinary run it is the missing audit again, no more.
+    index_json(command(Some("0")), &[], "unaudited again");
+    let (code, state) = readiness("health");
+    assert_eq!(code, Some(0), "{state}");
+    assert!(warns(&state), "{state}");
+
+    // Another program's edit that leaves every count as it was ends that, also
+    // after `status` has read the archive again.
+    let storage = FrankenStorage::open(&data_dir.join("agent_search.db")).unwrap();
+    let changed = storage
+        .raw()
+        .execute_compat(
+            "UPDATE messages SET content = ?1 WHERE idx = 0",
+            coding_agent_search::franken_sync::params!["gh603certifiedcontent edited"],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    storage.close_without_checkpoint().unwrap();
+    for (surface, expected) in [("health", 1), ("status", 0), ("health", 1)] {
+        let (code, state) = readiness(surface);
+        assert_eq!(code, Some(expected), "{surface}: {state}");
+        assert_eq!(state["healthy"], false, "{surface}: {state}");
+        assert!(!warns(&state), "{surface}: {state}");
+    }
 }
 
 /// GH #620: a first `cass index --full` that crashes leaves its sessions in the

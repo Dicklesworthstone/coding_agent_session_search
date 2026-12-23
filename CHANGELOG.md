@@ -287,6 +287,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   session whose source file is gone, showed `[REDACTED]]` without the label. A
   search result with such text also lost its title, and the search service
   refused to return the message; neither of those two was in a release.
+- **A skipped content audit no longer makes a large archive unhealthy (#603).**
+  An ordinary `cass index` does not compare the search index with an archive
+  over 1 GiB, so `cass health` exited 1 after every such run although search
+  was ready. `cass health`, `cass status` and `cass triage` now report
+  `healthy: true` with a warning for as long as nothing else has written to the
+  archive and the counts match. The index state stays `unverified`; the new
+  field `content_audit_deferred` tells this case from the others.
 - **`cass introspect` describes every field these commands emit.** The cursor
   manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
   memory block that `cass health` reports, were missing or had no type.

@@ -189,6 +189,7 @@ fn gh496_fingerprint_cache_ignores_legacy_and_oversized_sidecars() {
         identity: identity.clone(),
         fingerprint: "content-v1:999:999:999:999".to_string(),
         computed_at_ms: 0,
+        unaudited_index_run: false,
     };
     fs::write(&cache_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert_eq!(
