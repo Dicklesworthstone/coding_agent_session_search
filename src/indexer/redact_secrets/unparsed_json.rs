@@ -7,20 +7,27 @@
 //! byte. Where a damaged value ends is a guess, so it errs towards hiding more.
 //!
 //! A credential whose field name was itself cut away cannot be recognised. If
-//! the name's rest follows the note of a cut ("…", "[12 lines omitted]"), the
-//! value is hidden anyway.
+//! the text begins inside of a name, or a name's rest follows the note of a cut
+//! ("…", "[12 lines omitted]"), a short value is hidden if that rest can end a
+//! credential's name.
 
 use std::ops::Range;
 
 use super::{
-    MAX_EMBEDDED_JSON_LAYERS, REDACTED, SECRET_REGEX_SET, is_sensitive_json_field,
-    visit_match_spans, yaml_secret_blocks,
+    MAX_EMBEDDED_JSON_LAYERS, MatchRules, REDACTED, SECRET_REGEX_SET, is_fetch_option,
+    is_sensitive_json_field, may_end_a_sensitive_name, names_a_pin, visit_match_spans,
+    yaml_secret_blocks,
 };
 
 /// Containers nested deeper than this inside one value hide the rest of the text.
 const MAX_VALUE_DEPTH: usize = 128;
 /// The longest unquoted or single-quoted field name looked for before a `:` or `=`.
 const MAX_BARE_NAME_BYTES: usize = 128;
+/// In code, `token = {` can open a table as long as a file. Neither that nor the
+/// value of a name that is only guessed is a credential beyond this.
+const MAX_UNSURE_VALUE_BYTES: usize = 4096;
+/// A guessed name with a value of more words than this names a text.
+const MAX_GUESSED_VALUE_WORDS: usize = 8;
 
 struct Span {
     range: Range<usize>,
@@ -74,10 +81,10 @@ pub(super) fn names_a_credential(text: &str, start: usize, end: usize) -> bool {
     name == "value"
         || name.eq_ignore_ascii_case("cookies")
         || is_sensitive_json_field(&name)
-        || has_gap(&name)
+        || lost_its_middle(&name)
 }
 
-/// Whether `text` begins inside of a field's name, which is unknown then.
+/// Whether `text` begins inside of a field's name that may be a credential's.
 pub(super) fn begins_inside_a_name(text: &str) -> bool {
     text.find('"').is_some_and(|quote| {
         text[skip_blank(text, quote + 1)..].starts_with(':') && lost_its_start(&text[..quote])
@@ -128,11 +135,11 @@ fn collect(text: &str, layer: usize, decoded: &mut dyn FnMut(&str), spans: &mut 
         if let Some(value) = after_separator(text, quote + 1)
             && (start == 0 || !is_operand(text, start - 1))
         {
-            let beheaded = start == 0 && lost_its_start(part);
+            let guessed = start == 0 && lost_its_start(part);
             // Only JSON's own `:` hides whatever follows. `"token" => ...` can
             // be code, so it follows the rules for names without quotes.
             let bare = !text[skip_blank(text, quote + 1)..].starts_with(':');
-            fields.add(part, beheaded, value, bare);
+            fields.add(part, guessed, value, bare);
         }
         start = quote + 1;
     }
@@ -142,8 +149,9 @@ fn collect(text: &str, layer: usize, decoded: &mut dyn FnMut(&str), spans: &mut 
         if let Some(name) = bare_name_before(text, at)
             && let Some(value) = after_separator(text, at)
             && !text[at..value].contains('\n')
+            && !closes_a_quote(text, &name, value)
         {
-            fields.add(name, false, value, true);
+            fields.add(&text[name], false, value, true);
         }
     }
     fields.finish(spans);
@@ -159,7 +167,7 @@ fn pattern_spans(text: &str, offset: usize, layer: usize, spans: &mut Vec<Span>)
         &matches,
         std::iter::empty(),
         yaml_secret_blocks(text),
-        true,
+        MatchRules::Archived,
         &mut |mut range| {
             // An unquoted assignment also matches the quote that closes the
             // string around it. That quote belongs to the text.
@@ -201,13 +209,23 @@ struct Fields<'a> {
     sensitive: Vec<Field>,
     /// `value` members. They are credentials if a `name` or `key` says so.
     values: Vec<Field>,
-    values_are_sensitive: bool,
+    labels: Vec<Label>,
+    /// The values of `cookies` members.
+    cookies: Vec<Range<usize>>,
 }
 
 struct Field {
     value: usize,
     /// Not a JSON field, so that what follows can be code.
     bare: bool,
+    /// Only the rest of the name is known.
+    guessed: bool,
+}
+
+/// A record's `name` or `key`.
+struct Label {
+    at: usize,
+    sensitive: bool,
 }
 
 impl<'a> Fields<'a> {
@@ -217,20 +235,37 @@ impl<'a> Fields<'a> {
             layer,
             sensitive: Vec::new(),
             values: Vec::new(),
-            values_are_sensitive: false,
+            labels: Vec::new(),
+            cookies: Vec::new(),
         }
     }
 
-    fn add(&mut self, name: &str, beheaded: bool, value: usize, bare: bool) {
+    fn add(&mut self, name: &str, guessed: bool, value: usize, bare: bool) {
         let name = plain_name(name);
-        let field = Field { value, bare };
+        let mut field = Field {
+            value,
+            bare,
+            guessed: false,
+        };
         match name.as_str() {
-            // A record's label and value can be damaged in any order, so one
-            // sensitive label covers every `value` around it.
-            "name" | "key" => self.values_are_sensitive |= sensitive_label(self.text, value),
+            "name" | "key" => self.labels.push(Label {
+                at: value,
+                sensitive: sensitive_label(self.text, value),
+            }),
             "value" => self.values.push(field),
-            _ if name.eq_ignore_ascii_case("cookies") => self.values_are_sensitive = true,
-            _ if beheaded || is_sensitive_json_field(&name) || (!bare && has_gap(&name)) => {
+            _ if name.eq_ignore_ascii_case("cookies") => {
+                if self.cookies.last().is_none_or(|last| last.end <= value) {
+                    self.cookies
+                        .push(value..value_end(self.text, value, true).0);
+                }
+            }
+            _ if is_sensitive_json_field(&name) => {
+                if !only_looks_sensitive(&name, &self.text[value..]) {
+                    self.sensitive.push(field);
+                }
+            }
+            _ if guessed || (!bare && lost_its_middle(&name)) => {
+                field.guessed = true;
                 self.sensitive.push(field);
             }
             _ => {}
@@ -238,9 +273,7 @@ impl<'a> Fields<'a> {
     }
 
     fn finish(mut self, spans: &mut Vec<Span>) {
-        if self.values_are_sensitive {
-            self.sensitive.append(&mut self.values);
-        }
+        self.add_labelled_values();
         self.sensitive
             .sort_by_key(|field| (field.value, field.bare));
         let mut hidden_until = 0;
@@ -258,6 +291,85 @@ impl<'a> Fields<'a> {
             }
         }
     }
+
+    /// A `value` belongs to the label before or behind it. Damage can hide which
+    /// one, so either of them counts unless the record ends in between. Without
+    /// a label of its own, any sensitive label of the text covers it.
+    fn add_labelled_values(&mut self) {
+        let any = self.labels.iter().any(|label| label.sensitive);
+        if self.values.is_empty() || !(any || !self.cookies.is_empty()) {
+            return;
+        }
+        self.labels.sort_by_key(|label| label.at);
+        let records = RecordEnds::new(self.text);
+        for field in std::mem::take(&mut self.values) {
+            let at = field.value;
+            let next = self.labels.partition_point(|label| label.at < at);
+            let before = next
+                .checked_sub(1)
+                .map(|last| &self.labels[last])
+                .filter(|label| !records.any_between(label.at, at));
+            let behind = self
+                .labels
+                .get(next)
+                .filter(|label| !records.any_between(at, label.at));
+            let sensitive = match (before, behind) {
+                (None, None) => any,
+                (before, behind) => before
+                    .into_iter()
+                    .chain(behind)
+                    .any(|label| label.sensitive),
+            };
+            if sensitive || self.cookies.iter().any(|cookies| cookies.contains(&at)) {
+                self.sensitive.push(field);
+            }
+        }
+    }
+}
+
+/// Where one record can end and the next begin: a `}`, and then a `{`.
+struct RecordEnds {
+    closers: Vec<usize>,
+    openers: Vec<usize>,
+}
+
+impl RecordEnds {
+    fn new(text: &str) -> Self {
+        Self {
+            closers: text.match_indices('}').map(|(at, _)| at).collect(),
+            openers: text.match_indices('{').map(|(at, _)| at).collect(),
+        }
+    }
+
+    fn any_between(&self, start: usize, end: usize) -> bool {
+        let next = |positions: &[usize], from: usize| {
+            positions
+                .get(positions.partition_point(|&at| at < from))
+                .copied()
+        };
+        next(&self.closers, start)
+            .and_then(|closer| next(&self.openers, closer))
+            .is_some_and(|opener| opener < end)
+    }
+}
+
+/// Whether a value shows that its field only shares a credential's name. This
+/// is what `is_sensitive_member` says about readable JSON.
+fn only_looks_sensitive(name: &str, value: &str) -> bool {
+    if names_a_pin(name) {
+        return value.starts_with(['{', '[']) || is_flag(value);
+    }
+    value
+        .strip_prefix(['"', '\'', '`'])
+        .and_then(|content| content.split(['"', '\'', '`']).next())
+        .is_some_and(|content| is_fetch_option(name, content))
+}
+
+fn is_flag(value: &str) -> bool {
+    let word = value
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .map_or(value, |end| &value[..end]);
+    matches!(word, "true" | "false")
 }
 
 /// The part of a field's value to hide, and whether it includes the quotes.
@@ -275,11 +387,29 @@ fn value_span(text: &str, field: &Field) -> Option<(Range<usize>, bool)> {
                 {
                     return None;
                 }
-                string_end(text, start).0
+                // Without its closing quote, all that is known is its line.
+                match string_end(text, start) {
+                    (end, true) => end,
+                    (end, false) => text[start..].find('\n').map_or(end, |line| start + line),
+                }
             }
             // A block of code: `token => {`.
             b'{' if text[..start].trim_end().ends_with("=>") => return None,
-            b'{' | b'[' => value_end(text, start, true),
+            open @ (b'{' | b'[') => {
+                let (end, whole) = value_end(text, start, true);
+                if whole && end - start <= MAX_UNSURE_VALUE_BYTES {
+                    end
+                } else if *open == b'{' {
+                    // Its fields are judged by their own names.
+                    return None;
+                } else {
+                    let mut limit = end.min(start + MAX_UNSURE_VALUE_BYTES);
+                    while !text.is_char_boundary(limit) {
+                        limit += 1;
+                    }
+                    text[limit..end].find('\n').map_or(end, |line| limit + line)
+                }
+            }
             b'0'..=b'9' => text[start..]
                 .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '"'))
                 .map_or(text.len(), |len| start + len),
@@ -287,11 +417,24 @@ fn value_span(text: &str, field: &Field) -> Option<(Range<usize>, bool)> {
             _ => return None,
         }
     } else {
-        value_end(text, start, false)
+        value_end(text, start, false).0
     };
     let end = start + text[start..end].trim_end().len();
     let value = &text[start..end];
     if value.is_empty() || value == "null" || value == REDACTED {
+        return None;
+    }
+    // With a marker in it, a value was judged before. It has become shorter since,
+    // so its length says nothing now.
+    if field.guessed
+        && (is_flag(value)
+            || value.contains(REDACTED)
+            || value.len() > MAX_UNSURE_VALUE_BYTES
+            || value
+                .split_whitespace()
+                .nth(MAX_GUESSED_VALUE_WORDS)
+                .is_some())
+    {
         return None;
     }
     if value.starts_with(['"', '\'', '`']) {
@@ -309,7 +452,8 @@ fn value_span(text: &str, field: &Field) -> Option<(Range<usize>, bool)> {
 /// line end outside its own strings and containers. A container that is closed
 /// wrongly or not at all hides the rest of the text. Behind a comma, a string
 /// that is no field name still belongs to the value: its list lost its start.
-fn value_end(text: &str, start: usize, first_only: bool) -> usize {
+/// Also tells whether every container in it was closed as it should be.
+fn value_end(text: &str, start: usize, first_only: bool) -> (usize, bool) {
     let bytes = text.as_bytes();
     let mut closers = Vec::new();
     let mut seen = false;
@@ -330,14 +474,14 @@ fn value_end(text: &str, start: usize, first_only: bool) -> usize {
         match byte {
             b'{' | b'[' => {
                 if closers.len() == MAX_VALUE_DEPTH {
-                    return text.len();
+                    return (text.len(), false);
                 }
                 closers.push(if byte == b'{' { b'}' } else { b']' });
             }
             b'}' | b']' => match closers.pop() {
-                None => return at,
-                Some(closer) if closer != byte => return text.len(),
-                Some(_) if first_only && closers.is_empty() => return at + 1,
+                None => return (at, true),
+                Some(closer) if closer != byte => return (text.len(), false),
+                Some(_) if first_only && closers.is_empty() => return (at + 1, true),
                 Some(_) => seen = true,
             },
             b',' if closers.is_empty() => {
@@ -345,12 +489,12 @@ fn value_end(text: &str, start: usize, first_only: bool) -> usize {
                 if bytes.get(next) != Some(&b'"')
                     || after_separator(text, string_end(text, next).0).is_some()
                 {
-                    return at;
+                    return (at, true);
                 }
                 at = next;
                 continue;
             }
-            b'\n' if closers.is_empty() && seen => return at,
+            b'\n' if closers.is_empty() && seen => return (at, true),
             _ if !byte.is_ascii_whitespace() => seen = true,
             _ => {}
         }
@@ -359,7 +503,7 @@ fn value_end(text: &str, start: usize, first_only: bool) -> usize {
         }
         at += 1;
     }
-    text.len()
+    (text.len(), closers.is_empty())
 }
 
 /// The end of the string whose quote is at `start`, and whether it was closed.
@@ -385,7 +529,7 @@ fn sensitive_label(text: &str, value: usize) -> bool {
         return true;
     }
     let label = plain_name(&text[value + 1..end - 1]);
-    is_sensitive_json_field(&label) || has_gap(&label)
+    is_sensitive_json_field(&label) || lost_its_middle(&label)
 }
 
 /// Where the value starts, if a `:` or `=` (or `=>`, `:=`) comes next. `==`
@@ -413,11 +557,11 @@ fn is_operand(text: &str, quote: usize) -> bool {
                 .is_some_and(|before| !before.ends_with(is_name_char)))
 }
 
-fn bare_name_before(text: &str, separator: usize) -> Option<&str> {
+fn bare_name_before(text: &str, separator: usize) -> Option<Range<usize>> {
     let before = text[..separator].trim_end_matches([' ', '\t']);
     let name = if let Some(quoted) = before.strip_suffix(['\'', '`']) {
         let quote = char::from(before.as_bytes()[quoted.len()]);
-        &quoted[quoted.rfind(quote)? + 1..]
+        quoted.rfind(quote)? + 1..quoted.len()
     } else {
         let start = before
             .bytes()
@@ -425,9 +569,33 @@ fn bare_name_before(text: &str, separator: usize) -> Option<&str> {
             .take(MAX_BARE_NAME_BYTES + 1)
             .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'$'))
             .count();
-        &before[before.len() - start..]
+        before.len() - start..before.len()
     };
     (!name.is_empty() && name.len() <= MAX_BARE_NAME_BYTES).then_some(name)
+}
+
+/// Whether the quote at `value` closes a string or code span that began before
+/// the name, as in "a filter for `token =` misses it".
+fn closes_a_quote(text: &str, name: &Range<usize>, value: usize) -> bool {
+    let bytes = text.as_bytes();
+    // `'token': 'x'` has quotes of its own around the name.
+    if matches!(bytes[name.end], b'\'' | b'`') {
+        return false;
+    }
+    let Some(quote @ (b'"' | b'\'' | b'`')) = bytes.get(value) else {
+        return false;
+    };
+    let before = &bytes[name.start.saturating_sub(MAX_BARE_NAME_BYTES)..name.start];
+    before.last() == Some(quote)
+        || (*quote == b'`'
+            && before
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte != b'\n')
+                .filter(|&&byte| byte == b'`')
+                .count()
+                % 2
+                == 1)
 }
 
 /// The first position from `at` on that is neither blank nor a colour code.
@@ -488,28 +656,33 @@ fn numbers_a_line(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, ' ' | '\t' | '|' | ':' | '→')
 }
 
-/// Whether something was cut out of this name: `pass…12 tokens truncated…ord`.
-/// Only a note right in front of the name's rest counts. `"truncated": true` is
-/// a field like any other, and further ahead can be code or a hidden value.
-fn has_gap(name: &str) -> bool {
-    let before = name
-        .trim_end_matches(is_name_char)
-        .trim_end_matches(|c| numbers_a_line(c) || matches!(c, '\r' | '\n'));
+/// Whether something was cut out of this name, `pass…12 tokens truncated…ord`,
+/// and it may be a credential's. Only a note right in front of the name's rest
+/// counts. `"truncated": true` is a field like any other, and further ahead can
+/// be code or a hidden value.
+fn lost_its_middle(name: &str) -> bool {
+    let before = name.trim_end_matches(is_name_char);
+    let rest = &name[before.len()..];
+    let before = before.trim_end_matches(|c| numbers_a_line(c) || matches!(c, '\r' | '\n'));
     let note = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
-    note.ends_with('…')
-        || note.ends_with("...")
-        || (note.ends_with([']', ')', '>'])
-            && ["…", "...", "truncated", "omitted"]
-                .iter()
-                .any(|sign| note.contains(sign)))
+    let cut = ["truncated", "omitted"]
+        .iter()
+        .any(|sign| note.contains(sign));
+    // `Loading…` is a whole name that ends like that.
+    let ellipsis = !rest.is_empty() && (note.ends_with('…') || note.ends_with("..."));
+    (ellipsis
+        || (cut && note.ends_with(['…', '.', ']', ')', '>']))
+        || (note.ends_with([']', ')', '>']) && (note.contains('…') || note.contains("..."))))
+        && may_end_a_sensitive_name(rest)
 }
 
 /// Whether `part`, the text in front of the first quote, ends in the rest of a
-/// field's name. Its line may have a number or the mark of a diff.
+/// field's name that may be a credential's. Its line may have a number or the
+/// mark of a diff.
 fn lost_its_start(part: &str) -> bool {
     let line = part[part.rfind('\n').map_or(0, |end| end + 1)..]
         .trim_start_matches(|c| numbers_a_line(c) || matches!(c, '>' | '+' | '-'));
-    !line.is_empty() && line.chars().all(is_name_char)
+    !line.is_empty() && line.chars().all(is_name_char) && may_end_a_sensitive_name(line)
 }
 
 /// A string's content with its escapes resolved, and the way back.
@@ -607,6 +780,28 @@ mod tests {
             "const next = token => {\n  return walrus(\"a\", {\"b\": token});\n};\n",
             "[dependencies]\nwalrus-detection = { version = \"=0.3.10\", features = [\"a\"] }\n",
             "let secret_note = \"a\";\nfn walrus() {\n    call(\": \", \"=\");\n}\n",
+            // The rest of a name that no credential's name ends in.
+            r#"el":"walrus","id":"msg_abc"}"#,
+            "  55: prefersReducedMotion\": true,\n  56: \"a\": 1,\n",
+            "th\": \"/tmp/walrus/app.db\",\n  \"note\": 1\n",
+            r#"{"x":"abc…60194 tokens truncated…ption":"walrus"}"#,
+            // One that could be a credential's, but its value says otherwise.
+            r#"{"x":"abc…9 tokens truncated…tion":"a walrus that takes many more words than any password has"}"#,
+            "  7: en\": true,\n  8: \"note\": \"walrus\"\n",
+            r#"{"Loading…": "walrus", oops}"#,
+            // Names that only look like a credential's.
+            r#"{"pin": {"id": "a1", "ref": "walrus"}, "note": 1}"#,
+            r#"{"pin": {"id": "a1", "ref": "walrus"}, oops}"#,
+            r#"{"pin": true, "note": "walrus", oops}"#,
+            r#"{"credentials": "same-origin", "note": "walrus"}"#,
+            "fetch(url, {\n  method: \"POST\",\n  credentials: \"include\",\n  headers: {\"a\": walrus},\n});\n",
+            "interface A {\n  readonly __token: readonly string[];\n  b: \"walrus\";\n}\n{\"a\": oops}\n",
+            "let token = undefined;\nlet a = {\"a\": oops};\n",
+            // The quote behind the name closes one in front of it.
+            "(`\"a\" = { \"token\" = ...}`),\nso a filter for `token =` misses it.\nwalrus `b` c\n",
+            "(`{\"a\": oops}`) a filter for `let token =` misses it.\nwalrus `b` c\n",
+            // A table in code whose end is not in the text.
+            "a.py:10:    expected_token = {\na.py:12:        \"note\": \"walrus\",\na.py:40:    ]\nb.py:8: {\"a\": oops}\n",
         ] {
             assert_eq!(redact_content(clean), clean);
         }
@@ -694,6 +889,46 @@ mod tests {
                 "word\": \"pw9\",\n  \"port\": 5432\n",
                 "word\": \"[REDACTED]\",\n  \"port\": 5432\n",
             ),
+            // Only a label in the same record covers a value.
+            (
+                "{\n  name: 'PORT'\n  value: '8000'\n}\n{\n  name: 'HOST'\n  value: 'walrus'\n}\n{\n  name: 'ADMIN_PASSWORD'\n  value: 'pw9'\n}\n{\"a\": oops}\n",
+                "{\n  name: 'PORT'\n  value: '8000'\n}\n{\n  name: 'HOST'\n  value: 'walrus'\n}\n{\n  name: 'ADMIN_PASSWORD'\n  value: '[REDACTED]'\n}\n{\"a\": oops}\n",
+            ),
+            (
+                r#"{"cookies": [{"name": "sid", "value": "pw9"}], "b": {"name": "x", "value": "walrus"}, oops}"#,
+                r#"{"cookies": [{"name": "sid", "value": "[REDACTED]"}], "b": {"name": "x", "value": "walrus"}, oops}"#,
+            ),
+            (
+                r#"{"key": "Authorization", "hint": "use {a} or {b}", "value": "pw9"}, {"key": "walrus", "value": 1, oops}"#,
+                r#"{"key": "Authorization", "hint": "use {a} or {b}", "value": "[REDACTED]"}, {"key": "walrus", "value": 1, oops}"#,
+            ),
+            // Tables and strings in code that are not closed.
+            (
+                "a.py:1: expected_token = {\na.py:2:   \"note\": \"walrus\",\na.py:3:   \"password\": \"pw9\",\na.py:9: ]\nb.py:1: \"b\": 1\n",
+                "a.py:1: expected_token = {\na.py:2:   \"note\": \"walrus\",\na.py:3:   \"password\": \"[REDACTED]\",\na.py:9: ]\nb.py:1: \"b\": 1\n",
+            ),
+            (
+                "{\"a\": oops}\npin: 'pw9\nwalrus\n",
+                "{\"a\": oops}\npin: '[REDACTED]\nwalrus\n",
+            ),
+            (
+                "{\"a\": oops}\ncredentials = {\n  user: 'pw8',\n  x: 'pw9'\n}\nwalrus\n",
+                "{\"a\": oops}\ncredentials = \"[REDACTED]\"\nwalrus\n",
+            ),
+            // The quotes around a name are its own.
+            (
+                r#"{"a": oops, 'token': 'pw9', `pin`: `pw8`, 'note': 'walrus'}"#,
+                r#"{"a": oops, 'token': '[REDACTED]', `pin`: `[REDACTED]`, 'note': 'walrus'}"#,
+            ),
+            // A PIN is a number or a short text, wherever its name was cut.
+            (
+                r#"{"pin": "7319", "note": "walrus", oops}"#,
+                r#"{"pin": "[REDACTED]", "note": "walrus", oops}"#,
+            ),
+            (
+                "ization\": \"pw9\",\n  \"port\": 5432\n",
+                "ization\": \"[REDACTED]\",\n  \"port\": 5432\n",
+            ),
             // The start of the list is missing.
             (
                 r#"{"credentials": …9 tokens truncated…, "pw9"], "b": [1"#,
@@ -719,6 +954,11 @@ mod tests {
             (
                 r#"{"password": "pw8", "note": "walrus", "password": "pw9"}"#,
                 r#"{"password": "[REDACTED]", "note": "walrus", "password": "[REDACTED]"}"#,
+            ),
+            // The masked list is short enough for a guess, the original was not.
+            (
+                r#"{"id": 1, "…12 tokens truncated…s": [{"password": ["pw9", "pw8"], "a": "one", "b": "two", "c": "walrus"}], oops}"#,
+                r#"{"id": 1, "…12 tokens truncated…s": [{"password": "[REDACTED]", "a": "one", "b": "two", "c": "walrus"}], oops}"#,
             ),
             // JavaScript and hash syntax beside JSON.
             (
@@ -750,6 +990,83 @@ mod tests {
     }
 
     #[test]
+    fn a_header_in_encoded_text_ends_with_its_line() {
+        let trace = "< HTTP/1.1 200 OK\r\n< set-cookie: sid=pw9;path=/\r\n< date: walrus\r\n> \
+                     Authorization: Digest username=\"pw8\", response=\"pw7\"\n> accept: walrus\n<\n{\"id\":1}";
+        let shown = "< HTTP/1.1 200 OK\r\n< [REDACTED]\r\n< date: walrus\r\n> [REDACTED]\n> \
+                     accept: walrus\n<\n{\"id\":1}";
+        assert_eq!(redact_content(trace), shown);
+        let (mut text, mut expected) = (trace.to_owned(), shown.to_owned());
+        for _ in 0..3 {
+            text = serde_json::json!({ "output": text, "z": "walrus" }).to_string();
+            expected = serde_json::json!({ "output": expected, "z": "walrus" }).to_string();
+            assert_eq!(redact_content(&text), expected);
+            // Cut off at the end, and with something before it.
+            let cut = |whole: &str| format!("Output: {}", &whole[..whole.len() - 3]);
+            assert_eq!(redact_content(&cut(&text)), cut(&expected));
+        }
+        // The header is the string's last line, or its only one. The next line
+        // is a field, not the header's continuation.
+        for (header, rest) in [
+            ("Cookie: sid=pw9", ""),
+            ("Cookie: sid=pw9; b=pw8", "GET /walrus\n"),
+            (
+                r#"Authorization: Digest username="pw9", response="pw8""#,
+                "",
+            ),
+            (r#"Set-Cookie: sid="pw9"; path=/"#, "> GET /walrus\r\n< "),
+        ] {
+            let value = serde_json::json!({ "a": format!("{rest}{header}"), "b": "walrus" });
+            let shown = serde_json::json!({ "a": format!("{rest}[REDACTED]"), "b": "walrus" });
+            // As it is, with prose around it, encoded again, and with line numbers.
+            let as_it_is: fn(&str) -> String = str::to_owned;
+            let with_prose: fn(&str) -> String = |text| format!("Output:\n{text}\n  walrus");
+            let encoded: fn(&str) -> String =
+                |text| serde_json::json!({ "out": text, "z": 1 }).to_string();
+            let numbered: fn(&str) -> String = |text| {
+                let lines = text.lines().enumerate();
+                lines
+                    .map(|(at, line)| format!("{:>6}\t{line}\n", at + 1))
+                    .collect()
+            };
+            let (compact, pretty) = (value.to_string(), format!("{value:#}"));
+            let (compact_shown, pretty_shown) = (shown.to_string(), format!("{shown:#}"));
+            for wrap in [as_it_is, with_prose, encoded, numbered] {
+                assert_eq!(redact_content(&wrap(&compact)), wrap(&compact_shown));
+                // Readable JSON is written without its layout if only the
+                // values of its fields had to change.
+                let masked = redact_content(&wrap(&pretty));
+                assert!(
+                    masked == wrap(&pretty_shown) || masked == wrap(&compact_shown),
+                    "{masked}"
+                );
+            }
+        }
+        // A key's body can stand in the next field. Without its end, the rest
+        // of the text goes with it.
+        let split = r#"{"head":"-----BEGIN PRIVATE KEY-----","tail":"pw9","safe":42}"#;
+        assert!(!redact_content(split).contains("pw9"));
+        // Quotes that open a value do not end the header.
+        for header in [
+            r#"Authorization: Digest username="walrus", response="pw9""#,
+            r#"Set-Cookie: a = "b", c="pw9""#,
+            r#"Cookie: a=b"c; d=pw9"#,
+            r#"Cookie: " a=b; c=pw9""#,
+            r#"Cookie: a=\"b\", c=\"pw9\""#,
+            "Cookie: a=\"b\",\n  c=\"pw9\"",
+        ] {
+            assert_eq!(redact_content(header), REDACTED);
+        }
+        // In plain text, a backslash belongs to the value.
+        for header in [
+            r#"Authorization: Digest username="CORP\nina", response="pw9""#,
+            r#"HTTP_COOKIE="sid=pw8\n; next=pw9""#,
+        ] {
+            assert_eq!(redact_content(header), REDACTED);
+        }
+    }
+
+    #[test]
     fn long_damaged_text_takes_linear_time() {
         let count = 200_000;
         for text in [
@@ -759,6 +1076,19 @@ mod tests {
             format!("{{\"a\" oops {}", "x:".repeat(count)),
             format!("{{\"a\" oops {}", "' :".repeat(count)),
             format!("{{\"a\" oops {}", "\"pin\":\"".repeat(count)),
+            format!("{{\"a\" oops {}", "\"cookies\":[".repeat(count)),
+            format!("{{\"a\" oops {}", "token = {".repeat(count)),
+            format!("{{\"a\" oops {}", "`token = `".repeat(count)),
+            format!(
+                "{{\"a\" oops {}",
+                "\"key\":\"pin\"}{\"value\":1".repeat(count)
+            ),
+            format!("{{\"a\" oops {}", "\\nCookie: a=b".repeat(count)),
+            format!("{{\"a\" oops {}", "\\nCookie: a='".repeat(count)),
+            format!("{{\"a\" oops {}", "\"Cookie: a=b\",".repeat(count)),
+            format!("{{\"a\" oops {}", "Cookie: a=\"b\",".repeat(count)),
+            format!("{{\"a\" oops {}", r#""Cookie: a=\"b\"","#.repeat(count)),
+            format!("{{\"a\" oops {}", "Cookie: a=\\\"b,\n \n ".repeat(count)),
         ] {
             let started = std::time::Instant::now();
             let _ = mask(&text);

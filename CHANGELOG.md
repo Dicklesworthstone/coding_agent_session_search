@@ -233,7 +233,10 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   if there was no credential in it. cass now hides the values of credential
   fields and recognized tokens in such text and keeps the rest. Where a damaged
   value ends is a guess, so it hides more rather than less. A credential whose
-  field name was itself cut away can only be recognized if the cut is marked.
+  field name was itself cut away can only be recognized if the cut is marked
+  and the rest of the name can end a credential's name. A field that only shares
+  such a name stays: an object or flag called `pin`, the `credentials` option of
+  `fetch`, and a type such as `token: readonly string[]`.
 - **Credentials in JSON that is shown rather than stored are hidden (#622).** In
   a file displayed with line numbers, search output, a diff or a part of a file,
   `"password": "..."` was not recognized as a field, so v0.12.0 stored the

@@ -49,6 +49,63 @@ fn apply_redaction_retention_limit(
     retention.set_limit(inflight_byte_allowance.min(REDACTION_RETAINED_VALUE_BYTES));
 }
 
+/// Field names that hold a credential, in lower case and without separators.
+const SENSITIVE_NAMES: &[&str] = &[
+    "passwd",
+    "pwd",
+    "passphrase",
+    "pin",
+    "apikey",
+    "apisecret",
+    "token",
+    "authtoken",
+    "accesstoken",
+    "refreshtoken",
+    "idtoken",
+    "sessiontoken",
+    "bearertoken",
+    "secrettoken",
+    "oauthtoken",
+    "secret",
+    "secretkey",
+    "accesskey",
+    "awsaccesskeyid",
+    "awssecretaccesskey",
+    "awssessiontoken",
+    "awssecuritytoken",
+    "clienttoken",
+    "credential",
+    "credentials",
+    "authorization",
+    "proxyauthorization",
+    "httpauthorization",
+    "httpproxyauthorization",
+    "cookie",
+    "setcookie",
+    "httpcookie",
+    "httpsetcookie",
+    "privatekey",
+    "privatekeypem",
+    "secretkeybase",
+    "databaseurl",
+    "connectionstring",
+];
+/// Whatever ends in one of these holds a credential too.
+const SENSITIVE_NAME_ENDINGS: &[&str] = &[
+    "password",
+    "passwordhash",
+    "hashedpassword",
+    "secret",
+    "token",
+    "apikey",
+    "credential",
+    "privatekey",
+    "secretkey",
+    "secretkeybase",
+    "apikeys",
+    "credentials",
+];
+
 /// Return whether a JSON object key names a credential-bearing field.
 ///
 /// Plain-text patterns can only redact a value when its label and value are in
@@ -58,64 +115,61 @@ fn apply_redaction_retention_limit(
 /// spellings while using an exact allowlist to avoid broad false positives such
 /// as `keyframe`, `monkey`, or `token_count`.
 pub(crate) fn is_sensitive_json_field(key: &str) -> bool {
-    let normalized = key
-        .bytes()
+    let name = normalized_name(key);
+    SENSITIVE_NAMES.contains(&name.as_str())
+        || SENSITIVE_NAME_ENDINGS
+            .iter()
+            .any(|ending| name.ends_with(ending))
+}
+
+fn normalized_name(name: &str) -> String {
+    name.bytes()
         .filter(|byte| byte.is_ascii_alphanumeric())
         .map(|byte| char::from(byte.to_ascii_lowercase()))
-        .collect::<String>();
+        .collect()
+}
 
-    matches!(
-        normalized.as_str(),
-        "passwd"
-            | "pwd"
-            | "passphrase"
-            | "pin"
-            | "apikey"
-            | "apisecret"
-            | "token"
-            | "authtoken"
-            | "accesstoken"
-            | "refreshtoken"
-            | "idtoken"
-            | "sessiontoken"
-            | "bearertoken"
-            | "secrettoken"
-            | "oauthtoken"
-            | "secret"
-            | "secretkey"
-            | "accesskey"
-            | "awsaccesskeyid"
-            | "awssecretaccesskey"
-            | "awssessiontoken"
-            | "awssecuritytoken"
-            | "clienttoken"
-            | "credential"
-            | "credentials"
-            | "authorization"
-            | "proxyauthorization"
-            | "httpauthorization"
-            | "httpproxyauthorization"
-            | "cookie"
-            | "setcookie"
-            | "httpcookie"
-            | "httpsetcookie"
-            | "privatekey"
-            | "privatekeypem"
-            | "secretkeybase"
-            | "databaseurl"
-            | "connectionstring"
-    ) || normalized.ends_with("password")
-        || normalized.ends_with("passwordhash")
-        || normalized.ends_with("hashedpassword")
-        || normalized.ends_with("secret")
-        || normalized.ends_with("token")
-        || normalized.ends_with("apikey")
-        || normalized.ends_with("credential")
-        || normalized.ends_with("privatekey")
-        || normalized.ends_with("secretkey")
-        || normalized.ends_with("secretkeybase")
-        || normalized.ends_with("apikeys")
-        || normalized.ends_with("credentials")
+/// Whether `rest` can be what a cut left of a credential field's name.
+fn may_end_a_sensitive_name(rest: &str) -> bool {
+    let rest = normalized_name(rest);
+    let ends_one = |rest: &str| {
+        is_sensitive_json_field(rest)
+            || SENSITIVE_NAMES
+                .iter()
+                .chain(SENSITIVE_NAME_ENDINGS)
+                .any(|name| name.ends_with(rest))
+    };
+    // A cut inside of `pass\u0077ord` leaves `77ord`.
+    let code = rest.strip_prefix('u').unwrap_or(&rest);
+    let code = code.trim_start_matches('0');
+    ends_one(&rest)
+        || (1..=2).any(|digits| {
+            code.len() > digits
+                && code.starts_with(|first: char| first.is_ascii_digit())
+                && code[..digits].bytes().all(|byte| byte.is_ascii_hexdigit())
+                && ends_one(&code[digits..])
+        })
+}
+
+/// Whether a member with a credential's name does hold one. An object or a flag
+/// called `pin` is something pinned, and `credentials` is an option of `fetch`.
+fn is_sensitive_member(key: &str, value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    is_sensitive_json_field(key)
+        && match value {
+            Value::Null => false,
+            Value::String(text) => !is_fetch_option(key, text),
+            Value::Number(_) => true,
+            Value::Bool(_) | Value::Array(_) | Value::Object(_) => !names_a_pin(key),
+        }
+}
+
+fn names_a_pin(key: &str) -> bool {
+    key.eq_ignore_ascii_case("pin")
+}
+
+fn is_fetch_option(key: &str, value: &str) -> bool {
+    key == "credentials" && matches!(value, "include" | "omit" | "same-origin")
 }
 
 // HTTP archives, Postman exports and environment lists can put a field's
@@ -431,21 +485,21 @@ fn yaml_secret_blocks(input: &str) -> impl Iterator<Item = YamlSecretBlock> + '_
 /// also masks `password: [REDACTED]` again. Use [`redact_archived_text`] for
 /// text that may have been masked before.
 pub fn redact_text(input: &str) -> Cow<'_, str> {
-    redact_text_with_mode(input, false)
+    redact_text_with_rules(input, MatchRules::Indexed)
 }
 
 /// Like [`redact_text`], but an assignment whose whole value is already the
 /// marker keeps its label. For showing archived text, never for indexing.
 pub(crate) fn redact_archived_text(input: &str) -> Cow<'_, str> {
-    redact_text_with_mode(input, true)
+    redact_text_with_rules(input, MatchRules::Archived)
 }
 
-fn redact_text_with_mode(input: &str, keep_masked: bool) -> Cow<'_, str> {
+fn redact_text_with_rules(input: &str, rules: MatchRules) -> Cow<'_, str> {
     let matches = SECRET_REGEX_SET.matches(input);
     if !matches.matched_any() && !(input.contains('\n') && input.contains(['|', '>'])) {
         return Cow::Borrowed(input);
     }
-    apply_replacements(input, &matches, keep_masked)
+    apply_replacements(input, &matches, rules)
 }
 
 /// Redact the union of canonical credentials and caller-supplied original
@@ -461,7 +515,7 @@ pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
         &matches,
         additional_patterns,
         yaml_secret_blocks(input),
-        false,
+        MatchRules::Indexed,
         &mut replacement,
     )
 }
@@ -469,14 +523,14 @@ pub(crate) fn redact_text_with_additional_patterns<'a, 'r>(
 fn apply_replacements<'a>(
     input: &'a str,
     matches: &regex::SetMatches,
-    keep_masked: bool,
+    rules: MatchRules,
 ) -> Cow<'a, str> {
     apply_match_streams(
         input,
         matches,
         std::iter::empty(),
         yaml_secret_blocks(input),
-        keep_masked,
+        rules,
         &mut |_| REDACTED,
     )
 }
@@ -504,13 +558,160 @@ pub(crate) fn is_masked_assignment(input: &str, start: usize, end: usize) -> boo
         })
 }
 
+/// How matches of the built-in patterns are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchRules {
+    /// As v0.12.0 did.
+    Version012,
+    Indexed,
+    /// An assignment whose whole value is already the marker keeps its label.
+    Archived,
+}
+
+/// `__token: readonly string[]` declares a type, and `token = undefined` says
+/// that there is none.
+fn assigns_a_keyword(assignment: &str) -> bool {
+    assignment
+        .rsplit([':', '='])
+        .next()
+        .is_some_and(|value| matches!(value.trim_start(), "readonly" | "undefined"))
+}
+
+/// The header lines `pattern` finds. The pattern reads on to the end of the line
+/// and into indented lines behind it, but a header in a string ends with that
+/// string, and in a JSON-encoded one at an escaped line break (GH #622).
+///
+/// A quoted value opens right behind its `=`. If a header's first quote stands
+/// elsewhere, it closes the string around the header; if the header's own quotes
+/// are escaped, one with fewer escapes does. An escaped line break counts only
+/// without a plain quote in front of it: that would have closed the string, so
+/// this is plain text, and `CORP\nina` is a name.
+fn header_matches<'a>(
+    pattern: &'a Regex,
+    input: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let start_of = |found: &Option<std::ops::Range<usize>>| {
+        found.as_ref().map_or(input.len(), |found| found.start)
+    };
+    let mut at = 0;
+    let mut line_break = escaped_line_break(input, 0);
+    let mut quote = closing_quote(input, 0);
+    std::iter::from_fn(move || {
+        loop {
+            let line_end = start_of(&line_break);
+            let end = line_end.min(start_of(&quote));
+            let Some(found) = pattern.find_at(&input[..end], at) else {
+                let passed = if end == line_end { &line_break } else { &quote };
+                at = passed.as_ref()?.end;
+                if line_end < at {
+                    line_break = escaped_line_break(input, at);
+                }
+                if start_of(&quote) < at {
+                    quote = closing_quote(input, at);
+                }
+                continue;
+            };
+            let mut range = found.range();
+            if range.end == end && end < line_end && found.as_str().contains(['"', '\'']) {
+                let string = &input[range.start..line_end];
+                let end = enclosing_quote(string).map_or(line_end, |end| range.start + end);
+                range = pattern.find_at(&input[..end], range.start)?.range();
+            }
+            if range.end == line_end
+                && line_break.is_some()
+                && has_plain_quote(&input[range.clone()])
+            {
+                range = pattern.find_at(input, range.start)?.range();
+            }
+            at = range.end;
+            if line_end < at {
+                line_break = escaped_line_break(input, at);
+            }
+            if start_of(&quote) < at {
+                quote = closing_quote(input, at);
+            }
+            return Some(range);
+        }
+    })
+}
+
+/// The next quote that can close a string, with the escapes in front of it.
+fn closing_quote(input: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let mut at = from;
+    loop {
+        let quote = at + input[at..].find('"')?;
+        let before = input[at..quote].trim_end_matches('\\');
+        let opens_a_value = before.trim_end_matches([' ', '\t']).ends_with([':', '=']);
+        let closes = input[quote + 1..].chars().next().is_none_or(|next| {
+            next.is_whitespace() || matches!(next, ',' | ';' | ':' | ')' | ']' | '}' | '\\')
+        });
+        if closes && !opens_a_value {
+            return Some(at + before.len()..quote + 1);
+        }
+        at = quote + 1;
+    }
+}
+
+/// Where the string around a header ends whose own quotes are escaped. `text`
+/// begins with the header and is read no further than the header can go.
+fn enclosing_quote(text: &str) -> Option<usize> {
+    let (mut own, mut escapes) = (None, 0);
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'\\' => {
+                escapes += 1;
+                continue;
+            }
+            b'"' => match own {
+                None if escapes == 0 => return None,
+                None => own = Some(escapes),
+                Some(own) if escapes < own => return Some(at - escapes),
+                Some(_) => {}
+            },
+            b'\r' | b'\n' => {
+                let next = text[at..].trim_start_matches('\r').strip_prefix('\n')?;
+                let words = next.trim_start_matches([' ', '\t']);
+                if words.len() == next.len() || words.is_empty() || words.starts_with(['\r', '\n'])
+                {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        escapes = 0;
+    }
+    None
+}
+
+fn escaped_line_break(input: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let bytes = input.as_bytes();
+    let mut at = from;
+    loop {
+        let start = at + input[at..].find('\\')?;
+        let backslashes = bytes[start..].iter().take_while(|&&b| b == b'\\').count();
+        at = start + backslashes;
+        if matches!(bytes.get(at), Some(b'n' | b'r')) {
+            return Some(start..at + 1);
+        }
+    }
+}
+
+fn has_plain_quote(text: &str) -> bool {
+    let mut escaped = false;
+    text.bytes().any(|byte| {
+        let plain = matches!(byte, b'"' | b'\'') && !escaped;
+        escaped = byte == b'\\' && !escaped;
+        plain
+    })
+}
+
 /// Replace strictly overlapping original matches with one marker.
 fn apply_match_streams<'a, 'r>(
     input: &'a str,
     matches: &regex::SetMatches,
     additional_patterns: impl IntoIterator<Item = &'r Regex>,
     yaml_blocks: impl Iterator<Item = YamlSecretBlock>,
-    keep_masked: bool,
+    rules: MatchRules,
     replacement: &mut impl FnMut(&str) -> &'static str,
 ) -> Cow<'a, str> {
     let mut output: Option<String> = None;
@@ -520,7 +721,7 @@ fn apply_match_streams<'a, 'r>(
         matches,
         additional_patterns,
         yaml_blocks,
-        keep_masked,
+        rules,
         &mut |range| {
             let output = output.get_or_insert_with(|| String::with_capacity(input.len()));
             output.push_str(&input[copied_until..range.start]);
@@ -543,19 +744,30 @@ fn visit_match_spans<'r>(
     matches: &regex::SetMatches,
     additional_patterns: impl IntoIterator<Item = &'r Regex>,
     yaml_blocks: impl Iterator<Item = YamlSecretBlock>,
-    keep_masked: bool,
+    rules: MatchRules,
     visit: &mut impl FnMut(std::ops::Range<usize>),
 ) {
-    let mut streams: Vec<_> = additional_patterns
+    type Matches<'a> = Box<dyn Iterator<Item = std::ops::Range<usize>> + 'a>;
+    let mut streams: Vec<(bool, std::iter::Peekable<Matches<'_>>)> = additional_patterns
         .into_iter()
-        .map(|pattern| (false, pattern.find_iter(input).peekable()))
+        .map(|pattern| (false, pattern))
         .chain(matches.iter().map(|idx| {
             let pattern = &SECRET_PATTERNS[idx];
             (
                 pattern.pattern == GENERIC_SECRET_ASSIGNMENT_PATTERN,
-                pattern.regex.find_iter(input).peekable(),
+                &pattern.regex,
             )
         }))
+        .map(|(generic, regex)| {
+            let header = rules != MatchRules::Version012
+                && [HTTP_AUTHORIZATION_PATTERN, HTTP_COOKIE_PATTERN].contains(&regex.as_str());
+            let found: Matches<'_> = if header {
+                Box::new(header_matches(regex, input))
+            } else {
+                Box::new(regex.find_iter(input).map(|found| found.range()))
+            };
+            (generic, found.peekable())
+        })
         .collect();
     let mut yaml = yaml_blocks.peekable();
     let mut pending: Option<std::ops::Range<usize>> = None;
@@ -565,7 +777,7 @@ fn visit_match_spans<'r>(
             .iter_mut()
             .enumerate()
             .filter_map(|(idx, (_, stream))| {
-                stream.peek().map(|found| (idx, found.start(), found.end()))
+                stream.peek().map(|found| (idx, found.start, found.end))
             })
             .min_by_key(|&(_, start, end)| (start, end));
         let (start, end) = if let Some(block) = yaml.peek()
@@ -590,7 +802,13 @@ fn visit_match_spans<'r>(
             {
                 continue;
             }
-            if keep_masked && is_masked_assignment(input, start, end) {
+            if rules == MatchRules::Archived && is_masked_assignment(input, start, end) {
+                continue;
+            }
+            if *generic_assignment
+                && rules != MatchRules::Version012
+                && assigns_a_keyword(&input[start..end])
+            {
                 continue;
             }
             (start, end)
@@ -774,9 +992,10 @@ trait TextPolicy {
     /// text whose JSON cannot be read safely is hidden in full.
     const BUILT_IN: bool;
 
-    /// Whether a credential field outside of readable JSON, as in a file shown
-    /// with line numbers, makes the text around it unreadable too.
-    const LOOSE_FIELDS: bool = true;
+    /// Whether the rules that came after v0.12.0 apply. One of them: a credential
+    /// field outside of readable JSON, as in a file shown with line numbers,
+    /// makes the text around it unreadable too.
+    const CURRENT_RULES: bool = true;
 
     fn redact(&mut self, text: &str) -> String;
 }
@@ -822,11 +1041,12 @@ impl<F: FnMut(&str) -> String> TextPolicy for Custom<'_, F> {
 }
 
 /// What v0.12.0 did, which had no rule for YAML block scalars or loose fields.
+/// Rows of old archives are recognized by it, so it must never change.
 struct Version012;
 
 impl TextPolicy for Version012 {
     const BUILT_IN: bool = false;
-    const LOOSE_FIELDS: bool = false;
+    const CURRENT_RULES: bool = false;
 
     fn redact(&mut self, text: &str) -> String {
         apply_match_streams(
@@ -834,7 +1054,7 @@ impl TextPolicy for Version012 {
             &SECRET_REGEX_SET.matches(text),
             std::iter::empty(),
             std::iter::empty(),
-            false,
+            MatchRules::Version012,
             &mut |_| REDACTED,
         )
         .into_owned()
@@ -960,9 +1180,9 @@ fn redact_json_with_policy(
     )
 }
 
-fn redact_json_with(
+fn redact_json_with<P: TextPolicy>(
     value: &serde_json::Value,
-    policy: &mut impl TextPolicy,
+    policy: &mut P,
     observe: &mut impl FnMut(JsonPrivacyEvent<'_>),
     embedded_layers: usize,
     source_span: Option<JsonSourceSpan>,
@@ -1009,8 +1229,11 @@ fn redact_json_with(
                     source_span,
                 });
                 let redacted_key = policy.redact(key);
-                let sensitive = is_sensitive_json_field(key)
-                    || (key == "value" && sensitive_record_value(obj, cookie_entry));
+                let sensitive = if P::CURRENT_RULES {
+                    is_sensitive_member(key, value)
+                } else {
+                    is_sensitive_json_field(key)
+                } || (key == "value" && sensitive_record_value(obj, cookie_entry));
                 let nested_cookies = key.eq_ignore_ascii_case("cookies") && value.is_array();
                 let redacted_value = if sensitive && !value.is_null() {
                     observe(JsonPrivacyEvent::SensitiveField {
@@ -1286,7 +1509,7 @@ fn redact_mixed_json_fragments<P: TextPolicy>(
     let has_loose_credential = std::cell::LazyCell::new(|| {
         P::BUILT_IN || unparsed_json::holds_credential(input, &mut |_| {})
     });
-    if P::LOOSE_FIELDS && unparsed_json::begins_inside_a_name(input) && *has_loose_credential {
+    if P::CURRENT_RULES && unparsed_json::begins_inside_a_name(input) && *has_loose_credential {
         return unreadable::<P>(observe);
     }
     let mut cursor = 0;
@@ -1318,7 +1541,7 @@ fn redact_mixed_json_fragments<P: TextPolicy>(
         cursor = end;
         let fragment = &input[start..end];
         let quoted = input.as_bytes()[start] == b'"';
-        if P::LOOSE_FIELDS
+        if P::CURRENT_RULES
             && quoted
             && complete
             && unparsed_json::names_a_credential(input, start, end)
@@ -1479,12 +1702,13 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v8:<blake3-hex>` where the hash covers
+/// The fingerprint is `redact-v9:<blake3-hex>` where the hash covers
 /// every credential and YAML-header pattern source string concatenated with
 /// NUL separators and the replacement marker. The epoch also covers
 /// indentation-aware YAML block scalars, credential labels paired with a
-/// sibling value, cookies stored as name/value records, and since `v8` the
-/// masking of text whose JSON cannot be read.
+/// sibling value, cookies stored as name/value records, since `v8` the masking
+/// of text whose JSON cannot be read, and since `v9` where headers in encoded
+/// text end and which names and values only look like credentials.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> =
@@ -1503,7 +1727,7 @@ pub(crate) fn fingerprint_for_patterns<'a>(patterns: impl IntoIterator<Item = &'
     hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
     hasher.update(&[0]);
     hasher.update(REDACTED.as_bytes());
-    format!("redact-v8:{}", hasher.finalize().to_hex())
+    format!("redact-v9:{}", hasher.finalize().to_hex())
 }
 
 /// Content-addressed memoizing redactor for the ingestion hot path.
@@ -1678,7 +1902,7 @@ impl MemoizingRedactor {
         // matches.
         if input.len() > Self::MAX_MEMOIZED_INPUT_BYTES {
             return (
-                apply_replacements(input, &matches, false).into_owned(),
+                apply_replacements(input, &matches, MatchRules::Indexed).into_owned(),
                 Vec::new(),
             );
         }
@@ -1698,11 +1922,13 @@ impl MemoizingRedactor {
                     algorithm = %self.algorithm_fingerprint,
                     "redaction memo entry is quarantined; falling back to direct regex pass"
                 );
-                let redacted = apply_replacements(input, &matches, false).into_owned();
+                let redacted =
+                    apply_replacements(input, &matches, MatchRules::Indexed).into_owned();
                 (redacted, vec![lookup_audit])
             }
             crate::indexer::memoization::MemoLookup::Miss => {
-                let redacted = apply_replacements(input, &matches, false).into_owned();
+                let redacted =
+                    apply_replacements(input, &matches, MatchRules::Indexed).into_owned();
                 let insert_audit = self.text_cache.insert_with_audit(key, redacted.clone());
                 Self::trace_audit(&insert_audit);
                 (redacted, vec![lookup_audit, insert_audit])
@@ -1998,6 +2224,30 @@ mod tests {
             "[REDACTED] |\npublic: visible",
         ] {
             assert_eq!(redact_content(benign), benign);
+        }
+    }
+
+    #[test]
+    fn the_projection_of_v012_keeps_its_rules() {
+        for (text, stored) in [
+            (
+                "readonly __token: readonly string[];",
+                "readonly [REDACTED] string[];",
+            ),
+            (
+                r#"{"pin":{"id":"a1"},"note":"walrus"}"#,
+                r#"{"pin":"[REDACTED]","note":"walrus"}"#,
+            ),
+            (
+                r#"{"credentials":"include","note":"walrus"}"#,
+                r#"{"credentials":"[REDACTED]","note":"walrus"}"#,
+            ),
+            (r#"{"a":"Cookie: sid=pw9\nwalrus","b":"walrus"}"#, REDACTED),
+            (r#"th": "walrus", "note": 1"#, r#"th": "walrus", "note": 1"#),
+        ] {
+            let mut projected = text.to_owned();
+            project_v012_for_archive_proof(&mut projected);
+            assert_eq!(projected, stored, "{text}");
         }
     }
 
@@ -3741,17 +3991,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v8:<hex>`) guards against an
+    /// fingerprint structure (`redact-v9:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v8:"),
+            fingerprint.starts_with("redact-v9:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v8:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v9:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -3923,7 +4173,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v8:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v9:"));
         }
     }
 
