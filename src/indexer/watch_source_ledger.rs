@@ -79,6 +79,9 @@ pub(super) struct WatchSourceLedger {
     pub(super) reused_sources: Vec<PathBuf>,
     pub(super) active_sources_skipped: usize,
     pub(super) unstable_sources: bool,
+    /// A session was read up to its last complete record and is still being
+    /// written. It must be read again, but nothing it held was left out.
+    pub(super) growing_sources: bool,
     /// GH #573: for a configured local root, the sources the connector's
     /// default local roots own. They are skipped before parsing.
     pub(super) earlier_local_claims: Option<LocalSourceClaims>,
@@ -225,7 +228,7 @@ impl WatchSourceLedger {
                     // A later source in the scan may have taken long enough
                     // for this one to grow. Publish only its retained prefix.
                     completion.partial = true;
-                    self.unstable_sources = true;
+                    self.growing_sources = true;
                     active_filter.defer_source(path);
                 }
                 _ => {}
@@ -569,7 +572,7 @@ impl WatchSourceLedger {
                             .is_ok_and(|prefix| prefix.is_some_and(|prefix| prefix.partial))
                     });
             if partial {
-                ledger.borrow_mut().unstable_sources = true;
+                ledger.borrow_mut().growing_sources = true;
                 active_filter.defer_source(&completion.source.source_path);
             }
             // A source can deliver nothing because it holds nothing, or because

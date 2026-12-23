@@ -1413,6 +1413,93 @@ mod deferred_watch_sources {
         }
     }
 
+    #[cfg(unix)]
+    fn health(home: &Path, data: &Path) -> (Option<i32>, Value) {
+        let output = assert_cmd::Command::from_std(cass(home, data))
+            .args(["health", "--json"])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("read health");
+        let state = serde_json::from_slice(&output.stdout).expect("health JSON");
+        (output.status.code(), state)
+    }
+
+    /// Agents ask `cass health` before they search. A watcher never audits the
+    /// content, and some session is always being written: neither is a reason to
+    /// exit 1, not even for a moment. An interrupted publication is, and so is a
+    /// change by anyone else.
+    #[cfg(unix)]
+    #[test]
+    fn health_stays_good_beside_a_watcher_and_an_active_session() {
+        use coding_agent_search::franken_sync::compat::ConnectionExt;
+        use coding_agent_search::storage::sqlite::FrankenStorage;
+
+        let home = indexed_watch_home();
+        let data = home.path().join("cass-data");
+        let project = home.path().join(".claude/projects/active");
+        fs::create_dir_all(&project).expect("Claude project");
+        // The write window outlasts the test: the session never settles, and
+        // the watcher reads it again and again.
+        let environment = [("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "600")];
+        let (mut child, log) = start_watch_with_env(home.path(), &data, true, &environment);
+        let becomes_healthy = |child: &mut WatchChild, when: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let (code, state) = health(home.path(), &data);
+                if code == Some(0) {
+                    assert_eq!(state["healthy"], true, "{when}: {state}");
+                    return;
+                }
+                assert!(child.0.try_wait().expect("watch status").is_none());
+                assert!(Instant::now() < deadline, "{when}: {state}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        };
+        becomes_healthy(&mut child, "before any event");
+
+        let live = project.join("active.jsonl");
+        write_claude_session_with_id(&live, "healthfirstneedle", "health-active");
+        wait_for_hit(&mut child, home.path(), &data, &log, "healthfirstneedle");
+        becomes_healthy(&mut child, "after a new session");
+        for needle in ["healthsecondneedle", "healththirdneedle"] {
+            append_claude_user(&live, needle, "health-active");
+            wait_for_hit(&mut child, home.path(), &data, &log, needle);
+        }
+        becomes_healthy(&mut child, "after two more messages");
+        for _ in 0..40 {
+            let (code, state) = health(home.path(), &data);
+            assert_eq!(code, Some(0), "{state}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (_, state) = health(home.path(), &data);
+        assert_eq!(state["state"]["index"]["status"], "unverified", "{state}");
+        assert_eq!(
+            state["state"]["pending"]["lexical_replay"], false,
+            "{state}"
+        );
+
+        // The watcher is gone. It was between two passes, or its next start
+        // finds what it left; either way a later change is not covered.
+        child.0.kill().expect("stop watcher");
+        child.0.wait().expect("reap watcher");
+        let storage = FrankenStorage::open(&data.join("agent_search.db")).expect("open archive");
+        storage
+            .raw()
+            .execute_compat(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                coding_agent_search::franken_sync::params![
+                    "watch_lexical_replay_v1:interrupted",
+                    "{}"
+                ],
+            )
+            .expect("leave an interrupted publication");
+        storage.close().expect("close archive");
+        let (code, state) = health(home.path(), &data);
+        assert_eq!(code, Some(1), "{state}");
+        assert_eq!(state["state"]["index"]["status"], "stale", "{state}");
+        assert_eq!(state["state"]["pending"]["lexical_replay"], true, "{state}");
+    }
+
     /// A full raw mirror must not block provider ingestion. Exercise startup,
     /// native notifications and restart
     /// with capture actually refused throughout, then inspect canonical rows
@@ -1572,6 +1659,8 @@ mod deferred_watch_sources {
         // A resident watcher publishes without the content audit that ends an
         // ordinary run: its index is complete, but not verified.
         assert_eq!(status["index"]["status"], "unverified", "{status}");
+        assert_eq!(status["index"]["content_audit_deferred"], true, "{status}");
+        assert_eq!(status["healthy"], true, "{status}");
         assert_eq!(status["index"]["stale"], false, "{status}");
         assert_eq!(status["index"]["partial"], false, "{status}");
         // The five Codex fixture conversations each contain one

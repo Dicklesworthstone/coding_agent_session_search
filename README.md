@@ -1993,6 +1993,14 @@ re-certifies the index. Until then `cass health`, `cass status` and
 since that run and the counts match. After any other write, `cass health` exits
 1 until the next index run.
 
+A resident `cass index --watch` never runs the audit, so its index is
+`unverified` as well, and healthy on the same terms. A session that is still
+being written does not change that: it is searchable up to its last complete
+records, and Codex's newest record follows when the next one is written or the
+session has been quiet for two minutes. After a scan that failed or a
+publication that was interrupted, `cass health` exits 1 until the watcher has
+read those sources again.
+
 Newly indexed batches are committed and checkpointed durably. A further
 interruption preserves those batches too. Readers keep the prior published
 generation until the candidate, its manifest, and its completed receipt are

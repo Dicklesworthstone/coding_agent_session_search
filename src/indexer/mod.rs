@@ -11713,7 +11713,8 @@ const EXPECTED_LEXICAL_DOCS_CACHE_SCHEMA_VERSION: u32 = 2;
 /// Recount in full after this many consecutive append deltas. The identity
 /// (like the lexical checkpoint fingerprint it extends) cannot see an in-place
 /// content edit of an existing row; this bounds how long such an edit can skew
-/// the expectation.
+/// the expectation. A resident watcher may not recount, so there it lasts until
+/// the next index run.
 const EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS: u32 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -12130,12 +12131,27 @@ fn expected_live_lexical_doc_count_cached_with_scan_policy(
         .map(Some)
     };
     let (expected_docs, delta_generations, source) = match cached {
-        Some(cached) if cached.identity == current => {
+        Some(cached)
+            if cached.identity == current
+                && (cached.delta_generations <= EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS
+                    || !allow_full_scan) =>
+        {
             return Ok(Some(cached.expected_docs));
         }
-        Some(cached) if cached.delta_generations < EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS => {
+        // A caller that must not scan (a resident watcher) goes on counting only
+        // the new rows. The generation then says "past the limit", and the next
+        // caller that may scan recounts in full, even without a new message.
+        Some(cached)
+            if cached.delta_generations < EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS
+                || !allow_full_scan =>
+        {
             match expected_live_lexical_doc_count_delta(storage, &cached, &current)? {
-                Some(expected) => (expected, cached.delta_generations + 1, "delta"),
+                Some(expected) => (
+                    expected,
+                    (cached.delta_generations + 1)
+                        .min(EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS + 1),
+                    "delta",
+                ),
                 None => match full_scan()? {
                     Some(expected) => (expected, 0, "full"),
                     None => return Ok(None),
@@ -14108,6 +14124,9 @@ struct ArchiveFingerprintCache {
     /// content audit (GH #603).
     #[serde(default)]
     unaudited_index_run: bool,
+    /// The resident watcher that left it so, if it was not a run that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watcher_pid: Option<u32>,
 }
 
 fn lexical_storage_physical_identity(db_path: &Path) -> Option<ArchivePhysicalIdentity> {
@@ -14127,23 +14146,30 @@ fn write_archive_fingerprint_cache_for_identity(
     fingerprint: &str,
     unaudited_index_run: bool,
 ) {
-    if !fingerprint.starts_with("content-v1:") || !cache_dir.is_dir() {
+    write_archive_fingerprint_cache(
+        cache_dir,
+        &ArchiveFingerprintCache {
+            schema_version: ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION,
+            identity: identity.clone(),
+            fingerprint: fingerprint.to_string(),
+            computed_at_ms: semantic_indexing_now_ms(),
+            unaudited_index_run,
+            watcher_pid: None,
+        },
+    );
+}
+
+fn write_archive_fingerprint_cache(cache_dir: &Path, payload: &ArchiveFingerprintCache) {
+    if !payload.fingerprint.starts_with("content-v1:") || !cache_dir.is_dir() {
         return;
     }
     let cache_path = cache_dir.join(ARCHIVE_FINGERPRINT_CACHE_FILE);
-    let payload = ArchiveFingerprintCache {
-        schema_version: ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION,
-        identity: identity.clone(),
-        fingerprint: fingerprint.to_string(),
-        computed_at_ms: semantic_indexing_now_ms(),
-        unaudited_index_run,
-    };
     // Per-process temp name: concurrent one-shot searches may all miss at once.
     let tmp_path = cache_dir.join(format!(
         "{ARCHIVE_FINGERPRINT_CACHE_FILE}.{}.tmp",
         std::process::id()
     ));
-    let written = serde_json::to_vec(&payload)
+    let written = serde_json::to_vec(payload)
         .map_err(std::io::Error::other)
         .and_then(|bytes| fs::write(&tmp_path, bytes))
         .and_then(|()| fs::rename(&tmp_path, &cache_path));
@@ -14224,19 +14250,83 @@ fn record_unaudited_index_run(db_path: &Path, index_path: &Path) {
     }
 }
 
-/// Whether the archive is still exactly what the last index run left behind, a
-/// run that skipped only the content audit, and the search index covers as many
-/// conversations and messages. Reads small sidecars and file metadata, never
-/// the archive, so `cass health` can ask.
-pub(crate) fn unchanged_since_unaudited_index_run(db_path: &Path, index_path: &Path) -> bool {
-    let recorded = lexical_resume::read_completed_artifact::<ArchiveFingerprintCache>(
+fn read_archive_fingerprint_cache(index_path: &Path) -> Option<ArchiveFingerprintCache> {
+    lexical_resume::read_completed_artifact::<ArchiveFingerprintCache>(
         &index_path.join(ARCHIVE_FINGERPRINT_CACHE_FILE),
+    )
+    .ok()
+    .flatten()
+    .filter(|recorded| recorded.schema_version == ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION)
+}
+
+/// The same for a resident watcher, after each of its passes. `covered` says
+/// that nothing waits for a replay and that the index was seen to hold what the
+/// archive does since the last publication
+/// ([`refresh_completed_watch_lexical_checkpoint`]). The watcher holds the index
+/// lock and has added nothing since, so the checkpoint's fingerprint still
+/// describes the archive and nothing has to be counted. Without that proof an
+/// earlier record of this watcher is withdrawn.
+fn record_watched_archive(db_path: &Path, index_path: &Path, covered: bool) {
+    let watcher_pid = Some(std::process::id());
+    let recorded = read_archive_fingerprint_cache(index_path);
+    if !covered {
+        if let Some(recorded) = recorded.filter(|recorded| recorded.watcher_pid == watcher_pid) {
+            write_archive_fingerprint_cache(
+                index_path,
+                &ArchiveFingerprintCache {
+                    unaudited_index_run: false,
+                    watcher_pid: None,
+                    ..recorded
+                },
+            );
+        }
+        return;
+    }
+    let Some(identity) = lexical_storage_physical_identity(db_path) else {
+        return;
+    };
+    let Ok(Some(checkpoint)) = load_lexical_rebuild_checkpoint(index_path) else {
+        return;
+    };
+    if !checkpoint.completed
+        || recorded.is_some_and(|recorded| {
+            recorded.watcher_pid == watcher_pid
+                && recorded.identity == identity
+                && recorded.fingerprint == checkpoint.storage_fingerprint
+        })
+    {
+        return;
+    }
+    write_archive_fingerprint_cache(
+        index_path,
+        &ArchiveFingerprintCache {
+            schema_version: ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION,
+            identity,
+            fingerprint: checkpoint.storage_fingerprint,
+            computed_at_ms: semantic_indexing_now_ms(),
+            unaudited_index_run: true,
+            watcher_pid,
+        },
     );
-    let Ok(Some(recorded)) = recorded else {
+}
+
+/// Whether the watcher that holds the index lock now, process `pid`, has left
+/// nothing to replay in its last pass. Any replay record is then one of the pass
+/// under way, which writes it before each publication and removes it after.
+pub(crate) fn watcher_is_caught_up(index_path: &Path, pid: u32) -> bool {
+    read_archive_fingerprint_cache(index_path)
+        .is_some_and(|recorded| recorded.unaudited_index_run && recorded.watcher_pid == Some(pid))
+}
+
+/// Whether the archive is still exactly what the last index run or watcher
+/// left behind, only the content audit is missing, and the search index covers
+/// as many conversations and messages. Reads small sidecars and file metadata,
+/// never the archive, so `cass health` can ask.
+pub(crate) fn unchanged_since_unaudited_index_run(db_path: &Path, index_path: &Path) -> bool {
+    let Some(recorded) = read_archive_fingerprint_cache(index_path) else {
         return false;
     };
     recorded.unaudited_index_run
-        && recorded.schema_version == ARCHIVE_FINGERPRINT_CACHE_SCHEMA_VERSION
         && lexical_storage_physical_identity(db_path).as_ref() == Some(&recorded.identity)
         && matches!(
             load_lexical_rebuild_checkpoint(index_path),
@@ -14628,6 +14718,33 @@ fn refresh_completed_lexical_rebuild_checkpoint_with_index(
     .map(|_| ())
 }
 
+/// [`refresh_completed_watch_lexical_checkpoint`] on the watch loop's handles.
+/// `false` when no index is open yet.
+fn refresh_watch_checkpoint(
+    storage: &Mutex<FrankenStorage>,
+    index: &Mutex<Option<TantivyIndex>>,
+    db_path: &Path,
+    index_path: &Path,
+    allow_full_expected_doc_scan: bool,
+) -> Result<bool> {
+    let storage = storage
+        .lock()
+        .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
+    let index = index
+        .lock()
+        .map_err(|_| anyhow::anyhow!("lexical index lock poisoned"))?;
+    let Some(index) = index.as_ref() else {
+        return Ok(false);
+    };
+    refresh_completed_watch_lexical_checkpoint(
+        &storage,
+        index,
+        db_path,
+        index_path,
+        allow_full_expected_doc_scan,
+    )
+}
+
 fn refresh_completed_watch_lexical_checkpoint(
     storage: &FrankenStorage,
     index: &TantivyIndex,
@@ -14640,7 +14757,7 @@ fn refresh_completed_watch_lexical_checkpoint(
     // within the ordinary audit budget; otherwise this stays uncertified.
     // A successful source can publish while another source still owes a
     // replay. Never certify that partially published canonical archive.
-    if !load_watch_lexical_replay_debt(storage)?.is_empty() {
+    if owes_a_watch_replay(storage)? {
         return Ok(false);
     }
     let observed_docs = usize::try_from(index.doc_count()?)?;
@@ -23438,6 +23555,26 @@ fn run_index_with_storage_ownership(
             .unwrap_or(50); // recycle every 50 watch callbacks
         let watch_storage_reopen_pending = std::cell::Cell::new(false);
         let watch_lexical_checkpoint_pending = std::cell::Cell::new(false);
+        let watch_caught_up = Rc::new(std::cell::Cell::new(false));
+        let watch_was_caught_up = Rc::clone(&watch_caught_up);
+        if !watch_once_mode {
+            // The startup run has just written its own bookkeeping. Without an
+            // event there may be no pass for hours that could vouch for it.
+            let covered = refresh_watch_checkpoint(
+                &storage_for_watch,
+                &t_index,
+                &opts.db_path,
+                &index_path,
+                false,
+            )
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "watch lexical checkpoint refresh failed at startup");
+                false
+            });
+            watch_lexical_checkpoint_pending.set(!covered);
+            watch_caught_up.set(covered);
+            record_watched_archive(&opts.db_path, &index_path, covered);
+        }
 
         // Semantic embedding cooldown state for watch mode.
         // The initial pass already embedded everything, so we start the clock
@@ -23664,25 +23801,14 @@ fn run_index_with_storage_ownership(
                     };
 
                     if watch_once_mode || watch_lexical_checkpoint_pending.get() {
-                        let refreshed = (|| -> Result<bool> {
-                            let storage = storage_for_watch
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
-                            let index = t_index
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("lexical index lock poisoned"))?;
-                            let Some(index) = index.as_ref() else {
-                                return Ok(false);
-                            };
-                            refresh_completed_watch_lexical_checkpoint(
-                                &storage,
-                                index,
-                                &opts_clone.db_path,
-                                &index_path_for_watch,
-                                watch_once_mode
-                                    && watch_once_lexical_content_audit_allowed(&opts_clone),
-                            )
-                        })();
+                        let refreshed = refresh_watch_checkpoint(
+                            &storage_for_watch,
+                            &t_index,
+                            &opts_clone.db_path,
+                            &index_path_for_watch,
+                            watch_once_mode
+                                && watch_once_lexical_content_audit_allowed(&opts_clone),
+                        );
                         match refreshed {
                             Ok(true) => watch_lexical_checkpoint_pending.set(false),
                             Ok(false) => {}
@@ -23747,6 +23873,20 @@ fn run_index_with_storage_ownership(
                     }
                     Ok(())
                 })();
+                if !watch_once_mode {
+                    // A scan can also fail without publishing anything.
+                    watch_caught_up.set(
+                        !watch_lexical_checkpoint_pending.get()
+                            && storage_for_watch.lock().is_ok_and(|storage| {
+                                owes_a_watch_replay(&storage).is_ok_and(|owes| !owes)
+                            }),
+                    );
+                    record_watched_archive(
+                        &opts_clone.db_path,
+                        &index_path_for_watch,
+                        watch_caught_up.get(),
+                    );
+                }
 
                 let mut deferred = active_source_filter.take_deferred_sources();
                 // A long-lived watch retries these itself; a single
@@ -23775,6 +23915,9 @@ fn run_index_with_storage_ownership(
         close_result?;
         if watch_once_mode {
             certify_completed_watch_once_index(&opts, &index_path, &progress_bump)?;
+        } else {
+            // Closing the archive has just folded its log into the main file.
+            record_watched_archive(&opts.db_path, &index_path, watch_was_caught_up.get());
         }
         prime_archive_fingerprint_cache_from_completed_checkpoint(&opts.db_path, &index_path);
         return Ok(());
@@ -39692,12 +39835,13 @@ fn reindex_paths_with_semantic_delta(
             || active_sources_skipped > 0
             || scan_error.is_some()
             || source_ledger.unstable_sources
+            || source_ledger.growing_sources
             || unproven_scanned_source;
         // A reused source is already certified by its unchanged publication
         // receipt. Preparse may defer its optional mirror capture while an
         // unchanged writer still holds it open; that must not strand replay
         // debt belonging to another, successfully recovered source.
-        let recovery_scan_complete = (if source_scoped {
+        let every_source_read = (if source_scoped {
             !preserve_watch_watermark
                 && active_sources_skipped == 0
                 && scan_error.is_none()
@@ -39707,14 +39851,28 @@ fn reindex_paths_with_semantic_delta(
             !preserve_this_watch_watermark
         }) && (!replay_canonical
             || (!skip_subagents_active() && WorkspaceExclusions::from_env()?.patterns.is_empty()));
-        if source_scoped && (scan_error.is_some() || source_ledger.unstable_sources) {
+        // A session that is still being written keeps only its own record open,
+        // not that of an earlier failure which this scan has made good.
+        let recovery_scan_complete = every_source_read && !source_ledger.growing_sources;
+        let discovery_settled = |debt: &WatchLexicalReplayDebt| {
+            debt.discovery_only
+                && if debt.growing {
+                    recovery_scan_complete
+                } else {
+                    every_source_read
+                }
+        };
+        let unread_sources = scan_error.is_some() || source_ledger.unstable_sources;
+        if source_scoped && (unread_sources || source_ledger.growing_sources) {
             let storage = storage
                 .lock()
                 .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
-            persist_watch_lexical_replay_debt(
-                &storage,
-                &WatchLexicalReplayDebt::for_discovery(kind, &root),
-            )?;
+            let debt = if unread_sources {
+                WatchLexicalReplayDebt::for_discovery(kind, &root)
+            } else {
+                WatchLexicalReplayDebt::for_growing(kind, &root)
+            };
+            persist_watch_lexical_replay_debt(&storage, &debt)?;
             outcome.retry_sources.insert(root.path.clone());
         }
 
@@ -39808,13 +39966,13 @@ fn reindex_paths_with_semantic_delta(
                     &WatchLexicalReplayDebt::for_root(kind, &root),
                 )?;
             }
-            if recovery_scan_complete {
+            if every_source_read {
                 let storage = storage
                     .lock()
                     .map_err(|_| anyhow::anyhow!("storage lock poisoned"))?;
                 let selected_path = crate::normalize_path_identity(&root.path);
                 for debt in pending_lexical_debt.iter().filter(|debt| {
-                    debt.discovery_only
+                    discovery_settled(debt)
                         && crate::normalize_path_identity(&debt.path).starts_with(&selected_path)
                 }) {
                     clear_watch_lexical_replay_debt(&storage, debt)?;
@@ -40157,11 +40315,8 @@ fn reindex_paths_with_semantic_delta(
                             .filter(|debt| {
                                 crate::normalize_path_identity(&debt.path)
                                     .starts_with(&selected_path)
-                                    && if debt.discovery_only {
-                                        recovery_scan_complete
-                                    } else {
-                                        publication_complete
-                                    }
+                                    && (discovery_settled(debt)
+                                        || (!debt.discovery_only && publication_complete))
                             })
                             .collect()
                     } else {
@@ -40343,6 +40498,11 @@ fn reindex_paths_with_semantic_delta(
 
 const WATCH_LEXICAL_REPLAY_DEBT_PREFIX: &str = "watch_lexical_replay_v1:";
 
+/// The same record for a source that is only still being written. Status and
+/// health read the prefix above and call the index stale. This source is
+/// searchable up to its last records, so its record has a prefix of its own.
+const WATCH_GROWING_SOURCE_PREFIX: &str = "watch_growing_source_v1:";
+
 /// One connector's selected source needs an unfiltered retry: it may have
 /// canonical rows newer than its published lexical documents, or a failed
 /// scan that left some source content unread. Failed scans retain this marker
@@ -40361,6 +40521,10 @@ struct WatchLexicalReplayDebt {
     /// omit the field and retain their conservative publication semantics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     discovery_only: bool,
+    /// Nothing failed: a session under this root was read up to its last
+    /// complete record and is still being written. Implies `discovery_only`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    growing: bool,
 }
 
 impl WatchLexicalReplayDebt {
@@ -40370,6 +40534,7 @@ impl WatchLexicalReplayDebt {
             source_id: root.origin.source_id.clone(),
             path: crate::normalize_path_identity(&root.path),
             discovery_only: false,
+            growing: false,
         }
     }
 
@@ -40380,12 +40545,21 @@ impl WatchLexicalReplayDebt {
         }
     }
 
+    fn for_growing(kind: ConnectorKind, root: &ScanRoot) -> Self {
+        Self {
+            growing: true,
+            ..Self::for_discovery(kind, root)
+        }
+    }
+
     fn metadata(&self) -> Result<(String, String)> {
         let value = serde_json::to_string(self)?;
-        let key = format!(
-            "{WATCH_LEXICAL_REPLAY_DEBT_PREFIX}{}",
-            blake3::hash(value.as_bytes()).to_hex()
-        );
+        let prefix = if self.growing {
+            WATCH_GROWING_SOURCE_PREFIX
+        } else {
+            WATCH_LEXICAL_REPLAY_DEBT_PREFIX
+        };
+        let key = format!("{prefix}{}", blake3::hash(value.as_bytes()).to_hex());
         Ok((key, value))
     }
 }
@@ -40559,17 +40733,29 @@ fn acknowledge_full_scan_opencode_replay_debt(
 }
 
 fn load_watch_lexical_replay_debt(storage: &FrankenStorage) -> Result<Vec<WatchLexicalReplayDebt>> {
-    let rows: Vec<String> = storage.raw().query_map_collect(
-        "SELECT value FROM meta WHERE key >= ?1 AND key < ?2",
-        &[
-            ParamValue::from(WATCH_LEXICAL_REPLAY_DEBT_PREFIX),
-            ParamValue::from("watch_lexical_replay_v1;"),
-        ],
-        |row| row.get_typed(0),
-    )?;
+    let mut rows: Vec<String> = Vec::new();
+    for (first, end) in [
+        (WATCH_LEXICAL_REPLAY_DEBT_PREFIX, "watch_lexical_replay_v1;"),
+        (WATCH_GROWING_SOURCE_PREFIX, "watch_growing_source_v1;"),
+    ] {
+        rows.extend(storage.raw().query_map_collect(
+            "SELECT value FROM meta WHERE key >= ?1 AND key < ?2",
+            &[ParamValue::from(first), ParamValue::from(end)],
+            |row| row.get_typed::<String>(0),
+        )?);
+    }
     rows.into_iter()
         .map(|row| serde_json::from_str(&row).context("reading durable watch lexical replay debt"))
         .collect()
+}
+
+/// Whether a scan failed or a publication was interrupted. A session that is
+/// only still being written owes nothing: what was read of it is in the archive
+/// and in the index.
+fn owes_a_watch_replay(storage: &FrankenStorage) -> Result<bool> {
+    Ok(load_watch_lexical_replay_debt(storage)?
+        .iter()
+        .any(|debt| !debt.growing))
 }
 
 /// Recover interrupted callbacks even when their source has stopped changing.
@@ -84382,12 +84568,14 @@ c.close()
             source_id: root.origin.source_id.clone(),
             path: alias.clone(),
             discovery_only: false,
+            growing: false,
         };
         let unrelated = WatchLexicalReplayDebt {
             connector: ConnectorKind::Amp,
             source_id: root.origin.source_id.clone(),
             path: sibling.clone(),
             discovery_only: false,
+            growing: false,
         };
         persist_watch_lexical_replay_debt(&storage, &saved).unwrap();
         persist_watch_lexical_replay_debt(&storage, &unrelated).unwrap();
@@ -84487,6 +84675,7 @@ c.close()
             source_id: root.origin.source_id.clone(),
             path: std::fs::canonicalize(&real).unwrap(),
             discovery_only: false,
+            growing: false,
         };
         persist_watch_lexical_replay_debt(&storage, &saved).unwrap();
         let pending =

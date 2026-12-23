@@ -25702,6 +25702,7 @@ fn state_meta_json_inner(
                 engine_incompatible: false,
                 fresh: false,
                 content_audit_deferred: false,
+                watcher_caught_up: false,
                 stale: true,
                 rebuilding: index_run
                     .mode
@@ -25788,6 +25789,13 @@ fn state_meta_json_inner(
             );
         }
     }
+    // A running watcher writes a replay record before each publication and
+    // removes it after, many times an hour. That is no replay anyone owes.
+    let watch_lexical_replay_pending = if assets.lexical.watcher_caught_up {
+        watch_lexical_replay_pending.map(|_| false)
+    } else {
+        watch_lexical_replay_pending
+    };
     // A lease heartbeat and a recent timestamp cannot certify publication
     // while source replay remains durable. An unsuccessful requested probe
     // also cannot certify its absence. Passive no-maintenance reads retain
@@ -94775,9 +94783,10 @@ fn state_index_status(state: &serde_json::Value) -> Option<&str> {
     state.get("index")?.get("status")?.as_str()
 }
 
-/// GH #603: whether the index is `unverified` only because the last index run
-/// skipped the content audit of a large archive, and nobody has written to the
-/// archive since. Search is as ready then as after any run, so the readiness
+/// GH #603: whether the index is `unverified` only for want of a content audit
+/// (the last index run skipped it for size, or a watcher published), and nobody
+/// else has written to the archive since. Search is as ready then as after any
+/// run, so the readiness
 /// commands call it healthy and add [`unaudited_index_warning`]. The index
 /// itself stays `unverified`: its content was not compared with the archive.
 fn state_index_lacks_only_the_audit(state: &serde_json::Value) -> bool {
@@ -94789,7 +94798,7 @@ fn state_index_lacks_only_the_audit(state: &serde_json::Value) -> bool {
 
 fn unaudited_index_warning() -> String {
     format!(
-        "the last index run did not compare the search index with the archive's content, because the archive is larger than CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES; search is ready and the counts match. To have it checked, {}",
+        "the search index was not compared with the archive's content after the last change: a watcher never does that, and an index run skips it when the archive is larger than CASS_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES. Search is ready and the counts match. To have it checked, {}",
         crate::indexer::LEXICAL_RECERTIFY_OVER_AUDIT_LIMIT_ACTION
     )
 }

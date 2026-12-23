@@ -394,7 +394,8 @@ fn claude_prefix_watch_receipt_survives_publication_while_writer_and_debt_remain
         receipt["committed_bytes"],
         claude_watch_prefix_line("user", "first").len() as u64
     );
-    assert!(ledger.unstable_sources);
+    assert!(ledger.growing_sources);
+    assert!(!ledger.unstable_sources);
     assert!(ledger.completed_source_paths().next().is_none());
     assert!(ledger.may_publish_source(&path));
     let key = ledger.completions[&path].entry.key.clone();
@@ -705,7 +706,8 @@ fn codex_prefix_watch_receipt_is_durable_without_whole_source_coverage() -> Resu
         },
     )?;
     assert_eq!(conversations.len(), 1);
-    assert!(ledger.unstable_sources);
+    assert!(ledger.growing_sources);
+    assert!(!ledger.unstable_sources);
     assert!(ledger.completed_source_paths().next().is_none());
     assert!(ledger.may_publish_source(&path));
     let key = ledger.completions[&path].entry.key.clone();
@@ -1363,7 +1365,8 @@ fn codex_prefix_watch_late_append_downgrades_coverage_before_publication() -> Re
     ledger.revalidate_prefixes(&filter, None)?;
     assert!(ledger.may_publish_source(&path));
     assert!(ledger.completed_source_paths().next().is_none());
-    assert!(ledger.unstable_sources);
+    assert!(ledger.growing_sources);
+    assert!(!ledger.unstable_sources);
     let value: serde_json::Value =
         serde_json::from_str(&ledger.completions[&path].entry.observation)?;
     assert_eq!(value["codex_prefix"]["partial"], true);
@@ -2089,7 +2092,8 @@ fn exercise_uncacheable_watch_publication(
         .open(path)?
         .write_all(b"{\"type\":")?;
     ledger.revalidate_prefixes(&filter, None)?;
-    assert!(ledger.unstable_sources);
+    assert!(ledger.growing_sources);
+    assert!(!ledger.unstable_sources);
     assert!(ledger.completions[path].partial);
     assert!(ledger.completions[path].certified);
     let debt = WatchLexicalReplayDebt::for_root(ConnectorKind::Omp, &root);

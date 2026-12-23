@@ -294,6 +294,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `healthy: true` with a warning for as long as nothing else has written to the
   archive and the counts match. The index state stays `unverified`; the new
   field `content_audit_deferred` tells this case from the others.
+- **`cass health` no longer exits 1 because a watcher runs.** In v0.12.0 it did
+  so from the first change `cass index --watch` stored, and still after the
+  watcher had stopped, although the new messages could be searched. A session
+  written to in the last two minutes was even reported as pending work. The
+  watcher's index is now healthy with the same warning. A failed scan, an
+  interrupted publication or a change by another process still gives exit 1.
 - **`cass introspect` describes every field these commands emit.** The cursor
   manifest's `freshness`, `partial`, `partial_reason` and `resolved`, and the
   memory block that `cass health` reports, were missing or had no type.

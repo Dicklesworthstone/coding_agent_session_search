@@ -546,24 +546,122 @@ fn gh538_bounded_watch_count_cache_defers_cold_and_expired_verification() -> Res
 
     let mut cached: ExpectedLexicalDocsCache = serde_json::from_slice(&fs::read(&cache_path)?)?;
     cached.delta_generations = EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS;
+    // A wrong count shows whether the old messages were read again.
+    cached.expected_docs = 101;
     fs::write(&cache_path, serde_json::to_vec(&cached)?)?;
-    let capped = fs::read(&cache_path)?;
     fixture.append(&source, "bounded", "boundedappendgh538")?;
     assert_eq!(handles.scan(&fixture, false)?.0.published_conversations, 1);
     assert_eq!(canonical_rows(&handles)?.len(), 2);
     assert_eq!(search_ids(&fixture, "boundedappendgh538")?.len(), 1);
-    assert_eq!(count(false)?, None);
+    assert_eq!(count(false)?, Some(102), "only the new message is counted");
+    let expired: ExpectedLexicalDocsCache = serde_json::from_slice(&fs::read(&cache_path)?)?;
     assert_eq!(
-        fs::read(&cache_path)?,
-        capped,
-        "no hidden full-scan cache refresh"
+        expired.delta_generations,
+        EXPECTED_LEXICAL_DOCS_MAX_DELTA_GENERATIONS + 1
     );
+    assert_eq!(count(false)?, Some(102));
+    // The next caller that may read the archive recounts all of it, although
+    // nothing has changed since.
     assert_eq!(count(true)?, Some(2));
     let verified: ExpectedLexicalDocsCache = serde_json::from_slice(&fs::read(&cache_path)?)?;
     assert_eq!(verified.delta_generations, 0);
     assert_eq!(count(false)?, Some(2));
     handles.close()?;
     Ok(())
+}
+
+/// `cass health` reads the replay records and the note the last pass left. A
+/// session that is still being written touches neither; a failed scan does, and
+/// so does a change by someone else once the watcher is gone.
+#[test]
+#[serial]
+fn a_session_still_being_written_leaves_the_watcher_caught_up() -> Result<()> {
+    let fixture = Fixture::new(ConnectorKind::Claude)?;
+    fixture.source("closed", "caughtupclosedneedle")?;
+    let live = fixture.source("live", "caughtupfirstneedle")?;
+    let handles = Handles::open(&fixture)?;
+    let (db_path, index_path) = (&fixture.options.db_path, &fixture.index_path);
+    let pid = std::process::id();
+    let owed = || -> Result<(bool, usize)> {
+        let storage = handles.storage.lock().unwrap();
+        let growing = load_watch_lexical_replay_debt(&storage)?
+            .iter()
+            .filter(|debt| debt.growing)
+            .count();
+        Ok((owes_a_watch_replay(&storage)?, growing))
+    };
+    // What the watch loop does after each pass.
+    let settle = |may_scan| -> Result<bool> {
+        let covered = refresh_watch_checkpoint(
+            &handles.storage,
+            &handles.index,
+            db_path,
+            index_path,
+            may_scan,
+        )?;
+        record_watched_archive(db_path, index_path, covered);
+        Ok(covered)
+    };
+    let caught_up = || watcher_is_caught_up(index_path, pid);
+    let unchanged = || unchanged_since_unaudited_index_run(db_path, index_path);
+
+    assert_eq!(handles.scan(&fixture, true)?.0.published_conversations, 2);
+    assert!(
+        !caught_up() && !unchanged(),
+        "nobody has vouched for it yet"
+    );
+    assert!(settle(true)?);
+    assert!(caught_up() && unchanged());
+    assert!(
+        !watcher_is_caught_up(index_path, pid.wrapping_add(1)),
+        "the note is this watcher's, not the next one's"
+    );
+
+    // Written just now, so the session is still active.
+    let record = serde_json::json!({
+        "timestamp": "2025-09-30T15:44:00.000Z", "type": "user",
+        "sessionId": "live", "uuid": "live-second", "cwd": "/receipt-workspace",
+        "message": {"role": "user", "content": "caughtupsecondneedle"}
+    });
+    writeln!(OpenOptions::new().append(true).open(&live)?, "{record}")?;
+    assert_eq!(handles.scan(&fixture, false)?.0.published_conversations, 1);
+    assert_eq!(search_ids(&fixture, "caughtupsecondneedle")?.len(), 1);
+    assert_eq!(owed()?, (false, 1));
+    assert!(caught_up(), "its note stands while a pass runs");
+    assert!(!unchanged(), "a dead watcher's note does not");
+    assert!(settle(false)?);
+    assert!(caught_up() && unchanged());
+
+    // A scan failed: the note is withdrawn, and a publication cannot renew it.
+    persist_watch_lexical_replay_debt(
+        &handles.storage.lock().unwrap(),
+        &WatchLexicalReplayDebt::for_discovery(fixture.kind, &fixture.root),
+    )?;
+    assert_eq!(owed()?, (true, 1));
+    assert!(!settle(false)?);
+    assert!(!caught_up() && !unchanged());
+
+    // The next scan reads everything. That settles the failure, although the
+    // session is still being written.
+    handles.scan(&fixture, false)?;
+    assert_eq!(owed()?, (false, 1));
+    assert!(settle(false)?);
+    assert!(caught_up() && unchanged());
+
+    // Someone else writes to the archive.
+    handles
+        .storage
+        .lock()
+        .unwrap()
+        .raw()
+        .execute_batch("INSERT INTO meta(key, value) VALUES('someone_else', '1');")?;
+    assert!(!unchanged());
+
+    // The session has ended.
+    age_source(&live)?;
+    handles.scan(&fixture, false)?;
+    assert_eq!(owed()?, (false, 0));
+    handles.close()
 }
 
 #[test]

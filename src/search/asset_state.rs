@@ -486,10 +486,14 @@ pub(crate) struct LexicalAssetState {
     /// "empty"), but it is not searchable until a full lexical rebuild runs.
     pub engine_incompatible: bool,
     pub fresh: bool,
-    /// GH #603: the index is `unverified` only because the last index run
-    /// skipped the content audit of a large archive. Nothing has written to
-    /// the archive since, and the counts match.
+    /// GH #603: the index is `unverified` only for want of a content audit:
+    /// the last index run skipped it for size, or a watcher published, which
+    /// never does one. Nobody else has written to the archive since, and the
+    /// counts match.
     pub content_audit_deferred: bool,
+    /// The watcher that runs now had nothing left to replay after its last
+    /// pass. Replay records in the archive belong to the pass under way.
+    pub watcher_caught_up: bool,
     pub stale: bool,
     pub rebuilding: bool,
     /// `true` when the rebuild is nominally active but the indexing
@@ -1683,6 +1687,10 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
         compute_lexical_fingerprint,
     } = input;
     let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+    let live_watcher = (maintenance.active
+        && maintenance.mode == Some(SearchMaintenanceMode::Watch))
+    .then_some(maintenance.pid)
+    .flatten();
     let checkpoint = load_lexical_rebuild_checkpoint(&index_path)
         .with_context(|| format!("loading lexical checkpoint from {}", index_path.display()))?;
     let completion_freshness = checkpoint.as_ref().filter(|state| state.completed).map(|state| {
@@ -1749,8 +1757,10 @@ fn inspect_lexical_assets(input: InspectLexicalAssetsInput<'_>) -> Result<Lexica
                 state.fresh = false;
                 state.status = "unverified";
                 state.status_reason = Some(reason.to_string());
-                state.content_audit_deferred =
-                    crate::indexer::unchanged_since_unaudited_index_run(db_path, &index_path);
+                state.watcher_caught_up = live_watcher
+                    .is_some_and(|pid| crate::indexer::watcher_is_caught_up(&index_path, pid));
+                state.content_audit_deferred = state.watcher_caught_up
+                    || crate::indexer::unchanged_since_unaudited_index_run(db_path, &index_path);
             }
             Some(LexicalCheckpointFreshness::Incompatible(reason)) => {
                 state.fresh = false;
@@ -2113,6 +2123,7 @@ fn lexical_state_from_observations(input: LexicalObservationInput<'_>) -> Lexica
         engine_incompatible,
         fresh,
         content_audit_deferred: false,
+        watcher_caught_up: false,
         stale,
         rebuilding,
         stalled,
