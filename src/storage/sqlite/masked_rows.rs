@@ -132,7 +132,14 @@ fn appears_in(stored: &str, source: &str) -> bool {
 
 /// Could an earlier policy have stored `stored` for the source text `source`?
 pub(super) fn is_projection_of(stored: &str, source: &str) -> bool {
-    if appears_in(stored, source) {
+    // Earlier builds of main wrote the mark as a JSON string also where the
+    // text had none, as for `true` or a table: those quotes are the policy's.
+    let quoted = format!("\"{REDACTED}\"");
+    let unquoted = stored
+        .contains(&quoted)
+        .then(|| stored.replace(&quoted, REDACTED));
+    let shown = || std::iter::once(stored).chain(unquoted.as_deref());
+    if shown().any(|stored| appears_in(stored, source)) {
         return true;
     }
     if !source.contains(['{', '[']) {
@@ -144,7 +151,8 @@ pub(super) fn is_projection_of(stored: &str, source: &str) -> bool {
             .filter(|character| !character.is_whitespace())
             .collect()
     };
-    if appears_in(&compact(stored), &compact(source)) {
+    let source_compact = compact(source);
+    if shown().any(|stored| appears_in(&compact(stored), &source_compact)) {
         return true;
     }
     // Escapes and numbers can change as well. The last released policy can
@@ -623,6 +631,16 @@ mod tests {
                 "{\n  \"a\": 1,\n  \"pin\": 7319\n}",
             ),
             (r#"{"a":1}"#, "{ \"a\": 1 }"),
+            // Earlier builds of main quoted the mark where the text had no
+            // quotes: an unquoted value, and a table hidden to the end.
+            (
+                "  55: prefersReducedMotion\": \"[REDACTED]\",\n  56: \"a\": 1,\n",
+                "  55: prefersReducedMotion\": true,\n  56: \"a\": 1,\n",
+            ),
+            (
+                "a.py:10:    expected_token = \"[REDACTED]\"\n",
+                "a.py:10:    expected_token = {\na.py:12:        \"note\": \"walrus\",\na.py:40:    ]\n",
+            ),
         ] {
             assert!(is_projection_of(stored, source), "{stored} from {source}");
         }
@@ -639,6 +657,11 @@ mod tests {
             // Without JSON, spacing belongs to the text.
             ("a[REDACTED]", " a b"),
             (r#"{"a":1,"pin":"[REDACTED]"}"#, r#"{"a":2,"pin":7319}"#),
+            // Only the quotes that enclose a mark are the policy's.
+            ("say \"hi\" [REDACTED]", "say hi x"),
+            ("k = \"[REDACTED]\" x", "k = 1 y"),
+            ("k = \"[REDACTED]\"\n", "j = true\n"),
+            (r#"{"a":"[REDACTED]","b":2}"#, r#"{"a":1,"b":3}"#),
         ] {
             assert!(!is_projection_of(stored, source), "{stored} from {source}");
         }

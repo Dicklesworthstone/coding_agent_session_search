@@ -560,6 +560,59 @@ fn text_an_older_policy_hid_comes_back_in_the_same_row() -> Result<()> {
     Ok(())
 }
 
+/// GH #622: earlier builds of main also wrote the mark as a quoted string
+/// where the text had no quotes, for a bare value and for a table that they
+/// hid to the end. Such rows come back in place too, instead of deferring the
+/// session for reconciliation; a changed neighbor is still a conflict.
+#[test]
+fn text_an_earlier_build_quoted_comes_back_in_the_same_row() -> Result<()> {
+    let cases = [
+        (
+            "  55: prefersReducedMotion\": true,\n  56: \"a\": 1,\n",
+            "  55: prefersReducedMotion\": \"[REDACTED]\",\n  56: \"a\": 1,\n",
+            "  55: prefersReducedMotion\": \"[REDACTED]\",\n  57: \"a\": 1,\n",
+        ),
+        (
+            "a.py:10:    expected_token = {\na.py:12:        \"note\": \"walrus\",\na.py:40:    ]\n",
+            "a.py:10:    expected_token = \"[REDACTED]\"\n",
+            "a.py:11:    expected_token = \"[REDACTED]\"\n",
+        ),
+    ];
+    for (raw, earlier, edited) in cases {
+        for provider in StablePrefixProvider::ALL {
+            let slug = provider.slug();
+            let fixture = Fixture::with_first_message(3, false, true, provider, Some(raw))?;
+            let incoming = &fixture.conversation;
+            let mut old = fixture.legacy(2);
+            old.messages[0].content = edited.to_owned();
+            fixture.seed(&old)?;
+            assert!(fixture.approve(incoming)?.is_empty(), "{slug}: edited");
+        }
+        for provider in StablePrefixProvider::ALL {
+            let slug = provider.slug();
+            let fixture = Fixture::with_first_message(3, false, true, provider, Some(raw))?;
+            let incoming = &fixture.conversation;
+            assert_eq!(incoming.messages[0].content, raw, "{slug}");
+            let mut old = fixture.legacy(2);
+            old.messages[0].content = earlier.to_owned();
+            let id = fixture.seed(&old)?;
+            let before = fixture.storage.fetch_messages(id)?;
+            let approvals = fixture.approve(incoming)?;
+            assert!(
+                matches!(approvals.as_slice(), [one] if one.conversation_id() == id),
+                "{slug}"
+            );
+            let outcome = fixture.ingest(incoming, true)?;
+            drop(approvals);
+            assert_eq!(outcome.updated_indices, [0], "{slug}");
+            let after = fixture.storage.fetch_messages(id)?;
+            assert_eq!(after[0].id, before[0].id, "{slug}");
+            assert_eq!(after[0].content, raw, "{slug}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn claude_prefix_redaction_preserves_benign_assignments() -> Result<()> {
     let benign = CLAUDE_ASSIGNMENT.replace("DB_PASSWORD", "DB_PARAMETER");
