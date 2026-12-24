@@ -334,6 +334,9 @@ mod tests {
             "look at this\n```\none\n… [2 lines omitted]\n[… 2 lines compacted (~42 tokens)]\nand fix it",
             "look at th…\n[shaken ~42 tokens]",
             "look at this\n[collapsed 2 tool calls (edit, bash) — recover: local://28.log]",
+            // Forms omp 19.8.10 wrote into a reporter's sessions.
+            "[collapsed 1 tool call (bash) — recover: local://18.log]",
+            "look at th…\n[… 0 lines compacted (~831 tokens) — recover: local://18.log (region 1)]",
         ] {
             assert!(shows_lines_of(shortened, original), "{shortened}");
         }
@@ -343,6 +346,10 @@ mod tests {
             "look at that\n[shaken ~42 tokens]\nand fix it",
             "and fix it\n[shaken ~42 tokens]\nlook at this",
             "look at this\n[shaken ~42 tokens]\nand fix it\nplease",
+            // A cut line must begin a line of the original, and something
+            // must say that text was left out.
+            "look at thus…\n[… 0 lines compacted (~831 tokens) — recover: local://18.log (region 1)]",
+            "look at th…",
         ] {
             assert!(!shows_lines_of(other, original), "{other}");
         }

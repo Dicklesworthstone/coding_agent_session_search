@@ -446,3 +446,94 @@ fn gh592_omp_both_folders_present_on_initial_index_and_followup_append_and_tampe
     assert!(search_hits(home, "1", "marker_proja_main_000") >= 1);
     assert!(main_a.exists());
 }
+
+/// GH #593: omp can give the sub-agent transcripts of two parent sessions in
+/// one project folder the same ID. Both are kept, whichever is read first, and
+/// every run succeeds. An exact copy in that folder is not stored again, and an
+/// edit of a transcript is still refused.
+#[test]
+fn gh593_omp_subagents_of_two_parents_with_one_id_are_both_kept() {
+    for (streaming, longer_first) in [("1", true), ("0", false), ("1", false), ("0", true)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        let project = home.join(".omp/agent/sessions/--tmp-proj-a--");
+        let later = "2026-11-01T12-00-00-000Z";
+        let parents = [
+            project.join(format!("{TS_PREFIX}_{SID}.jsonl")),
+            project.join(format!("{later}_{SUB2}.jsonl")),
+        ];
+        write_omp_transcript(&parents[0], SID, "/tmp/proj-a", 2, "parent_one", false);
+        write_omp_transcript(&parents[1], SUB2, "/tmp/proj-a", 2, "parent_two", false);
+        let first = project.join(format!("{TS_PREFIX}_{SID}/0-Task.jsonl"));
+        let second = project.join(format!("{later}_{SUB2}/0-Task.jsonl"));
+        let (long, short) = if longer_first {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        write_omp_transcript(long, SUB1, "/tmp/proj-a", 14, "long_task", false);
+        write_omp_transcript(short, SUB1, "/tmp/proj-a", 6, "short_task", false);
+        for path in parents.iter().chain([&first, &second]) {
+            age_hours(path, 2);
+        }
+        let case = format!("streaming={streaming} longer_first={longer_first}");
+        run_index_ok(home, streaming);
+        run_index_ok(home, streaming);
+        let tasks = |home: &Path| {
+            let mut counts: Vec<i64> = db_conversations(home)
+                .into_iter()
+                .filter(|(_, path, _)| path.ends_with("0-Task.jsonl"))
+                .map(|(_, _, count)| count)
+                .collect();
+            counts.sort_unstable();
+            counts
+        };
+        assert_eq!(tasks(home), [6, 14], "{case}");
+        assert_eq!(db_conversations(home).len(), 4, "{case}");
+        // A search word of zeros only matches every message, so each transcript's
+        // second and last messages stand for it.
+        for marker in [
+            "marker_long_task_001",
+            "marker_long_task_013",
+            "marker_short_task_001",
+            "marker_short_task_005",
+        ] {
+            assert_eq!(search_hits(home, streaming, marker), 1, "{case} {marker}");
+        }
+
+        // An exact copy of a transcript under a third parent folder.
+        let copy = project.join("2026-11-01T14-00-00-000Z_copy/0-Task.jsonl");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(short, &copy).unwrap();
+        age_hours(&copy, 1);
+        run_index_ok(home, streaming);
+        assert_eq!(tasks(home), [6, 14], "{case} copy");
+        assert_eq!(
+            search_hits(home, streaming, "marker_short_task_005"),
+            1,
+            "{case}"
+        );
+
+        // An edit is still a conflict and leaves the archive as it was.
+        let edited = fs::read_to_string(long)
+            .unwrap()
+            .replace("marker_long_task_003", "edited_long_task_003");
+        fs::write(long, edited).unwrap();
+        age_hours(long, 1);
+        let output = cass(home, streaming)
+            .args(["index", "--json", "--no-progress-events"])
+            .output()
+            .expect("run index after the edit");
+        assert_eq!(output.status.code(), Some(9), "{case}");
+        assert_eq!(
+            search_hits(home, streaming, "edited_long_task_003"),
+            0,
+            "{case}"
+        );
+        assert_eq!(
+            search_hits(home, streaming, "marker_long_task_003"),
+            1,
+            "{case}"
+        );
+    }
+}

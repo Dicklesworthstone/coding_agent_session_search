@@ -126,6 +126,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   from the archive. The archived text now stays, and the session goes on. This
   also holds for `--reconcile-sources`, and for the long blocks that omp before
   19.5.0 removed from other messages.
+- **Two omp sub-agent transcripts with one session id are both kept (#593).**
+  omp can give the sub-agent transcripts of two parent sessions in one project
+  folder the same id. cass stored only the one it read first, every run exited
+  9, and `--reconcile-sources` dropped what had come from the other. A file in
+  the same folder whose messages differ is now a conversation of its own.
 - **A resumed Claude Code session is indexed again without a manual repair
   (#616).** Claude Code writes a new header into a session file when it resumes
   the session. Since v0.12.0 every `cass index` then refused the file and exited

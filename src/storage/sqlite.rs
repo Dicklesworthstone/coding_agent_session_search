@@ -22332,7 +22332,8 @@ fn franken_promote_legacy_hermes_profile_collision(
 /// original at the same position, or once it goes on while the original file
 /// still exists: merging that tail would refuse the original as soon as it goes
 /// on too. A renamed folder or an exact copy stays with the original, so that no
-/// session is stored twice.
+/// session is stored twice. In the original's own project folder only a
+/// different message makes an omp file a conversation of its own.
 fn franken_pi_family_copy_id<'a>(
     tx: &FrankenTransaction<'_>,
     agent_slug: &str,
@@ -22388,7 +22389,11 @@ fn franken_pi_family_copy_id<'a>(
         return Ok(None);
     };
     let owner = Path::new(&owner);
-    if omp::pi_family_session_folder_scope(owner).as_deref() == Some(scope.as_str()) {
+    // In the same project folder another file is the same session, unless the
+    // original is still there and an omp message differs: omp can give the
+    // sub-agent transcripts of two parent sessions one ID (GH #593).
+    let same_folder = omp::pi_family_session_folder_scope(owner).as_deref() == Some(scope.as_str());
+    if same_folder && (agent_slug != "omp" || omp::session_file_moved(owner, path)) {
         return Ok(None);
     }
     let last: Option<i64> = tx.query_row_map(
@@ -22433,7 +22438,7 @@ fn franken_pi_family_copy_id<'a>(
         fork.push_str(digest.finalize().to_hex().as_str());
         return Ok(Some(fork));
     }
-    if goes_on && !omp::session_file_moved(owner, path) {
+    if goes_on && !same_folder && !omp::session_file_moved(owner, path) {
         return Ok(scoped);
     }
     Ok(None)
