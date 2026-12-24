@@ -23,7 +23,8 @@ pub(crate) use delegate::{
 };
 pub use engine::*;
 pub(crate) use engine::{
-    capture_completed_backfill_rebind_candidates, rebind_completed_backfill_caches_after_noop_index,
+    capture_completed_backfill_rebind_candidates,
+    rebind_completed_backfill_caches_after_noop_index, semantic_checkpoint_preview_staged_index,
 };
 pub use titles::{
     TITLE_MAX_BATCH_CONVERSATIONS, TitleMaintenanceOutcome, maintain_title_index,

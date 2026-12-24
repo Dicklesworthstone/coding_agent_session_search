@@ -930,6 +930,37 @@ fn semantic_backfill_vectors_are_comparable(saved: &str, current: &str) -> bool 
             && semantic_backfill_identity(current).is_some())
 }
 
+/// The staged vectors that the next batch after `checkpoint` reconciles.
+///
+/// No batch continues from a checkpoint's cursor. With these vectors it walks
+/// the whole archive, keeps every row that already has a vector and embeds the
+/// conversations that still lack one, wherever they are; without them it
+/// starts over (GH #622). A dry run, which does not fingerprint the archive,
+/// asks this question without the current fingerprint. The archive's own
+/// fingerprints are always well formed, so for it only the saved one decides
+/// whether the vectors are offered.
+pub(crate) fn semantic_checkpoint_preview_staged_index(
+    data_dir: &Path,
+    checkpoint: &BuildCheckpoint,
+) -> Option<PathBuf> {
+    semantic_backfill_identity(&checkpoint.db_fingerprint)?;
+    semantic_checkpoint_staged_index(data_dir, checkpoint)
+}
+
+/// The staged vectors file a batch for `checkpoint` reconciles, if it exists.
+fn semantic_checkpoint_staged_index(
+    data_dir: &Path,
+    checkpoint: &BuildCheckpoint,
+) -> Option<PathBuf> {
+    let path = semantic_staging_index_path(
+        data_dir,
+        checkpoint.tier,
+        &checkpoint.embedder_id,
+        &checkpoint.db_fingerprint,
+    );
+    path.is_file().then_some(path)
+}
+
 /// Revoke shard-sidecar serving authority after a canonical identity rebuild.
 ///
 /// Query loading prefers a complete current-fingerprint shard generation over
@@ -4282,16 +4313,9 @@ impl SemanticIndexer {
                     &checkpoint.db_fingerprint,
                     &plan.db_fingerprint,
                 )
-        }) {
-            let path = semantic_staging_index_path(
-                data_dir,
-                plan.tier,
-                self.embedder_id(),
-                &checkpoint.db_fingerprint,
-            );
-            if path.is_file() {
-                return Some(path);
-            }
+        }) && let Some(path) = semantic_checkpoint_staged_index(data_dir, checkpoint)
+        {
+            return Some(path);
         }
         let artifact = match plan.tier {
             TierKind::Fast => manifest.fast_tier.as_ref(),

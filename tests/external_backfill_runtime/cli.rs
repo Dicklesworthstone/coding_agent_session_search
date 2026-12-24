@@ -1707,6 +1707,8 @@ fn gh599_models_backfill_dry_run_predicts_exact_doc_counts_without_mutating_or_c
     assert_eq!(plan["first_batch"]["conversations"], 2);
     assert_eq!(plan["first_batch"]["estimated_docs"], 36);
     assert_eq!(plan["first_batch"]["stopped_by"], "batch_conversations");
+    assert_eq!(plan["resuming_checkpoint"], false);
+    assert!(plan["staged_vectors"].is_null());
     assert!(
         server.take_inputs().is_empty(),
         "--dry-run must never send preflight probes or archive text to external endpoints"
@@ -1852,5 +1854,171 @@ fn gh599_models_backfill_dry_run_predicts_exact_doc_counts_without_mutating_or_c
         manifest["quality_tier"]["doc_count"], plan["estimated_docs"],
         "real published doc_count must match --dry-run estimated_docs exactly"
     );
+    Ok(())
+}
+
+/// A quality backfill of `batch_conversations`: one or more real batches, or
+/// with `batches` absent a JSON (`json`) or text dry run.
+fn gh622_backfill(
+    server: &Server,
+    dir: &Path,
+    db: &Path,
+    batch_conversations: &str,
+    batches: Option<&str>,
+    json: bool,
+) -> Command {
+    let mut command = process(server, dir, db);
+    command
+        .env("CASS_EXTERNAL_EMBEDDING_BATCH_SIZE", "64")
+        .args([
+            "models",
+            "backfill",
+            "--tier",
+            "quality",
+            "--embedder",
+            "external",
+            "--batch-conversations",
+            batch_conversations,
+        ]);
+    match batches {
+        Some(batches) => command.args(["--max-batches", batches]),
+        None => command.arg("--dry-run"),
+    };
+    if json {
+        command.arg("--json");
+    }
+    command.arg("--data-dir").arg(dir);
+    command
+}
+
+#[test]
+fn gh622_a_preview_after_a_checkpoint_counts_what_still_lacks_vectors() -> Result<()> {
+    // A batch that skips a conversation over its message cap can still take a
+    // later one, so its cursor ends at the end of the archive while work is
+    // left. The preview planned from that cursor and found nothing to do.
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("agent_search.db");
+    {
+        let storage = FrankenStorage::open(&db)?;
+        let agent = storage.ensure_agent(&Agent {
+            id: None,
+            slug: "codex".into(),
+            name: "Codex".into(),
+            version: None,
+            kind: AgentKind::Cli,
+        })?;
+        // One doc per message: conversations of 1, 2, 5 and 2 messages.
+        for (ordinal, count) in [(1_i64, 1_i64), (2, 2), (3, 5), (4, 2)] {
+            let messages: Vec<Message> = (0..count)
+                .map(|idx| Message {
+                    id: None,
+                    idx,
+                    role: MessageRole::User,
+                    author: None,
+                    created_at: Some(1_700_000_000_500 + ordinal * 100 + idx),
+                    content: format!("private corpus c{ordinal} message {idx} unique payload"),
+                    extra_json: json!({}),
+                    snippets: Vec::new(),
+                })
+                .collect();
+            let conversation = Conversation {
+                id: None,
+                agent_slug: "codex".into(),
+                workspace: None,
+                external_id: Some(format!("gh622-preview-{ordinal}")),
+                title: Some(format!("gh622 preview {ordinal}")),
+                source_path: PathBuf::from(format!("/fixture/gh622-preview-{ordinal}.jsonl")),
+                started_at: Some(1_700_000_000_000),
+                ended_at: Some(1_700_000_001_000),
+                approx_tokens: None,
+                metadata_json: json!({}),
+                messages,
+                source_id: "local".into(),
+                origin_host: None,
+            };
+            storage.insert_conversation_tree(agent, None, &conversation)?;
+        }
+    }
+    let server = Server::start_with_max_batch(384, 64)?;
+    let texts = |conversation: i64, count: i64| -> Vec<String> {
+        (0..count)
+            .map(|idx| format!("private corpus c{conversation} message {idx} unique payload"))
+            .collect()
+    };
+    let sorted = |mut texts: Vec<String>| {
+        texts.sort();
+        texts
+    };
+
+    let first = success(run(gh622_backfill(
+        &server,
+        dir.path(),
+        &db,
+        "1",
+        Some("1"),
+        true,
+    ))?)?;
+    assert_eq!(first["status"], "checkpointed");
+    assert_eq!(corpus(&server), texts(1, 1));
+
+    let mut capped = gh622_backfill(&server, dir.path(), &db, "4", Some("1"), true);
+    capped.env("CASS_SEMANTIC_MAX_MESSAGES_PER_CHECKPOINT", "4");
+    let capped = success(run(capped)?)?;
+    assert_eq!(capped["status"], "checkpointed");
+    assert_eq!(capped["embedded_docs"], 4);
+    assert_eq!(capped["conversations_processed"], 3);
+    assert_eq!(
+        capped["last_offset"], 4,
+        "the cursor is at the archive's end"
+    );
+    assert_eq!(
+        sorted(corpus(&server)),
+        sorted([texts(2, 2), texts(4, 2)].concat()),
+        "the third conversation is over the cap and waits"
+    );
+
+    let preview = success(run(gh622_backfill(
+        &server,
+        dir.path(),
+        &db,
+        "4",
+        None,
+        true,
+    ))?)?;
+    assert_eq!(preview["status"], "dry_run");
+    assert_eq!(preview["estimated_docs"], 10);
+    assert_eq!(preview["resuming_checkpoint"], true);
+    assert!(
+        preview["first_batch"].is_null(),
+        "the staged vectors, not the cursor, decide the next batch: {preview}"
+    );
+    assert_eq!(preview["staged_vectors"]["docs"], 5);
+    assert_eq!(preview["staged_vectors"]["conversations"], 3);
+    assert_eq!(preview["staged_vectors"]["total_conversations"], 4);
+    assert_eq!(preview["staged_vectors"]["estimated_docs_left"], 5);
+    let text = run(gh622_backfill(&server, dir.path(), &db, "4", None, false))?;
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Staged vectors: 5 docs for 3 of 4 conversations; about 5 docs left"),
+        "{text}"
+    );
+    assert!(!text.contains("First batch"), "{text}");
+    assert!(server.take_inputs().is_empty(), "a preview embeds nothing");
+
+    let last = success(run(gh622_backfill(
+        &server,
+        dir.path(),
+        &db,
+        "4",
+        Some("10"),
+        true,
+    ))?)?;
+    assert_eq!(last["status"], "published");
+    assert_eq!(
+        last["embedded_docs"],
+        preview["staged_vectors"]["estimated_docs_left"]
+    );
+    assert_eq!(corpus(&server), texts(3, 5));
     Ok(())
 }

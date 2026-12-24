@@ -135870,15 +135870,22 @@ fn run_models_backfill_dry_run(request: BackfillDryRunRequest<'_>) -> CliResult<
                 && cp.schema_version == crate::search::policy::SEMANTIC_SCHEMA_VERSION
                 && cp.chunking_version == crate::search::policy::CHUNKING_STRATEGY_VERSION
         });
-    let after_conversation_id = active_checkpoint.map_or(0, |cp| cp.last_offset);
-    let after_message_id = active_checkpoint.and_then(|cp| cp.last_message_id);
+    // No batch continues from the checkpoint's cursor (GH #622). With its staged
+    // vectors the next batch walks the whole archive and embeds the conversations
+    // that still lack vectors, wherever they are, so the cursor can sit at the
+    // end while most of the work is left. Only the staged file knows which
+    // conversations those are, and a dry run does not read it. Without that file
+    // the batch starts over from the first conversation.
+    let staged_checkpoint = active_checkpoint.filter(|cp| {
+        crate::indexer::semantic::semantic_checkpoint_preview_staged_index(&data_dir, cp).is_some()
+    });
 
     let plan = crate::indexer::semantic::plan_backfill_from_storage(
         &storage,
         crate::indexer::semantic::SemanticBackfillDryRunOptions {
             batch_conversations: effective_batch_conversations,
-            after_conversation_id,
-            after_message_id,
+            after_conversation_id: 0,
+            after_message_id: None,
             dimension,
             cancelled: Some(cancelled),
         },
@@ -135921,9 +135928,16 @@ fn run_models_backfill_dry_run(request: BackfillDryRunRequest<'_>) -> CliResult<
         "estimated_index_bytes": plan.estimated_index_bytes,
         "checkpoint_caps": plan.checkpoint_caps,
         "embed_batch_char_budget": embed_batch_char_budget,
-        "first_batch": plan.first_batch,
+        // Unknown while staged vectors decide which conversations come next.
+        "first_batch": staged_checkpoint.is_none().then_some(&plan.first_batch),
         "identity_rebuild_required": identity_rebuild_required,
-        "resuming_checkpoint": active_checkpoint.is_some(),
+        "resuming_checkpoint": staged_checkpoint.is_some(),
+        "staged_vectors": staged_checkpoint.map(|cp| serde_json::json!({
+            "docs": cp.docs_embedded,
+            "conversations": cp.conversations_processed,
+            "total_conversations": cp.total_conversations,
+            "estimated_docs_left": plan.estimated_docs.saturating_sub(cp.docs_embedded),
+        })),
         "existing_tier": existing_artifact.map(|artifact| serde_json::json!({
             "embedder_id": artifact.embedder_id,
             "doc_count": artifact.doc_count,
@@ -135981,14 +135995,27 @@ fn run_models_backfill_dry_run(request: BackfillDryRunRequest<'_>) -> CliResult<
                 dim
             );
         }
-        println!(
-            "  First batch (limit {}): {} conversations, {} messages, {} docs (stopped by: {})",
-            effective_batch_conversations,
-            plan.first_batch.conversations,
-            plan.first_batch.messages,
-            plan.first_batch.estimated_docs,
-            plan.first_batch.stopped_by
-        );
+        if let Some(cp) = staged_checkpoint {
+            println!(
+                "  Staged vectors: {} docs for {} of {} conversations; about {} docs left",
+                cp.docs_embedded,
+                cp.conversations_processed,
+                cp.total_conversations,
+                plan.estimated_docs.saturating_sub(cp.docs_embedded)
+            );
+            println!(
+                "  Next batch (limit {effective_batch_conversations}): the conversations that still lack vectors, wherever they are in the archive"
+            );
+        } else {
+            println!(
+                "  First batch (limit {}): {} conversations, {} messages, {} docs (stopped by: {})",
+                effective_batch_conversations,
+                plan.first_batch.conversations,
+                plan.first_batch.messages,
+                plan.first_batch.estimated_docs,
+                plan.first_batch.stopped_by
+            );
+        }
         println!(
             "  Checkpoint caps: {} messages / {} bytes (0 = unlimited)",
             plan.checkpoint_caps.max_messages_per_checkpoint,
