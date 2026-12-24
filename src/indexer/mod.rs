@@ -49750,6 +49750,117 @@ pub mod persist {
             assert_eq!(stored(), with_question("an edited question"));
         }
 
+        /// GH #622: a message that an older build stored with other masking is
+        /// replaced in its own row when the session is written in slices, as
+        /// when it is written whole. The message sits in a later slice, behind
+        /// an unchanged first slice.
+        #[test]
+        #[serial]
+        fn gh622_a_row_masked_by_an_older_build_is_replaced_in_a_later_slice() {
+            use crate::connectors::{
+                Connector as _, ScanContext, ScanRoot, claude_code::ClaudeCodeConnector,
+            };
+            let _begin = set_env("CASS_INDEXER_BEGIN_CONCURRENT", "0");
+            let assignment = "ordinary control\nDB_PASSWORD=first-opaque-value\npublic: visible";
+            let texts = [
+                "first question",
+                "first answer",
+                "second question",
+                assignment,
+                "last answer",
+            ];
+            for sliced in [true, false] {
+                let limits = if sliced {
+                    PersistSliceLimits {
+                        messages: 2,
+                        content_bytes: usize::MAX,
+                    }
+                } else {
+                    PersistSliceLimits::DEFAULT
+                };
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir.path().join(".claude/projects/-work/s622.jsonl");
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let lines: Vec<String> = texts
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, text)| {
+                        let role = if idx % 2 == 0 { "user" } else { "assistant" };
+                        serde_json::json!({
+                            "type": role, "uuid": format!("s622-{idx}"), "sessionId": "s622",
+                            "timestamp": format!("2026-12-20T03:00:{idx:02}Z"),
+                            "message": {"role": role, "content": text}
+                        })
+                        .to_string()
+                    })
+                    .collect();
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                // Only an idle file counts as complete.
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+                    .unwrap();
+                let context = ScanContext::with_roots(
+                    dir.path().join("cass"),
+                    vec![ScanRoot::local(path.clone())],
+                    None,
+                );
+                let mut found = ClaudeCodeConnector::new().scan(&context).unwrap();
+                assert_eq!(found.len(), 1);
+                let raw = found.remove(0);
+                assert_eq!(raw.messages.len(), texts.len());
+                assert_eq!(should_slice_conversation(&raw, limits), sliced);
+                let storage = create_franken_db(&dir.path().join("agent_search.db"));
+                let persist = || -> Result<()> {
+                    persist_conversations_batched_sliced(
+                        &storage,
+                        None,
+                        std::slice::from_ref(&raw),
+                        LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                        false,
+                        false,
+                        Some(dir.path()),
+                        PersistHeartbeat::NONE,
+                        None,
+                        limits,
+                    )?;
+                    Ok(())
+                };
+                let rows = || -> Vec<(i64, i64, String)> {
+                    storage
+                        .raw()
+                        .query_map_collect(
+                            "SELECT id, conversation_id, content FROM messages ORDER BY idx",
+                            &[],
+                            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+                        )
+                        .unwrap()
+                };
+                persist().unwrap();
+                let current = rows();
+                assert_eq!(current.len(), texts.len());
+                assert!(
+                    !current[3].2.contains("first-opaque-value"),
+                    "this build hides the value: {:?}",
+                    current[3].2
+                );
+                // An older build stored the message as the source wrote it.
+                storage
+                    .raw()
+                    .execute_compat(
+                        "UPDATE messages SET content = ?1 WHERE id = ?2",
+                        &[ParamValue::from(assignment), ParamValue::from(current[3].0)],
+                    )
+                    .unwrap();
+                persist().unwrap_or_else(|error| {
+                    panic!("sliced={sliced}: the older row must be replaced: {error:#}")
+                });
+                assert_eq!(rows(), current, "sliced={sliced}: replaced in its own row");
+            }
+        }
+
         /// An inline rebuild of one batch that holds a giant conversation must
         /// index every conversation in the batch, not only those in its last
         /// part: the ordinary runs around the giant one, and a giant
