@@ -15,8 +15,8 @@ use std::ops::Range;
 
 use super::{
     MAX_EMBEDDED_JSON_LAYERS, MatchRules, REDACTED, SECRET_REGEX_SET, is_fetch_option,
-    is_sensitive_json_field, may_end_a_sensitive_name, names_a_pin, visit_match_spans,
-    yaml_secret_blocks,
+    is_sensitive_json_field, may_end_a_sensitive_name, names_a_bare_location, names_a_pin,
+    visit_match_spans, yaml_secret_blocks,
 };
 
 /// Containers nested deeper than this inside one value hide the rest of the text.
@@ -150,6 +150,8 @@ fn collect(text: &str, layer: usize, decoded: &mut dyn FnMut(&str), spans: &mut 
             && let Some(value) = after_separator(text, at)
             && !text[at..value].contains('\n')
             && !closes_a_quote(text, &name, value)
+            // `'^passwd:[^#]*'` is a pattern anchored at a line's start (GH #622).
+            && !text[..name.start].ends_with('^')
         {
             fields.add(&text[name], false, value, true);
         }
@@ -362,7 +364,9 @@ fn only_looks_sensitive(name: &str, value: &str) -> bool {
     value
         .strip_prefix(['"', '\'', '`'])
         .and_then(|content| content.split(['"', '\'', '`']).next())
-        .is_some_and(|content| is_fetch_option(name, content))
+        .is_some_and(|content| {
+            is_fetch_option(name, content) || names_a_bare_location(name, content)
+        })
 }
 
 fn is_flag(value: &str) -> bool {
@@ -794,6 +798,9 @@ mod tests {
             r#"{"pin": {"id": "a1", "ref": "walrus"}, oops}"#,
             r#"{"pin": true, "note": "walrus", oops}"#,
             r#"{"credentials": "same-origin", "note": "walrus"}"#,
+            r#"{"database_url": "sqlite:////home/u/app.sqlite3", "note": "walrus", oops}"#,
+            // A shell pattern anchored at a line's start names no field.
+            "{\"a\": oops}\nif ! grep -qE '^passwd:[^#]*\\s(systemd)(\\s|#|$)' /etc/nsswitch.conf; then\n  echo walrus\nfi\n",
             "fetch(url, {\n  method: \"POST\",\n  credentials: \"include\",\n  headers: {\"a\": walrus},\n});\n",
             "interface A {\n  readonly __token: readonly string[];\n  b: \"walrus\";\n}\n{\"a\": oops}\n",
             "let token = undefined;\nlet a = {\"a\": oops};\n",
@@ -809,6 +816,14 @@ mod tests {
             (
                 r#"{"note": "walrus", "password": "pw9", "b": [1"#,
                 r#"{"note": "walrus", "password": "[REDACTED]", "b": [1"#,
+            ),
+            (
+                r#"{"database_url": "sqlite:////home/u/app.db?key=pw9", "note": "walrus", oops}"#,
+                r#"{"database_url": "[REDACTED]", "note": "walrus", oops}"#,
+            ),
+            (
+                "{\"a\": oops}\ngrep -E 'passwd:[^#]*' /etc/nsswitch.conf\n",
+                "{\"a\": oops}\ngrep -E 'passwd:\"[REDACTED]\"*' /etc/nsswitch.conf\n",
             ),
             // Cut inside the value, inside a list, and right behind a quote.
             (

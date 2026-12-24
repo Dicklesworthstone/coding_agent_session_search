@@ -158,7 +158,7 @@ fn is_sensitive_member(key: &str, value: &serde_json::Value) -> bool {
     is_sensitive_json_field(key)
         && match value {
             Value::Null => false,
-            Value::String(text) => !is_fetch_option(key, text),
+            Value::String(text) => !is_fetch_option(key, text) && !names_a_bare_location(key, text),
             Value::Number(_) => true,
             Value::Bool(_) | Value::Array(_) | Value::Object(_) => !names_a_pin(key),
         }
@@ -170,6 +170,27 @@ fn names_a_pin(key: &str) -> bool {
 
 fn is_fetch_option(key: &str, value: &str) -> bool {
     key == "credentials" && matches!(value, "include" | "omit" | "same-origin")
+}
+
+/// A database URL or connection string with no userinfo, query, parameters or
+/// blanks only says where a database is, as `sqlite:////home/u/app.sqlite3`
+/// does (GH #622). Its text still meets the plain-text rules. Anything else,
+/// also a value that is no location at all, keeps the rule of its name.
+fn names_a_bare_location(key: &str, value: &str) -> bool {
+    matches!(
+        normalized_name(key).as_str(),
+        "databaseurl" | "connectionstring"
+    ) && (value.contains("://")
+        || value.starts_with('/')
+        || value.starts_with("sqlite:")
+        || value.starts_with("file:"))
+        && !value.contains(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '@' | '?' | '#' | ';' | '=' | '&' | '%' | '\\' | '"' | '\'' | '`'
+                )
+        })
 }
 
 // HTTP archives, Postman exports and environment lists can put a field's
@@ -577,9 +598,54 @@ fn assigns_a_keyword(assignment: &str) -> bool {
         .is_some_and(|value| matches!(value.trim_start(), "readonly" | "undefined"))
 }
 
+/// The assignments `pattern` finds. In `a filter for 'token =' misses it` the
+/// quote behind the `=` closes the one in front of the name, so no value opens
+/// there; the search goes on from that quote, as a secret may follow inside of
+/// it (GH #622).
+fn assignment_matches<'a>(
+    pattern: &'a Regex,
+    input: &'a str,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let found = pattern.find_at(input, at)?.range();
+            match value_closing_a_quote(input, &found) {
+                Some(value) => at = value,
+                None => {
+                    at = found.end;
+                    return Some(found);
+                }
+            }
+        }
+    })
+}
+
+/// Where the value of the assignment at `range` begins, if it begins with the
+/// quote that stands right in front of the assignment's name and that quote
+/// closes there: a blank, a mark or the end follows, not a value.
+fn value_closing_a_quote(input: &str, range: &std::ops::Range<usize>) -> Option<usize> {
+    let quote = input[..range.start]
+        .chars()
+        .next_back()
+        .filter(|&quote| matches!(quote, '"' | '\''))?;
+    let (name, rest) = input[range.clone()].split_once([':', '='])?;
+    let value = range.start + name.len() + 1 + (rest.len() - rest.trim_start().len());
+    let after = input[value..].strip_prefix(quote)?;
+    after
+        .chars()
+        .next()
+        .is_none_or(|next| {
+            next.is_whitespace()
+                || matches!(next, ',' | ';' | ':' | '.' | '!' | '?' | ')' | ']' | '}')
+        })
+        .then_some(value)
+}
+
 /// The header lines `pattern` finds. The pattern reads on to the end of the line
-/// and into indented lines behind it, but a header in a string ends with that
-/// string, and in a JSON-encoded one at an escaped line break (GH #622).
+/// and into indented lines behind it, but only lines indented deeper than the
+/// header's own are folded into it. A header in a string ends with that string,
+/// and in a JSON-encoded one at an escaped line break (GH #622).
 ///
 /// A quoted value opens right behind its `=`. If a header's first quote stands
 /// elsewhere, it closes the string around the header; if the header's own quotes
@@ -623,6 +689,21 @@ fn header_matches<'a>(
             {
                 range = pattern.find_at(input, range.start)?.range();
             }
+            let unfolded = unfolded_end(input, &range);
+            if unfolded < range.end {
+                match pattern.find_at(&input[..unfolded], range.start) {
+                    Some(found) if found.start() == range.start => range = found.range(),
+                    // Without its folded lines, nothing is left of this header.
+                    _ => {
+                        at = range.start
+                            + input[range.start..]
+                                .chars()
+                                .next()
+                                .map_or(1, char::len_utf8);
+                        continue;
+                    }
+                }
+            }
             at = range.end;
             if line_end < at {
                 line_break = escaped_line_break(input, at);
@@ -633,6 +714,40 @@ fn header_matches<'a>(
             return Some(range);
         }
     })
+}
+
+/// Where a header found at `range` ends if its folded lines are read as HTTP
+/// folds them: a line continues the header only when it is indented deeper than
+/// the header's own line. In `curl -v` output or an indented log every line is
+/// indented, and the next one at the same depth is the next header (GH #622).
+fn unfolded_end(input: &str, range: &std::ops::Range<usize>) -> usize {
+    // A quoted value may hold any line break; only its own quote ends it.
+    // Without a line break no line is folded in, and the search for the line's
+    // start below is skipped: on one long line it would read back to the text's
+    // start for every header.
+    if !input[range.clone()].contains('\n')
+        || input[range.clone()]
+            .split_once([':', '='])
+            .is_some_and(|(_, value)| value.trim_start().starts_with(['"', '\'']))
+    {
+        return range.end;
+    }
+    let line_start = input[..range.start].rfind('\n').map_or(0, |at| at + 1);
+    let before = &input[line_start..range.start];
+    let indent = &before[..before.len() - before.trim_start_matches([' ', '\t']).len()];
+    let mut at = range.start;
+    while let Some(offset) = input[at..range.end].find('\n') {
+        let line_break = at + offset;
+        let next = &input[line_break + 1..range.end];
+        let depth = next.len() - next.trim_start_matches([' ', '\t']).len();
+        if !(next.starts_with(indent) && depth > indent.len()) {
+            return input[..line_break]
+                .strip_suffix('\r')
+                .map_or(line_break, str::len);
+        }
+        at = line_break + 1;
+    }
+    range.end
 }
 
 /// The next quote that can close a string, with the escapes in front of it.
@@ -763,6 +878,8 @@ fn visit_match_spans<'r>(
                 && [HTTP_AUTHORIZATION_PATTERN, HTTP_COOKIE_PATTERN].contains(&regex.as_str());
             let found: Matches<'_> = if header {
                 Box::new(header_matches(regex, input))
+            } else if generic && rules != MatchRules::Version012 {
+                Box::new(assignment_matches(regex, input))
             } else {
                 Box::new(regex.find_iter(input).map(|found| found.range()))
             };
@@ -1702,13 +1819,16 @@ fn redaction_enabled_from_values(modern: Option<&str>, legacy: Option<&str>) -> 
 /// regex tightened) automatically invalidates every prior cache entry
 /// — silent stale cross-version reuse is impossible by construction.
 ///
-/// The fingerprint is `redact-v9:<blake3-hex>` where the hash covers
+/// The fingerprint is `redact-v10:<blake3-hex>` where the hash covers
 /// every credential and YAML-header pattern source string concatenated with
 /// NUL separators and the replacement marker. The epoch also covers
 /// indentation-aware YAML block scalars, credential labels paired with a
 /// sibling value, cookies stored as name/value records, since `v8` the masking
-/// of text whose JSON cannot be read, and since `v9` where headers in encoded
-/// text end and which names and values only look like credentials.
+/// of text whose JSON cannot be read, since `v9` where headers in encoded
+/// text end and which names and values only look like credentials, and since
+/// `v10` which indented lines fold into a header, quotes that close around an
+/// assignment's name, database locations without credentials and anchored
+/// patterns in unreadable JSON.
 /// Bump the epoch for algorithm changes even when the pattern set is unchanged.
 pub fn redaction_algorithm_fingerprint() -> String {
     static FINGERPRINT: Lazy<String> =
@@ -1727,7 +1847,7 @@ pub(crate) fn fingerprint_for_patterns<'a>(patterns: impl IntoIterator<Item = &'
     hasher.update(YAML_BLOCK_SCALAR_HEADER.as_str().as_bytes());
     hasher.update(&[0]);
     hasher.update(REDACTED.as_bytes());
-    format!("redact-v9:{}", hasher.finalize().to_hex())
+    format!("redact-v10:{}", hasher.finalize().to_hex())
 }
 
 /// Content-addressed memoizing redactor for the ingestion hot path.
@@ -2244,6 +2364,11 @@ mod tests {
             ),
             (r#"{"a":"Cookie: sid=pw9\nwalrus","b":"walrus"}"#, REDACTED),
             (r#"th": "walrus", "note": 1"#, r#"th": "walrus", "note": 1"#),
+            ("  cookie: sid=abc123\n  server: nginx", "  [REDACTED]"),
+            (
+                "after 'token =') x\n- an 'apostrophe' here",
+                "after '[REDACTED]apostrophe' here",
+            ),
         ] {
             let mut projected = text.to_owned();
             project_v012_for_archive_proof(&mut projected);
@@ -2717,6 +2842,62 @@ mod tests {
     }
 
     #[test]
+    fn indented_headers_fold_only_lines_indented_deeper() {
+        for (input, expected) in [
+            // `curl -v` output and indented logs: the next line at the same
+            // depth is the next header, not a folded part of this one.
+            (
+                "  set-cookie: sid=abc123\n  server: nginx\n  done",
+                "  [REDACTED]\n  server: nginx\n  done",
+            ),
+            (
+                "\tset-cookie: sid=abc123\n\tserver: nginx\n\tdone",
+                "\t[REDACTED]\n\tserver: nginx\n\tdone",
+            ),
+            (
+                "    < set-cookie: sid=abc123; Path=/\r\n    < server: nginx\r\n    done",
+                "    < [REDACTED]\r\n    < server: nginx\r\n    done",
+            ),
+            (
+                "    > cookie: sid=abc123\n    > accept: */*\n    done",
+                "    > [REDACTED]\n    > accept: */*\n    done",
+            ),
+            (
+                "    > authorization: Digest username=\"u\", nonce=\"abc\"\n    > accept: */*\n    done",
+                "    > [REDACTED]\n    > accept: */*\n    done",
+            ),
+            // Lines indented deeper than the header still continue it.
+            (
+                "  Cookie: sid=inert-session;\n    csrf=inert-csrf\n  x-public: visible",
+                "  [REDACTED]\n  x-public: visible",
+            ),
+            (
+                "Authorization: Digest username=\"u\",\n\tresponse=\"inert-response\"\nnext",
+                "[REDACTED]\nnext",
+            ),
+            (
+                "  Authorization:\n    Basic dXNlcjpwYXNz\n  next",
+                "  [REDACTED]\n  next",
+            ),
+            // A quoted value ends with its own quote, on whatever line.
+            (
+                "  HTTP_COOKIE=\"session=inert-session;\n  csrf=inert-csrf\" tail",
+                "  [REDACTED] tail",
+            ),
+            // A name with only unfolded lines behind it hides nothing, and the
+            // search goes on behind it.
+            (
+                "  Cookie:\n  sid=walrus\n  Cookie: sid=inert-session\n",
+                "  Cookie:\n  sid=walrus\n  [REDACTED]\n",
+            ),
+        ] {
+            assert_eq!(redact_text(input), expected, "{input:?}");
+            assert_eq!(redact_content(input), expected, "{input:?}");
+            assert_eq!(redact_content(expected), expected, "{expected:?}");
+        }
+    }
+
+    #[test]
     fn redact_browser_capture_name_value_records_without_losing_header_or_cookie_metadata()
     -> Result<(), Box<dyn std::error::Error>> {
         let input = serde_json::json!({
@@ -2894,6 +3075,73 @@ mod tests {
             assert!(
                 !output.contains("user:pass"),
                 "credential URL survived: {output}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_that_closes_around_an_assignment_hides_nothing() {
+        let prose = "It hid up to ~1,000 chars after 'token =') and forces a full re-embed.\n- The archive holds 4,854 conversations.\n- A later line with an 'apostrophe' in it.";
+        assert_eq!(redact_text(prose), prose);
+        assert_eq!(redact_content(prose), prose);
+        assert_eq!(
+            redact_text("a filter for \"password=\" finds \"nothing\" here"),
+            "a filter for \"password=\" finds \"nothing\" here"
+        );
+        // A secret inside of that quote is still found.
+        assert_eq!(
+            redact_text("a filter for 'token =' misses password=inert-secret-value and 'x'"),
+            "a filter for 'token =' misses [REDACTED] and 'x'"
+        );
+        // A value that opens with another quote, or goes on behind the
+        // quote, is a value.
+        for (text, expected) in [
+            ("token = 'inert-secret-value'", REDACTED),
+            (
+                "echo 'token = \"inert-secret-value\"' ok",
+                "echo '[REDACTED]' ok",
+            ),
+            ("x 'token = 'inert-secret-value", "x '[REDACTED]"),
+        ] {
+            assert_eq!(redact_text(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn database_locations_without_credentials_stay_visible() {
+        let config = r#"{"http_host":"127.0.0.1","http_port":8765,"database_url":"sqlite:////home/user/.app/storage.sqlite3","storage_root":"/home/user/.app"}"#;
+        let shown = format!("$ curl -s 127.0.0.1:8765/config\n{config}\n");
+        for kept in [
+            config,
+            shown.as_str(),
+            r#"{"connection_string":"/var/lib/app/state.db","note":"walrus"}"#,
+            r#"{"databaseUrl":"file:app.db"}"#,
+        ] {
+            assert_eq!(redact_content(kept), kept);
+        }
+        for (text, secret) in [
+            (
+                r#"{"database_url":"sqlite:////home/u/app.db?key=inert-pass"}"#,
+                "inert-pass",
+            ),
+            (
+                r#"{"database_url":"postgres://inert-user:inert-pass@db.test/app"}"#,
+                "inert-pass",
+            ),
+            (
+                r#"{"connection_string":"Server=db.test;Password=inert-pass"}"#,
+                "inert-pass",
+            ),
+            (r#"{"database_url":"inert-pass"}"#, "inert-pass"),
+            (
+                r#"{"database_url":"sqlite:////home/u/inert pass.db"}"#,
+                "inert pass",
+            ),
+        ] {
+            let stored = redact_content(text);
+            assert!(
+                !stored.contains(secret) && stored.contains(REDACTED),
+                "{text} -> {stored}"
             );
         }
     }
@@ -3991,17 +4239,17 @@ mod tests {
     /// `MemoizingRedactor` instances whose algorithm fingerprints
     /// differ — entries from one cannot serve hits to the other,
     /// guaranteeing safe cross-version semantics. Pinning the
-    /// fingerprint structure (`redact-v9:<hex>`) guards against an
+    /// fingerprint structure (`redact-v10:<hex>`) guards against an
     /// accidental hash-format change that would silently break
     /// invalidation.
     #[test]
     fn memoizing_redactor_keys_isolate_by_algorithm_fingerprint() {
         let fingerprint = redaction_algorithm_fingerprint();
         assert!(
-            fingerprint.starts_with("redact-v9:"),
+            fingerprint.starts_with("redact-v10:"),
             "fingerprint must carry an explicit version epoch, got: {fingerprint}"
         );
-        let hex_part = fingerprint.strip_prefix("redact-v9:").unwrap();
+        let hex_part = fingerprint.strip_prefix("redact-v10:").unwrap();
         assert_eq!(
             hex_part.len(),
             64,
@@ -4173,7 +4421,7 @@ mod tests {
         // ContentAddressedMemoCaches share the same logger target.
         for record in first_audit.iter().chain(second_audit.iter()) {
             assert_eq!(record.key.algorithm, "redact_text");
-            assert!(record.key.algorithm_version.starts_with("redact-v9:"));
+            assert!(record.key.algorithm_version.starts_with("redact-v10:"));
         }
     }
 
