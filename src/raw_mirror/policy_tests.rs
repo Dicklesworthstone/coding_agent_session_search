@@ -1334,3 +1334,54 @@ fn gh542_refusal_bound_predicts_the_next_refusal_and_never_exceeds_the_need() {
         "no mirror, no refusal"
     );
 }
+
+/// A session written anew on every save is charged for the chunks a capture
+/// adds, not for its size. A capture that does not fit stages nothing and
+/// leaves the earlier ones as they were.
+#[test]
+fn the_budget_charges_a_rewritten_session_for_its_new_chunks() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let source = temp.path().join("session.json");
+    let root = raw_mirror_root(&data);
+    // About 3.5 MB of distinct lines; the header changes length on every save.
+    let saved = |save: usize| {
+        let mut text = format!(
+            "{{\"lastUsedAt\":{save},\"tokens\":{},\"messages\":[\n",
+            10_usize.pow(save as u32)
+        );
+        for id in 0..40_000 + 2 * save {
+            let digest = blake3::hash(&id.to_le_bytes()).to_hex();
+            text.push_str(&format!("{{\"id\":{id},\"text\":\"{digest}\"}},\n"));
+        }
+        text.push_str("{}]}");
+        text.into_bytes()
+    };
+    let first_content = saved(0);
+    fs::write(&source, &first_content).unwrap();
+    let first = capture_rewritten(input(&data, &source), policy(1 << 30)).unwrap();
+    assert_eq!(first.storage_kind, "content_chunks_v1");
+    let used = measured_usage(&root).unwrap();
+    // Another whole copy would not fit in the room the next capture gets.
+    let room = 1024 * 1024;
+    assert!(used > room, "{used}");
+
+    let second_content = saved(1);
+    fs::write(&source, &second_content).unwrap();
+    let second = capture_rewritten(input(&data, &source), policy(used + room))
+        .expect("the changed chunks fit");
+    assert!(!second.already_present);
+    let full = measured_usage(&root).unwrap();
+    assert!(full - used < room, "{} bytes added", full - used);
+
+    fs::write(&source, saved(2)).unwrap();
+    let error = capture_rewritten(input(&data, &source), policy(full + 4096)).unwrap_err();
+    assert!(
+        error.downcast_ref::<RawMirrorCapturePaused>().is_some(),
+        "{error:#}"
+    );
+    assert_staging_empty(&data);
+    assert_eq!(measured_usage(&root).unwrap(), full);
+    assert_eq!(contents(&data, &first), first_content);
+    assert_eq!(contents(&data, &second), second_content);
+}

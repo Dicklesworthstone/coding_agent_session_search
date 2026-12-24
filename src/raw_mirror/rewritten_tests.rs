@@ -185,3 +185,71 @@ fn damaged_content_chunk_metadata_is_refused() {
         );
     }
 }
+
+/// Prune treats captures cut by content like any other: the chunks a kept
+/// capture shares stay, the rest goes, and what is kept still restores.
+#[test]
+fn prune_keeps_the_chunks_a_kept_capture_shares() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let source = dir.path().join("session.json");
+    let mut captures = Vec::new();
+    for save in 0..4 {
+        let content = saved(save, 0..12_000 + 2 * save, true);
+        fs::write(&source, &content).unwrap();
+        let capture = capture_source_file(input(&data, &source, "gemini")).unwrap();
+        assert_eq!(capture.storage_kind, "content_chunks_v1");
+        captures.push((capture, content));
+    }
+    let before = storage_summary(&data);
+    let report = prune(
+        &data,
+        RawMirrorPruneOptions {
+            older_than_ms: None,
+            max_size_bytes: None,
+            providers: Vec::new(),
+            source_path: None,
+            keep_tags: Vec::new(),
+            keep_latest: Some(1),
+            safety_hold_down_ms: 0,
+            apply: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.applied_manifest_count, 3, "{report:?}");
+    let after = storage_summary(&data);
+    assert_eq!(after.manifest_count, 1);
+    assert_eq!(after.invalid_manifest_count, 0);
+    // Nothing that the kept capture needs is gone, nothing that only the
+    // others needed is left.
+    assert_eq!(after.missing_blob_count, 0);
+    assert_eq!(after.orphan_blob_count, 0);
+    assert!(after.total_blob_bytes < before.total_blob_bytes);
+    let (latest, content) = captures.last().unwrap();
+    assert_eq!(&read_capture(&data, latest), content);
+    let verified = verify_source_capture(&data, &latest.manifest_id).unwrap();
+    assert_eq!(verified.chunk_count, latest.chunk_count);
+}
+
+/// A chunk whose bytes no longer match their digest is refused, by a restore
+/// and by verification.
+#[test]
+fn a_damaged_chunk_of_a_capture_cut_by_content_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let source = dir.path().join("session.json");
+    fs::write(&source, saved(1, 0..12_000, true)).unwrap();
+    let capture = capture_source_file(input(&data, &source, "gemini")).unwrap();
+    assert_eq!(capture.storage_kind, "content_chunks_v1");
+    verify_source_capture(&data, &capture.manifest_id).unwrap();
+    let root = data.join("raw-mirror/v1");
+    let descriptor = fs::read(root.join(&capture.blob_relative_path)).unwrap();
+    let storage: serde_json::Value = serde_json::from_slice(&descriptor).unwrap();
+    let chunk = storage["chunks"][1]["blob_relative_path"].as_str().unwrap();
+    let mut bytes = fs::read(root.join(chunk)).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    fs::write(root.join(chunk), bytes).unwrap();
+    assert!(read_source_bytes(&data, &capture.manifest_id).is_err());
+    assert!(verify_source_capture(&data, &capture.manifest_id).is_err());
+}
