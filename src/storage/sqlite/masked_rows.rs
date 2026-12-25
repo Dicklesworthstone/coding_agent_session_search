@@ -133,11 +133,22 @@ fn appears_in(stored: &str, source: &str) -> bool {
 /// Could an earlier policy have stored `stored` for the source text `source`?
 pub(super) fn is_projection_of(stored: &str, source: &str) -> bool {
     // Earlier builds of main wrote the mark as a JSON string also where the
-    // text had none, as for `true` or a table: those quotes are the policy's.
-    let quoted = format!("\"{REDACTED}\"");
-    let unquoted = stored
-        .contains(&quoted)
-        .then(|| stored.replace(&quoted, REDACTED));
+    // text had none, as for `true` or a table: those quotes are the policy's,
+    // and inside JSON-encoded text so are their escapes. A build that masked
+    // an assignment twice left the first mark's `]` behind it (GH #622).
+    let policy_forms = [
+        format!("\\\"{REDACTED}\\\""),
+        format!("\"{REDACTED}\""),
+        format!("{REDACTED}]"),
+    ];
+    let unquoted = policy_forms
+        .iter()
+        .any(|form| stored.contains(form.as_str()))
+        .then(|| {
+            policy_forms.iter().fold(stored.to_owned(), |text, form| {
+                text.replace(form.as_str(), REDACTED)
+            })
+        });
     let shown = || std::iter::once(stored).chain(unquoted.as_deref());
     if shown().any(|stored| appears_in(stored, source)) {
         return true;
@@ -641,6 +652,20 @@ mod tests {
                 "a.py:10:    expected_token = \"[REDACTED]\"\n",
                 "a.py:10:    expected_token = {\na.py:12:        \"note\": \"walrus\",\na.py:40:    ]\n",
             ),
+            // The same inside JSON-encoded text, where the quotes are escaped.
+            (
+                r#"{"output":"  55: \"password\": \"[REDACTED]\",\n  56: \"a\": 1"}"#,
+                r#"{"output":"  55: \"password\": true,\n  56: \"a\": 1"}"#,
+            ),
+            // A build that masked the key and then its assignment.
+            (
+                "export [REDACTED]]\nother line stays",
+                "export API_KEY=sk-ant-abc0123456789\nother line stays",
+            ),
+            (
+                "| `    > [REDACTED]] / next` |",
+                "| `    > authorization: Bearer abc.def.ghi / next` |",
+            ),
         ] {
             assert!(is_projection_of(stored, source), "{stored} from {source}");
         }
@@ -662,9 +687,43 @@ mod tests {
             ("k = \"[REDACTED]\" x", "k = 1 y"),
             ("k = \"[REDACTED]\"\n", "j = true\n"),
             (r#"{"a":"[REDACTED]","b":2}"#, r#"{"a":1,"b":3}"#),
+            (
+                r#"{"output":"\"password\": \"[REDACTED]\", \"a\": 1"}"#,
+                r#"{"output":"\"password\": true, \"a\": 2"}"#,
+            ),
+            // Only a bracket behind a mark is the policy's, and nothing else.
+            (
+                "export [REDACTED]]\nother line changed",
+                "export API_KEY=sk-ant-abc0123456789\nother line stays",
+            ),
+            ("a ]b [REDACTED]", "a b c"),
         ] {
             assert!(!is_projection_of(stored, source), "{stored} from {source}");
         }
+    }
+
+    /// GH #622: what this build stores must pass the check that a later
+    /// masking change applies to it, or that change would refuse the session.
+    /// Its marks stand in quotes, also escaped ones, where the text had none.
+    #[test]
+    fn this_builds_own_masks_are_projections_of_their_source() {
+        let failing: Vec<(String, String)> = [
+            "export API_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz0123456789\nother line stays",
+            "password: hunter2hunter2\nnext line",
+            r#"{"type":"function_call_output","output":"  55: \"password\": 12345678,\n  56: \"a\": 1,\n"}"#,
+            r#"{"output":"{\"a\": 1, \"note\": \"walrus\", \"pin\": 7319}"}"#,
+            r#"{"output":"     1\t{\n     2\t  \"note\": \"walrus\",\n     3\t  \"password\": \"pw9\"\n"}"#,
+            "  12\t{\"password\":\n  13\t  \"pw9\",\n  14\t \"note\": 1",
+            r#"{"note": "walrus", "body": "{\"password\": \"pw9\", \"pin\": 7}", "b": [1"#,
+        ]
+        .into_iter()
+        .filter_map(|source| {
+            let stored = redact_content(source);
+            assert_ne!(stored, source, "nothing to mask in {source}");
+            (!is_projection_of(&stored, source)).then(|| (stored, source.to_owned()))
+        })
+        .collect();
+        assert!(failing.is_empty(), "stored, source: {failing:#?}");
     }
 
     #[test]

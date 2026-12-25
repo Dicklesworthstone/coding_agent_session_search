@@ -421,7 +421,15 @@ fn value_span(text: &str, field: &Field) -> Option<(Range<usize>, bool)> {
             _ => return None,
         }
     } else {
-        value_end(text, start, false).0
+        match bytes.get(start) {
+            // A string that Markdown code ends right behind is the whole value.
+            // In `"password": "..."` was not recognized` words follow (GH #622).
+            Some(b'"' | b'\'') => match string_end(text, start) {
+                (end, true) if bytes.get(end) == Some(&b'`') => end,
+                _ => value_end(text, start, false).0,
+            },
+            _ => value_end(text, start, false).0,
+        }
     };
     let end = start + text[start..end].trim_end().len();
     let value = &text[start..end];
@@ -842,6 +850,11 @@ mod tests {
             (
                 "{\"password\": \"pw\"tail9\n\"b\": [1",
                 "{\"password\": \"[REDACTED]\"\n\"b\": [1",
+            ),
+            // Unless Markdown code ends behind the string: words follow it.
+            (
+                "Line numbers hid it: `\"password\": \"pw9\"` was not recognized, so it stayed.",
+                "Line numbers hid it: `\"password\": \"[REDACTED]\"` was not recognized, so it stayed.",
             ),
             (
                 r#"{"pin": 7319, "note": "walrus", oops}"#,

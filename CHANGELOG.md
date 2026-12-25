@@ -271,7 +271,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   replaced in place: hidden text comes back, and a credential the older policy
   missed is hidden. cass does this when it reads a session again, because the
   session changed or with `cass index --full`. Messages whose session file is
-  gone stay as they are.
+  gone stay as they are. Some builds before this release left a stray `]`
+  behind a mark, as in `[REDACTED]]`. A session with such a message is no
+  longer refused on every run, and neither is one whose message holds a mark in
+  escaped quotes, which cass itself writes into JSON-encoded tool output.
+- **Words behind a credential in Markdown code stay (#622).** In
+  `` `"password": "..."` was not recognized ``, the words after the code were
+  hidden along with the value.
 
 ### Command line and robot output
 

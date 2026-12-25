@@ -49861,6 +49861,109 @@ pub mod persist {
             }
         }
 
+        /// GH #622: a build that hid a key and then its assignment stored
+        /// `[REDACTED]]`, with a bracket that the source does not have. That
+        /// row is replaced in its own row instead of refusing the session. A
+        /// row that also differs elsewhere is still a conflict.
+        #[test]
+        #[serial]
+        fn gh622_a_row_with_a_doubled_mark_is_replaced_in_place() {
+            use crate::connectors::{
+                Connector as _, ScanContext, ScanRoot, claude_code::ClaudeCodeConnector,
+            };
+            let _begin = set_env("CASS_INDEXER_BEGIN_CONCURRENT", "0");
+            let texts = [
+                "first question",
+                "first answer",
+                "second question",
+                "export API_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz0123456789\nother line stays",
+                "last answer",
+            ];
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join(".claude/projects/-work/s622b.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let lines: Vec<String> = texts
+                .iter()
+                .enumerate()
+                .map(|(idx, text)| {
+                    let role = if idx % 2 == 0 { "user" } else { "assistant" };
+                    serde_json::json!({
+                        "type": role, "uuid": format!("s622b-{idx}"), "sessionId": "s622b",
+                        "timestamp": format!("2026-12-24T03:00:{idx:02}Z"),
+                        "message": {"role": role, "content": text}
+                    })
+                    .to_string()
+                })
+                .collect();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            // Only an idle file counts as complete.
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(7_200))
+                .unwrap();
+            let context = ScanContext::with_roots(
+                dir.path().join("cass"),
+                vec![ScanRoot::local(path.clone())],
+                None,
+            );
+            let mut found = ClaudeCodeConnector::new().scan(&context).unwrap();
+            assert_eq!(found.len(), 1);
+            let raw = found.remove(0);
+            let storage = create_franken_db(&dir.path().join("agent_search.db"));
+            let persist = || -> Result<()> {
+                persist_conversations_batched_sliced(
+                    &storage,
+                    None,
+                    std::slice::from_ref(&raw),
+                    LexicalPopulationStrategy::DeferredAuthoritativeDbRebuild,
+                    false,
+                    false,
+                    Some(dir.path()),
+                    PersistHeartbeat::NONE,
+                    None,
+                    PersistSliceLimits::DEFAULT,
+                )?;
+                Ok(())
+            };
+            let rows = || -> Vec<(i64, String)> {
+                storage
+                    .raw()
+                    .query_map_collect(
+                        "SELECT id, content FROM messages ORDER BY idx",
+                        &[],
+                        |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+                    )
+                    .unwrap()
+            };
+            let store = |content: &str, id: i64| {
+                storage
+                    .raw()
+                    .execute_compat(
+                        "UPDATE messages SET content = ?1 WHERE id = ?2",
+                        &[ParamValue::from(content), ParamValue::from(id)],
+                    )
+                    .unwrap();
+            };
+            persist().unwrap();
+            let current = rows();
+            assert_eq!(current.len(), texts.len());
+            assert_eq!(current[3].1, "export [REDACTED]\nother line stays");
+
+            store("export [REDACTED]]\nother line stays", current[3].0);
+            persist().unwrap_or_else(|error| panic!("the older row must be replaced: {error:#}"));
+            assert_eq!(rows(), current, "replaced in its own row");
+
+            let edited = "export [REDACTED]]\nother line changed";
+            store(edited, current[3].0);
+            assert!(
+                persist().is_err(),
+                "a row that says something else is a conflict"
+            );
+            assert_eq!(rows()[3].1, edited);
+        }
+
         /// An inline rebuild of one batch that holds a giant conversation must
         /// index every conversation in the batch, not only those in its last
         /// part: the ordinary runs around the giant one, and a giant
