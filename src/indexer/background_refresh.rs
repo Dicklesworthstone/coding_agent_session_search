@@ -1830,6 +1830,7 @@ mod tests {
                 failure_counted_for_spawn_ms: spawn - 86_400_000,
                 last_failure_detected_ms: spawn - 86_000_000,
                 last_failure: Some("prior unsuccessful catch-up".into()),
+                rebuild_only_spawn_ms: 0,
             },
         )
         .unwrap();
@@ -1862,6 +1863,7 @@ mod tests {
             failure_counted_for_spawn_ms: now - 1000,
             last_failure_detected_ms: now,
             last_failure: Some("recognized failure".into()),
+            rebuild_only_spawn_ms: 0,
         };
         save_state(dir.path(), &state).unwrap();
         let outcome = maybe_spawn_with_policy(
