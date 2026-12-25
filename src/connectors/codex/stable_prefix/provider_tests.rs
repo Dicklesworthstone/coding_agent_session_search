@@ -165,3 +165,55 @@ fn pi_family_source_budget_configuration_rejects_unbounded_or_malformed_values()
         assert!(error.contains("1 through 1073741824"));
     }
 }
+
+/// A refused Claude Code, Pi or Oh My Pi transcript used to be reported as a
+/// Codex source. Each refusal names its own tool and keeps its error kind,
+/// which callers read to tell a retryable change from a budget refusal.
+#[test]
+fn refusals_name_the_tool_whose_source_was_refused_and_keep_their_kind() -> Result<()> {
+    let tools = [
+        (StablePrefixProvider::Codex, "Codex"),
+        (StablePrefixProvider::ClaudeCode, "Claude Code"),
+        (StablePrefixProvider::PiAgent, "Pi Agent"),
+        (StablePrefixProvider::Omp, "Oh My Pi"),
+    ];
+    for (provider, name) in tools {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("rollout-refused.jsonl");
+        fs::write(&path, b"{\"record\":true}\n")?;
+
+        let oversized = match StablePrefixSnapshot::capture_for(provider, &path, 4, None, None) {
+            Ok(_) => anyhow::bail!("{name}: a source over its byte budget was admitted"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            oversized.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::FileTooLarge),
+            "{oversized:#}"
+        );
+        assert_eq!(
+            oversized.to_string(),
+            format!("{name} prefix source exceeds its admitted byte budget")
+        );
+
+        let receipt = StablePrefixSnapshot::capture_for(provider, &path, 1024, None, None)?
+            .context("complete record")?
+            .receipt_for(None, None)?;
+        fs::write(&path, b"")?;
+        let shrunk =
+            match StablePrefixSnapshot::capture_for(provider, &path, 1024, Some(&receipt), None) {
+                Ok(_) => anyhow::bail!("{name}: a source behind its receipt was admitted"),
+                Err(error) => error,
+            };
+        assert_eq!(
+            shrunk.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::Interrupted),
+            "{shrunk:#}"
+        );
+        assert_eq!(
+            shrunk.to_string(),
+            format!("{name} admission length moved behind its previous receipt")
+        );
+    }
+    Ok(())
+}

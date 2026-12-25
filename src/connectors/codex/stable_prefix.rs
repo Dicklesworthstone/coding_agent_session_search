@@ -60,6 +60,16 @@ impl StablePrefixProvider {
         }
     }
 
+    /// The tool an error names when it refuses one of its sources.
+    const fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::PiAgent => "Pi Agent",
+            Self::Omp => "Oh My Pi",
+        }
+    }
+
     pub(crate) const fn observation_key(self) -> &'static str {
         match self {
             Self::Codex => "codex_prefix",
@@ -256,8 +266,8 @@ pub(crate) fn rebind_metadata_source(
     Ok(())
 }
 
-fn changed(message: &'static str) -> anyhow::Error {
-    io::Error::new(io::ErrorKind::Interrupted, message).into()
+fn changed(message: impl Into<String>) -> anyhow::Error {
+    io::Error::new(io::ErrorKind::Interrupted, message.into()).into()
 }
 
 fn digest_is_valid(value: &str) -> bool {
@@ -279,10 +289,11 @@ fn open_source(provider: StablePrefixProvider, path: &Path) -> Result<File> {
         provider.plain_jsonl(path),
         "stable-prefix admission requires a supported plain session transcript"
     );
+    let name = provider.display_name();
     if !fs::symlink_metadata(path)?.is_file() {
-        return Err(changed(
-            "Codex prefix source no longer names a regular file",
-        ));
+        return Err(changed(format!(
+            "{name} prefix source no longer names a regular file"
+        )));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -291,10 +302,12 @@ fn open_source(provider: StablePrefixProvider, path: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path).context("open admitted Codex prefix")?;
+    let file = options
+        .open(path)
+        .with_context(|| format!("open admitted {name} prefix"))?;
     anyhow::ensure!(
         file.metadata()?.is_file(),
-        "Codex prefix source is not a regular file"
+        "{name} prefix source is not a regular file"
     );
     Ok(file)
 }
@@ -310,7 +323,7 @@ fn identity(metadata: &Metadata) -> Result<(u64, u64)> {
         let _ = metadata;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "stable Codex object identity is unavailable on this platform",
+            "stable file identity is unavailable on this platform",
         )
         .into())
     }
@@ -319,13 +332,20 @@ fn identity(metadata: &Metadata) -> Result<(u64, u64)> {
 /// Asks with a shared lock: a writer's lock refuses it, another reader's does
 /// not. Several connectors scan a configured folder at the same time, and with
 /// exclusive locks they took each other for a writer.
-fn require_unlocked(file: &File) -> Result<()> {
+fn require_unlocked(provider: StablePrefixProvider, file: &File) -> Result<()> {
+    let name = provider.display_name();
     file.try_lock_shared()
-        .context("Codex prefix source is advisory-locked")?;
-    file.unlock().context("release Codex prefix admission lock")
+        .with_context(|| format!("{name} prefix source is advisory-locked"))?;
+    file.unlock()
+        .with_context(|| format!("release {name} prefix admission lock"))
 }
 
-fn hash_prefix(file: &File, bytes: u64, tick: Option<&(dyn Fn() + Send + Sync)>) -> Result<String> {
+fn hash_prefix(
+    provider: StablePrefixProvider,
+    file: &File,
+    bytes: u64,
+    tick: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<String> {
     let mut source = file;
     source.rewind()?;
     let mut remaining = bytes;
@@ -333,9 +353,12 @@ fn hash_prefix(file: &File, bytes: u64, tick: Option<&(dyn Fn() + Send + Sync)>)
     let mut hasher = blake3::Hasher::new();
     while remaining > 0 {
         let count = usize::try_from(remaining.min(buffer.len() as u64))?;
-        source
-            .read_exact(&mut buffer[..count])
-            .context("Codex prefix was truncated during verification")?;
+        source.read_exact(&mut buffer[..count]).with_context(|| {
+            format!(
+                "{} prefix was truncated during verification",
+                provider.display_name()
+            )
+        })?;
         hasher.update(&buffer[..count]);
         remaining -= count as u64;
         if let Some(tick) = tick {
@@ -454,15 +477,17 @@ impl StablePrefixReceipt {
                     || (!self.partial && self.committed_bytes == self.admitted_bytes))
                 && digest_is_valid(&self.blake3)
                 && digest_is_valid(&self.messages_blake3),
-            "invalid Codex stable-prefix receipt"
+            "invalid {} stable-prefix receipt",
+            self.provider.display_name()
         );
         Ok(())
     }
 
     fn validate_identity(&self, file: &File) -> Result<()> {
+        let name = self.provider.display_name();
         let opened = file.metadata()?;
-        let named =
-            fs::symlink_metadata(&self.source_path).context("recheck named Codex prefix source")?;
+        let named = fs::symlink_metadata(&self.source_path)
+            .with_context(|| format!("recheck named {name} prefix source"))?;
         if !opened.is_file()
             || !named.is_file()
             || opened.len() < self.admitted_bytes
@@ -470,9 +495,11 @@ impl StablePrefixReceipt {
             || identity(&opened)? != (self.device, self.inode)
             || identity(&named)? != (self.device, self.inode)
         {
-            return Err(changed("Codex prefix source was truncated or replaced"));
+            return Err(changed(format!(
+                "{name} prefix source was truncated or replaced"
+            )));
         }
-        require_unlocked(file)
+        require_unlocked(self.provider, file)
     }
 
     fn validate_opened(&self, file: &File, tick: Option<&(dyn Fn() + Send + Sync)>) -> Result<()> {
@@ -484,8 +511,12 @@ impl StablePrefixReceipt {
         let check = CheckedPrefix::new(&file.metadata()?, self.committed_bytes, &self.blake3)
             .filter(|check| !check.is_known());
         let must_hash = cfg!(not(unix)) || check.is_some();
-        if must_hash && hash_prefix(file, self.committed_bytes, tick)? != self.blake3 {
-            return Err(changed("Codex admitted prefix was modified in place"));
+        let name = self.provider.display_name();
+        if must_hash && hash_prefix(self.provider, file, self.committed_bytes, tick)? != self.blake3
+        {
+            return Err(changed(format!(
+                "{name} admitted prefix was modified in place"
+            )));
         }
         let mut source = file;
         source.seek(SeekFrom::Start(self.committed_bytes - 1))?;
@@ -493,7 +524,7 @@ impl StablePrefixReceipt {
         source.read_exact(&mut last)?;
         anyhow::ensure!(
             self.inactive_eof || last == *b"\n",
-            "Codex prefix boundary is not a complete record"
+            "{name} prefix boundary is not a complete record"
         );
         self.validate_identity(file)?;
         match check {
@@ -543,7 +574,10 @@ impl StablePrefixReceipt {
         if opened.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "Codex prefix source exceeds its admitted byte budget",
+                format!(
+                    "{} prefix source exceeds its admitted byte budget",
+                    self.provider.display_name()
+                ),
             )
             .into());
         }
@@ -574,7 +608,8 @@ impl StablePrefixReceipt {
         )?;
         anyhow::ensure!(
             copied.bytes == self.committed_bytes && copied.digest == self.blake3,
-            "Codex prefix capture changed during copying"
+            "{} prefix capture changed during copying",
+            self.provider.display_name()
         );
         self.validate_opened(&file, None)?;
         Ok(StablePrefixSnapshot {
@@ -628,7 +663,7 @@ fn copy_view(
     let path = directory.path().join(
         original
             .file_name()
-            .context("Codex source has no basename")?,
+            .context("prefix source has no basename")?,
     );
     let mut options = OpenOptions::new();
     options.create_new(true).read(true).write(true);
@@ -655,7 +690,7 @@ fn copy_view(
         let count = usize::try_from(until_boundary.min(buffer.len() as u64))?;
         source
             .read_exact(&mut buffer[..count])
-            .context("Codex source was truncated while capturing its prefix")?;
+            .context("prefix source was truncated while capturing it")?;
         view.write_all(&buffer[..count])?;
         if let Some(last_lf) = buffer[..count].iter().rposition(|byte| *byte == b'\n') {
             let start = if let Some(previous_lf) =
@@ -684,12 +719,15 @@ fn copy_view(
         if let Some(prior) = previous
             && copied == prior.committed_bytes
         {
+            let name = prior.provider.display_name();
             if hasher.finalize().to_hex().as_str() != prior.blake3 {
-                return Err(changed("Codex admitted prefix was modified in place"));
+                return Err(changed(format!(
+                    "{name} admitted prefix was modified in place"
+                )));
             }
             anyhow::ensure!(
                 prior.inactive_eof || buffer[count - 1] == b'\n',
-                "Codex prefix boundary is not a complete record"
+                "{name} prefix boundary is not a complete record"
             );
             previous = None;
         }
@@ -752,10 +790,11 @@ impl StablePrefixSnapshot {
         previous: Option<&StablePrefixReceipt>,
         tick: Option<&(dyn Fn() + Send + Sync)>,
     ) -> Result<Option<Self>> {
+        let name = provider.display_name();
         if !eligible_for(provider, source) {
             anyhow::ensure!(
                 previous.is_none(),
-                "Codex prefix source no longer has a supported identity"
+                "{name} prefix source no longer has a supported identity"
             );
             return Ok(None);
         }
@@ -768,31 +807,31 @@ impl StablePrefixSnapshot {
         if before.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "Codex prefix source exceeds its admitted byte budget",
+                format!("{name} prefix source exceeds its admitted byte budget"),
             )
             .into());
         }
-        require_unlocked(&file)?;
+        require_unlocked(provider, &file)?;
         if let Some(previous) = proven {
             anyhow::ensure!(
                 previous.provider == provider,
                 "prior prefix belongs to another parser"
             );
             if before.len() < previous.admitted_bytes {
-                return Err(changed(
-                    "Codex admission length moved behind its previous receipt",
-                ));
+                return Err(changed(format!(
+                    "{name} admission length moved behind its previous receipt"
+                )));
             }
             anyhow::ensure!(
                 previous.source_path == source,
-                "Codex prior prefix belongs to another source"
+                "{name} prior prefix belongs to another source"
             );
             previous.validate_shape()?;
             previous.validate_identity(&file)?;
         }
         if before.len() == 0 {
             if previous.is_some() {
-                return Err(changed("Codex prefix source was emptied"));
+                return Err(changed(format!("{name} prefix source was emptied")));
             }
             return Ok(None);
         }
@@ -813,15 +852,19 @@ impl StablePrefixSnapshot {
         )?;
         let boundary = copied.bytes;
         if proven.is_some_and(|receipt| boundary < receipt.committed_bytes) {
-            return Err(changed("Codex admitted prefix boundary moved backwards"));
+            return Err(changed(format!(
+                "{name} admitted prefix boundary moved backwards"
+            )));
         }
         if boundary == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 if copied.deferred_tail {
-                    "Codex trailing record awaits its neighbor or source inactivity"
+                    format!("{name} trailing record awaits its neighbor or source inactivity")
                 } else {
-                    "Codex active source has no newline-committed record; retry this source"
+                    format!(
+                        "{name} active source has no newline-committed record; retry this source"
+                    )
                 },
             )
             .into());
@@ -868,9 +911,10 @@ impl StablePrefixSnapshot {
                 || after.modified()? != self.before.modified()?
                 || !crate::indexer::source_can_recover_incomplete_tail(&self.receipt.source_path)
             {
-                return Err(changed(
-                    "Codex inactive EOF source became active or changed",
-                ));
+                return Err(changed(format!(
+                    "{} inactive EOF source became active or changed",
+                    self.receipt.provider.display_name()
+                )));
             }
         }
         Ok(())
@@ -900,9 +944,10 @@ impl StablePrefixSnapshot {
                     || messages_digest(&conversation.messages[..previous.message_count])?
                         != previous.messages_blake3)
             {
-                return Err(changed(
-                    "Codex message projection changed before its published boundary; source reconciliation is required",
-                ));
+                return Err(changed(format!(
+                    "{} message projection changed before its published boundary; source reconciliation is required",
+                    receipt.provider.display_name()
+                )));
             }
             receipt.message_count = conversation.messages.len();
             receipt.messages_blake3 = messages_digest(&conversation.messages)?;
@@ -1187,7 +1232,7 @@ pub(crate) fn can_attempt_for(provider: StablePrefixProvider, path: &Path, limit
         if metadata.len() == 0 || metadata.len() > limit {
             return Ok(false);
         }
-        require_unlocked(&file)?;
+        require_unlocked(provider, &file)?;
         let mut reader = (&file).take(metadata.len());
         let mut buffer = [0_u8; COPY_BUFFER_BYTES];
         loop {

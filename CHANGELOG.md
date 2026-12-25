@@ -296,6 +296,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `trace-file open error` ahead of its JSON error envelope. Trace failures of
   a robot command are now reported after it succeeds, as auto-correction notes
   already were; a failed command prints only its envelope.
+- **A refused Claude Code, Pi or Oh My Pi session names its own tool.** These
+  readers share Codex's check that a growing session file only appended to what
+  was already indexed, and every refusal from it said "Codex", for example
+  `Codex message projection changed before its published boundary`. It now
+  names Claude Code, Pi Agent or Oh My Pi when the file is theirs.
 - **A failed export prints only its error on stderr.** `cass export` and
   `cass export-html` printed the `note: export privacy: ...` line before
   writing the file, so when the write failed the note came before the JSON
