@@ -33,9 +33,11 @@
 //!   compares the index watermark with the last spawn: a spawn the index did
 //!   not outlive counts as a failure, failures space the next attempt out
 //!   (1 h, then 6 h), and three in a row trip the breaker — no more
-//!   auto-spawns until *any* run completes and advances the watermark. The
-//!   state is surfaced by `search --robot-meta`, `status --json`,
-//!   `schedule status`, and `doctor`.
+//!   auto-spawns until *any* run completes and advances the watermark. A run
+//!   that only finished the search index of an interrupted run advances no
+//!   watermark either; one of those per streak is not counted. The state is
+//!   surfaced by `search --robot-meta`, `status --json`, `schedule status`,
+//!   and `doctor`.
 //!
 //! The child is `cass index --background --json --no-progress-events`, which
 //! applies `nice`/`ionice` to itself before doing any work.
@@ -174,6 +176,11 @@ pub struct AutoRefreshState {
     /// What the most recent failure looked like, for `status`/`doctor`.
     #[serde(default)]
     pub last_failure: Option<String>,
+    /// The one spawn of this streak that was excused for finishing the search
+    /// index without reading sessions (see [`excuse_rebuild_only_spawn`]).
+    /// Zero until that happens; reset to zero together with the streak.
+    #[serde(default)]
+    pub rebuild_only_spawn_ms: i64,
 }
 
 pub fn state_path(data_dir: &Path) -> PathBuf {
@@ -386,6 +393,7 @@ pub fn judge_previous_spawn(
         state.failure_counted_for_spawn_ms = state.last_spawn_ms;
         state.last_failure = None;
         state.last_failure_detected_ms = 0;
+        state.rebuild_only_spawn_ms = 0;
         return BreakerVerdict::Closed;
     }
     if state.failure_counted_for_spawn_ms != state.last_spawn_ms {
@@ -403,6 +411,65 @@ pub fn judge_previous_spawn(
         ));
     }
     recorded_breaker_verdict(state, now_ms)
+}
+
+/// When the live search index was last completed for this archive, according to
+/// its rebuild checkpoint. `None` when it is missing, unreadable, unfinished or
+/// belongs to another database.
+fn lexical_rebuild_completed_at_ms(data_dir: &Path, db_path: &Path) -> Option<i64> {
+    let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+    let checkpoint = super::load_lexical_rebuild_state(&index_path)
+        .ok()
+        .flatten()?;
+    (checkpoint.completed && crate::stored_path_identity_matches(&checkpoint.db.db_path, db_path))
+        .then_some(checkpoint.updated_at_ms)
+}
+
+/// Do not count a catch-up as failed when it finished the search index.
+///
+/// After an interrupted run, the next `cass index` only completes that run's
+/// search index and leaves the sessions to the run after it (its report says
+/// `"sources_scanned": false`). No watermark advances, so the breaker took this
+/// success for a dead child, and one such run after two failures turned
+/// auto-refresh off for good on an archive whose index had just been rebuilt.
+///
+/// One spawn per streak is excused, and the streak itself is kept. An archive
+/// that rebuilds again and again without ever reaching its sessions therefore
+/// still trips. A spawn that an earlier build already counted is taken back,
+/// which reopens a breaker that tripped this way.
+fn excuse_rebuild_only_spawn(
+    state: &mut AutoRefreshState,
+    last_indexed_at_ms: Option<i64>,
+    rebuild_completed_at_ms: Option<i64>,
+) {
+    let spawn = state.last_spawn_ms;
+    let read_no_sessions =
+        last_indexed_at_ms.is_some_and(|watermark| watermark > 0 && watermark < spawn);
+    let finished_index = rebuild_completed_at_ms.is_some_and(|completed| completed >= spawn);
+    if spawn <= 0 || !read_no_sessions || !finished_index || state.rebuild_only_spawn_ms > 0 {
+        return;
+    }
+    if state.failure_counted_for_spawn_ms == spawn {
+        if state.consecutive_failures == 0 {
+            // Already acknowledged as a success; this snapshot is older.
+            return;
+        }
+        state.consecutive_failures -= 1;
+        if state.consecutive_failures == 0 {
+            state.last_failure = None;
+            state.last_failure_detected_ms = 0;
+        } else {
+            state.last_failure = Some(format!(
+                "background catch-up pid {} spawned {} ({}) finished the search index but read \
+                 no session files; the catch-ups before it failed",
+                state.last_pid,
+                rfc3339(spawn),
+                state.last_reason
+            ));
+        }
+    }
+    state.failure_counted_for_spawn_ms = spawn;
+    state.rebuild_only_spawn_ms = spawn;
 }
 
 /// Evaluate durable failure evidence independently of metadata availability.
@@ -862,6 +929,11 @@ pub fn maybe_spawn_with_policy(
     }
     if let Some(current) = state.as_mut() {
         let before = current.clone();
+        excuse_rebuild_only_spawn(
+            current,
+            last_indexed_at_ms,
+            lexical_rebuild_completed_at_ms(data_dir, db_path),
+        );
         let verdict =
             spawn_breaker_verdict(current, full, last_indexed_at_ms, now, &log_path(data_dir));
         if *current != before

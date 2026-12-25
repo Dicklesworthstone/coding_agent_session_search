@@ -11,6 +11,7 @@ fn blocked_state(spawn_ms: i64) -> AutoRefreshState {
         failure_counted_for_spawn_ms: spawn_ms,
         last_failure_detected_ms: spawn_ms,
         last_failure: Some("preserve this failure".into()),
+        rebuild_only_spawn_ms: 0,
     }
 }
 

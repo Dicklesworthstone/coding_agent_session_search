@@ -159,6 +159,13 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   census again reuses a source whose ingest receipt still matches, and its
   report still gives the archive's totals. An explicit `cass index --full`
   still rereads every source.
+- **A background run that only finished the search index no longer counts as
+  failed.** After an interrupted run, the next one completes the search index
+  and leaves the sessions to the run after it. Automatic refresh took that for a
+  crash and waited an hour or more; as the third in a row, it switched refresh
+  off until someone ran `cass index`. One such run in a row is now accepted, and
+  refresh that was switched off this way starts again by itself. An archive that
+  keeps rebuilding without reading a session still stops.
 - **A full raw mirror no longer makes every index run parse the refused
   sessions again (#542).** Since v0.12.0 a session whose raw copy the storage budget
   refused is tried again until its copy is stored. Each try read and parsed the
