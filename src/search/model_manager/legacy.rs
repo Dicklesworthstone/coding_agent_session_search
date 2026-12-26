@@ -33,12 +33,24 @@ impl Monolith {
         // Invalidation can remove a slot without unlinking the old file.
         // Only archives predating the ledger may discover it by basename.
         if has_ledger && record.is_none_or(|record| !record.ready) {
+            let tier = producer_tier(embedder_id).as_str();
+            // Publication writes records ready. This version clears `ready` only
+            // when a backfill starts on a generation without a coverage
+            // certificate (`revoke_backfill_serving`).
+            let reason = if record.is_some() {
+                format!(
+                    "the {tier} artifact for {embedder_id} is withheld until an unfinished rebuild \
+                     publishes it: without a coverage certificate (written only on Unix) a generation \
+                     is not served during a rebuild; run 'cass index --semantic' to finish it"
+                )
+            } else {
+                format!(
+                    "no {tier} artifact is published for {embedder_id}; run 'cass index --semantic' to build it"
+                )
+            };
             return Err(SemanticAvailability::IndexStale {
                 embedder_id: embedder_id.to_owned(),
-                reason: format!(
-                    "no ready {} artifact is published for {embedder_id}; run 'cass index --semantic' to refresh it",
-                    producer_tier(embedder_id).as_str()
-                ),
+                reason,
             });
         }
         let index_path = match record {

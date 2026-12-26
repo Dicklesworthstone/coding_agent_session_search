@@ -2076,12 +2076,22 @@ mod tests {
             }
             manifest.fast_tier = (change != "withdrawn").then_some(record);
             manifest.save(root)?;
-            assert!(
-                matches!(
-                    probe_hash_semantic_availability(root),
-                    SemanticAvailability::IndexStale { .. }
-                ),
-                "{change}"
+            let SemanticAvailability::IndexStale { reason, .. } =
+                probe_hash_semantic_availability(root)
+            else {
+                panic!("{change}: expected IndexStale");
+            };
+            // Only an unready record of this producer is a rebuild that has
+            // not published yet; without any record, nothing is published.
+            assert_eq!(
+                reason.contains("is withheld until an unfinished rebuild publishes it"),
+                change == "unready",
+                "{change}: {reason}"
+            );
+            assert_eq!(
+                reason.starts_with("no fast artifact is published for"),
+                change != "unready",
+                "{change}: {reason}"
             );
             assert!(
                 load_hash_semantic_context_strict(root, &db)

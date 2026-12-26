@@ -285,6 +285,7 @@ AI coding agents are transforming how we write software. Claude Code, Codex, Cur
   - `tokenizer_config.json`
 - **Vector index**: Stored as `vector_index/index-<embedder>.fsvi` in the data directory.
 - **Lexical fail-open**: While the model is absent, `cass` returns lexical-only results and reports `fallback_mode="lexical"` in health/status; search never blocks on semantic assets.
+- **After an ingest**: on Unix (Linux, macOS), a completed backfill also writes a coverage certificate, so the published generation keeps answering after new messages arrive, over the conversations it can still prove, and results report `semantic_coverage.status` as `partial` until the new messages are published. Windows has no coverage certificates yet: from an ingest until the catch-up republishes the tier, `--mode semantic` is refused (exit 15) and hybrid search returns lexical results.
 
 #### Opt-In Conversation Title Search
 
