@@ -55,15 +55,19 @@ pub fn prepare_copied_search_fixture(
             "--limit",
             "1",
             "--timeout",
-            "60000",
+            "300000",
             "--data-dir",
         ])
         .arg(data_dir)
-        .timeout(std::time::Duration::from_secs(90))
+        .timeout(std::time::Duration::from_secs(330))
         .output()?;
-    if !output.status.success() {
+    // A search that runs out of budget exits 0 with no hits and leaves the
+    // repair unfinished: a checkpoint naming this database, but no index.
+    let timed_out = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .is_ok_and(|payload| payload["budget"]["timed_out"] == true);
+    if !output.status.success() || timed_out {
         return Err(std::io::Error::other(format!(
-            "copied fixture admission failed: status={}, stdout={}, stderr={}",
+            "copied fixture admission failed: status={}, timed_out={timed_out}, stdout={}, stderr={}",
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

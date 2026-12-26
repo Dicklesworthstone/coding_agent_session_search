@@ -5906,12 +5906,12 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
         .arg(&data_dir)
         .env("CASS_AUTO_REFRESH", "0")
         .env("CASS_IGNORE_SOURCES_CONFIG", "1")
-        // Discrimination by wall clock: a full run of this fixture takes up
-        // to ~30 s on a loaded debug-build fleet worker, so the park is 60 s
+        // Discrimination by wall clock: a full run of this fixture has taken
+        // 55 s on a loaded debug-build fleet worker, so the park is 300 s
         // against a 1 s budget — a run that waited for the parked checkpoint
-        // cannot finish under 60 s; a bounded one finishes in the base time
-        // plus one second.
-        .env("CASS_TEST_WAL_CHECKPOINT_PARK_MS", "60000")
+        // cannot finish under 300 s; a bounded one finishes in the base time
+        // plus one second, so the long park costs a passing run nothing.
+        .env("CASS_TEST_WAL_CHECKPOINT_PARK_MS", "300000")
         .env("CASS_INDEX_FINAL_WAL_CHECKPOINT_TIMEOUT_SECS", "1")
         .output()
         .expect("run cass index --full with a parked final checkpoint");
@@ -6021,16 +6021,15 @@ fn gh382_final_wal_checkpoint_is_bounded_and_leaves_the_wal_for_the_next_run() {
             .is_empty()
     );
     // The bound, measured against the same worker's load: a run that waited
-    // for the 60 s park would take at least the plain run plus 60 s; a
+    // for the 300 s park would take at least the plain run plus 300 s; a
     // bounded one takes the plain run plus about a second (the budget) plus
-    // the full run's own base cost, which reached 38 s over the plain
-    // incremental run with two parking siblings on a loaded debug worker
-    // (verify35). 50 s keeps the discrimination: the parked path is at least
-    // 60 s over the base.
+    // the full run's own base cost, which reached 55 s over the plain
+    // incremental run on a loaded debug worker (hz3, 2026-12-26). 250 s keeps
+    // the discrimination: the parked path is at least 300 s over the base.
     assert!(
-        parked_elapsed < plain_elapsed + std::time::Duration::from_secs(50),
+        parked_elapsed < plain_elapsed + std::time::Duration::from_secs(250),
         "the parked run must return once the 1 s checkpoint budget passes, not wait for \
-         the 60 s park; parked={parked_elapsed:?} plain={plain_elapsed:?}\nstderr={stderr}"
+         the 300 s park; parked={parked_elapsed:?} plain={plain_elapsed:?}\nstderr={stderr}"
     );
     let wal_bytes_after_plain_run = fs::metadata(&wal_path).map(|meta| meta.len()).unwrap_or(0);
     assert!(
