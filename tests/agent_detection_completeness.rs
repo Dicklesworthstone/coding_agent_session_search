@@ -160,7 +160,7 @@ fn feature_gated_connectors_available() {
     let slugs = factory_fad_slugs();
     for gated in [
         "chatgpt", "cursor", "opencode", "crush", "goose", "hermes", "devin", "shelley",
-        "grok_bot", "codebuff", "zcode", "dsh",
+        "grok_bot", "codebuff", "zcode", "dsh", "mcode",
     ] {
         assert!(
             slugs.contains(gated),
@@ -168,7 +168,7 @@ fn feature_gated_connectors_available() {
              Check Cargo.toml enables the feature for franken-agent-detection"
         );
     }
-    assert_eq!(slugs.len(), 37, "Expected 37 connector factories");
+    assert_eq!(slugs.len(), 38, "Expected 38 connector factories");
 }
 
 // ---------------------------------------------------------------------------
@@ -223,14 +223,19 @@ fn probe_paths_cover_all_factory_connectors() {
 fn probe_paths_are_tilde_relative() {
     let paths = franken_agent_detection::default_probe_paths_tilde();
     for (slug, paths) in &paths {
-        if matches!(*slug, "shelley" | "pi_durable" | "zcode" | "craft_agent") {
+        if matches!(
+            *slug,
+            "shelley" | "pi_durable" | "zcode" | "craft_agent" | "mcode"
+        ) {
             // A live SQLite database and WAL cannot yet be copied as a
             // consistent remote bundle (GH #415; Pi durable stores, FAD #28).
             // ZCode also co-locates credentials and runtime prompt snapshots
             // with transcripts (GH #573), and the Craft Agents configuration
-            // folder holds its credentials (GH #571). Local detection remains
-            // available, but advertising these containers as remote paths is
-            // unsafe.
+            // folder holds its credentials (GH #571). MiniMax Code keeps raw
+            // model calls, snapshots and tool output beside its transcripts,
+            // and its reader needs the live visibility catalog (GH #591).
+            // Local detection remains available, but advertising these
+            // containers as remote paths is unsafe.
             assert!(
                 paths.is_empty(),
                 "{slug} remote probes must remain disabled"

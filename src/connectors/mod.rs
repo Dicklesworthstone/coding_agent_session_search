@@ -315,6 +315,7 @@ pub mod goose;
 pub mod grok;
 pub mod hermes;
 pub mod kimi;
+pub mod mcode;
 pub mod muse;
 pub mod omp;
 pub mod openclaw;

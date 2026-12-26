@@ -512,7 +512,7 @@ pub fn agent_css_class(slug: &str) -> &'static str {
         "amp" => "agent-amp",
         "grok" | "grok_bot" => "agent-grok",
         "cline" | "clawdbot" | "kimi" => "agent-gemini",
-        "opencode" | "qwen" | "zcode" | "dsh" | "craft_agent" => "agent-codex",
+        "opencode" | "qwen" | "zcode" | "dsh" | "craft_agent" | "mcode" => "agent-codex",
         "pi_agent" | "pi_durable" | "omp" | "factory" | "droid" => "agent-aider",
         "openclaw" => "agent-copilot",
         "vibe" | "mistral" => "agent-chatgpt",
@@ -556,6 +556,7 @@ pub fn agent_display_name(slug: &str) -> &'static str {
         "zcode" => "ZCode",
         "dsh" => "DeepSeek Harness",
         "craft_agent" => "Craft Agents",
+        "mcode" => "MiniMax Code",
         "pi_agent" => "Pi Agent",
         "pi_durable" => "Pi Durable",
         "omp" => "Oh My Pi",
@@ -1611,6 +1612,7 @@ mod tests {
         assert_eq!(agent_css_class("zcode"), "agent-codex");
         assert_eq!(agent_css_class("dsh"), "agent-codex");
         assert_eq!(agent_css_class("craft_agent"), "agent-codex");
+        assert_eq!(agent_css_class("mcode"), "agent-codex");
         assert_eq!(agent_css_class("copilot-cli"), "agent-copilot");
         assert_eq!(agent_css_class("qwen"), "agent-codex");
         for alias in ["omp", "Oh My Pi", "oh-my-pi", "oh_my_pi", "ohmypi"] {
@@ -1637,6 +1639,7 @@ mod tests {
         assert_eq!(agent_display_name("zcode"), "ZCode");
         assert_eq!(agent_display_name("dsh"), "DeepSeek Harness");
         assert_eq!(agent_display_name("craft_agent"), "Craft Agents");
+        assert_eq!(agent_display_name("mcode"), "MiniMax Code");
         assert_eq!(agent_display_name("pi_agent"), "Pi Agent");
         assert_eq!(agent_display_name("pi_durable"), "Pi Durable");
         for alias in ["omp", "Oh My Pi", "oh-my-pi", "oh_my_pi", "ohmypi"] {

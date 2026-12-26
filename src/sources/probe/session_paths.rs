@@ -9,7 +9,9 @@ enum Selection {
 }
 
 fn classify(agent: &str, path: &str) -> Selection {
-    if matches!(agent, "grok_bot" | "grok-bot" | "zcode") || path.chars().any(char::is_control) {
+    if matches!(agent, "grok_bot" | "grok-bot" | "zcode" | "mcode")
+        || path.chars().any(char::is_control)
+    {
         return Selection::Skip;
     }
     let normalized = path.replace('\\', "/").to_ascii_lowercase();
@@ -19,6 +21,7 @@ fn classify(agent: &str, path: &str) -> Selection {
         .collect();
     if parts.contains(&"..")
         || parts.contains(&".zcode")
+        || parts.contains(&".minimax")
         || parts.windows(2).any(|p| p == [".config", "muse"])
         || parts
             .windows(3)
@@ -177,6 +180,8 @@ mod tests {
             "~/.grok/sessions/../auth.json",
             "/home/me/.config/muse/auth.json",
             "/home/me/.zcode/cli/db",
+            "~/.minimax",
+            "/home/me/.minimax/v2/sessions",
             "~/Library/Application Support/Grok Bot/db",
         ] {
             assert!(!remote_probe_source_allowed("unknown", path), "{path}");

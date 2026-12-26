@@ -243,6 +243,7 @@ const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "gemini",
     "goose",
     "kimi",
+    "mcode",
     "opencode",
     "openclaw",
     "omp",
@@ -3113,6 +3114,7 @@ fn legacy_agent_color(agent: &str) -> ftui::PackedRgba {
         "zcode" => ftui::PackedRgba::rgb(120, 180, 255), // light blue
         "dsh" => ftui::PackedRgba::rgb(77, 107, 254),  // royal blue
         "craft_agent" => ftui::PackedRgba::rgb(64, 196, 208), // turquoise
+        "mcode" => ftui::PackedRgba::rgb(232, 72, 120), // rose
         _ => ftui::PackedRgba::rgb(169, 169, 169),     // gray fallback
     }
 }

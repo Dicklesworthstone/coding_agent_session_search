@@ -31281,6 +31281,8 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  ZCODE_STORAGE_DIR=<path>                ZCode storage base (default ~/.zcode); cli/config.json storage.sessionDbPath precedes cli/db/db.sqlite".to_string(),
             "  CRAFT_CONFIG_DIR=<path>                  Craft Agents configuration folder (default ~/.craft-agent); its registered workspaces are read wherever they are".to_string(),
             "  DSH_HOME=<path>                          DeepSeek Harness home (default ~/.dsh); only its sessions directory is read".to_string(),
+            "  MINIMAX_DATA_DIR=<path>                  MiniMax Code data folder (default ~/.minimax); transcripts under v2/sessions are read".to_string(),
+            "  MAVIS_DATA_DIR=<path>                    older name for MINIMAX_DATA_DIR, used when that is unset".to_string(),
             "  CASS_QUILL_QUERY_FUEL_BUDGET=<N>         deterministic per-query work ceiling for Quill lexical queries (default 10000000)".to_string(),
             "  CASS_REDACT_MEMO_CAPACITY=<N>            per-worker redaction memo cache entry cap during batched persist (default 4096)".to_string(),
             "  CASS_REDACT_SECRETS=0|1                  legacy redaction toggle (default 1; CASS_INDEX_REDACTION takes precedence)".to_string(),
@@ -105066,6 +105068,16 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "DSH_HOME",
             Some("~/.dsh"),
             "DeepSeek Harness home. Only its sessions directory is read.",
+        ),
+        env_var_capability(
+            "MINIMAX_DATA_DIR",
+            Some("~/.minimax"),
+            "MiniMax Code data folder. Transcripts under v2/sessions are read; v2/sqlite/runtime-state.sqlite, when present, decides which sessions are visible.",
+        ),
+        env_var_capability(
+            "MAVIS_DATA_DIR",
+            None,
+            "Older name for MINIMAX_DATA_DIR, used when that is unset or blank.",
         ),
         env_var_capability(
             "CASS_OMP_DATA_ROOT",

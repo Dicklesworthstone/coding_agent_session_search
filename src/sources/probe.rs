@@ -720,6 +720,8 @@ fn infer_agent_type(path: &str) -> String {
         "craft_agent".to_string()
     } else if path.split(['/', '\\']).any(|p| p == ".dsh") {
         "dsh".to_string()
+    } else if path.split(['/', '\\']).any(|p| p == ".minimax") {
+        "mcode".to_string()
     } else if path.contains(".clawdbot") {
         "clawdbot".to_string()
     } else if path.contains(".factory") {
@@ -1717,6 +1719,8 @@ CASS_VERSION=0.4.2
         );
         assert_eq!(infer_agent_type("~/.dsh/sessions"), "dsh");
         assert_eq!(infer_agent_type("~/.dsh-other/sessions"), "unknown");
+        assert_eq!(infer_agent_type("~/.minimax/v2/sessions"), "mcode");
+        assert_eq!(infer_agent_type("~/.minimax-old/v2/sessions"), "unknown");
         assert_eq!(infer_agent_type("~/.factory/sessions"), "factory");
         assert_eq!(infer_agent_type("~/.vibe/logs/session"), "vibe");
         assert_eq!(infer_agent_type("~/.windsurf"), "windsurf");

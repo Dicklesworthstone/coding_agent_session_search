@@ -1864,7 +1864,7 @@ dependencies = [
 [[package]]
 name = "franken-agent-detection"
 version = "0.3.10"
-source = "git+https://github.com/Dicklesworthstone/franken_agent_detection?rev=846f006aa68c45df313bee3828c701e7456f3b2f#846f006aa68c45df313bee3828c701e7456f3b2f"
+source = "git+https://github.com/Dicklesworthstone/franken_agent_detection?rev=79869f3b40b4d03f56b6d015f3ccba0a26027216#79869f3b40b4d03f56b6d015f3ccba0a26027216"
 dependencies = [
  "aes-gcm",
  "anyhow",

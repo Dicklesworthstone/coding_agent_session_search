@@ -1,9 +1,9 @@
 //! INV-cass-19 — `cass diag --json::connectors` enumeration completeness.
 //!
-//! cass advertises support for **37 coding-agent providers**: aider, amp,
+//! cass advertises support for **38 coding-agent providers**: aider, amp,
 //! antigravity, chatgpt, claude_code, clawdbot, cline, codebuff, codex, continue, copilot,
 //! copilot_cli, craft_agent, crush, cursor, devin, dsh, factory, gemini, goose, grok, grok_bot, hermes,
-//! kimi, kiro, muse, openclaw, omp, opencode, openhands, pi_agent, pi_durable,
+//! kimi, kiro, mcode, muse, openclaw, omp, opencode, openhands, pi_agent, pi_durable,
 //! prime_agent, qwen, shelley, vibe, zcode. Each is a separate
 //! `src/connectors/*.rs` re-export of a `franken_agent_detection::Connector`
 //! implementation, and `cass diag --json` exposes the per-connector detection
@@ -60,7 +60,7 @@ fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
     }
 }
 
-/// The canonical set of 37 documented provider connectors. Sourced from the
+/// The canonical set of 38 documented provider connectors. Sourced from the
 /// runtime registry `franken_agent_detection::get_connector_factories()` (as
 /// surfaced by `cass capabilities --json` / `cass diag --json`) under the
 /// franken-agent-detection features cass enables in Cargo.toml. A peer adding a
@@ -91,6 +91,7 @@ const DOCUMENTED_CONNECTOR_NAMES: &[&str] = &[
     "hermes",
     "kimi",
     "kiro",
+    "mcode",
     "muse",
     "openclaw",
     "omp",

@@ -207,9 +207,10 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#618 reads only the Hermes sessions whose digest changed.
         // GH#569 reads DeepSeek Harness session logs (dsh).
         // GH#571 reads Craft Agents workspace sessions (connectors).
+        // GH#591 reads MiniMax Code v2 sessions (mcode).
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "846f006aa68c45df313bee3828c701e7456f3b2f",
+        expected_rev: "79869f3b40b4d03f56b6d015f3ccba0a26027216",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.
@@ -226,6 +227,7 @@ const CONTRACTS: &[DependencyContract] = &[
             "goose",
             "grok-bot",
             "hermes",
+            "mcode",
             "openclaw-sqlite",
             "opencode",
             "pi-durable",

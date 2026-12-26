@@ -82,7 +82,7 @@ use crate::connectors::{
     codex::CodexConnector, copilot::CopilotConnector, copilot_cli::CopilotCliConnector,
     craft_agent::CraftAgentConnector, cursor::CursorConnector, dsh::DshConnector,
     factory::FactoryConnector, gemini::GeminiConnector, grok::GrokConnector, kimi::KimiConnector,
-    muse::MuseConnector, omp::OmpConnector, openclaw::OpenClawConnector,
+    mcode::McodeConnector, muse::MuseConnector, omp::OmpConnector, openclaw::OpenClawConnector,
     opencode::OpenCodeConnector, pi_agent::PiAgentConnector, qwen::QwenConnector,
     vibe::VibeConnector, zcode::ZCodeConnector,
 };
@@ -318,8 +318,11 @@ fn should_skip_excluded_source(source_path: &Path) -> bool {
 /// GH #573: broad user-configured roots can reach ZCode's private rollout
 /// logs through another provider's recursive reader. Its native reader alone
 /// may admit conversations from that store, including relocated stores.
-fn should_skip_foreign_zcode_source(provider: &str, source_path: &Path) -> bool {
-    provider != "zcode" && crate::connectors::zcode::owns_path(source_path)
+/// GH #591: MiniMax Code transcripts are Pi-agent records that other readers
+/// can claim the same way, so only its reader admits them.
+fn should_skip_foreign_store_source(provider: &str, source_path: &Path) -> bool {
+    (provider != "zcode" && crate::connectors::zcode::owns_path(source_path))
+        || (provider != "mcode" && crate::connectors::mcode::owns_path(source_path))
 }
 
 /// GH #573: within one connector's scan, a local session source has one
@@ -16670,7 +16673,7 @@ fn scan_with_durable_source_boundaries(
             *flush_error.borrow_mut() = Some(error);
             return false;
         }
-        if should_skip_foreign_zcode_source(sender.borrow().connector_name, &source.source_path) {
+        if should_skip_foreign_store_source(sender.borrow().connector_name, &source.source_path) {
             filtered.set(true);
             return false;
         }
@@ -17474,7 +17477,7 @@ where
                     if should_skip_subagent(&conversation) {
                         return Ok(None);
                     }
-                    if should_skip_foreign_zcode_source(
+                    if should_skip_foreign_store_source(
                         &conversation.agent_slug,
                         &conversation.source_path,
                     ) || should_skip_excluded_source(&conversation.source_path)
@@ -17649,7 +17652,7 @@ where
                     if should_skip_subagent(&conversation) {
                         return Ok(None);
                     }
-                    if should_skip_foreign_zcode_source(
+                    if should_skip_foreign_store_source(
                         &conversation.agent_slug,
                         &conversation.source_path,
                     ) || should_skip_excluded_source(&conversation.source_path)
@@ -19451,7 +19454,7 @@ where
                         if should_skip_subagent(&conversation) {
                             return Ok(());
                         }
-                        if should_skip_foreign_zcode_source(
+                        if should_skip_foreign_store_source(
                             &conversation.agent_slug,
                             &conversation.source_path,
                         ) || should_skip_excluded_source(&conversation.source_path)
@@ -19570,7 +19573,7 @@ where
                             if should_skip_subagent(&conversation) {
                                 return Ok(());
                             }
-                            if should_skip_foreign_zcode_source(
+                            if should_skip_foreign_store_source(
                                 &conversation.agent_slug,
                                 &conversation.source_path,
                             ) || should_skip_excluded_source(&conversation.source_path)
@@ -19958,6 +19961,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             ".continue" => Some(&["continue"][..]),
             ".craft-agent" => Some(&["craft_agent"][..]),
             ".dsh" => Some(&["dsh"][..]),
+            ".minimax" => Some(&["mcode"][..]),
             ".zcode" => Some(&["zcode"][..]),
             ".goose" => Some(&["goose"][..]),
             "opencode" => Some(&["opencode"][..]),
@@ -19986,9 +19990,13 @@ fn configured_local_store_scan_path(connector: &str, root: &ScanRoot) -> Option<
 /// Whether `connector` scans `root`; see [`mirrored_root_owners`]. ZCode's
 /// local store also holds rollout logs and credentials, so only its schema-
 /// aware reader may inspect an explicitly configured root within that store.
+/// A root within a MiniMax Code data folder is likewise its reader's alone.
 fn mirrored_root_may_hold(connector: &str, root: &ScanRoot) -> bool {
     if root.origin.kind == SourceKind::Local && crate::connectors::zcode::owns_path(&root.path) {
         return connector == "zcode";
+    }
+    if root.origin.kind == SourceKind::Local && crate::connectors::mcode::owns_path(&root.path) {
+        return connector == "mcode";
     }
     mirrored_root_owners(root).is_none_or(|owners| owners.contains(&connector))
 }
@@ -35462,8 +35470,8 @@ fn targeted_quarantine_retry_inner(
     );
     let source = source.context("quarantine retry source metadata is missing")?;
     anyhow::ensure!(
-        !should_skip_foreign_zcode_source(&source.provider, &source.source_path),
-        "ZCode private sources cannot be retried through another connector"
+        !should_skip_foreign_store_source(&source.provider, &source.source_path),
+        "ZCode and MiniMax Code sources can be retried only by their own connector"
     );
     if !source.source_path.is_file() {
         anyhow::bail!(
@@ -36130,6 +36138,7 @@ impl ConnectorKind {
             "kiro" => Some(Self::Kiro),
             "devin" => Some(Self::Devin),
             "dsh" => Some(Self::Dsh),
+            "mcode" => Some(Self::Mcode),
             "shelley" => Some(Self::Shelley),
             "grok_bot" => Some(Self::GrokBot),
             "openhands" => Some(Self::OpenHands),
@@ -36193,6 +36202,7 @@ impl ConnectorKind {
             Self::Kiro => "kiro",
             Self::Devin => "devin",
             Self::Dsh => "dsh",
+            Self::Mcode => "mcode",
             Self::Shelley => "shelley",
             Self::GrokBot => "grok_bot",
             Self::OpenHands => "openhands",
@@ -36240,6 +36250,7 @@ impl ConnectorKind {
             Self::Kiro => Box::new(franken_agent_detection::KiroConnector::new()),
             Self::Devin => Box::new(crate::connectors::devin::DevinConnector::new()),
             Self::Dsh => Box::new(DshConnector::new()),
+            Self::Mcode => Box::new(McodeConnector::new()),
             Self::Shelley => Box::new(franken_agent_detection::ShelleyConnector::new()),
             Self::GrokBot => Box::new(crate::connectors::grok::GrokBotConnector::new()),
             Self::OpenHands => Box::new(franken_agent_detection::OpenHandsConnector::new()),
@@ -37015,6 +37026,10 @@ fn is_database_watch_path(kind: ConnectorKind, path: &Path) -> bool {
             && path
                 .file_name()
                 .is_some_and(|name| name == "openclaw-agent.sqlite"))
+        || (kind == ConnectorKind::Mcode
+            && path
+                .file_name()
+                .is_some_and(|name| name == "runtime-state.sqlite"))
 }
 
 /// Watch rollback-journal commits as well as WAL commits. Keep the archive's
@@ -37523,6 +37538,19 @@ fn refresh_watch_root_registrations<W: Watcher>(
                 if database != root.path {
                     registration_roots.push((*kind, root.with_path(database)));
                 }
+            }
+            continue;
+        }
+        if *kind == ConnectorKind::Mcode {
+            // MiniMax Code holds its visibility catalog open while it runs, so
+            // a session it shows or hides may change only the catalog's WAL
+            // (GH #591). Poll the catalog the reader would consult; the
+            // ordinary root census still reads it. Mirrors are never read.
+            if !root.origin.is_remote()
+                && let Some(database) = McodeConnector::database_for_root(&root.path)
+                && database != root.path
+            {
+                registration_roots.push((*kind, root.with_path(database)));
             }
             continue;
         }
@@ -38711,6 +38739,64 @@ mod watch_registration_tests {
     }
 
     #[test]
+    fn gh591_minimax_catalog_joins_database_polling_when_it_arrives() {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path().join(".minimax");
+        let session = home.join("v2/sessions/2026/12/04/08-52-31-674-session_bXZz");
+        fs::create_dir_all(&session).unwrap();
+        let transcript = session.join("messages.jsonl");
+        fs::write(&transcript, b"{}\n").unwrap();
+        // A transcript selected on its own is a file root, never a database.
+        let roots = vec![
+            (ConnectorKind::Mcode, ScanRoot::local(home.clone())),
+            (ConnectorKind::Mcode, ScanRoot::local(transcript.clone())),
+        ];
+        let mut watcher = recommended_watcher(|_| {}).unwrap();
+        let mut registered = BTreeMap::new();
+        let before =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert!(before.database_roots.is_empty(), "no catalog yet");
+        assert!(registered[&dunce::canonicalize(&home).unwrap()].recursive);
+
+        let catalog = home.join("v2/sqlite/runtime-state.sqlite");
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        fs::write(&catalog, b"SQLite format 3\0").unwrap();
+        let after =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert_eq!(after.database_roots, BTreeSet::from([catalog.clone()]));
+        assert!(after.reconcile.contains(&catalog));
+        assert_eq!(
+            registered.len(),
+            1,
+            "the data folder retains recursive native coverage"
+        );
+
+        // A mirrored copy of the folder is not read, so nothing is polled.
+        let mirrored = vec![(
+            ConnectorKind::Mcode,
+            ScanRoot::remote(
+                home.clone(),
+                Origin::remote("laptop"),
+                Some(Platform::Linux),
+            )
+            .with_mirrored_source_path("~/.minimax"),
+        )];
+        let mut mirror_watcher = recommended_watcher(|_| {}).unwrap();
+        let mut mirror_registered = BTreeMap::new();
+        assert!(
+            refresh_watch_root_registrations(
+                &mut mirror_watcher,
+                &mirrored,
+                &mut mirror_registered,
+                None
+            )
+            .unwrap()
+            .database_roots
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn gh588_hermes_profiles_join_database_polling_when_they_arrive() {
         let temp = TempDir::new().unwrap();
         let home = temp.path().join(".hermes");
@@ -39733,7 +39819,7 @@ fn reindex_paths_with_semantic_delta(
                 if should_skip_subagent(&conversation) {
                     return Ok(false);
                 }
-                if should_skip_foreign_zcode_source(
+                if should_skip_foreign_store_source(
                     &conversation.agent_slug,
                     &conversation.source_path,
                 ) || should_skip_excluded_source(&conversation.source_path)
@@ -42569,6 +42655,9 @@ enum ConnectorKind {
     /// DeepSeek Harness session logs (GH #569).
     #[serde(rename = "ds", alias = "Dsh")]
     Dsh,
+    /// MiniMax Code v2 sessions (GH #591).
+    #[serde(rename = "mc", alias = "Mcode")]
+    Mcode,
     #[serde(rename = "sh", alias = "Shelley")]
     Shelley,
     #[serde(rename = "gb", alias = "GrokBot")]
@@ -43863,7 +43952,7 @@ fn capture_connector_sources_before_parse_except(
             }
             let mut observed_sources = Vec::with_capacity(sources.len());
             for source in sources {
-                if should_skip_foreign_zcode_source(provider, &source.source_path) {
+                if should_skip_foreign_store_source(provider, &source.source_path) {
                     continue;
                 }
                 if owned_elsewhere.is_some_and(|claims| claims.owns(&source.source_path)) {
@@ -87295,7 +87384,7 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 28] = [
+        let cases: [(&str, &[&str]); 30] = [
             ("~/.clawdbot/sessions", &["clawdbot"]),
             ("~/.kimi/sessions", &["kimi"]),
             ("~/.kimi-code/sessions", &["kimi"]),
@@ -87328,6 +87417,8 @@ c.close()
             ),
             ("~/.dsh/sessions", &["dsh"]),
             ("/home/u/.dsh/sessions/--work-project--", &["dsh"]),
+            ("~/.minimax", &["mcode"]),
+            ("/home/u/.minimax/v2/sessions/2026/12/04", &["mcode"]),
             ("~/.zcode/cli/db/db.sqlite", &["zcode"]),
             (r"C:\Users\u\.zcode\cli\db", &["zcode"]),
         ];
@@ -87343,6 +87434,7 @@ c.close()
                 "cline",
                 "openclaw",
                 "zcode",
+                "mcode",
             ] {
                 assert_eq!(
                     mirrored_root_may_hold(connector, &root),
@@ -87447,6 +87539,41 @@ c.close()
         }
         let unrelated = ScanRoot::local(PathBuf::from("/home/u/.zcode-backup"));
         assert!(mirrored_root_may_hold("claude", &unrelated));
+    }
+
+    #[test]
+    fn gh591_minimax_folders_belong_to_the_mcode_reader_alone() {
+        for path in [
+            "/home/u/.minimax",
+            "/home/u/.minimax/v2/sessions",
+            "/home/u/.minimax/v2/sessions/2026/12/04/08-52-31-674-session_x/messages.jsonl",
+        ] {
+            let root = ScanRoot::local(PathBuf::from(path));
+            assert!(mirrored_root_may_hold("mcode", &root));
+            assert!(!should_skip_foreign_store_source("mcode", &root.path));
+            for connector in ["claude", "codex", "omp", "pi_agent"] {
+                assert!(
+                    !mirrored_root_may_hold(connector, &root),
+                    "{connector}: {path}"
+                );
+                assert!(
+                    should_skip_foreign_store_source(connector, &root.path),
+                    "{connector}: {path}"
+                );
+            }
+        }
+        // A sibling folder and Pi's own store keep their readers.
+        for path in [
+            "/home/u/.minimax-backup/v2/sessions",
+            "/home/u/.pi/agent/sessions",
+        ] {
+            let root = ScanRoot::local(PathBuf::from(path));
+            assert!(mirrored_root_may_hold("pi_agent", &root), "{path}");
+            assert!(
+                !should_skip_foreign_store_source("pi_agent", &root.path),
+                "{path}"
+            );
+        }
     }
 
     #[test]

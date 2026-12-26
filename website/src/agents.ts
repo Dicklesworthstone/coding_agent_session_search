@@ -1,5 +1,5 @@
 /**
- * The 37 connectors cass registers at runtime (src/connectors/mod.rs, from
+ * The 38 connectors cass registers at runtime (src/connectors/mod.rs, from
  * franken_agent_detection), with where each looks by default and what it reads.
  * Colors and glyphs follow the TUI (src/ui/app.rs legacy_agent_color and
  * src/ui/components/theme.rs agent_icon) where the TUI defines one.
@@ -51,10 +51,11 @@ export const agents: Agent[] = [
   { slug: "continue", name: "Continue", where: "~/.continue/sessions", format: "JSON snapshots", color: "#7dcfff", glyph: "▷" },
   { slug: "craft_agent", name: "Craft Agents", where: "~/.craft-agent/workspaces", format: "Session JSONL", color: "#40c4d0", glyph: "◧" },
   { slug: "dsh", name: "DeepSeek Harness", where: "~/.dsh/sessions", format: "Session JSONL, plain or zstd", color: "#4d6bfe", glyph: "◎" },
+  { slug: "mcode", name: "MiniMax Code", where: "~/.minimax/v2/sessions", format: "Session JSONL", color: "#e84878", glyph: "M" },
   { slug: "zcode", name: "ZCode", where: "~/.zcode/cli/db/db.sqlite", format: "SQLite", color: "#78b4ff", glyph: "Z" },
 ];
 
-if (agents.length !== 37) throw new Error(`Expected 37 connectors, listed ${agents.length}`);
+if (agents.length !== 38) throw new Error(`Expected 38 connectors, listed ${agents.length}`);
 export const bySlug = new Map(agents.map((a) => [a.slug, a]));
 export const agent = (slug: string) => {
   const a = bySlug.get(slug);

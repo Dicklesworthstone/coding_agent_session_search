@@ -68,6 +68,7 @@
     "prime_agent",
     "kimi",
     "kiro",
+    "mcode",
     "muse",
     "openhands",
     "copilot",
@@ -4567,6 +4568,15 @@
       "name": "DSH_HOME",
       "default": "~/.dsh",
       "description": "DeepSeek Harness home. Only its sessions directory is read."
+    },
+    {
+      "name": "MINIMAX_DATA_DIR",
+      "default": "~/.minimax",
+      "description": "MiniMax Code data folder. Transcripts under v2/sessions are read; v2/sqlite/runtime-state.sqlite, when present, decides which sessions are visible."
+    },
+    {
+      "name": "MAVIS_DATA_DIR",
+      "description": "Older name for MINIMAX_DATA_DIR, used when that is unset or blank."
     },
     {
       "name": "CASS_OMP_DATA_ROOT",

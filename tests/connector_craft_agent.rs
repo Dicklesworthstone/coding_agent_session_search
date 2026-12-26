@@ -198,3 +198,102 @@ fn registered_workspaces_are_indexed_and_followed_as_craft_rewrites_them() {
     }
     assert_eq!(fs::read(&log).unwrap(), before);
 }
+
+fn timed(id: &str, kind: &str, text: &str, at: i64, queued: Option<bool>) -> Value {
+    let mut row = json!({"id": id, "type": kind, "content": text, "timestamp": at});
+    if let Some(queued) = queued {
+        row["isQueued"] = json!(queued);
+    }
+    row
+}
+
+/// A prompt typed while the agent works waits in the file, flagged as queued,
+/// in front of the answer being written. Craft sends it after that answer: it
+/// clears the flag on the same row and gives it the time of sending. The sent
+/// prompt must be kept and found, and nothing archived may be stored twice.
+#[test]
+fn a_prompt_sent_from_the_queue_is_kept_and_found() {
+    let home = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(home.path()).unwrap();
+    let config = home.join(".craft-agent");
+    let builtin = config.join("workspaces.noindex/main");
+    let workspace = "~/.craft-agent/workspaces.noindex/main";
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.json"),
+        json!({"workspaces": [{"rootPath": builtin}]}).to_string(),
+    )
+    .unwrap();
+    let question = timed(
+        "u1",
+        "user",
+        "craftqueuequestion walrus",
+        1_767_225_601_000,
+        None,
+    );
+    let answer = timed(
+        "a1",
+        "assistant",
+        "craftqueueanswer giraffe",
+        1_767_225_601_500,
+        None,
+    );
+    let waiting = timed(
+        "u2",
+        "user",
+        "craftqueuefollowup otter",
+        1_767_225_601_200,
+        Some(true),
+    );
+    let sent = timed(
+        "u2",
+        "user",
+        "craftqueuefollowup otter",
+        1_767_225_602_000,
+        Some(false),
+    );
+    let second = timed(
+        "a2",
+        "assistant",
+        "craftqueuesecond heron",
+        1_767_225_603_000,
+        None,
+    );
+    let index_and_count = |saved: i64, rows: &[&Value]| {
+        let mut file = vec![header("q1", workspace, saved)];
+        file.extend(rows.iter().map(|row| (*row).clone()));
+        let log = save(&builtin, "q1", &file);
+        cass(&home, &["index", "--json"]);
+        let stats = cass(&home, &["stats", "--json"]);
+        (log, stats["messages"].clone())
+    };
+
+    let (log, count) = index_and_count(1_767_225_601_001, &[&question]);
+    assert_eq!(count, 1);
+    let (_, count) = index_and_count(1_767_225_601_201, &[&question, &waiting]);
+    assert_eq!(count, 1, "a queued prompt is a draft");
+    assert!(messages(&home, "craftqueuefollowup").is_empty());
+    let (_, count) = index_and_count(1_767_225_601_501, &[&question, &waiting, &answer]);
+    assert_eq!(count, 2);
+
+    let (_, count) = index_and_count(1_767_225_602_001, &[&question, &sent, &answer]);
+    assert_eq!(count, 3, "the sent prompt is stored, the answer once");
+    assert_eq!(
+        messages(&home, "craftqueuefollowup"),
+        std::slice::from_ref(&log)
+    );
+    let (_, count) = index_and_count(1_767_225_603_001, &[&question, &sent, &answer, &second]);
+    assert_eq!(count, 4);
+    for phrase in [
+        "craftqueuequestion",
+        "craftqueueanswer",
+        "craftqueuefollowup",
+        "craftqueuesecond",
+    ] {
+        assert_eq!(
+            messages(&home, phrase),
+            std::slice::from_ref(&log),
+            "{phrase}"
+        );
+    }
+}

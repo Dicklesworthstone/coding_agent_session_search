@@ -42,12 +42,20 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `~/.craft-agent/config.json` (or `$CRAFT_CONFIG_DIR/config.json`), also
   workspaces outside that folder, and watch mode follows them. Hidden
   sessions, unsent drafts and sign-in requests are left out, and credentials
-  are not read.
+  are not read. A prompt typed while the agent works is indexed once Craft
+  sends it, after the answer it waited for.
 - **DeepSeek Harness sessions are indexed (#569).** The new `dsh` connector
   reads `~/.dsh/sessions` (or `$DSH_HOME/sessions`), plain or compressed, log
   formats 0 to 4. A session in use is read up to its last finished write, and
   one rewritten in a newer format stays one conversation. Context the harness
   injects is not stored as a prompt, and credentials and profiles are not read.
+- **MiniMax Code sessions are indexed (#591).** The new `mcode` connector reads
+  the v2 session transcripts under `~/.minimax` (or `$MINIMAX_DATA_DIR`, or the
+  older `$MAVIS_DATA_DIR`), and watch mode follows them. Sessions that MiniMax
+  Code hides are left out; watch mode picks up a session it shows later, even
+  when only its catalog changed. Raw model calls, snapshots and spilled tool
+  output are not read, and the folder is never offered for remote sync. No
+  other reader indexes a transcript inside it, even under a broad source.
 - **An active Hermes profile no longer rereads its whole history (#618).** A
   Hermes `state.db` that changed since the last run was parsed in full, however
   little had changed. CASS now records a digest for each session in the store

@@ -481,6 +481,7 @@ impl ThemePalette {
             "zcode" => (PackedRgba::rgb(18, 29, 48), PackedRgba::rgb(120, 180, 255)), // Light blue
             "dsh" => (PackedRgba::rgb(16, 20, 50), PackedRgba::rgb(77, 107, 254)), // Royal blue
             "craft_agent" => (PackedRgba::rgb(12, 36, 40), PackedRgba::rgb(64, 196, 208)), // Turquoise
+            "mcode" => (PackedRgba::rgb(46, 14, 26), PackedRgba::rgb(232, 72, 120)),       // Rose
             _ => (colors::BG_DEEP, colors::ACCENT_PRIMARY),
         };
 
@@ -523,6 +524,7 @@ impl ThemePalette {
             "zcode" => "Z",
             "dsh" => "◎",
             "craft_agent" => "◧",
+            "mcode" => "M",
             _ => "•",
         }
     }
@@ -1672,6 +1674,7 @@ mod tests {
         "zcode",
         "dsh",
         "craft_agent",
+        "mcode",
     ];
 
     #[test]
