@@ -24359,6 +24359,10 @@ fn probe_state_db_strict_worker(
     };
     snapshot.last_indexed_at = meta_value("last_indexed_at").and_then(|s| s.parse::<i64>().ok());
     snapshot.last_scan_ts = meta_value("last_scan_ts").and_then(|s| s.parse::<i64>().ok());
+    if let Some(run) = crate::storage::sqlite::IdleRun::current(db_path) {
+        snapshot.last_indexed_at = Some(run.last_indexed_at);
+        snapshot.last_scan_ts = run.last_scan_ts.or(snapshot.last_scan_ts);
+    }
     snapshot.fallback_repair_pending =
         meta_value("fts_fallback_repair_pending").filter(|detail| !detail.is_empty());
     snapshot.lexical_repair_deferred_runs = meta_value("lexical_repair_deferred_consecutive_runs")

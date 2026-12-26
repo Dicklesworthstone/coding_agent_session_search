@@ -12859,6 +12859,9 @@ impl FrankenStorage {
 
     /// Get the timestamp of the last successful scan.
     pub fn get_last_scan_ts(&self) -> Result<Option<i64>> {
+        if let Some(ts) = IdleRun::current(&self.db_path).and_then(|run| run.last_scan_ts) {
+            return Ok(Some(ts));
+        }
         let result: Result<String, _> = self.conn.query_row_map(
             "SELECT value FROM meta WHERE key = 'last_scan_ts'",
             fparams![],
@@ -12909,6 +12912,11 @@ impl FrankenStorage {
 
     /// Get the timestamp of the last successful scan for a specific connector.
     pub fn get_connector_last_scan_ts(&self, connector_name: &str) -> Result<Option<i64>> {
+        if let Some(ts) = IdleRun::current(&self.db_path)
+            .and_then(|run| run.connector_last_scan_ts(&connector_name.trim().to_ascii_lowercase()))
+        {
+            return Ok(Some(ts));
+        }
         let key = Self::connector_last_scan_ts_meta_key(connector_name);
         let result: Result<String, _> = self.conn.query_row_map(
             "SELECT value FROM meta WHERE key = ?1",
@@ -12954,6 +12962,21 @@ impl FrankenStorage {
             "scan_contract:connector:{}",
             connector_name.trim().to_ascii_lowercase()
         )
+    }
+
+    /// Whether the archive already records this connector's current scan
+    /// contract, or the connector has none.
+    pub(crate) fn connector_scan_contract_recorded(&self, connector_name: &str) -> Result<bool> {
+        let Some(contract) = connector_scan_contract(connector_name) else {
+            return Ok(true);
+        };
+        let key = Self::connector_scan_contract_meta_key(connector_name);
+        let recorded: Result<String, _> = self.conn.query_row_map(
+            "SELECT value FROM meta WHERE key = ?1",
+            fparams![key.as_str()],
+            |row| row.get_typed(0),
+        );
+        Ok(recorded.optional()?.as_deref() == Some(contract))
     }
 
     /// Record that a scan of this connector under its current scan contract
@@ -13082,6 +13105,13 @@ impl FrankenStorage {
         }
 
         tx.rollback()?;
+        if let Some(run) = IdleRun::current(&self.db_path) {
+            for (connector_name, state) in &mut states {
+                if let Some(ts) = run.connector_last_scan_ts(connector_name) {
+                    state.last_scan_ts = Some(ts);
+                }
+            }
+        }
         Ok(states)
     }
 
@@ -13704,6 +13734,9 @@ impl FrankenStorage {
 
     /// Get the timestamp of the last successful index completion.
     pub fn get_last_indexed_at(&self) -> Result<Option<i64>> {
+        if let Some(run) = IdleRun::current(&self.db_path) {
+            return Ok(Some(run.last_indexed_at));
+        }
         let result: Result<String, _> = self.conn.query_row_map(
             "SELECT value FROM meta WHERE key = 'last_indexed_at'",
             fparams![],
@@ -18647,8 +18680,24 @@ impl FrankenStorage {
     }
 
     /// Clear the consecutive-deferral streak after a non-watch run completed
-    /// without deferring inline lexical updates (zn1xn F4).
+    /// without deferring inline lexical updates (zn1xn F4). Without a streak it
+    /// writes nothing: even a `DELETE` that matches no row moves the archive's
+    /// write epoch (q0lcf).
     pub(crate) fn clear_lexical_repair_deferred(&self) -> Result<()> {
+        let recorded: Option<i64> = self
+            .conn
+            .query_row_map(
+                "SELECT 1 FROM meta WHERE key IN (?1, ?2) LIMIT 1",
+                fparams![
+                    LEXICAL_REPAIR_DEFERRED_COUNT_META_KEY,
+                    LEXICAL_REPAIR_DEFERRED_REASON_META_KEY
+                ],
+                |row| row.get_typed(0),
+            )
+            .optional()?;
+        if recorded.is_none() {
+            return Ok(());
+        }
         self.conn
             .execute_compat(
                 "DELETE FROM meta WHERE key = ?1",
@@ -23807,8 +23856,10 @@ impl CodexCanonicalRefusal {
 
 mod codex_compression;
 mod codex_recovery;
+mod idle_run;
 mod masked_rows;
 mod shortened_rows;
+pub(crate) use idle_run::IdleRun;
 pub(crate) use masked_rows::MaskedRowApproval;
 pub(crate) use shortened_rows::may_be_shortened;
 

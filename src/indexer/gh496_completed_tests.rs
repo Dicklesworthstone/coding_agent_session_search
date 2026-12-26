@@ -937,6 +937,423 @@ fn gh496_completed_revalidation_repairs_missing_or_corrupt_artifact_pair() {
     }
 }
 
+/// A Codex home with one finished session, indexed by whole index runs (q0lcf).
+struct IdleRunFixture {
+    /// Without it a session counts as unfinished for two minutes after its last
+    /// write, and every run reads and stores it again.
+    _finished_sessions: EnvGuard,
+    _tmp: TempDir,
+    codex_home: PathBuf,
+    session: PathBuf,
+    data_dir: PathBuf,
+    db_path: PathBuf,
+}
+
+/// `last_indexed_at`, `last_scan_ts` and Codex's own scan watermark.
+type IndexTimes = [Option<i64>; 3];
+
+impl IdleRunFixture {
+    fn indexed() -> Result<Self> {
+        let tmp = TempDir::new()?;
+        let codex_home = tmp.path().join(".codex");
+        let session = codex_home.join("sessions/2026/05/28/rollout-q0lcf.jsonl");
+        write_semantic_watch_once_codex_session(&session, "q0lcf", "idlerunfirst")?;
+        let data_dir = tmp.path().join("cass-data");
+        fs::create_dir_all(&data_dir)?;
+        let fixture = Self {
+            codex_home,
+            session,
+            db_path: data_dir.join("agent_search.db"),
+            data_dir,
+            _finished_sessions: set_env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0"),
+            _tmp: tmp,
+        };
+        assert_ne!(fixture.index(true)?.0, "unverified");
+        assert!(!fixture.search("idlerunfirst")?.is_empty());
+        Ok(fixture)
+    }
+
+    /// One whole `cass index`, and how it left the lexical certification.
+    fn index(&self, full: bool) -> Result<(&'static str, &'static str)> {
+        self.index_with(full, false)
+    }
+
+    fn index_with(&self, full: bool, force_rebuild: bool) -> Result<(&'static str, &'static str)> {
+        // Two runs must not share a millisecond: the tests compare their times.
+        std::thread::sleep(Duration::from_millis(5));
+        let progress = Arc::new(IndexingProgress::default());
+        run_index_with_local_connector_roots(
+            IndexOptions {
+                full,
+                force_rebuild,
+                watch: false,
+                watch_once_paths: None,
+                db_path: self.db_path.clone(),
+                data_dir: self.data_dir.clone(),
+                semantic: false,
+                build_hnsw: false,
+                embedder: "hash".into(),
+                progress: Some(Arc::clone(&progress)),
+                watch_interval_secs: 30,
+            },
+            HashMap::from([("codex".to_owned(), vec![self.codex_home.clone()])]),
+            None,
+        )?;
+        let stats = progress.stats.lock().unwrap();
+        let certification = stats
+            .lexical_certification
+            .as_ref()
+            .context("the run must report its lexical certification")?;
+        Ok((certification.status, certification.content_audit))
+    }
+
+    fn search(&self, query: &str) -> Result<Vec<String>> {
+        Ok(gh496_search_signature(&index_dir(&self.data_dir)?, query))
+    }
+
+    /// The times as every reader of the archive gets them.
+    fn reported_times(&self) -> Result<IndexTimes> {
+        let storage = FrankenStorage::open_readonly(&self.db_path)?;
+        let codex = storage.get_connector_last_scan_ts("codex")?;
+        assert_eq!(
+            storage.connector_scan_states(&["codex"])?["codex"].last_scan_ts,
+            codex
+        );
+        Ok([
+            storage.get_last_indexed_at()?,
+            storage.get_last_scan_ts()?,
+            codex,
+        ])
+    }
+
+    /// The times in `meta`, whatever is recorded beside the archive.
+    fn stored_times(&self) -> Result<IndexTimes> {
+        let storage = FrankenStorage::open_readonly(&self.db_path)?;
+        let stored = |key: &str| -> Result<Option<i64>> {
+            Ok(storage
+                .raw()
+                .query_map_collect(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    &[ParamValue::from(key.to_owned())],
+                    |row| row.get_typed::<String>(0),
+                )?
+                .first()
+                .map(|value| value.parse())
+                .transpose()?)
+        };
+        Ok([
+            stored("last_indexed_at")?,
+            stored("last_scan_ts")?,
+            stored("last_scan_ts:connector:codex")?,
+        ])
+    }
+}
+
+fn q0lcf_all_later(after: &IndexTimes, before: &IndexTimes) -> bool {
+    after
+        .iter()
+        .zip(before)
+        .all(|(after, before)| after.is_some() && after > before)
+}
+
+#[test]
+#[serial_test::serial]
+fn q0lcf_run_that_finds_nothing_new_leaves_the_certified_archive_alone() -> Result<()> {
+    let fixture = IdleRunFixture::indexed()?;
+    let stored = fixture.stored_times()?;
+    let certified = ArchiveEpoch::capture(&fixture.db_path)?;
+    let mut previous = fixture.reported_times()?;
+    assert_eq!(previous, stored, "the first run records its times in meta");
+    for run in 0..3 {
+        assert_eq!(
+            fixture.index(false)?,
+            ("current", "not_needed"),
+            "run {run} must not read the stored messages again"
+        );
+        assert_eq!(ArchiveEpoch::capture(&fixture.db_path)?, certified);
+        assert_eq!(fixture.stored_times()?, stored);
+        let reported = fixture.reported_times()?;
+        assert!(
+            q0lcf_all_later(&reported, &previous),
+            "run {run}: {previous:?} -> {reported:?}"
+        );
+        previous = reported;
+    }
+
+    // `--full` may do maintenance of its own. Either way its times count.
+    assert_ne!(fixture.index(true)?.0, "unverified");
+    let reported = fixture.reported_times()?;
+    assert!(
+        q0lcf_all_later(&reported, &previous),
+        "--full: {previous:?} -> {reported:?}"
+    );
+    Ok(())
+}
+
+/// A rebuild certifies the index before the run closes the archive, and finds
+/// no new messages either. Its times must outlive that close.
+#[test]
+#[serial_test::serial]
+fn q0lcf_run_that_only_rebuilds_the_index_still_records_its_times() -> Result<()> {
+    let fixture = IdleRunFixture::indexed()?;
+    for lose_index in [false, true] {
+        let before = fixture.reported_times()?[0];
+        if lose_index {
+            fs::remove_dir_all(index_dir(&fixture.data_dir)?)?;
+        }
+        let (status, _) = fixture.index_with(!lose_index, !lose_index)?;
+        assert_ne!(status, "unverified", "lose_index={lose_index}");
+        let after = fixture.reported_times()?[0];
+        assert!(
+            after > before,
+            "lose_index={lose_index}: {before:?} -> {after:?}"
+        );
+        assert!(!fixture.search("idlerunfirst")?.is_empty());
+        assert_eq!(
+            fixture.index(false)?,
+            ("current", "not_needed"),
+            "lose_index={lose_index}: the run after a rebuild is idle again"
+        );
+        assert!(fixture.reported_times()?[0] > after);
+    }
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn q0lcf_run_that_adds_messages_audits_them_and_stores_its_times() -> Result<()> {
+    use std::io::Write;
+
+    let fixture = IdleRunFixture::indexed()?;
+    assert_eq!(fixture.index(false)?, ("current", "not_needed"));
+    let idle = fixture.reported_times()?;
+    std::thread::sleep(Duration::from_millis(5));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.session)?
+        .write_all(
+            br#"{"timestamp":"2026-05-28T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"idlerunappended question"}]}}
+{"timestamp":"2026-05-28T09:00:04.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"idlerunappended answer"}]}}
+"#,
+        )?;
+
+    assert_eq!(fixture.index(false)?, ("renewed", "ran"));
+    assert!(!fixture.search("idlerunappended")?.is_empty());
+    assert!(crate::storage::sqlite::IdleRun::current(&fixture.db_path).is_none());
+    let stored = fixture.stored_times()?;
+    assert!(q0lcf_all_later(&stored, &idle), "{idle:?} -> {stored:?}");
+    assert_eq!(fixture.reported_times()?, stored);
+
+    assert_eq!(fixture.index(false)?, ("current", "not_needed"));
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn q0lcf_edit_by_another_writer_ends_the_idle_record_and_is_still_found() -> Result<()> {
+    let fixture = IdleRunFixture::indexed()?;
+    let stored = fixture.stored_times()?;
+    assert_eq!(fixture.index(false)?, ("current", "not_needed"));
+    assert!(q0lcf_all_later(&fixture.reported_times()?, &stored));
+
+    // As many rows and the same highest ids as before: only the write epoch
+    // tells this archive from the certified one.
+    let writer = FrankenStorage::open(&fixture.db_path)?;
+    assert_eq!(
+        writer
+            .raw()
+            .execute("UPDATE messages SET content = 'idlerunhiddenedit' WHERE idx = 0")?,
+        1
+    );
+    writer.close_without_checkpoint()?;
+    assert!(crate::storage::sqlite::IdleRun::current(&fixture.db_path).is_none());
+    assert_eq!(
+        fixture.reported_times()?,
+        stored,
+        "the older stored times must apply again"
+    );
+
+    let (status, content_audit) = fixture.index(false)?;
+    assert!(
+        status == "unverified" || !fixture.search("idlerunhiddenedit")?.is_empty(),
+        "the edit was neither indexed nor reported: {status}, {content_audit}"
+    );
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn q0lcf_times_go_to_the_archive_when_they_are_not_all_that_changed() -> Result<()> {
+    let fixture = IdleRunFixture::indexed()?;
+    let index_path = index_dir(&fixture.data_dir)?;
+    let now_ms = FrankenStorage::now_millis();
+    let times = IndexRunTimes {
+        now_ms,
+        scan_start_ts: now_ms - 1,
+        advances_global_watermark: true,
+        scanned_connectors: BTreeSet::from(["codex".to_owned()]),
+    };
+    let certify = || -> Result<()> {
+        assert!(lexical_resume::certify_after_index(
+            &fixture.db_path,
+            &index_path,
+            true,
+            None,
+            None,
+        )?);
+        Ok(())
+    };
+    let unchanged = |storage: &FrankenStorage| {
+        times.are_all_that_changed(storage, &fixture.db_path, &index_path)
+    };
+    // The answer for an archive that was closed and certified after `change`.
+    let unchanged_after = |change: &dyn Fn(&FrankenStorage) -> Result<()>| -> Result<bool> {
+        let storage = FrankenStorage::open(&fixture.db_path)?;
+        change(&storage)?;
+        close_storage_after_index(storage, &fixture.db_path, "idle-run test")?;
+        certify()?;
+        let storage = FrankenStorage::open(&fixture.db_path)?;
+        let answer = unchanged(&storage);
+        storage.close_without_checkpoint()?;
+        Ok(answer)
+    };
+    let save_watermark =
+        |storage: &FrankenStorage| record_connector_scan_watermark(storage, "codex", now_ms - 2);
+    assert!(unchanged_after(&|_| Ok(()))?);
+
+    // Certified content, but a watermark would also record a new exclusion
+    // policy or scan contract. Those live only in the archive.
+    for key in [
+        format!("{WORKSPACE_EXCLUSION_SCAN_PREFIX}codex"),
+        "scan_contract:connector:codex".to_owned(),
+    ] {
+        let earlier = |storage: &FrankenStorage| -> Result<()> {
+            storage.raw().execute_compat(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, 'an earlier one')",
+                &[ParamValue::from(key.clone())],
+            )?;
+            Ok(())
+        };
+        assert!(!unchanged_after(&earlier)?, "{key}");
+        assert!(unchanged_after(&save_watermark)?, "{key}");
+    }
+
+    // Certified while the WAL still holds frames, as after a rebuild: closing
+    // the archive moves its epoch.
+    let storage = FrankenStorage::open(&fixture.db_path)?;
+    save_watermark(&storage)?;
+    certify()?;
+    assert!(certified_archive_epoch(&fixture.db_path, &index_path).is_some());
+    assert!(!unchanged(&storage));
+
+    // A write after that decision, before the times are recorded.
+    storage
+        .raw()
+        .execute("UPDATE messages SET content = 'idlerunlateedit' WHERE idx = 0")?;
+    close_storage_after_index(storage, &fixture.db_path, "idle-run test")?;
+    assert!(!times.record_beside_archive(&fixture.db_path, &index_path));
+    times.persist_in_closed_archive(&fixture.db_path);
+    let expected = [Some(now_ms), Some(now_ms - 1), Some(now_ms - 1)];
+    assert_eq!(fixture.stored_times()?, expected);
+    assert_eq!(fixture.reported_times()?, expected);
+    Ok(())
+}
+
+#[test]
+fn q0lcf_idle_record_applies_only_to_the_exact_archive_it_names() -> Result<()> {
+    use crate::storage::sqlite::{IdleRun, database_sidecar_path};
+
+    let tmp = TempDir::new()?;
+    let archive_at = |name: &str| -> Result<PathBuf> {
+        let db_path = tmp.path().join(name);
+        let storage = FrankenStorage::open(&db_path)?;
+        storage.set_last_indexed_at(10)?;
+        storage.set_last_scan_ts(5)?;
+        storage.set_connector_last_scan_ts("codex", 5)?;
+        storage.set_connector_last_scan_ts("claude", 7)?;
+        storage.close()?;
+        Ok(db_path)
+    };
+    let times = |db_path: &Path| -> Result<[Option<i64>; 4]> {
+        let storage = FrankenStorage::open_readonly(db_path)?;
+        Ok([
+            storage.get_last_indexed_at()?,
+            storage.get_last_scan_ts()?,
+            storage.get_connector_last_scan_ts("codex")?,
+            storage.get_connector_last_scan_ts("claude")?,
+        ])
+    };
+    let sidecar = |db_path: &Path| {
+        database_sidecar_path(
+            &crate::normalize_path_identity(db_path),
+            ".cass-idle-run.json",
+        )
+    };
+    let stored = [Some(10), Some(5), Some(5), Some(7)];
+    let db_path = archive_at("agent_search.db")?;
+    assert_eq!(times(&db_path)?, stored);
+
+    let archive = ArchiveEpoch::capture(&db_path)?;
+    IdleRun::record(&db_path, archive.clone(), 20, Some(15), [("Codex", 15)])?;
+    assert_eq!(times(&db_path)?, [Some(20), Some(15), Some(15), Some(7)]);
+    // A run that advanced no watermark keeps those of the run before it.
+    IdleRun::record(&db_path, archive, 30, None, std::iter::empty())?;
+    let recorded = [Some(30), Some(15), Some(15), Some(7)];
+    assert_eq!(times(&db_path)?, recorded);
+
+    let record = fs::read_to_string(sidecar(&db_path))?;
+    let newer = record.replace("\"version\":1", "\"version\":2");
+    assert_ne!(newer, record);
+    for unusable in ["", "{", &record[..record.len() / 2], &newer] {
+        fs::write(sidecar(&db_path), unusable)?;
+        assert_eq!(times(&db_path)?, stored, "{unusable:?}");
+    }
+
+    let other = archive_at("other.db")?;
+    fs::write(sidecar(&other), &record)?;
+    assert_eq!(times(&other)?, stored, "a record names one archive");
+
+    fs::write(sidecar(&db_path), &record)?;
+    assert_eq!(times(&db_path)?, recorded);
+    let writer = FrankenStorage::open(&db_path)?;
+    writer.set_connector_last_scan_ts("claude", 8)?;
+    assert_eq!(
+        times(&db_path)?,
+        [Some(10), Some(5), Some(5), Some(8)],
+        "any later write ends the record"
+    );
+    writer.close()?;
+    Ok(())
+}
+
+#[test]
+fn q0lcf_closing_an_unchanged_archive_keeps_its_epoch() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let db_path = tmp.path().join("agent_search.db");
+    let storage = FrankenStorage::open(&db_path)?;
+    storage.set_last_indexed_at(1)?;
+    close_storage_after_index(storage, &db_path, "idle-run test")?;
+    assert!(wal_holds_no_frames(&db_path));
+    let settled = ArchiveEpoch::capture(&db_path)?;
+    for _ in 0..2 {
+        close_storage_after_index(FrankenStorage::open(&db_path)?, &db_path, "idle-run test")?;
+        assert_eq!(ArchiveEpoch::capture(&db_path)?, settled);
+    }
+
+    // Frames that an interrupted run left behind are still folded in.
+    let storage = FrankenStorage::open(&db_path)?;
+    storage.set_last_indexed_at(2)?;
+    storage.close_without_checkpoint()?;
+    assert!(!wal_holds_no_frames(&db_path));
+    close_storage_after_index(FrankenStorage::open(&db_path)?, &db_path, "idle-run test")?;
+    assert!(wal_holds_no_frames(&db_path));
+    assert_eq!(
+        FrankenStorage::open_readonly(&db_path)?.get_last_indexed_at()?,
+        Some(2)
+    );
+    Ok(())
+}
+
 #[test]
 #[serial_test::serial]
 fn gh496_completed_fast_path_rechecks_source_and_native_generation_before_acceptance() {

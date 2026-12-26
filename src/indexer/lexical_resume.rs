@@ -242,13 +242,13 @@ fn verify_candidate_generation(index_path: &Path, fingerprint: &str) -> Result<(
 /// same-count edit. It never authorizes skipping the next incomplete audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ArchiveEpoch {
+pub(crate) struct ArchiveEpoch {
     database: Value,
     wal: Value,
 }
 
 impl ArchiveEpoch {
-    pub(super) fn capture(db_path: &Path) -> Result<Self> {
+    pub(crate) fn capture(db_path: &Path) -> Result<Self> {
         let db_path = crate::normalize_path_identity(db_path);
         let database = epoch_file_observation(&db_path)
             .context("cannot establish canonical archive write epoch; candidate retained")?;
@@ -263,7 +263,7 @@ impl ArchiveEpoch {
         Ok(Self { database, wal })
     }
 
-    pub(super) fn verify(&self, db_path: &Path) -> Result<()> {
+    pub(crate) fn verify(&self, db_path: &Path) -> Result<()> {
         if *self != Self::capture(db_path)? {
             return Err(SourceChanged.into());
         }
@@ -498,7 +498,7 @@ fn completed_audit_result(
 /// a full audit, whose verified evidence repairs the pair before completion.
 /// Do not let a corrupt artifact turn admission into an unbounded allocation
 /// or a blocking special-file read.
-pub(super) fn read_completed_artifact<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_completed_artifact<T: serde::de::DeserializeOwned>(
     path: &Path,
 ) -> Result<Option<T>> {
     let metadata = match fs::symlink_metadata(path) {

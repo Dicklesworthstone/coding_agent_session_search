@@ -32,6 +32,7 @@ mod watch_source_ledger;
 mod watch_source_stability;
 mod watch_stop;
 
+pub(crate) use self::lexical_resume::{ArchiveEpoch, read_completed_artifact};
 use self::quarantine::{QuarantineKey, QuarantineState};
 use self::raw_source_exclusions::RawSourceExclusions;
 use self::refresh_ledger::{
@@ -18690,11 +18691,12 @@ fn run_streaming_consumer(
                     }
                     if let Some(ts) = scan_start_ts
                         && connector_watermark_safe
-                        && let Err(e) = persist::with_ephemeral_writer(
+                        && let Err(e) = save_finished_connector_watermark(
                             storage,
+                            data_dir,
+                            connector_name,
+                            ts,
                             true,
-                            "updating streaming connector scan watermark",
-                            |writer| record_connector_scan_watermark(writer, connector_name, ts),
                         )
                     {
                         tracing::warn!(
@@ -19743,11 +19745,12 @@ where
             && !scan_path_exclusions_active();
         if connector_watermark_safe && let Some(scan_start_ts) = scan_start_ts {
             scanned_connectors.insert(pending.name.to_string());
-            if let Err(error) = persist::with_ephemeral_writer(
+            if let Err(error) = save_finished_connector_watermark(
                 storage,
+                &opts.data_dir,
+                pending.name,
+                scan_start_ts,
                 !opts.watch,
-                "updating completed batch connector scan watermark",
-                |writer| record_connector_scan_watermark(writer, pending.name, scan_start_ts),
             ) {
                 tracing::warn!(
                     connector = pending.name,
@@ -19904,6 +19907,41 @@ fn connector_local_scan_since_ts_map<F>(
         .collect()
 }
 
+/// The archive's write epoch, if the completed lexical generation in
+/// `index_path` was certified against exactly this epoch: since then nobody has
+/// written to the archive, this run included.
+fn certified_archive_epoch(db_path: &Path, index_path: &Path) -> Option<ArchiveEpoch> {
+    let state = load_lexical_rebuild_state(index_path).ok().flatten()?;
+    if !state.completed || !state.completed_source_matches(db_path) {
+        return None;
+    }
+    state.completed_source_epoch
+}
+
+/// Save a connector's watermark as soon as its scan is stored, so that a run
+/// that dies later does not repeat the scan. While the archive is still the one
+/// its lexical index was certified against, the scan stored nothing that needs
+/// this, and the write alone would make the run read every message again to
+/// certify the index (q0lcf). The end of the run records the time then.
+fn save_finished_connector_watermark(
+    storage: &FrankenStorage,
+    data_dir: &Path,
+    connector_name: &str,
+    scan_start_ts: i64,
+    defer_checkpoints: bool,
+) -> Result<()> {
+    let index_path = crate::search::tantivy::expected_index_dir(data_dir);
+    if certified_archive_epoch(&storage.database_path()?, &index_path).is_some() {
+        return Ok(());
+    }
+    persist::with_ephemeral_writer(
+        storage,
+        defer_checkpoints,
+        "saving a finished connector scan watermark",
+        |writer| record_connector_scan_watermark(writer, connector_name, scan_start_ts),
+    )
+}
+
 /// A successful scan under a connector's current scan contract read every
 /// source form the contract names, even when path exclusions or a skipped
 /// active source withheld its watermark (whose write otherwise records the
@@ -19913,7 +19951,10 @@ fn record_scan_contract_with_watermark_held(
     connector_name: &str,
     defer_checkpoints: bool,
 ) {
-    if crate::storage::sqlite::connector_scan_contract(connector_name).is_none() {
+    if storage
+        .connector_scan_contract_recorded(connector_name)
+        .unwrap_or(false)
+    {
         return;
     }
     if let Err(error) = persist::with_ephemeral_writer(
@@ -22159,6 +22200,14 @@ fn run_index_with_storage_ownership(
                         } else {
                             fingerprint.as_str()
                         };
+                        // Rewriting the same receipt would only move the
+                        // archive's write epoch (q0lcf).
+                        if storage
+                            .read_mirror_scan_fingerprint(source_id)
+                            .is_ok_and(|recorded| recorded.as_deref() == Some(fingerprint))
+                        {
+                            continue;
+                        }
                         if let Err(error) = persist::with_ephemeral_writer(
                             &storage,
                             !opts.watch,
@@ -22991,6 +23040,9 @@ fn run_index_with_storage_ownership(
     // one-shot model before entering that loop or doing unrelated maintenance.
     drop(retained_semantic_model);
 
+    // Set only when this run has left the archive as it was certified. Its times
+    // are then the last thing to record, once nothing else can write (q0lcf).
+    let mut idle_run_times = None;
     if targeted_watch_once_only_run {
         tracing::info!(
             db_path = %opts.db_path.display(),
@@ -23019,13 +23071,25 @@ fn run_index_with_storage_ownership(
                 "preserving final global last_scan_ts because one or more connector scans failed; successful connector-specific watermarks will still be updated"
             );
         }
-        persist_final_index_run_metadata(
-            &storage,
-            &opts.db_path,
-            performed_scan_for_global_watermark,
-            scan_start_ts,
+        let times = IndexRunTimes {
             now_ms,
-        )?;
+            scan_start_ts,
+            advances_global_watermark: performed_scan_for_global_watermark,
+            scanned_connectors: if performed_scan_for_connector_watermarks {
+                scanned_connectors.clone()
+            } else {
+                BTreeSet::new()
+            },
+        };
+        // A watcher keeps writing after this point, so its times go to `meta`.
+        if !opts.watch
+            && opts.watch_once_paths.is_none()
+            && times.are_all_that_changed(&storage, &opts.db_path, &index_path)
+        {
+            idle_run_times = Some(times);
+        } else {
+            times.persist_in_archive(&storage, &opts.db_path)?;
+        }
         // GH #413 follow-up: when this run's inline `fts_messages` writes blew
         // their budget the shadow was left behind on purpose (canonical rows
         // and the Quill index landed; only the SQL fallback lags). Persist the
@@ -23116,14 +23180,6 @@ fn run_index_with_storage_ownership(
             }
         } else if performed_scan && !scan_had_errors && !targeted_watch_once_only_run {
             let _ = storage.clear_canonical_reconciliation_deferred();
-        }
-        if performed_scan_for_connector_watermarks {
-            persist_connector_scan_watermarks(
-                &storage,
-                &opts.db_path,
-                &scanned_connectors,
-                scan_start_ts,
-            )?;
         }
     }
     // GH #457 follow-on: the pre-scan authoritative repair rebuilt the lexical
@@ -23965,6 +24021,13 @@ fn run_index_with_storage_ownership(
     // settled-archive audit, just as the final canonical writes/checkpoint do.
     drop(t_index);
     close_storage_after_index(storage, &opts.db_path, "index run")?;
+    // Not before the close: that can still write to the archive, and any write
+    // ends the record.
+    if let Some(times) = idle_run_times
+        && !times.record_beside_archive(&opts.db_path, &index_path)
+    {
+        times.persist_in_closed_archive(&opts.db_path);
+    }
     if !canonical_storage_rebuilt
         && !opts.force_rebuild
         && !scan_canonical_mutations.changed()
@@ -24115,6 +24178,134 @@ pub(crate) fn close_storage_with_wal_checkpoint(
     close_storage_after_index(storage, db_path, context)
 }
 
+/// The times an index run records when it ends.
+struct IndexRunTimes {
+    now_ms: i64,
+    scan_start_ts: i64,
+    advances_global_watermark: bool,
+    /// The connectors whose own watermark advances to `scan_start_ts`.
+    scanned_connectors: BTreeSet<String>,
+}
+
+impl IndexRunTimes {
+    fn persist_in_archive(&self, storage: &FrankenStorage, db_path: &Path) -> Result<()> {
+        persist_final_index_run_metadata(
+            storage,
+            db_path,
+            self.advances_global_watermark,
+            self.scan_start_ts,
+            self.now_ms,
+        )?;
+        persist_connector_scan_watermarks(
+            storage,
+            db_path,
+            &self.scanned_connectors,
+            self.scan_start_ts,
+        )
+    }
+
+    /// [`Self::persist_in_archive`] for a run that has already closed it. The
+    /// run is complete by then, so a failure costs only the next scan's bound.
+    fn persist_in_closed_archive(&self, db_path: &Path) {
+        let persisted = FrankenStorage::open_writer(db_path).and_then(|storage| {
+            self.persist_in_archive(&storage, db_path)?;
+            close_storage_after_index(storage, db_path, "saving index run times")
+        });
+        if let Err(error) = persisted {
+            tracing::warn!(
+                db_path = %db_path.display(),
+                error = %format!("{error:#}"),
+                "could not save this run's times; the next index run scans from the earlier ones"
+            );
+        }
+    }
+
+    /// Whether these times are all that this run has for the archive: it still
+    /// is what its lexical index was certified against, closing it writes
+    /// nothing, and it already holds the policy and scan contract that go with
+    /// each connector's watermark. A failed read says no, and the times go to
+    /// the archive as usual.
+    ///
+    /// A run that rebuilds the index certifies it while the archive's WAL still
+    /// holds frames. Closing folds those into the archive, which would end a
+    /// record of the archive as it is now.
+    fn are_all_that_changed(
+        &self,
+        storage: &FrankenStorage,
+        db_path: &Path,
+        index_path: &Path,
+    ) -> bool {
+        wal_holds_no_frames(db_path)
+            && certified_archive_epoch(db_path, index_path).is_some()
+            && self.scan_policies_are_recorded(storage).unwrap_or(false)
+    }
+
+    fn scan_policies_are_recorded(&self, storage: &FrankenStorage) -> Result<bool> {
+        let exclusions = WorkspaceExclusions::from_env()?;
+        let recorded = workspace_exclusion_scan_policies(storage)?;
+        for connector in &self.scanned_connectors {
+            let key = format!(
+                "{WORKSPACE_EXCLUSION_SCAN_PREFIX}{}",
+                connector.trim().to_ascii_lowercase()
+            );
+            let policy = recorded.get(&key).map(String::as_str).unwrap_or_default();
+            if policy != connector_scan_policy(&exclusions, connector)
+                || !storage.connector_scan_contract_recorded(connector)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Record the times beside an archive that this run leaves as it was
+    /// certified. `false`: something has written to it after all, or the record
+    /// could not be written, and the times belong in the archive.
+    fn record_beside_archive(&self, db_path: &Path, index_path: &Path) -> bool {
+        let Some(archive) = certified_archive_epoch(db_path, index_path) else {
+            return false;
+        };
+        let recorded = crate::storage::sqlite::IdleRun::record(
+            db_path,
+            archive,
+            self.now_ms,
+            self.advances_global_watermark.then_some(self.scan_start_ts),
+            self.scanned_connectors
+                .iter()
+                .map(|connector| (connector.as_str(), self.scan_start_ts)),
+        );
+        match recorded {
+            Ok(()) => {
+                tracing::info!(
+                    db_path = %db_path.display(),
+                    scan_start_ts = self.scan_start_ts,
+                    now_ms = self.now_ms,
+                    "this run found nothing new; recorded its times beside the unchanged archive"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    error = %format!("{error:#}"),
+                    "could not record this run beside the archive; its times go to the archive"
+                );
+                false
+            }
+        }
+    }
+}
+
+/// Whether the archive's WAL exists and is nothing but its header.
+fn wal_holds_no_frames(db_path: &Path) -> bool {
+    const WAL_HEADER_BYTES: u64 = 32;
+    let wal = crate::storage::sqlite::database_sidecar_path(
+        &crate::normalize_path_identity(db_path),
+        "-wal",
+    );
+    fs::symlink_metadata(wal).is_ok_and(|wal| wal.is_file() && wal.len() <= WAL_HEADER_BYTES)
+}
+
 fn close_storage_after_index(storage: FrankenStorage, db_path: &Path, context: &str) -> Result<()> {
     prepare_storage_for_final_checkpoint(&storage, db_path, context);
     storage.close().with_context(|| {
@@ -24123,6 +24314,13 @@ fn close_storage_after_index(storage: FrankenStorage, db_path: &Path, context: &
             db_path.display()
         )
     })?;
+    // With no frames there is nothing to fold into the database, but
+    // `wal_checkpoint(TRUNCATE)` would still start a new WAL generation. That
+    // moves the write epoch the archive was certified at, and the certification
+    // after this would read every message again (q0lcf).
+    if wal_holds_no_frames(db_path) {
+        return Ok(());
+    }
     // The storage handle is already closed here, so the checkpoint should not be
     // blocked; a `Blocked` outcome (e.g. another cass process holds a reader) is
     // already surfaced via the WARN inside `query_final_wal_checkpoint`. Preserve
@@ -43495,7 +43693,22 @@ fn sync_sources_config_to_db(storage: &FrankenStorage) {
                 updated_at: None,
             }
         })
+        .filter(|configured| {
+            let recorded = storage.get_source(&configured.id).ok().flatten();
+            !recorded.is_some_and(|recorded| {
+                recorded.kind == configured.kind
+                    && recorded.host_label == configured.host_label
+                    && recorded.machine_id == configured.machine_id
+                    && recorded.platform == configured.platform
+                    && recorded.config_json == configured.config_json
+            })
+        })
         .collect();
+    // Opening a writer is a write to the archive in itself, even with nothing
+    // to store. Every run would move the archive's write epoch (q0lcf).
+    if records.is_empty() {
+        return;
+    }
 
     if let Err(err) =
         persist::with_ephemeral_writer(storage, false, "syncing configured sources", |writer| {

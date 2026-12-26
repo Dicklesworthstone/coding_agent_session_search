@@ -119,6 +119,14 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   still for two seconds when it was made. A run with nothing to index reads no
   such transcript, and a new or changed one is read three or four times. A
   transcript that is being written is still hashed at every step.
+- **A run that finds nothing new no longer reads the whole archive again.**
+  Since v0.12.0 every `cass index` read all archived messages at the end, to
+  certify the search index, because its own bookkeeping had changed the archive.
+  Such a run now leaves the archive untouched and writes its times to a small
+  file beside it, `agent_search.db.cass-idle-run.json`. An archive over the
+  1 GiB audit limit then also stays certified instead of turning `unverified`.
+  A run that adds messages, or sees a session written in the last two minutes,
+  still reads the archive.
 - **`cass index --reconcile-sources` repairs sources that every run defers
   (#593).** After an upgrade, a transcript whose parsed messages differ from the
   archived ones is deferred with `reconciliation is required`, and each run

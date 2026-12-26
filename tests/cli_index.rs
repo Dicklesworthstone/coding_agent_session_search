@@ -2672,11 +2672,12 @@ fn index_block<'a>(surface: &str, state: &'a serde_json::Value) -> &'a serde_jso
 }
 
 /// GH #603: plain `cass index` skips the content audit on an archive over the
-/// automatic-audit limit, so even a run that finds nothing new (it still writes
-/// its scan watermarks) leaves status `unverified`. That is by design; the run
-/// and status must say why, and how to re-certify. It is no reason to call cass
-/// unhealthy, unless something else has written to the archive since. A limit
-/// of 0 stands in for a large archive.
+/// automatic-audit limit, so a run that adds a session leaves status
+/// `unverified`. That is by design; the run and status must say why, and how to
+/// re-certify. It is no reason to call cass unhealthy, unless something else has
+/// written to the archive since. A run that finds nothing new leaves the archive
+/// and its certification alone (q0lcf). A limit of 0 stands in for a large
+/// archive.
 #[test]
 fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     use coding_agent_search::franken_sync::compat::ConnectionExt;
@@ -2702,6 +2703,8 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
             .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .env("CODEX_HOME", &codex_home)
             .env("CASS_AUTO_REFRESH", "0")
+            // Every session here is finished as soon as it is written.
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
             .env("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", "1")
             .env("RUST_MIN_STACK", "134217728");
         if let Some(limit) = audit_limit {
@@ -2749,9 +2752,27 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     let state = status(Some("0"));
     assert_eq!(state["index"]["status"], "ready", "{state}");
 
-    // An ordinary run with nothing new to read: it is unverified afterwards,
-    // and its JSON says the audit was skipped for size, with what fixes it.
+    // An ordinary run with nothing new to read writes nothing to the archive,
+    // which stays as certified as it was, whatever its size.
     let payload = index_json(command(Some("0")), &[], "unchanged");
+    let certification = &payload["indexing_stats"]["lexical_certification"];
+    assert_eq!(certification["status"], "current", "{payload}");
+    assert_eq!(certification["content_audit"], "not_needed", "{payload}");
+    let state = status(Some("0"));
+    assert_eq!(state["index"]["status"], "ready", "{state}");
+
+    // One that adds a session is unverified afterwards, and its JSON says the
+    // audit was skipped for size, with what fixes it.
+    let add_session = |name: &str| {
+        make_codex_session(
+            &codex_home,
+            "2026/11/06",
+            &format!("rollout-gh603-{name}.jsonl"),
+            &format!("gh603 session {name}"),
+        );
+    };
+    add_session("second");
+    let payload = index_json(command(Some("0")), &[], "unaudited");
     let certification = &payload["indexing_stats"]["lexical_certification"];
     assert_eq!(certification["status"], "unverified", "{payload}");
     assert_eq!(
@@ -2859,7 +2880,8 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     assert_eq!(state["index"]["status"], "ready", "{state}");
     assert_eq!(state["index"]["fresh"], true, "{state}");
 
-    // After another ordinary run it is the missing audit again, no more.
+    // After another session it is the missing audit again, no more.
+    add_session("third");
     index_json(command(Some("0")), &[], "unaudited again");
     let (code, state) = readiness("health");
     assert_eq!(code, Some(0), "{state}");
@@ -2871,8 +2893,11 @@ fn gh603_unaudited_index_run_reports_why_status_is_unverified() {
     let changed = storage
         .raw()
         .execute_compat(
-            "UPDATE messages SET content = ?1 WHERE idx = 0",
-            coding_agent_search::franken_sync::params!["gh603certifiedcontent edited"],
+            "UPDATE messages SET content = ?1 WHERE content = ?2",
+            coding_agent_search::franken_sync::params![
+                "gh603certifiedcontent edited",
+                "gh603certifiedcontent"
+            ],
         )
         .unwrap();
     assert_eq!(changed, 1);
@@ -5476,6 +5501,72 @@ fn index_says_when_it_only_finished_an_interrupted_rebuild() {
     let (_, ordinary) = index(&["--progress", "plain", "index"]);
     assert!(ordinary.contains("index completed"), "{ordinary}");
     assert!(!ordinary.contains(notice), "{ordinary}");
+}
+
+/// The whole command must leave an archive alone that it has nothing new for:
+/// any write of its own, however small, makes it read every stored message
+/// again to certify the search index (q0lcf). A configured source is part of
+/// what each run compares with the archive.
+#[test]
+fn an_index_run_that_finds_nothing_new_needs_no_content_audit() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let data_dir = home.join("cass_data");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(home.join(".config/cass")).unwrap();
+    fs::write(
+        home.join(".config/cass/sources.toml"),
+        "[[sources]]\nname = \"laptop\"\ntype = \"ssh\"\nhost = \"user@laptop.invalid\"\npaths = [\"~/.codex/sessions\"]\n",
+    )
+    .unwrap();
+    seed_fts_liveness_sessions(home);
+    let run = |arguments: &[&str]| -> serde_json::Value {
+        let output = base_cmd(home)
+            .args(arguments)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .env("CASS_AUTO_REFRESH", "0")
+            // Every session here is finished as soon as it is written.
+            .env("CASS_ACTIVE_SESSION_RECENT_WRITE_WINDOW_SECS", "0")
+            .output()
+            .expect("run cass");
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).expect("cass printed JSON")
+    };
+    let index = || run(&["index", "--json", "--no-progress-events"]);
+    let last_indexed_at = || {
+        let status = run(&["status", "--json"]);
+        assert_eq!(status["index"]["status"], "ready", "{status}");
+        let time = status["index"]["last_indexed_at"].as_str();
+        chrono::DateTime::parse_from_rfc3339(time.expect("last_indexed_at")).unwrap()
+    };
+
+    index();
+    let mut previous = last_indexed_at();
+    for run in 0..2 {
+        let report = index();
+        let certification = &report["indexing_stats"]["lexical_certification"];
+        assert_eq!(certification["status"], "current", "run {run}: {report}");
+        assert_eq!(
+            certification["content_audit"], "not_needed",
+            "run {run}: {report}"
+        );
+        let latest = last_indexed_at();
+        assert!(latest > previous, "run {run}: {previous} -> {latest}");
+        previous = latest;
+    }
+
+    make_codex_session(
+        &home.join(".codex"),
+        "2026/09/02",
+        "rollout-later.jsonl",
+        "a session written between two runs",
+    );
+    let report = index();
+    let certification = &report["indexing_stats"]["lexical_certification"];
+    assert_eq!(certification["status"], "renewed", "{report}");
+    assert_eq!(certification["content_audit"], "ran", "{report}");
+    assert!(last_indexed_at() > previous);
 }
 
 fn assert_gh413_fts_shadow_bound(legacy_checkpoint: bool) {
