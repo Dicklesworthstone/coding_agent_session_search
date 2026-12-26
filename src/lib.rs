@@ -122496,9 +122496,13 @@ fn run_export(
         }
     };
     let formatted = match format {
-        ConvExportFormat::Markdown => {
-            format_as_markdown(&messages, &session_title, session_start, include_tools)
-        }
+        ConvExportFormat::Markdown => format_as_markdown(
+            &messages,
+            &session_title,
+            session_start,
+            include_tools,
+            injections.include_system_reminders,
+        ),
         ConvExportFormat::Text => format_as_text(&messages, include_tools),
         ConvExportFormat::Json => {
             if let Some(projection) = &projection {
@@ -128606,11 +128610,156 @@ mod message_grouping_tests {
     }
 }
 
+/// True for a raw Antigravity `transcript.jsonl` step:
+/// `{ step_index, source, type, status, created_at, content?, thinking?, tool_calls? }`.
+/// Direct-file export reads these records verbatim (JSON export keeps them
+/// verbatim too), so the Markdown renderer has to map them itself. Records that
+/// already carry a `role` (Claude Code, Codex, indexed archives) are never
+/// treated as Antigravity steps.
+fn is_antigravity_step(msg: &serde_json::Value) -> bool {
+    msg.get("role").is_none()
+        && msg.get("message").is_none()
+        && msg.get("payload").is_none()
+        && msg
+            .get("step_index")
+            .is_some_and(serde_json::Value::is_number)
+        && msg.get("source").is_some_and(serde_json::Value::is_string)
+        && msg.get("type").is_some_and(serde_json::Value::is_string)
+}
+
+/// Unwrap `<USER_REQUEST>…</USER_REQUEST>` blocks the way the Antigravity
+/// connector does, dropping the appended `<ADDITIONAL_METADATA>` /
+/// `<USER_SETTINGS_CHANGE>` wrappers. Falls back to the raw text.
+fn antigravity_user_request(content: &str) -> String {
+    let mut blocks = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("<USER_REQUEST>") {
+        let after = &rest[start + "<USER_REQUEST>".len()..];
+        let Some(end) = after.find("</USER_REQUEST>") else {
+            break;
+        };
+        blocks.push(after[..end].trim().to_string());
+        rest = &after[end + "</USER_REQUEST>".len()..];
+    }
+    if blocks.is_empty() {
+        content.trim().to_string()
+    } else {
+        blocks.join("\n\n")
+    }
+}
+
+/// Map one raw Antigravity step to the export shape the Markdown renderer
+/// already understands (`role` + `content` blocks), or `None` for steps that
+/// carry nothing to show. Mirrors the connector's role mapping:
+/// USER_INPUT -> user, PLANNER_RESPONSE -> assistant, other MODEL steps
+/// (RUN_COMMAND, VIEW_FILE, GENERIC, ...) -> tool, SYSTEM steps -> system.
+/// `content` and `tool_calls` are both kept when a step has both.
+/// `thinking` is not rendered: the ordinary Markdown renderer drops
+/// `type: "thinking"` blocks, and the Antigravity connector keeps reasoning in
+/// `extra.thinking` rather than message content. JSON export still carries it.
+fn antigravity_step_to_export_message(step: &serde_json::Value) -> Option<serde_json::Value> {
+    let source = step
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let step_type = step
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let content = step
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    let role = match step_type {
+        "USER_INPUT" | "USER_EXPLICIT" => "user",
+        "PLANNER_RESPONSE" | "MODEL" => "assistant",
+        "CONVERSATION_HISTORY" => return None,
+        "EPHEMERAL_MESSAGE" | "SYSTEM_MESSAGE" => "system",
+        _ if source == "MODEL" => "tool",
+        _ if source == "USER_EXPLICIT" => "user",
+        _ => "system",
+    };
+
+    let text = if role == "user" {
+        antigravity_user_request(content)
+    } else {
+        content.trim_end().to_string()
+    };
+
+    let mut blocks: Vec<serde_json::Value> = Vec::new();
+    if !text.trim().is_empty() {
+        blocks.push(serde_json::json!({ "type": "text", "text": text }));
+    }
+    if let Some(calls) = step.get("tool_calls").and_then(serde_json::Value::as_array) {
+        for call in calls {
+            let name = call
+                .get("name")
+                .or_else(|| call.get("tool_name"))
+                .or_else(|| call.pointer("/function/name"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .map_or_else(|| step_type.to_ascii_lowercase(), String::from);
+            let input = call
+                .get("arguments")
+                .or_else(|| call.get("args"))
+                .or_else(|| call.get("input"))
+                .or_else(|| call.pointer("/function/arguments"))
+                .cloned()
+                .map(|raw| match raw {
+                    serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
+                        .unwrap_or(serde_json::Value::String(s)),
+                    other => other,
+                });
+            let mut block = serde_json::json!({ "type": "tool_use", "name": name });
+            if let Some(input) = input {
+                block["input"] = input;
+            }
+            blocks.push(block);
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({ "role": role, "content": blocks }))
+}
+
+/// Normalize raw Antigravity transcript steps for Markdown rendering, ordered
+/// by `step_index` (stable, so ties and missing indices keep file order).
+/// Returns `None` when the records are not Antigravity steps, leaving every
+/// other source on the unchanged path.
+fn antigravity_markdown_messages(
+    messages: &[serde_json::Value],
+    include_system: bool,
+) -> Option<Vec<serde_json::Value>> {
+    if !messages.iter().any(is_antigravity_step) {
+        return None;
+    }
+    let mut steps: Vec<&serde_json::Value> = messages.iter().collect();
+    steps.sort_by_key(|step| {
+        step.get("step_index")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(i64::MAX)
+    });
+    Some(
+        steps
+            .into_iter()
+            .filter(|step| is_antigravity_step(step))
+            .filter_map(antigravity_step_to_export_message)
+            .filter(|msg| {
+                include_system
+                    || msg.get("role").and_then(serde_json::Value::as_str) != Some("system")
+            })
+            .collect(),
+    )
+}
+
 fn format_as_markdown(
     messages: &[serde_json::Value],
     title: &Option<String>,
     start_ts: Option<i64>,
     include_tools: bool,
+    include_system: bool,
 ) -> String {
     use chrono::{TimeZone, Utc};
     let mut md = String::new();
@@ -128628,23 +128777,45 @@ fn format_as_markdown(
     }
     md.push_str("\n---\n\n");
 
+    // Direct-file Antigravity transcripts are raw step records without a
+    // role; map them to export roles here. Other sources are untouched.
+    let antigravity_messages = antigravity_markdown_messages(messages, include_system);
+    let messages = antigravity_messages.as_deref().unwrap_or(messages);
+
     for msg in messages {
         let role = extract_role(msg);
         // Skip non-message records (queue-operation, summary, etc.)
         if !matches!(
             role.as_str(),
             "user" | "assistant" | "system" | "tool" | "unknown"
-        ) || (!include_tools && role == "tool")
+        ) || (!include_tools && role == "tool" && antigravity_messages.is_none())
         {
             continue;
+        }
+        let content = export_rendered_text(msg, include_tools);
+        if antigravity_messages.is_some() && content.trim().is_empty() {
+            // Tool-call-only steps have nothing to show unless tool details
+            // are requested; never emit an empty heading.
+            let has_tool_details = include_tools
+                && export_content_blocks(msg).is_some_and(|blocks| {
+                    blocks.iter().any(|block| {
+                        matches!(
+                            block.get("type").and_then(serde_json::Value::as_str),
+                            Some("tool_use" | "tool_result")
+                        )
+                    })
+                });
+            if !has_tool_details {
+                continue;
+            }
         }
         match role.as_str() {
             "user" => md.push_str("## 👤 User\n\n"),
             "assistant" => md.push_str("## 🤖 Assistant\n\n"),
+            "tool" if antigravity_messages.is_some() => md.push_str("## 🔧 Tool Result\n\n"),
             _ => md.push_str(&format!("## {}\n\n", role)),
         }
 
-        let content = export_rendered_text(msg, include_tools);
         if !content.is_empty() {
             md.push_str(&content);
             md.push_str("\n\n");

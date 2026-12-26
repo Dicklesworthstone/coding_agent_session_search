@@ -23646,8 +23646,13 @@ fn export_session_markdown_task(
         }
     }
 
-    let markdown =
-        crate::format_as_markdown(&messages, &session_title, session_start, include_tools);
+    let markdown = crate::format_as_markdown(
+        &messages,
+        &session_title,
+        session_start,
+        include_tools,
+        false,
+    );
     let safe_output = filename_hidden
         .then(|| output_path.with_file_name(crate::export::SAFE_MARKDOWN_EXPORT_FILENAME));
     write_export_bytes_no_overwrite(
