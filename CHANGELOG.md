@@ -295,6 +295,14 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   `` `"password": "..."` was not recognized ``, the words after the code were
   hidden along with the value.
 
+### Installer
+
+- **`install.sh` works when GitHub refuses API requests.** GitHub allows 60 API
+  requests an hour per IP address. Once they were used up, the installer ended
+  with exit code 1 and no message. It now reads the latest version from the
+  release page, which that limit doesn't cover, and asks the API only if that
+  fails. When no lookup works, it says so and names `--version`.
+
 ### Command line and robot output
 
 - **`cass index` says when it read no session.** After an interrupted run, the

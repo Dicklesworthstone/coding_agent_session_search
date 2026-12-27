@@ -243,16 +243,27 @@ validate_archive_members() {
 
 resolve_version() {
   if [ -n "$VERSION" ]; then return 0; fi
-  local latest=""
+  local latest="" page=""
+  # Each lookup may fail. Without `|| true`, `set -e` would end the script right
+  # there: no next lookup, no fallback version, no error message.
   if command -v curl >/dev/null 2>&1; then
-    # Try 1: Fetch latest release tag from GitHub API
-    latest=$(curl -fsSL "https://api.github.com/repos/$OWNER/$REPO/releases/latest" 2>/dev/null \
-      | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/')
-    # Try 2: If no releases exist, fall back to latest git tag (sorted by version)
+    # Try 1: the page that redirects to the latest release. Unlike the API, it
+    # doesn't count against GitHub's hourly request limit per IP address.
+    page=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+      "https://github.com/$OWNER/$REPO/releases/latest" 2>/dev/null) || true
+    case "$page" in
+      */releases/tag/?*) latest="${page##*/releases/tag/}" ;;
+    esac
+    # Try 2: the latest release from the GitHub API
     if [ -z "$latest" ]; then
-      warn "No GitHub releases found; falling back to latest git tag"
+      latest=$(curl -fsSL "https://api.github.com/repos/$OWNER/$REPO/releases/latest" 2>/dev/null \
+        | grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/') || true
+    fi
+    # Try 3: the latest git tag (sorted by version)
+    if [ -z "$latest" ]; then
+      warn "Could not read the latest GitHub release; trying the latest git tag"
       latest=$(curl -fsSL "https://api.github.com/repos/$OWNER/$REPO/tags?per_page=1" 2>/dev/null \
-        | grep '"name"' | head -1 | sed 's/.*"name": *"\([^"]*\)".*/\1/')
+        | grep '"name"' | head -1 | sed 's/.*"name": *"\([^"]*\)".*/\1/') || true
     fi
   fi
   if [ -n "$latest" ]; then

@@ -147,13 +147,13 @@ fn install_sh_has_no_baseline_artifact_selection() -> Result<(), String> {
     Ok(())
 }
 
-/// The installer's glibc probe functions, extracted verbatim so they run under
-/// the same `set -euo pipefail` the installer uses.
+/// The named installer functions, extracted verbatim so they run under the same
+/// `set -euo pipefail` the installer uses.
 #[cfg(unix)]
-fn install_sh_glibc_probe_functions() -> String {
+fn install_sh_functions(names: &[&str]) -> String {
     let script = fs::read_to_string("install.sh").expect("read install.sh");
     let mut out = String::new();
-    for name in ["last_major_minor_in_line", "host_glibc_version"] {
+    for name in names {
         let header = format!("{name}() {{\n");
         let start = script
             .find(&header)
@@ -171,7 +171,7 @@ fn install_sh_glibc_probe_functions() -> String {
 /// returning `(exit_code, stdout)`.
 #[cfg(unix)]
 fn run_host_glibc_version(dir: &std::path::Path, iterations: usize) -> (i32, String) {
-    let functions = install_sh_glibc_probe_functions();
+    let functions = install_sh_functions(&["last_major_minor_in_line", "host_glibc_version"]);
     let path = format!(
         "{}:{}",
         dir.display(),
@@ -255,6 +255,62 @@ fn install_sh_glibc_probe_yields_nothing_on_musl_and_falls_back_to_getconf() {
     let (code, stdout) = run_host_glibc_version(getconf.path(), 2);
     assert_eq!(code, 0, "getconf fallback must succeed: {stdout}");
     assert_eq!(stdout, "2.31\n2.31\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn install_sh_finds_the_latest_version_when_github_refuses_api_requests() {
+    // Under `set -e`, a 403 from the API (hourly limit used up) ended the
+    // installer inside the first lookup: exit 1 without a word.
+    let bin = tempfile::TempDir::new().expect("fake bin dir");
+    make_executable_script(
+        &bin.path().join("curl"),
+        "#!/usr/bin/env bash\n\
+         case \"${*: -1}\" in\n\
+         https://github.com/o/r/releases/latest) [ -n \"$PAGE\" ] || exit 22; printf '%s' \"$PAGE\" ;;\n\
+         https://api.github.com/repos/o/r/releases/latest) [ -n \"$API\" ] || exit 22; printf '%s\\n' \"$API\" ;;\n\
+         https://api.github.com/repos/o/r/tags*) [ -n \"$TAGS\" ] || exit 22; printf '%s\\n' \"$TAGS\" ;;\n\
+         *) exit 99 ;;\n\
+         esac\n",
+    );
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let script = format!(
+        "set -euo pipefail\nOWNER=o REPO=r VERSION=''\n\
+         info() {{ :; }}\nwarn() {{ :; }}\nerr() {{ echo \"$*\" >&2; }}\n\
+         {}\nresolve_version\nprintf '%s' \"$VERSION\"\n",
+        install_sh_functions(&["resolve_version"])
+    );
+    let page = "https://github.com/o/r/releases/tag/v1.2.3";
+    let no_release = "https://github.com/o/r/releases";
+    let api = r#"  "tag_name": "v1.2.2","#;
+    let tags = r#"    "name": "v1.2.1","#;
+    for (page, api, tags, fallback, code, version) in [
+        (page, "", "", "", 0, "v1.2.3"),
+        ("", api, "", "", 0, "v1.2.2"),
+        (no_release, "", tags, "", 0, "v1.2.1"),
+        ("", "", "", "v1.0.0", 0, "v1.0.0"),
+        ("", "", "", "", 1, ""),
+    ] {
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", &path)
+            .envs([("PAGE", page), ("API", api), ("TAGS", tags)])
+            .env("FALLBACK_VERSION", fallback)
+            .output()
+            .expect("run resolve_version");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{version}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), version);
+        assert_eq!(
+            stderr.contains("Could not determine latest version"),
+            code == 1,
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
