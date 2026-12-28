@@ -1155,19 +1155,6 @@ mod tests {
             .export_messages(title, &groups, metadata.clone(), Some(&passphrase))
             .expect("export");
 
-        for leaked in [
-            "zqtitle0042",
-            "zqproject0042",
-            "zqbody0042",
-            "2026-09-22 23:07",
-            "19m",
-            "1 prompt",
-        ] {
-            assert!(
-                !html.contains(leaked),
-                "{leaked:?} is visible without the password"
-            );
-        }
         assert!(html.contains(&format!("<title>{ENCRYPTED_PUBLIC_TITLE}</title>")));
         assert!(
             html.contains(SEALED_HEADER_ID),
@@ -1184,6 +1171,38 @@ mod tests {
             .replace("&gt;", ">")
             .replace("&amp;", "&");
         let payload: serde_json::Value = serde_json::from_str(&payload_json).expect("payload json");
+        let mut fields: Vec<&str> = payload
+            .as_object()
+            .expect("payload object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["ciphertext", "iterations", "iv", "salt"]);
+
+        // Everything outside the sealed bytes is public. The salt, IV and
+        // ciphertext are random base64, which now and then spells a short
+        // needle such as "19m" by chance, so they are left out of the search.
+        let mut public = html.clone();
+        for field in ["salt", "iv", "ciphertext"] {
+            let sealed = payload[field].as_str().expect("payload field");
+            assert!(!sealed.is_empty(), "{field} is empty");
+            public = public.replace(sealed, "");
+        }
+        for leaked in [
+            "zqtitle0042",
+            "zqproject0042",
+            "zqbody0042",
+            "2026-09-22 23:07",
+            "19m",
+            "1 prompt",
+        ] {
+            assert!(
+                !public.contains(leaked),
+                "{leaked:?} is visible without the password"
+            );
+        }
+
         let decode = |field: &str| {
             BASE64_STANDARD
                 .decode(payload[field].as_str().expect("payload field"))
