@@ -74,6 +74,8 @@ pub(in crate::indexer) enum ContentMatch {
     Different,
 }
 
+/// A clone shares the same pinned generation.
+#[derive(Clone)]
 pub(in crate::indexer) struct PublishedSnapshot {
     view: Arc<QuillSearchSnapshot>,
 }

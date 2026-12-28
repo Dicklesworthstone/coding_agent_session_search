@@ -196,6 +196,7 @@ fn assert_forced_resume_matches_uninterrupted(
         &index_path,
         lexical_reconcile::canary::exact::PublishedSnapshot::open(&index_path).unwrap(),
         None,
+        true,
     )
     .unwrap();
     assert_eq!(audited.0, reference.indexed_docs);

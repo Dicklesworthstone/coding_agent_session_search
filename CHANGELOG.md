@@ -206,7 +206,8 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   the archive if that is under 1 GiB. Since v0.12.0 it handed each session to
   as many threads as the machine has cores to spare. It now uses at most 8: for
   150 sessions on 64 cores, the check took 0.35 s of CPU time instead of 3.1 s,
-  and 0.18 s instead of 0.28 s to finish.
+  and 0.18 s instead of 0.28 s to finish. It now also reads the next sessions
+  while it checks the earlier ones, which made it another 20 to 38% faster.
 
 ### Raw mirror
 

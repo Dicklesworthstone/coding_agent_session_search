@@ -1795,6 +1795,7 @@ fn gh496_pooled_classification_keeps_sequential_order_and_refusal() {
             &fixture.index_path,
             live(),
             pool,
+            true,
         )
     };
     let retained = audit(None).unwrap();
@@ -1841,6 +1842,68 @@ fn hwkmt_audit_pool_stays_small_on_a_large_host() {
     }
 }
 
+/// The read-only audit reads ahead of its checks in bounded room. An early
+/// difference must end it even while the reader waits for that room, with the
+/// sequential audit's answer, and both must agree on the unedited archive.
+#[test]
+#[serial_test::serial]
+fn hwkmt_read_ahead_audit_stops_at_an_early_difference_while_its_room_is_full() {
+    use lexical_reconcile::canary::exact::PublishedSnapshot;
+    // Room for one 2 KiB message, so nearly every batch waits for the last.
+    let _env = [
+        set_env_var("CASS_RESPONSIVENESS_DISABLE", "1"),
+        set_env_var(
+            "CASS_TANTIVY_REBUILD_PIPELINE_MAX_MESSAGE_BYTES_IN_FLIGHT",
+            "4096",
+        ),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let db_path = data_dir.join("agent_search.db");
+    let (conversations, messages) = (80, 3);
+    let storage = FrankenStorage::open(&db_path).unwrap();
+    ensure_fts_schema(&storage);
+    for sequence in 0..conversations {
+        gh496_insert_conversation(&storage, sequence, messages, 2048);
+    }
+    drop(storage);
+    rebuild_tantivy_from_db(&db_path, &data_dir, conversations, None).unwrap();
+    let index_path = index_dir(&data_dir).unwrap();
+    let audit = |threads: Option<usize>| {
+        lexical_resume::audit_with_classify_pool(
+            &db_path,
+            &index_path,
+            PublishedSnapshot::open(&index_path).unwrap(),
+            threads.map(|n| ThreadPoolBuilder::new().num_threads(n).build().unwrap()),
+            true,
+        )
+    };
+    let total = conversations * messages;
+    assert_eq!(audit(None).unwrap(), (total, total, total));
+    assert_eq!(audit(Some(4)).unwrap(), (total, total, total));
+
+    let storage = FrankenStorage::open(&db_path).unwrap();
+    storage
+        .raw()
+        .execute(
+            "UPDATE messages SET content = 'edited' WHERE conversation_id IN (2, 70) AND idx = 1",
+        )
+        .unwrap();
+    drop(storage);
+    let refusal = |threads: Option<usize>| {
+        let error = audit(threads).expect_err("an edited message must refuse");
+        assert!(error.is::<lexical_resume::Incompatible>(), "{error:#}");
+        format!("{error:#}")
+    };
+    let sequential = refusal(None);
+    assert!(
+        sequential.contains("conversation 2 message 1"),
+        "{sequential}"
+    );
+    assert_eq!(refusal(Some(4)), sequential);
+}
+
 fn gh496_audit_ms_summary(samples: &[f64]) -> serde_json::Value {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -1855,9 +1918,10 @@ fn gh496_audit_ms_summary(samples: &[f64]) -> serde_json::Value {
 /// Same-invocation A/B of the retained-document audit that a resumed staged
 /// rebuild runs before it indexes anything new: one canonical archive and one
 /// pinned candidate generation, audited through the production scan by the
-/// sequential incumbent (no pool) and by pooled classification, alternating
-/// which arm runs first each round after an unrecorded warm-up round.
-/// Classification alone is timed too, so the stream/packet share is visible.
+/// sequential incumbent (no pool), by pooled classification one batch at a
+/// time, and by the pooled audit that reads ahead (hwkmt), rotating which arm
+/// runs first each round after an unrecorded warm-up round. Classification
+/// alone is timed too, so the stream/packet share is visible.
 /// CASS_GH496_AUDIT_LAYOUTS lists `conversations x messages x conversations
 /// per segment` layouts, e.g. `512x128x1,512x128x64`.
 #[test]
@@ -1927,19 +1991,31 @@ fn gh496_benchmark_retained_audit_layout(
     let pool_threads = pooled().map_or(1, |pool| pool.current_num_threads());
     assert!(pool_threads > 1, "the A/B needs a multi-thread audit pool");
     let refs: Vec<_> = documents.iter().map(|document| document.as_ref()).collect();
-    let mut audit_ms = [Vec::new(), Vec::new()];
+    let mut audit_ms = [Vec::new(), Vec::new(), Vec::new()];
     let mut classify_ms = [Vec::new(), Vec::new()];
     let mut audit_outcome = None;
     for round in 0..=rounds {
-        let arms = if round % 2 == 0 { [0, 1] } else { [1, 0] };
-        for arm in arms {
+        for turn in 0..audit_ms.len() {
+            let arm = (round + turn) % audit_ms.len();
             let (published, pool) = (snapshot(), if arm == 0 { None } else { pooled() });
             let started = Instant::now();
-            let outcome =
-                lexical_resume::audit_with_classify_pool(&db_path, &index_path, published, pool)
-                    .unwrap();
+            let outcome = lexical_resume::audit_with_classify_pool(
+                &db_path,
+                &index_path,
+                published,
+                pool,
+                arm == 2,
+            )
+            .unwrap();
             let audit_elapsed = started.elapsed().as_secs_f64() * 1000.0;
             assert_eq!(*audit_outcome.get_or_insert(outcome), outcome);
+            if round > 0 {
+                audit_ms[arm].push(audit_elapsed);
+            }
+            // Reading ahead does not change how one batch is classified.
+            if arm == 2 {
+                continue;
+            }
             let (published, pool) = (snapshot(), pooled().unwrap());
             let started = Instant::now();
             let classes: Vec<ContentMatch> = if arm == 0 {
@@ -1964,7 +2040,6 @@ fn gh496_benchmark_retained_audit_layout(
             assert_eq!(classes.len(), documents.len());
             assert!(classes.iter().all(|class| *class == ContentMatch::Matching));
             if round > 0 {
-                audit_ms[arm].push(audit_elapsed);
                 classify_ms[arm].push(classify_elapsed);
             }
         }
@@ -1987,14 +2062,16 @@ fn gh496_benchmark_retained_audit_layout(
             "audit_ms": {
                 "sequential": gh496_audit_ms_summary(&audit_ms[0]),
                 "pooled": gh496_audit_ms_summary(&audit_ms[1]),
+                "pooled_read_ahead": gh496_audit_ms_summary(&audit_ms[2]),
             },
             "audit_ratio_p50": p50(&audit_ms[1]) / p50(&audit_ms[0]),
+            "read_ahead_ratio_to_pooled_p50": p50(&audit_ms[2]) / p50(&audit_ms[1]),
             "classify_ms": {
                 "sequential": gh496_audit_ms_summary(&classify_ms[0]),
                 "pooled": gh496_audit_ms_summary(&classify_ms[1]),
             },
             "classify_share_of_sequential_audit_p50": p50(&classify_ms[0]) / p50(&audit_ms[0]),
-            "comparison": "one process, one canonical archive, one pinned candidate; arms alternate order per round",
+            "comparison": "one process, one canonical archive, one pinned candidate; arms rotate order per round",
         })
     );
 }

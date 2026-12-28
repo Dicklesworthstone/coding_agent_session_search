@@ -14,6 +14,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 #[cfg(unix)]
 use std::time::UNIX_EPOCH;
@@ -29,7 +30,7 @@ use super::lexical_reconcile::snapshot::CanonicalSnapshot;
 use super::{
     IndexingProgress, LexicalRebuildConversationPacket, LexicalRebuildEquivalenceAccumulator,
     LexicalRebuildExecutionMode, LexicalRebuildOutcome, LexicalRebuildPipelineRuntimeSnapshot,
-    LexicalRebuildState,
+    LexicalRebuildState, StreamingBatchFlowReservation, StreamingByteLimiter,
 };
 use crate::connectors::source_dependencies::observation::file_observation;
 use crate::model::types::Message;
@@ -40,6 +41,9 @@ use crate::storage::sqlite::{FrankenStorage, LexicalRebuildConversationRow};
 const BINDING_VERSION: u32 = 1;
 const MAX_BATCH_MESSAGES: usize = 16_384;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Batches a read-only audit may queue between reading and checking. Their
+/// text is bounded separately, by the size of one batch.
+const MAX_BATCHES_READ_AHEAD: usize = 32;
 const MAX_COMPLETED_ARTIFACT_BYTES: u64 = 1024 * 1024;
 
 /// Separate stable archive identity from its changing DB/WAL write epoch.
@@ -696,9 +700,8 @@ fn revalidate_completed_inner(
         candidate: index_path,
         state,
         index: None,
-        published,
+        check: Check::new(published, classification_pool()),
         original_docs,
-        retained_docs: 0,
         inserted_docs: 0,
         pending_docs: 0,
         pending_bytes: 0,
@@ -707,16 +710,12 @@ fn revalidate_completed_inner(
         commit_max_messages: limits.messages,
         commit_max_bytes: limits.bytes,
         commit_max_conversations: limits.conversations,
-        expected_docs: 0,
-        observed_messages: 0,
         processed_conversations: 0,
         last_conversation_id: None,
-        equivalence: LexicalRebuildEquivalenceAccumulator::new(),
         progress,
         progress_bump,
         observer,
         runtime: LexicalRebuildPipelineRuntimeSnapshot::default(),
-        classify_pool: classification_pool(),
     };
     replay.scan(&storage, limits.page_size)?;
     let indexed_docs = replay.verify_coverage(total_conversations, total_messages)?;
@@ -735,7 +734,7 @@ fn revalidate_completed_inner(
         super::load_lexical_rebuild_state(index_path)?.as_ref() == Some(&checkpoint_before),
         "lexical checkpoint changed during completed verification; newer evidence retained"
     );
-    let evidence = replay.equivalence.finalize();
+    let evidence = replay.check.equivalence.finalize();
     ensure!(
         evidence.document_count == indexed_docs as u64,
         "completed lexical verification evidence omits canonical documents"
@@ -817,9 +816,8 @@ struct Replay<'a> {
     state: LexicalRebuildState,
     /// None is a read-only equivalence audit of the already published index.
     index: Option<TantivyIndex>,
-    published: PublishedSnapshot,
+    check: Check,
     original_docs: usize,
-    retained_docs: usize,
     inserted_docs: usize,
     pending_docs: usize,
     pending_bytes: usize,
@@ -828,17 +826,111 @@ struct Replay<'a> {
     commit_max_messages: usize,
     commit_max_bytes: usize,
     commit_max_conversations: usize,
-    expected_docs: usize,
-    observed_messages: usize,
     processed_conversations: usize,
     last_conversation_id: Option<i64>,
-    equivalence: LexicalRebuildEquivalenceAccumulator,
     progress: Option<Arc<IndexingProgress>>,
     progress_bump: Option<Arc<AtomicI64>>,
     observer: &'a mut dyn FnMut(Event) -> Result<()>,
     runtime: LexicalRebuildPipelineRuntimeSnapshot,
-    /// None classifies retained documents on the calling thread.
+}
+
+type SourceLookup = HashMap<String, (SourceKind, Option<String>)>;
+
+fn source_lookup(storage: &FrankenStorage) -> Result<SourceLookup> {
+    Ok(storage
+        .list_sources()?
+        .into_iter()
+        .map(|source| (source.id, (source.kind, source.host_label)))
+        .collect())
+}
+
+/// The part of an audit that never touches the archive: what the batches read
+/// so far contain, and whether the published documents match them.
+struct Check {
+    published: PublishedSnapshot,
+    /// None classifies retained documents on the calling thread, and keeps a
+    /// read-only audit from reading ahead of its checks.
     classify_pool: Option<ThreadPool>,
+    retained_docs: usize,
+    expected_docs: usize,
+    observed_messages: usize,
+    equivalence: LexicalRebuildEquivalenceAccumulator,
+}
+
+impl Check {
+    fn new(published: PublishedSnapshot, classify_pool: Option<ThreadPool>) -> Self {
+        Self {
+            published,
+            classify_pool,
+            retained_docs: 0,
+            expected_docs: 0,
+            observed_messages: 0,
+            equivalence: LexicalRebuildEquivalenceAccumulator::new(),
+        }
+    }
+
+    /// Compare one batch with the published documents. Returns the documents
+    /// the index lacks; one that differs from the index is an error.
+    fn batch<'p>(
+        &mut self,
+        packet: &'p LexicalRebuildConversationPacket,
+    ) -> Result<Vec<CassDocumentRef<'p>>> {
+        self.observed_messages = self
+            .observed_messages
+            .checked_add(packet.message_count)
+            .context("lexical recovery canonical message count overflow")?;
+        self.equivalence.absorb_packet(packet);
+        let documents = packet.prebuilt_docs();
+        self.expected_docs = self
+            .expected_docs
+            .checked_add(documents.len())
+            .context("lexical recovery expected document count overflow")?;
+        let mut pooled = match &self.classify_pool {
+            Some(pool) if documents.len() > 1 => {
+                Some(classify_batch(&self.published, pool, &documents).into_iter())
+            }
+            _ => None,
+        };
+        let mut missing = Vec::new();
+        for document in documents {
+            let outcome = pooled
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_else(|| self.published.classify_content_ref(document));
+            match outcome
+                .map_err(|error| candidate_failure(error, "reading candidate content witness"))?
+            {
+                ContentMatch::Matching => {
+                    self.retained_docs = self
+                        .retained_docs
+                        .checked_add(1)
+                        .context("lexical recovery retained document count overflow")?;
+                }
+                ContentMatch::Missing => missing.push(document),
+                ContentMatch::Different => {
+                    // A mismatch exits before another outcome is applied.
+                    return Err(incompatible(format!(
+                        // ubs:ignore[rust.perf.string-alloc-in-loop] -- one error allocation.
+                        "canonical projection changed for conversation {} message {}",
+                        document.conversation_id.unwrap_or_default(),
+                        document.msg_idx,
+                    )));
+                }
+            }
+        }
+        Ok(missing)
+    }
+}
+
+/// A read-only audit cannot add what the index lacks.
+fn nothing_missing(missing: &[CassDocumentRef<'_>]) -> Result<()> {
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(incompatible(
+            "published lexical generation is missing canonical documents",
+        ))
+    }
 }
 
 /// The audit hands its pool one conversation at a time, and each time the
@@ -930,12 +1022,69 @@ impl Replay<'_> {
     }
 
     fn scan(&mut self, storage: &FrankenStorage, page_size: i64) -> Result<()> {
+        let sources = source_lookup(storage)?;
+        if self.index.is_none() && self.check.classify_pool.is_some() {
+            return self.scan_ahead(storage, page_size, &sources);
+        }
+        self.read(storage, page_size, &mut |replay, row, messages| {
+            replay.consume(row, messages, &sources)
+        })
+    }
+
+    /// Read the next batches while a second thread checks the earlier ones.
+    /// Batches are checked in archive order, so the audit reports the same
+    /// first difference as one that checks each batch before reading on.
+    fn scan_ahead(
+        &mut self,
+        storage: &FrankenStorage,
+        page_size: i64,
+        sources: &SourceLookup,
+    ) -> Result<()> {
+        let room = StreamingByteLimiter::new(self.commit_max_bytes);
+        let idle = Check::new(self.check.published.clone(), None);
+        let mut check = std::mem::replace(&mut self.check, idle);
+        let (read, checked) = std::thread::scope(|scope| {
+            let (send, receive) = sync_channel(MAX_BATCHES_READ_AHEAD);
+            // When a check fails, dropping `receive` drops every queued batch
+            // and with it the reservation a waiting reader needs to go on and
+            // find the channel closed.
+            let checker = scope.spawn(move || {
+                for (row, messages, _reservation) in receive {
+                    let packet = LexicalRebuildConversationPacket::from_canonical_replay_messages(
+                        row, messages, sources,
+                    )?;
+                    nothing_missing(&check.batch(&packet)?)?;
+                }
+                anyhow::Ok(check)
+            });
+            let read = self.read(storage, page_size, &mut |_, row, messages| {
+                let bytes = messages.iter().map(|message| message.content.len()).sum();
+                let reservation =
+                    StreamingBatchFlowReservation::new(Some(&room), room.acquire(bytes)?);
+                send.send((row.clone(), std::mem::take(messages), reservation))
+                    .map_err(|_| anyhow::anyhow!("the lexical audit stopped checking"))
+            });
+            drop(send);
+            (read, checker.join())
+        });
+        // A failed check is about an earlier batch than a failed read.
+        self.check = checked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        read
+    }
+
+    /// Stream the archive in conversation order, handing over one bounded
+    /// batch of one conversation at a time.
+    fn read(
+        &mut self,
+        storage: &FrankenStorage,
+        page_size: i64,
+        deliver: &mut impl FnMut(
+            &mut Self,
+            &LexicalRebuildConversationRow,
+            &mut Vec<Message>,
+        ) -> Result<()>,
+    ) -> Result<()> {
         let (agents, workspaces) = storage.build_lexical_rebuild_lookups()?;
-        let sources: HashMap<_, _> = storage
-            .list_sources()?
-            .into_iter()
-            .map(|source| (source.id, (source.kind, source.host_label)))
-            .collect();
         loop {
             self.tick()?;
             let rows = storage.list_conversations_for_lexical_rebuild_after_id(
@@ -981,7 +1130,7 @@ impl Replay<'_> {
                             && (messages.len() >= self.commit_max_messages
                                 || message.content.len() > effective_bytes.saturating_sub(bytes))
                         {
-                            self.consume(&row, &mut messages, &sources)?;
+                            deliver(self, &row, &mut messages)?;
                             bytes = 0;
                         }
                         bytes = bytes
@@ -991,14 +1140,14 @@ impl Replay<'_> {
                         // A single oversized message remains bounded by the
                         // canonical per-message cap, like the chunked producer.
                         if bytes >= effective_bytes || messages.len() >= self.commit_max_messages {
-                            self.consume(&row, &mut messages, &sources)?;
+                            deliver(self, &row, &mut messages)?;
                             bytes = 0;
                         }
                         Ok(true)
                     })?;
                 ensure!(complete, "canonical lexical recovery stream ended early");
                 if !messages.is_empty() || !had_messages {
-                    self.consume(&row, &mut messages, &sources)?;
+                    deliver(self, &row, &mut messages)?;
                 }
                 self.last_conversation_id = Some(conversation_id);
                 self.processed_conversations = self
@@ -1015,15 +1164,15 @@ impl Replay<'_> {
     }
 
     fn verify_coverage(&self, total_conversations: usize, total_messages: usize) -> Result<usize> {
-        if self.retained_docs != self.original_docs {
+        if self.check.retained_docs != self.original_docs {
             return Err(incompatible(format!(
                 "{} of {} retained documents still exist in the canonical projection; a message, conversation or identity was removed",
-                self.retained_docs, self.original_docs,
+                self.check.retained_docs, self.original_docs,
             )));
         }
         ensure!(
             self.processed_conversations == total_conversations
-                && self.observed_messages == total_messages,
+                && self.check.observed_messages == total_messages,
             "canonical lexical recovery coverage disagrees with the pinned source totals"
         );
         let indexed_docs = self
@@ -1031,7 +1180,7 @@ impl Replay<'_> {
             .checked_add(self.inserted_docs)
             .context("lexical recovery final document count overflow")?;
         ensure!(
-            self.expected_docs == indexed_docs,
+            self.check.expected_docs == indexed_docs,
             "canonical lexical recovery document set is incomplete"
         );
         Ok(indexed_docs)
@@ -1074,7 +1223,7 @@ impl Replay<'_> {
         &mut self,
         row: &LexicalRebuildConversationRow,
         messages: &mut Vec<Message>,
-        sources: &HashMap<String, (SourceKind, Option<String>)>,
+        sources: &SourceLookup,
     ) -> Result<()> {
         self.tick()?;
         let packet = LexicalRebuildConversationPacket::from_canonical_replay_messages(
@@ -1082,55 +1231,11 @@ impl Replay<'_> {
             std::mem::take(messages),
             sources,
         )?;
-        self.observed_messages = self
-            .observed_messages
-            .checked_add(packet.message_count)
-            .context("lexical recovery canonical message count overflow")?;
-        self.equivalence.absorb_packet(&packet);
-        let documents = packet.prebuilt_docs();
-        self.expected_docs = self
-            .expected_docs
-            .checked_add(documents.len())
-            .context("lexical recovery expected document count overflow")?;
-        let mut pooled = match &self.classify_pool {
-            Some(pool) if documents.len() > 1 => {
-                Some(classify_batch(&self.published, pool, &documents).into_iter())
-            }
-            _ => None,
-        };
-        let mut missing = Vec::new();
-        for document in documents {
-            let outcome = pooled
-                .as_mut()
-                .and_then(Iterator::next)
-                .unwrap_or_else(|| self.published.classify_content_ref(document));
-            match outcome
-                .map_err(|error| candidate_failure(error, "reading candidate content witness"))?
-            {
-                ContentMatch::Matching => {
-                    self.retained_docs = self
-                        .retained_docs
-                        .checked_add(1)
-                        .context("lexical recovery retained document count overflow")?;
-                }
-                ContentMatch::Missing => missing.push(document),
-                ContentMatch::Different => {
-                    // A mismatch exits before another outcome is applied.
-                    return Err(incompatible(format!(
-                        // ubs:ignore[rust.perf.string-alloc-in-loop] -- one error allocation.
-                        "canonical projection changed for conversation {} message {}",
-                        document.conversation_id.unwrap_or_default(),
-                        document.msg_idx,
-                    )));
-                }
-            }
+        let missing = self.check.batch(&packet)?;
+        if self.index.is_none() {
+            return nothing_missing(&missing);
         }
         if !missing.is_empty() {
-            if self.index.is_none() {
-                return Err(incompatible(
-                    "published lexical generation is missing canonical documents",
-                ));
-            }
             let missing_bytes = missing.iter().try_fold(0usize, |bytes, document| {
                 bytes
                     .checked_add(document.content.len())
@@ -1320,9 +1425,8 @@ fn run_inner(
         candidate: &candidate_path,
         state,
         index: Some(index),
-        published,
+        check: Check::new(published, classification_pool()),
         original_docs,
-        retained_docs: 0,
         inserted_docs: 0,
         pending_docs: 0,
         pending_bytes: 0,
@@ -1331,11 +1435,8 @@ fn run_inner(
         commit_max_messages: max_messages,
         commit_max_bytes: max_bytes,
         commit_max_conversations: max_conversations,
-        expected_docs: 0,
-        observed_messages: 0,
         processed_conversations: 0,
         last_conversation_id: None,
-        equivalence: LexicalRebuildEquivalenceAccumulator::new(),
         progress,
         progress_bump,
         observer,
@@ -1346,7 +1447,6 @@ fn run_inner(
             controller_reason: "bounded_single_reader_recovery".to_string(),
             ..LexicalRebuildPipelineRuntimeSnapshot::default()
         },
-        classify_pool: classification_pool(),
     };
     replay.scan(&storage, page_size)?;
     let indexed_docs = replay.verify_coverage(total_conversations, total_messages)?;
@@ -1357,13 +1457,17 @@ fn run_inner(
     let Replay {
         mut state,
         index,
-        published,
-        retained_docs,
+        check:
+            Check {
+                published,
+                retained_docs,
+                observed_messages,
+                equivalence,
+                ..
+            },
         inserted_docs,
-        observed_messages,
         processed_conversations,
         last_conversation_id,
-        equivalence,
         progress,
         observer,
         ..
@@ -1523,14 +1627,17 @@ fn run_inner(
 
 /// The production read-only audit (`scan` -> `consume`) of `published`
 /// against the canonical archive, with an explicit classification pool, so a
-/// test can run the sequential path (`None`) and the pooled path on the same
-/// pinned snapshot. Returns (retained, expected, observed messages).
+/// test can run the sequential path (`None`) and the pooled, read-ahead path
+/// on the same pinned snapshot. Returns (retained, expected, observed messages).
+/// `read_ahead: false` holds a pooled audit to one batch at a time, as before
+/// hwkmt, so the A/B can time both in one process.
 #[cfg(test)]
 pub(super) fn audit_with_classify_pool(
     db_path: &Path,
     index_path: &Path,
     published: PublishedSnapshot,
     classify_pool: Option<ThreadPool>,
+    read_ahead: bool,
 ) -> Result<(usize, usize, usize)> {
     let storage = FrankenStorage::open_strict_readonly(db_path)?;
     let snapshot = CanonicalSnapshot::begin(storage.raw())?;
@@ -1546,9 +1653,8 @@ pub(super) fn audit_with_classify_pool(
         candidate: index_path,
         state,
         index: None,
-        published,
+        check: Check::new(published, classify_pool),
         original_docs,
-        retained_docs: 0,
         inserted_docs: 0,
         pending_docs: 0,
         pending_bytes: 0,
@@ -1557,24 +1663,27 @@ pub(super) fn audit_with_classify_pool(
         commit_max_messages: limits.messages,
         commit_max_bytes: limits.bytes,
         commit_max_conversations: limits.conversations,
-        expected_docs: 0,
-        observed_messages: 0,
         processed_conversations: 0,
         last_conversation_id: None,
-        equivalence: LexicalRebuildEquivalenceAccumulator::new(),
         progress: None,
         progress_bump: None,
         observer: &mut observer,
         runtime: LexicalRebuildPipelineRuntimeSnapshot::default(),
-        classify_pool,
     };
-    let scanned = replay.scan(&storage, limits.page_size);
+    let scanned = if read_ahead {
+        replay.scan(&storage, limits.page_size)
+    } else {
+        let sources = source_lookup(&storage)?;
+        replay.read(&storage, limits.page_size, &mut |replay, row, messages| {
+            replay.consume(row, messages, &sources)
+        })
+    };
     snapshot.release()?;
     storage.close_without_checkpoint()?;
     scanned?;
     Ok((
-        replay.retained_docs,
-        replay.expected_docs,
-        replay.observed_messages,
+        replay.check.retained_docs,
+        replay.check.expected_docs,
+        replay.check.observed_messages,
     ))
 }
