@@ -487,22 +487,78 @@ mod gh473_preflight {
         storage.close().unwrap();
     }
 
+    /// What a late child is waiting for: five looks, 100 ms apart, at the state
+    /// of each thread (R running, D waiting for a disk, S asleep), the kernel
+    /// function it waits in and its CPU ticks so far. Empty where there is no
+    /// `/proc`.
+    fn thread_waits(pid: u32) -> String {
+        let mut report = Vec::new();
+        for look in 1..=5 {
+            let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+            for task in tasks.into_iter().flatten().flatten() {
+                let read = |file: &str| {
+                    std::fs::read_to_string(task.path().join(file)).unwrap_or_default()
+                };
+                let stat = read("stat");
+                // A thread name may itself hold spaces and parentheses.
+                let (name, fields) = stat.rsplit_once(") ").unwrap_or_default();
+                let fields: Vec<_> = fields.split(' ').collect();
+                let field = |at: usize| fields.get(at).copied().unwrap_or("?");
+                report.push(format!(
+                    "look {look}: {name}) {} {} cpu {}+{}",
+                    field(0),
+                    read("wchan"),
+                    field(11),
+                    field(12)
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        report.join("\n")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn late_child_report_shows_a_sleeping_thread() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let report = thread_waits(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(report.contains("look 5: "), "{report}");
+        assert!(report.contains("(sleep) S "), "{report}");
+    }
+
     #[test]
     fn writer_preflight_contention_regression() {
         const CHILD: &str = "CASS_TEST_GH473_PREFLIGHT_CHILD";
         if let Ok(expected) = dotenvy::var(CHILD) {
             let expected = expected.parse::<u64>().unwrap();
+            // The parent shows these lines when its limit runs out. They tell
+            // one step that hangs from a host on which every step is slow.
+            let started = Instant::now();
+            let done = |step: &str| {
+                eprintln!("{:6.2} s  done: {step}", started.elapsed().as_secs_f64());
+            };
             for primary in [false, true] {
                 preflight_contention(expected, true, primary);
+                done("contention released after the first retry");
                 preflight_contention(expected, false, primary);
+                done("contention never released");
                 readonly_preflight_is_permanent(primary);
+                done("read-only preflight");
             }
             permanent_error_is_not_retried();
+            done("permanent error");
             writer_body_errors_are_never_replayed();
+            done("writer body errors");
             warm_writer_parent_registration_retries(false);
+            done("warm writer, agent and workspace");
             warm_writer_parent_registration_retries(true);
+            done("warm writer, workspace only");
             canonical_contention_preserves_completion_and_lexical_state();
+            done("canonical contention");
             canonical_write_and_replay_with_pinned_reader(expected);
+            done("pinned reader");
             return;
         }
         // No unsafe global environment mutation; isolate ambient .env files too.
@@ -539,9 +595,14 @@ mod gh473_preflight {
                     break status;
                 }
                 if started.elapsed() > Duration::from_secs(40) {
+                    let waits = thread_waits(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
-                    panic!("GH473 child policy {value:?} exceeded 40s (possible long inner wait)");
+                    let steps = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                    panic!(
+                        "GH473 child policy {value:?} exceeded 40s (possible long inner wait)\n\
+                         steps:\n{steps}\nthreads:\n{waits}"
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };

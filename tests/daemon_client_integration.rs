@@ -948,6 +948,35 @@ mod indexer_process_coexistence {
         stderr: PathBuf,
     }
 
+    /// What a late child is waiting for: five looks, 100 ms apart, at the state
+    /// of each thread (R running, D waiting for a disk, S asleep), the kernel
+    /// function it waits in and its CPU ticks so far. Empty where there is no
+    /// `/proc`.
+    fn thread_waits(pid: u32) -> String {
+        let mut report = Vec::new();
+        for look in 1..=5 {
+            let tasks = fs::read_dir(format!("/proc/{pid}/task"));
+            for task in tasks.into_iter().flatten().flatten() {
+                let read =
+                    |file: &str| fs::read_to_string(task.path().join(file)).unwrap_or_default();
+                let stat = read("stat");
+                // A thread name may itself hold spaces and parentheses.
+                let (name, fields) = stat.rsplit_once(") ").unwrap_or_default();
+                let fields: Vec<_> = fields.split(' ').collect();
+                let field = |at: usize| fields.get(at).copied().unwrap_or("?");
+                report.push(format!(
+                    "look {look}: {name}) {} {} cpu {}+{}",
+                    field(0),
+                    read("wchan"),
+                    field(11),
+                    field(12)
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        report.join("\n")
+    }
+
     impl OwnedProcess {
         fn diagnostics(&self) -> String {
             format!(
@@ -974,7 +1003,11 @@ mod indexer_process_coexistence {
                     return Ok(status);
                 }
                 if Instant::now() >= deadline {
-                    bail!("owned child exceeded {timeout:?}: {}", self.diagnostics());
+                    bail!(
+                        "owned child exceeded {timeout:?}: {}\nthreads:\n{}",
+                        self.diagnostics(),
+                        thread_waits(self.child.id())
+                    );
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1042,12 +1075,13 @@ mod indexer_process_coexistence {
 
         fn wait(&mut self, timeout: Duration) -> Result<()> {
             let deadline = Instant::now() + timeout;
-            while self.owned_pid()?.is_some() {
+            while let Some(pid) = self.owned_pid()? {
                 if Instant::now() >= deadline {
                     bail!(
-                        "periodic index exceeded {timeout:?}: {}",
+                        "periodic index exceeded {timeout:?}: {}\nthreads:\n{}",
                         fs::read_to_string(background_refresh::log_path(&self.data))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        thread_waits(pid)
                     );
                 }
                 thread::sleep(Duration::from_millis(20));
