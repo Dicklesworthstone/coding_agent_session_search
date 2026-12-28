@@ -20,7 +20,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, ensure};
 use frankensearch::quill::cass::CassDocumentRef;
-use rayon::{ThreadPool, prelude::*};
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -841,16 +841,31 @@ struct Replay<'a> {
     classify_pool: Option<ThreadPool>,
 }
 
+/// The audit hands its pool one conversation at a time, and each time the
+/// idle threads wake to look for work. Past a few threads that costs more
+/// than it saves: 56 took longer than 8 on every archive shape timed, and up
+/// to nine times the CPU.
+const MAX_CLASSIFICATION_THREADS: usize = 8;
+
 /// Retained-document classification only reads the pinned immutable
-/// snapshot, so the audit may spread it over the rebuild worker pool. A pool
-/// that cannot be built leaves the sequential audit in place; it is never a
-/// new reason to refuse or retry recovery.
-fn classification_pool() -> Option<ThreadPool> {
-    super::build_lexical_rebuild_worker_pool().unwrap_or_else(|error| {
-        tracing::debug!(error = %format!("{error:#}"),
-            "lexical recovery classifies retained documents sequentially");
-        None
-    })
+/// snapshot, so the audit may spread it over a few threads, never more than
+/// a rebuild may use. A pool that cannot be built leaves the sequential audit
+/// in place; it is never a new reason to refuse or retry recovery.
+pub(super) fn classification_pool() -> Option<ThreadPool> {
+    let threads = super::responsiveness::effective_worker_count(
+        super::lexical_rebuild_worker_parallelism().min(MAX_CLASSIFICATION_THREADS),
+    );
+    if threads <= 1 {
+        return None;
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("cass-lexical-audit-{idx}"))
+        .build()
+        .inspect_err(|error| {
+            tracing::debug!(%error, "lexical recovery classifies retained documents sequentially");
+        })
+        .ok()
 }
 
 /// Classify one bounded batch on `pool`. The result keeps document order;

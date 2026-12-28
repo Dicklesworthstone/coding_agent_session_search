@@ -1825,6 +1825,22 @@ fn gh496_pooled_classification_keeps_sequential_order_and_refusal() {
     }
 }
 
+/// A large host must not lend the audit all its rebuild workers: each one woke
+/// for every conversation checked.
+#[test]
+#[serial_test::serial]
+fn hwkmt_audit_pool_stays_small_on_a_large_host() {
+    let _governor = set_env_var("CASS_RESPONSIVENESS_DISABLE", "1");
+    for (workers, threads) in [("1", None), ("4", Some(4)), ("8", Some(8)), ("56", Some(8))] {
+        let _workers = set_env_var("CASS_TANTIVY_REBUILD_WORKERS", workers);
+        assert_eq!(
+            lexical_resume::classification_pool().map(|pool| pool.current_num_threads()),
+            threads,
+            "{workers} rebuild workers"
+        );
+    }
+}
+
 fn gh496_audit_ms_summary(samples: &[f64]) -> serde_json::Value {
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
@@ -1907,12 +1923,9 @@ fn gh496_benchmark_retained_audit_layout(
         .count();
     let keeper = Arc::new(KeeperSnapshot::open(&index_path, CASS_SEMANTIC_SCHEMA).unwrap());
     let snapshot = || PublishedSnapshot::from_keeper(Arc::clone(&keeper)).unwrap();
-    let pooled = || build_lexical_rebuild_worker_pool().unwrap();
+    let pooled = lexical_resume::classification_pool;
     let pool_threads = pooled().map_or(1, |pool| pool.current_num_threads());
-    assert!(
-        pool_threads > 1,
-        "the A/B needs a multi-thread rebuild pool"
-    );
+    assert!(pool_threads > 1, "the A/B needs a multi-thread audit pool");
     let refs: Vec<_> = documents.iter().map(|document| document.as_ref()).collect();
     let mut audit_ms = [Vec::new(), Vec::new()];
     let mut classify_ms = [Vec::new(), Vec::new()];

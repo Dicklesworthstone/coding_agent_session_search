@@ -201,6 +201,12 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   it as refused. After the upgrade each refused session is parsed once more.
   A refused copy also no longer counts against the next session in the same
   run, which could be refused although its copy would have fitted.
+- **The check after a small write no longer wakes every core for each session.**
+  After an index run has stored something, cass compares the search index with
+  the archive if that is under 1 GiB. Since v0.12.0 it handed each session to
+  as many threads as the machine has cores to spare. It now uses at most 8: for
+  150 sessions on 64 cores, the check took 0.35 s of CPU time instead of 3.1 s,
+  and 0.18 s instead of 0.28 s to finish.
 
 ### Raw mirror
 
