@@ -89,8 +89,8 @@ use crate::connectors::{
 };
 use crate::connectors::{NormalizedConversation, NormalizedMessage, NormalizedSnippet};
 use crate::model::conversation_packet::{
-    CONVERSATION_PACKET_VERSION, ConversationPacket, ConversationPacketHashes,
-    ConversationPacketProvenance, ConversationPacketSinkProjections,
+    CONVERSATION_PACKET_VERSION, ConversationPacket, ConversationPacketProvenance,
+    ConversationPacketSinkProjections,
 };
 use crate::search::asset_state::{SearchMaintenanceJobKind, SearchMaintenanceMode};
 use crate::search::canonicalize::is_hard_message_noise;
@@ -724,7 +724,6 @@ struct LexicalRebuildConversationPacket {
     diagnostics: LexicalRebuildPacketDiagnostics,
     identity: LexicalRebuildPacketIdentity,
     provenance: LexicalRebuildPacketProvenance,
-    contract_hashes: ConversationPacketHashes,
     contract_projections: ConversationPacketSinkProjections,
     messages: crate::storage::sqlite::LexicalRebuildGroupedMessageRows,
     message_count: usize,
@@ -5144,7 +5143,6 @@ impl LexicalRebuildConversationPacket {
         let contract =
             lexical_rebuild_contract_from_grouped_messages(&conversation, &provenance, &messages);
         let ConversationPacket {
-            hashes: contract_hashes,
             projections: contract_projections,
             ..
         } = contract;
@@ -5154,7 +5152,6 @@ impl LexicalRebuildConversationPacket {
             last_message_id,
             provenance,
             provenance_mode,
-            contract_hashes,
             contract_projections,
         )
     }
@@ -5169,7 +5166,6 @@ impl LexicalRebuildConversationPacket {
         let contract =
             lexical_rebuild_contract_from_canonical_messages(&conversation, &provenance, messages);
         let ConversationPacket {
-            hashes: contract_hashes,
             projections: contract_projections,
             payload,
             ..
@@ -5198,7 +5194,6 @@ impl LexicalRebuildConversationPacket {
             last_message_id,
             provenance,
             provenance_mode,
-            contract_hashes,
             contract_projections,
         ))
     }
@@ -5209,7 +5204,6 @@ impl LexicalRebuildConversationPacket {
         last_message_id: Option<i64>,
         provenance: LexicalRebuildPacketProvenance,
         provenance_mode: LexicalRebuildPacketProvenanceMode,
-        contract_hashes: ConversationPacketHashes,
         contract_projections: ConversationPacketSinkProjections,
     ) -> Self {
         let message_count = messages.len();
@@ -5235,7 +5229,6 @@ impl LexicalRebuildConversationPacket {
                 ended_at: conversation.ended_at,
             },
             provenance,
-            contract_hashes,
             contract_projections,
             messages,
             message_count,
@@ -5314,7 +5307,6 @@ impl LexicalRebuildConversationPacket {
             .collect::<crate::storage::sqlite::LexicalRebuildGroupedMessageRows>();
         let message_count = contract.payload.messages.len();
         let message_bytes = contract.projections.lexical.total_content_bytes;
-        let contract_hashes = contract.hashes;
         let contract_projections = contract.projections;
         Self {
             diagnostics: LexicalRebuildPacketDiagnostics {
@@ -5337,7 +5329,6 @@ impl LexicalRebuildConversationPacket {
                 ended_at: conv.ended_at,
             },
             provenance,
-            contract_hashes,
             contract_projections,
             messages,
             message_count,

@@ -185,19 +185,18 @@ impl PacketEquivalenceAuditor {
         }
 
         let mut hash_differences = Vec::new();
-        let hashes_match = a.hashes.semantic_hash == b.hashes.semantic_hash
-            && a.hashes.message_hash == b.hashes.message_hash;
-        if !hashes_match && !tolerance.allow_redaction_drift {
-            if a.hashes.semantic_hash != b.hashes.semantic_hash {
+        let (a_hashes, b_hashes) = (a.hashes(), b.hashes());
+        if a_hashes != b_hashes && !tolerance.allow_redaction_drift {
+            if a_hashes.semantic_hash != b_hashes.semantic_hash {
                 hash_differences.push(PacketHashDifference::SemanticHash {
-                    a: a.hashes.semantic_hash.clone(),
-                    b: b.hashes.semantic_hash.clone(),
+                    a: a_hashes.semantic_hash.clone(),
+                    b: b_hashes.semantic_hash,
                 });
             }
-            if a.hashes.message_hash != b.hashes.message_hash {
+            if a_hashes.message_hash != b_hashes.message_hash {
                 hash_differences.push(PacketHashDifference::MessageHash {
-                    a: a.hashes.message_hash.clone(),
-                    b: b.hashes.message_hash.clone(),
+                    a: a_hashes.message_hash,
+                    b: b_hashes.message_hash,
                 });
             }
         }
@@ -207,7 +206,7 @@ impl PacketEquivalenceAuditor {
             && hash_differences.is_empty()
         {
             PacketEquivalenceOutcome::Match {
-                semantic_hash: a.hashes.semantic_hash.clone(),
+                semantic_hash: a_hashes.semantic_hash,
             }
         } else {
             PacketEquivalenceOutcome::Mismatch(PacketEquivalenceMismatch {
@@ -402,7 +401,7 @@ mod tests {
         let outcome = auditor.audit_pair(&raw, &canonical, &PacketEquivalenceTolerance::strict());
         assert!(outcome.is_match(), "expected match, got {outcome:?}");
         if let PacketEquivalenceOutcome::Match { semantic_hash } = outcome {
-            assert_eq!(semantic_hash, raw.hashes.semantic_hash);
+            assert_eq!(semantic_hash, raw.hashes().semantic_hash);
             assert_eq!(semantic_hash.len(), 64, "blake3 hex digest is 64 chars");
         }
     }

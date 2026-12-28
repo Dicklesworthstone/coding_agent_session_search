@@ -122,14 +122,9 @@ fn ownership_is_caller_authority_and_duplicate_state_is_source_local() -> Result
     let bob_packet = bob.conversation_packet();
     assert_eq!(alice_packet.payload.provenance.source_id, "alice-store");
     assert_eq!(bob_packet.payload.provenance.source_id, "bob-store");
-    assert_eq!(
-        alice_packet.hashes.message_hash,
-        bob_packet.hashes.message_hash
-    );
-    assert_ne!(
-        alice_packet.hashes.semantic_hash,
-        bob_packet.hashes.semantic_hash
-    );
+    let (alice_hashes, bob_hashes) = (alice_packet.hashes(), bob_packet.hashes());
+    assert_eq!(alice_hashes.message_hash, bob_hashes.message_hash);
+    assert_ne!(alice_hashes.semantic_hash, bob_hashes.semantic_hash);
     Ok(())
 }
 

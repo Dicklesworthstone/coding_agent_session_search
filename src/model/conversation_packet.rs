@@ -171,7 +171,6 @@ pub struct ConversationPacket {
     pub version: u32,
     pub diagnostics: ConversationPacketDiagnostics,
     pub payload: ConversationPacketPayload,
-    pub hashes: ConversationPacketHashes,
     pub projections: ConversationPacketSinkProjections,
 }
 
@@ -424,8 +423,17 @@ impl ConversationPacket {
 
     pub fn semantically_equivalent_to(&self, other: &Self) -> bool {
         self.version == other.version
-            && self.hashes == other.hashes
             && self.projections == other.projections
+            && self.hashes() == other.hashes()
+    }
+
+    /// Digests of the payload as it is now. They read the whole transcript
+    /// twice, so only a caller that compares packets pays for them: indexing,
+    /// lexical rebuilds and the completed-index audit build a packet for every
+    /// conversation and never look at them (hwkmt).
+    #[must_use]
+    pub fn hashes(&self) -> ConversationPacketHashes {
+        packet_hashes(&self.payload)
     }
 
     pub fn text_slab(&self) -> ConversationPacketTextSlab {
@@ -464,13 +472,11 @@ impl ConversationPacket {
         payload: ConversationPacketPayload,
         builder: ConversationPacketBuilder,
     ) -> Self {
-        let hashes = packet_hashes(&payload);
         let projections = packet_projections(&payload.messages);
         Self {
             version: CONVERSATION_PACKET_VERSION,
             diagnostics: ConversationPacketDiagnostics::current(builder),
             payload,
-            hashes,
             projections,
         }
     }
@@ -952,8 +958,9 @@ mod tests {
             ConversationPacketProvenance::local(),
         );
 
-        assert_ne!(original.hashes.semantic_hash, changed.hashes.semantic_hash);
-        assert_ne!(original.hashes.message_hash, changed.hashes.message_hash);
+        let (original, changed) = (original.hashes(), changed.hashes());
+        assert_ne!(original.semantic_hash, changed.semantic_hash);
+        assert_ne!(original.message_hash, changed.message_hash);
     }
 
     #[test]

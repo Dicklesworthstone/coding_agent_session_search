@@ -92,7 +92,8 @@ fn assert_decoded_equivalent(label: &str, left: &DecodedTranscript, right: &Deco
     let left_pkt = left.conversation_packet();
     let right_pkt = right.conversation_packet();
     assert_eq!(
-        left_pkt.hashes, right_pkt.hashes,
+        left_pkt.hashes(),
+        right_pkt.hashes(),
         "{label}: ConversationPacket hashes diverged"
     );
     assert_eq!(
