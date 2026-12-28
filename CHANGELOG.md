@@ -119,6 +119,15 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   still for two seconds when it was made. A run with nothing to index reads no
   such transcript, and a new or changed one is read three or four times. A
   transcript that is being written is still hashed at every step.
+- **A first or large index run no longer searches all running programs for
+  every session (#600).** Since v0.12.0 `cass index` looked through the open
+  files of every running program about four times for each Codex, Claude Code,
+  Pi and OMP session it read, to see whether something was still writing to it.
+  One look now serves all sessions for five seconds. In a test with 387 running
+  programs, six sessions needed 25 looks with v0.12.0 and two now. A first index
+  of 2,000 messages in 20 sessions took 10.7 seconds with v0.12.0 and takes 3.4
+  now; v0.11.0 took 3.3. The usage totals of OpenCode sessions are also counted
+  once for each batch of changes, no longer once for each changed message.
 - **A run that finds nothing new no longer reads the whole archive again.**
   Since v0.12.0 every `cass index` read all archived messages at the end, to
   certify the search index, because its own bookkeeping had changed the archive.
