@@ -437,6 +437,128 @@ fn antigravity_cli(root: &Path, data: &Path, source: &Path) -> assert_cmd::Comma
     command
 }
 
+/// Keep the default roots of every other connector out of a CLI run.
+fn write_antigravity_only_config(root: &Path) -> anyhow::Result<()> {
+    let config = coding_agent_search::sources::config::SourcesConfig {
+        sources: Vec::new(),
+        disabled_agents: get_connector_factories()
+            .into_iter()
+            .filter(|(name, _)| *name != "antigravity")
+            .map(|(name, _)| name.to_string())
+            .collect(),
+    };
+    let path = root.join("config/cass/sources.toml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, toml::to_string(&config)?)?;
+    Ok(())
+}
+
+/// GH #624: a step has no role, so every export except a verbatim copy held a
+/// title and no message. The file and the archive must also read the same.
+#[test]
+fn antigravity_exports_show_the_conversation_from_the_file_and_the_archive() -> anyhow::Result<()> {
+    const PROMPT: &str = "Search the codebase for the FLYWHEEL marker and summarize it.";
+    const REPLY: &str = "the associated magic number is 42.";
+    const NOTICE: &str = "Indexing complete.";
+    const RESULT: &str = "The FLYWHEEL marker lives here with magic number 42.";
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join(".gemini/antigravity-cli");
+    let transcript = dunce::canonicalize(write_transcript(&base, FIXTURE_UUID, "placeholder"))?;
+    let fixture = fixture_base()
+        .join("brain")
+        .join(FIXTURE_UUID)
+        .join(".system_generated/logs/transcript.jsonl");
+    fs::write(&transcript, fs::read(fixture)?)?;
+    fs::File::open(&transcript)?.set_modified(SystemTime::now() - Duration::from_secs(7200))?;
+    write_antigravity_only_config(temp.path())?;
+    let data = temp.path().join("archive");
+    let run = |args: &[&str]| -> anyhow::Result<String> {
+        let output = antigravity_cli(temp.path(), &data, &base)
+            .args(args)
+            .arg(&transcript)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        Ok(String::from_utf8(output)?)
+    };
+    let rendered = || -> anyhow::Result<Vec<String>> {
+        let mut exports = Vec::new();
+        for format in ["markdown", "text", "html"] {
+            let plain = run(&["export", "--format", format])?;
+            for (needle, shown) in [
+                (PROMPT, true),
+                (REPLY, true),
+                ("local time is", false),
+                ("Model Selection", false),
+                (NOTICE, false),
+                (RESULT, false),
+            ] {
+                assert_eq!(plain.contains(needle), shown, "{format} {needle}: {plain}");
+            }
+            let with_notices = run(&["export", "--format", format, "--include-system-reminders"])?;
+            assert!(with_notices.contains(NOTICE), "{format}: {with_notices}");
+            exports.extend([plain, with_notices]);
+        }
+        Ok(exports)
+    };
+    let from_file = rendered()?;
+    assert!(from_file[0].contains("*Started: 2026-06-11 20:14 UTC*"));
+
+    let tools = run(&["export", "--format", "markdown", "--include-tools"])?;
+    assert!(tools.contains(RESULT), "{tools}");
+    assert!(tools.contains("**Tool: grep_search**"), "{tools}");
+
+    let out = temp.path().join("html");
+    let out_dir = out.to_str().expect("UTF-8 temporary path");
+    run(&[
+        "export-html",
+        "--output-dir",
+        out_dir,
+        "--filename",
+        "session",
+        "--json",
+    ])?;
+    let page = fs::read_to_string(out.join("session.html"))?;
+    assert!(page.contains(PROMPT) && page.contains(REPLY) && !page.contains(NOTICE));
+
+    let turns = run(&["export", "--format", "json", "--messages-only"])?;
+    let turns: serde_json::Value = serde_json::from_str(&turns)?;
+    let turns: Vec<_> = turns["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .map(|turn| (turn["role"].as_str(), turn["source_index"].as_u64()))
+        .collect();
+    let assistant = Some("assistant");
+    assert_eq!(
+        turns,
+        [
+            (Some("user"), Some(0)),
+            (assistant, Some(3)),
+            (assistant, Some(6))
+        ]
+    );
+
+    let copied = run(&["export", "--format", "json"])?;
+    let copied: Vec<serde_json::Value> = serde_json::from_str(&copied)?;
+    let source = fs::read_to_string(&transcript)?;
+    let source: Result<Vec<serde_json::Value>, _> =
+        source.lines().map(serde_json::from_str).collect();
+    assert_eq!(copied, source?, "JSON stays a copy of the source records");
+
+    run(&["index", "--json", "--no-progress-events", "--watch-once"])?;
+    fs::rename(&transcript, temp.path().join("moved-away.jsonl"))?;
+    assert_eq!(
+        rendered()?,
+        from_file,
+        "the archive must read like the file"
+    );
+    Ok(())
+}
+
 fn antigravity_canonical_rows(data: &Path) -> anyhow::Result<Vec<(i64, i64, i64, String)>> {
     use coding_agent_search::franken_sync::compat::{ConnectionExt, RowExt};
     use coding_agent_search::storage::sqlite::FrankenStorage;
@@ -462,7 +584,6 @@ fn antigravity_canonical_rows(data: &Path) -> anyhow::Result<Vec<(i64, i64, i64,
 #[test]
 fn antigravity_cli_watch_once_primary_indexes_only_selected_history_and_appends_once()
 -> anyhow::Result<()> {
-    use coding_agent_search::sources::config::SourcesConfig;
     use std::io::Write;
 
     let temp = tempfile::tempdir()?;
@@ -477,17 +598,7 @@ fn antigravity_cli_watch_once_primary_indexes_only_selected_history_and_appends_
     let sibling = write_transcript(&base, "unselected", "unselectedsiblingmarker");
     let original_bytes = fs::read(&selected)?;
     let sibling_bytes = fs::read(&sibling)?;
-    let config = SourcesConfig {
-        sources: Vec::new(),
-        disabled_agents: get_connector_factories()
-            .into_iter()
-            .filter(|(name, _)| *name != "antigravity")
-            .map(|(name, _)| name.to_string())
-            .collect(),
-    };
-    let config_path = temp.path().join("config/cass/sources.toml");
-    fs::create_dir_all(config_path.parent().unwrap())?;
-    fs::write(config_path, toml::to_string(&config)?)?;
+    write_antigravity_only_config(temp.path())?;
     let data = temp.path().join("archive");
     let index = || {
         let output = antigravity_cli(temp.path(), &data, &base)

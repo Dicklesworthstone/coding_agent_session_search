@@ -122423,6 +122423,12 @@ fn run_export(
         });
     }
 
+    // JSON copies the source records. Every other export, and the
+    // messages-only view, reads a role from them.
+    if messages_only || format != ConvExportFormat::Json {
+        crate::connectors::antigravity::steps_to_export_records(&mut messages);
+    }
+
     let archived_title_context = indexed_view
         .as_ref()
         .map(|view| view.messages.as_slice())
@@ -123196,6 +123202,8 @@ fn run_export_html(
         emit_structured_error(&err);
         return Err(err);
     }
+
+    crate::connectors::antigravity::steps_to_export_records(&mut raw_messages);
 
     let archived_title_context = indexed_view
         .as_ref()
@@ -129101,6 +129109,12 @@ fn extract_message_timestamp(msg: &serde_json::Value) -> Option<i64> {
         .or_else(|| {
             msg.get("payload")
                 .and_then(|p| p.get("timestamp"))
+                .and_then(crate::connectors::parse_timestamp)
+        })
+        .or_else(|| {
+            crate::connectors::antigravity::is_step(msg)
+                .then(|| msg.get("created_at"))
+                .flatten()
                 .and_then(crate::connectors::parse_timestamp)
         })
 }

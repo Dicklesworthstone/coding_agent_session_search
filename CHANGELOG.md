@@ -305,6 +305,16 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 
 ### Command line and robot output
 
+- **An Antigravity session exports its messages (#624).** `cass export`,
+  `cass export-html` and the TUI export read an Antigravity transcript as
+  records without a role. Markdown, text and HTML then held a title and
+  nothing else, and `--messages-only` kept no message. Prompts, replies and,
+  with `--include-tools`, tool results are now written, with the session's
+  start time. Antigravity's own system notices follow
+  `--include-system-reminders`, also for a session exported from the archive,
+  which used to show them always. Plain `--format json` still copies the
+  source records.
+
 - **`cass index` says when it read no session.** After an interrupted run, the
   next one may only finish the search index of that run and leave new and
   changed sessions to the run after it. It reported plain success, even for

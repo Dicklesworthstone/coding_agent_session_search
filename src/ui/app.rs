@@ -23237,7 +23237,7 @@ fn load_local_export_raw_messages(
             .map_err(|err| format!("Failed to parse OpenCode session: {err}"));
     }
 
-    let (messages, session_start, _, skipped) =
+    let (mut messages, session_start, _, skipped) =
         crate::parse_followup_jsonl_messages_tolerant(session_path).map_err(|error| {
             if let Some(hint) = error.hint {
                 format!("{} ({hint})", error.message)
@@ -23246,12 +23246,28 @@ fn load_local_export_raw_messages(
             }
         })?;
     crate::trace_skipped_jsonl_lines(session_path, &skipped);
+    crate::connectors::antigravity::steps_to_export_records(&mut messages);
     Ok((messages, None, session_start))
 }
 
 #[cfg(test)]
 mod gh427_tui_export_loader_tests {
     use super::load_local_export_raw_messages;
+
+    #[test]
+    fn antigravity_steps_are_exported_as_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        std::fs::write(
+            &path,
+            "{\"step_index\":0,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"content\":\"done\",\"created_at\":\"2026-06-11T20:14:42Z\"}\n",
+        )
+        .unwrap();
+
+        let (messages, _, started) = load_local_export_raw_messages(&path).unwrap();
+        assert_eq!(crate::extract_role(&messages[0]), "assistant");
+        assert_eq!(started, Some(1_781_208_882_000));
+    }
 
     #[test]
     fn truncated_record_is_skipped_and_rest_is_exported() {

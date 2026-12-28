@@ -3999,7 +3999,8 @@ redaction policy; intentional raw-fidelity exports use the CLI option.
 By default, conversation exports omit injected system reminders and replace
 recognized injected skill messages with a marker such as `[Skill loaded: review]`.
 On `cass export` and `cass export-html`, use `--include-skills` for full skill
-content and `--include-system-reminders` for hook reminders and their metadata.
+content and `--include-system-reminders` for hook reminders and their metadata,
+and for the system notices in Antigravity sessions.
 A record containing both requires both flags. These options are independent of
 credential redaction.
 

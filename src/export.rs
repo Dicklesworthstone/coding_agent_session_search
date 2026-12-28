@@ -124,7 +124,9 @@ impl ExportInjections {
 
     fn excludes_raw(self, message: &Value) -> bool {
         (!self.include_skills || !self.include_system_reminders)
-            && self.excludes(&message.to_string())
+            && (self.excludes(&message.to_string())
+                || (!self.include_system_reminders
+                    && crate::connectors::antigravity::is_injected_notice(message)))
     }
 
     fn excludes_archived(self, message: &Message) -> bool {
