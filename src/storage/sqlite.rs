@@ -24025,6 +24025,106 @@ fn franken_check_source_canonical_identity(
     Ok(())
 }
 
+/// Does the stored row at this message's index show the same role, author,
+/// time and text? `None` when there is no such row.
+fn franken_stored_row_equals(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    message: &Message,
+) -> Result<Option<bool>> {
+    let equal: Option<i64> = tx
+        .query_row_map(
+            "SELECT CASE WHEN \
+             (CASE WHEN role = 'assistant' THEN 'agent' ELSE role END) IS ?3 \
+             AND author IS ?4 AND created_at IS ?5 AND content IS ?6 \
+             THEN 1 ELSE 0 END \
+             FROM messages INDEXED BY sqlite_autoindex_messages_1 \
+             WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
+            fparams![
+                conversation_id,
+                message.idx,
+                role_as_str(&message.role),
+                message.author.as_deref(),
+                message.created_at,
+                message.content.as_str()
+            ],
+            |row| row.get_typed(0),
+        )
+        .optional()?;
+    Ok(equal.map(|equal| equal != 0))
+}
+
+/// Which messages of a packet equal their stored row, from one ordered read.
+/// A session is checked whole on every append, so a query per message made one
+/// new message in a long session cost thousands of them.
+///
+/// `true` promises that [`franken_stored_row_equals`] would answer
+/// `Some(true)`. `false` promises nothing: that query still decides. Rows
+/// arrive one at a time and none is kept.
+fn franken_packet_rows_known_equal(
+    tx: &FrankenTransaction<'_>,
+    conversation_id: i64,
+    messages: &[Message],
+) -> Result<Vec<bool>> {
+    let mut equal = vec![false; messages.len()];
+    let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+        return Ok(equal);
+    };
+    if !messages.windows(2).all(|pair| pair[0].idx < pair[1].idx) {
+        return Ok(equal);
+    }
+    let mut next = 0;
+    let _: Vec<()> = tx.query_map_collect(
+        "SELECT idx, role, author, created_at, content \
+         FROM messages INDEXED BY sqlite_autoindex_messages_1 \
+         WHERE conversation_id = ?1 AND idx >= ?2 AND idx <= ?3 ORDER BY idx",
+        fparams![conversation_id, first.idx, last.idx],
+        |row| {
+            let [
+                SqliteValue::Integer(idx),
+                SqliteValue::Text(role),
+                author,
+                created_at,
+                SqliteValue::Text(content),
+            ] = row.values()
+            else {
+                return Ok(());
+            };
+            while messages.get(next).is_some_and(|message| message.idx < *idx) {
+                next += 1;
+            }
+            let Some(message) = messages.get(next).filter(|message| message.idx == *idx) else {
+                return Ok(());
+            };
+            // Text that is not valid UTF-8 has no checked form and stays
+            // undecided: its repaired form can equal text it does not hold.
+            let role = match role.as_str_checked() {
+                Some("assistant") => Some("agent"),
+                role => role,
+            };
+            let same_author = match (author, message.author.as_deref()) {
+                (SqliteValue::Null, None) => true,
+                (SqliteValue::Text(stored), Some(author)) => {
+                    stored.as_str_checked() == Some(author)
+                }
+                _ => false,
+            };
+            let same_time = match (created_at, message.created_at) {
+                (SqliteValue::Null, None) => true,
+                (SqliteValue::Integer(stored), Some(created_at)) => *stored == created_at,
+                _ => false,
+            };
+            equal[next] = same_author
+                && same_time
+                && role == Some(role_as_str(&message.role))
+                && content.as_str_checked() == Some(message.content.as_str());
+            next += 1;
+            Ok(())
+        },
+    )?;
+    Ok(equal)
+}
+
 /// A source receipt proves the parser's bytes, not that an older archive used
 /// the same message projection. Check actual canonical rows before any append
 /// or replay shortcut, including archives created before prefix receipts.
@@ -24033,8 +24133,8 @@ fn franken_check_source_canonical_identity(
 /// and supplied normalized, already-redacted messages. Do not re-read source
 /// text or compare against the unredacted parser digest here. A row that only
 /// shows an older redaction counts as equal while its replacement is approved.
-/// Each indexed equality query returns at most one integer; stored transcript
-/// bodies are never materialized into a second, unbounded in-memory collection.
+/// Stored transcript bodies are read one row at a time and never materialized
+/// into a second, unbounded in-memory collection.
 /// Identity has already been checked before the bounded metadata read. This
 /// planner is read-only; the write wrapper alone persists the protocol marker.
 fn franken_plan_source_prefix_overlap<'a>(
@@ -24106,27 +24206,13 @@ fn franken_plan_source_prefix_overlap<'a>(
     }
     let mut messages = Vec::new();
     let mut new_chars = 0_i64;
-    for message in &conv.messages {
-        let matches = tx
-            .query_row_map(
-                "SELECT CASE WHEN \
-                 (CASE WHEN role = 'assistant' THEN 'agent' ELSE role END) IS ?3 \
-                 AND author IS ?4 AND created_at IS ?5 AND content IS ?6 \
-                 THEN 1 ELSE 0 END \
-             FROM messages INDEXED BY sqlite_autoindex_messages_1 \
-             WHERE conversation_id = ?1 AND idx = ?2 LIMIT 1",
-                fparams![
-                    conversation_id,
-                    message.idx,
-                    role_as_str(&message.role),
-                    message.author.as_deref(),
-                    message.created_at,
-                    message.content.as_str()
-                ],
-                |row| row.get_typed::<i64>(0),
-            )
-            .optional()?;
-        if matches == Some(0) && !masked_rows::is_approved(tx, conversation_id, conv, message)? {
+    let known_equal = franken_packet_rows_known_equal(tx, conversation_id, &conv.messages)?;
+    for (message, known_equal) in conv.messages.iter().zip(known_equal) {
+        if known_equal {
+            continue;
+        }
+        let equal = franken_stored_row_equals(tx, conversation_id, message)?;
+        if equal == Some(false) && !masked_rows::is_approved(tx, conversation_id, conv, message)? {
             return Err(CodexCanonicalRefusal::new(
                 provider,
                 conv,
@@ -24135,7 +24221,7 @@ fn franken_plan_source_prefix_overlap<'a>(
             )
             .into());
         }
-        if matches.is_none() {
+        if equal.is_none() {
             messages.push(message);
             new_chars = new_chars.saturating_add(i64::try_from(message.content.len())?);
         }

@@ -825,6 +825,80 @@ fn codex_prefix_rejects_divergent_legacy_overlap_before_canonical_or_receipt_com
     Ok(())
 }
 
+/// The append check trusts the single read only for rows the query per message
+/// accepts too. Everything else must be left to that query.
+#[test]
+fn one_read_of_the_stored_rows_agrees_with_the_query_per_message() -> Result<()> {
+    let fixture = Fixture::new(12, false, true)?;
+    let mut stored = fixture.legacy(11);
+    stored.messages[1].role = MessageRole::Agent;
+    stored.messages[2].author = Some("someone".to_owned());
+    stored.messages[3].created_at = None;
+    stored.messages[4].content = "nul \0, \u{fffd} and ünïcode".to_owned();
+    stored.messages[5].content = "12".to_owned();
+    let id = fixture.seed(&stored)?;
+    let change = |sql: &str, idx: i64| {
+        fixture.storage.conn.execute_compat(
+            &format!("{sql} WHERE conversation_id = ?1 AND idx = ?2"),
+            fparams![id, idx],
+        )
+    };
+    // An old spelling of the role, a blob, bytes that are not UTF-8, a hole.
+    for (sql, idx) in [
+        ("UPDATE messages SET role = 'assistant'", 1),
+        ("UPDATE messages SET content = CAST(content AS BLOB)", 7),
+        ("UPDATE messages SET content = CAST(x'6162ff' AS TEXT)", 8),
+        ("DELETE FROM messages", 9),
+    ] {
+        assert_eq!(change(sql, idx)?, 1, "{sql}");
+    }
+    let mut packet = stored.messages.clone();
+    packet.push(fixture.conversation.messages[11].clone());
+    packet[8].content = "ab\u{fffd}".to_owned();
+    packet[10].content.push('!');
+
+    let mut tx = fixture.storage.conn.transaction()?;
+    let both = |messages: &[Message]| -> Result<(Vec<bool>, Vec<Option<bool>>)> {
+        let queried: Result<Vec<_>> = messages
+            .iter()
+            .map(|message| franken_stored_row_equals(&tx, id, message))
+            .collect();
+        Ok((
+            franken_packet_rows_known_equal(&tx, id, messages)?,
+            queried?,
+        ))
+    };
+    let (known, queried) = both(&packet)?;
+    let (same, differs) = (Some(true), Some(false));
+    assert_eq!(
+        queried,
+        [
+            same, same, same, same, same, same, same, differs, differs, None, differs, None
+        ]
+    );
+    let accepted: Vec<bool> = queried.iter().map(|equal| *equal == same).collect();
+    assert_eq!(known, accepted);
+    // A packet can be a later slice of its session.
+    assert_eq!(both(&packet[3..])?.0, accepted[3..]);
+
+    let mut other = packet[..7].to_vec();
+    other[0].author = Some("someone".to_owned());
+    other[1].role = MessageRole::User;
+    other[2].author = None;
+    other[3].created_at = Some(1);
+    other[4].content = other[4].content.replace('\0', "");
+    other[5].content = "12.0".to_owned();
+    other[6].created_at = None;
+    assert_eq!(both(&other)?, (vec![false; 7], vec![differs; 7]));
+
+    // Out of order, only the query can tell.
+    packet.reverse();
+    assert_eq!(both(&packet)?.0, [false; 12]);
+    assert_eq!(both(&[])?, (Vec::new(), Vec::new()));
+    tx.rollback()?;
+    Ok(())
+}
+
 #[test]
 fn codex_prefix_legacy_append_and_replay_use_exact_indices() -> Result<()> {
     for batched in [false, true] {

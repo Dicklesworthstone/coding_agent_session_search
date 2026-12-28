@@ -275,6 +275,11 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   first row. The conversation and cutoff filters are now applied by cass.
   Finding each conversation's token rows, and counting the conversations in
   each matched file, read a whole index every time; both now seek.
+- **A new message in a long session no longer costs a query per stored one.**
+  Before cass adds to a Claude Code, Codex, Pi or OMP session, it checks that
+  the stored messages still match the session file. Since v0.12.0 it looked
+  each of them up separately. It now reads them in one pass, one at a time, and
+  looks up only those that differ or are new.
 - **An edited message no longer costs a new embedding of everything (#622).**
   After a single stored message had been replaced, or a conversation had moved
   to another workspace, `cass models backfill` embedded the whole archive again.
