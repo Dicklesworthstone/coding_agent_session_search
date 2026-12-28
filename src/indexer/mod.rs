@@ -5484,9 +5484,13 @@ impl LexicalRebuildEquivalenceAccumulator {
             self.manifest_hasher
                 .update(&doc.created_at.unwrap_or(i64::MIN).to_le_bytes());
             lexical_rebuild_equivalence_update_opt_str(&mut self.manifest_hasher, doc.title);
+            // This one hash covers every byte of the content for both digests.
+            // Feeding the text itself to the manifest and to each probe it
+            // matches read a transcript up to six times (hwkmt).
+            let content_digest = blake3::hash(doc.content.as_bytes());
             self.manifest_hasher
                 .update(&(doc.content.len() as u64).to_le_bytes());
-            self.manifest_hasher.update(doc.content.as_bytes());
+            self.manifest_hasher.update(content_digest.as_bytes());
             lexical_rebuild_equivalence_update_opt_str(
                 &mut self.manifest_hasher,
                 Some(doc.source_id),
@@ -5521,7 +5525,7 @@ impl LexicalRebuildEquivalenceAccumulator {
                     hasher.update(&doc.msg_idx.to_le_bytes());
                     hasher.update(&doc.created_at.unwrap_or(i64::MIN).to_le_bytes());
                     hasher.update(&(doc.content.len() as u64).to_le_bytes());
-                    hasher.update(doc.content.as_bytes());
+                    hasher.update(content_digest.as_bytes());
                 }
             }
         }
@@ -75192,6 +75196,38 @@ c.close()
                 )
             })
             .collect()
+    }
+
+    /// Every byte of a message's text must reach both digests, also when an
+    /// edit keeps the length, the order and the probe hits (hwkmt).
+    #[test]
+    fn equivalence_evidence_changes_when_only_message_text_changes() {
+        let evidence = |packets: &[LexicalRebuildConversationPacket]| {
+            let mut accumulator = LexicalRebuildEquivalenceAccumulator::new();
+            for packet in packets {
+                accumulator.absorb_packet(packet);
+            }
+            accumulator.finalize()
+        };
+        let mut packets = equivalence_absorb_fixture_packets();
+        let before = evidence(&packets);
+
+        let message = packets
+            .iter_mut()
+            .flat_map(|packet| packet.messages.iter_mut())
+            .find(|message| message.content.len() > 8 * 1024)
+            .expect("the fixture has one long message");
+        assert_eq!(message.content.pop(), Some(' '));
+        message.content.push('.');
+        let after = evidence(&packets);
+
+        assert_ne!(after.manifest_fingerprint, before.manifest_fingerprint);
+        assert_ne!(after.golden_query_digest, before.golden_query_digest);
+        assert_eq!(after.document_count, before.document_count);
+        assert_eq!(
+            after.golden_query_hit_counts,
+            before.golden_query_hit_counts
+        );
     }
 
     #[test]
