@@ -24070,10 +24070,10 @@ fn franken_packet_rows_known_equal(
     let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
         return Ok(equal);
     };
-    if !messages.windows(2).all(|pair| pair[0].idx < pair[1].idx) {
+    if !messages.is_sorted_by(|earlier, later| earlier.idx < later.idx) {
         return Ok(equal);
     }
-    let mut next = 0;
+    let mut undecided = messages.iter().zip(&mut equal).peekable();
     let _: Vec<()> = tx.query_map_collect(
         "SELECT idx, role, author, created_at, content \
          FROM messages INDEXED BY sqlite_autoindex_messages_1 \
@@ -24090,10 +24090,12 @@ fn franken_packet_rows_known_equal(
             else {
                 return Ok(());
             };
-            while messages.get(next).is_some_and(|message| message.idx < *idx) {
-                next += 1;
-            }
-            let Some(message) = messages.get(next).filter(|message| message.idx == *idx) else {
+            while undecided
+                .next_if(|(message, _)| message.idx < *idx)
+                .is_some()
+            {}
+            let Some((message, equal)) = undecided.next_if(|(message, _)| message.idx == *idx)
+            else {
                 return Ok(());
             };
             // Text that is not valid UTF-8 has no checked form and stays
@@ -24114,11 +24116,10 @@ fn franken_packet_rows_known_equal(
                 (SqliteValue::Integer(stored), Some(created_at)) => *stored == created_at,
                 _ => false,
             };
-            equal[next] = same_author
+            *equal = same_author
                 && same_time
                 && role == Some(role_as_str(&message.role))
                 && content.as_str_checked() == Some(message.content.as_str());
-            next += 1;
             Ok(())
         },
     )?;
