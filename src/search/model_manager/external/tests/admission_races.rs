@@ -40,7 +40,10 @@ impl Endpoint {
             "CASS_EXTERNAL_EMBEDDING_URL" => Some(url.clone()),
             "CASS_EXTERNAL_EMBEDDING_MODEL" => Some("fixture".into()),
             "CASS_EXTERNAL_EMBEDDING_DIMENSION" => Some("384".into()),
-            "CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS" => Some("10000".into()),
+            // An armed mutation, up to a whole forget repair, runs inside one
+            // request. The longest deadline allowed keeps a loaded host from
+            // giving up halfway and reporting the unfinished repair instead.
+            "CASS_EXTERNAL_EMBEDDING_TIMEOUT_MS" => Some("120000".into()),
             _ => None,
         })?
         .context("explicit fixture consent")?;
