@@ -98,7 +98,7 @@ const CONTRACTS: &[DependencyContract] = &[
         // fsqlite resolves from crates.io at the exact version below.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.12",
+        expected_version: "0.5.1",
         // `async-api` exposes frankensqlite::AsyncConnection, which
         // src/search/query.rs uses (as SearchSqliteConnection) for the
         // no-hit alternate-agent suggestions without a full storage open.
@@ -116,10 +116,10 @@ const CONTRACTS: &[DependencyContract] = &[
         dep_key: "fsqlite-types",
         crate_package_name: "fsqlite-types",
         manifest_package_field: Some("fsqlite-types"),
-        // The 0.4.12 release publishes the entire family at one version.
+        // The 0.5.1 release publishes the entire family at one version.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.12",
+        expected_version: "0.5.1",
         expected_features: &[],
         expected_default_features: None,
         repo_rel: "../frankensqlite",
@@ -137,7 +137,7 @@ const CONTRACTS: &[DependencyContract] = &[
         // Match the production shared types from the published family.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.4.12",
+        expected_version: "0.5.1",
         expected_features: &[],
         expected_default_features: None,
         repo_rel: "../frankensqlite",
@@ -214,8 +214,8 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#570 reads Apache Maka desktop workspace sessions (maka).
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "d6de6c27f8e1bf1da249747e4aef4e10b066b97d",
-        expected_version: "0.3.10",
+        expected_rev: "3c61542bfdb13c8f2abd12818f7daf4bb15ec04c",
+        expected_version: "0.4.1",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.
         expected_features: &[
@@ -256,14 +256,14 @@ const CONTRACTS: &[DependencyContract] = &[
         manifest_package_field: None,
         // crates.io-only exact pin: every source (direct dep, frankensqlite
         // transitive, frankensearch transitive) resolves to a single published
-        // release. SQLite 0.4.x, FAD 0.3.0 and FrankenSearch 0.7.1 use
-        // asupersync 0.5.x native contexts; mixing the old runtime would
+        // release. SQLite 0.5.x, FAD 0.4.1 and FrankenSearch 0.8.0 use
+        // asupersync 0.6.x native contexts; mixing the old runtime would
         // split caller context, cancellation and capability identity.
         // Empty `expected_git` signals `validate_manifest_dependency_spec`
         // to skip git/rev checks.
         expected_git: "",
         expected_rev: "",
-        expected_version: "0.5.0",
+        expected_version: "0.6.2",
         expected_features: &["test-internals", "tls-native-roots"],
         expected_default_features: None,
         repo_rel: "../asupersync",
@@ -282,8 +282,8 @@ const CONTRACTS: &[DependencyContract] = &[
         // and explicit legacy_v9 adapter are not yet published. Preserve the
         // reviewed Git source, feature set and v9 CASS identity together.
         expected_git: "https://github.com/Dicklesworthstone/frankensearch",
-        expected_rev: "bc28e5e24edb1af4bb8e6ce0d83a6b40fa7c3c33",
-        expected_version: "0.7.1",
+        expected_rev: "b40b6d719c94cf390ff11bc0e1b9f9b3498ccd87",
+        expected_version: "0.8.0",
         // cass #308: the ort/ONNX `fastembed` stack was removed; semantic
         // embedding + reranking are now pure-Rust via frankensearch's `native`
         // feature, kept always-on here (no AVX/ONNX static-init hazard, so no
@@ -603,7 +603,7 @@ fn validate_path_dependency_contracts(
 
 fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_manifest: bool) {
     // The fsqlite engine family must resolve exclusively from crates.io at
-    // the uniform published 0.4.12 version, including the shared types.
+    // the uniform published 0.5.1 version, including the shared types.
     // One source per package remains load-bearing for read-only integrity.
     const EXPECTED_REGISTRY_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
@@ -672,7 +672,7 @@ fn validate_fsqlite_source_pin(manifest_dir: &Path, manifest: &Value, packaged_m
         if !(name == "fsqlite" || name.starts_with("fsqlite-")) {
             continue;
         }
-        let expected_version = "0.4.12";
+        let expected_version = "0.5.1";
         let version = package.get("version").and_then(Value::as_str).unwrap_or("");
         if !seen.insert(name) {
             violations.push(format!(

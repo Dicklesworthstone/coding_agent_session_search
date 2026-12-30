@@ -380,3 +380,54 @@ fn scan_extracts_role_from_speaker_or_nested_message() {
     assert_eq!(convs[0].messages[1].role, "assistant");
     assert_eq!(convs[0].messages[1].content, "Nested content");
 }
+
+// ============================================================================
+// Analytics — tool-call counting (FAD-main migration, bead 3bdvb)
+// ============================================================================
+
+/// FAD main's catch-all extraction arm counts a vibe assistant row's
+/// top-level `tool_calls` array (type "function" or omitted, non-empty
+/// `function.name`). The pinned 0.3.10 line had no vibe arm at all, so cass
+/// analytics showed zero calls for every vibe session.
+#[test]
+fn vibe_token_extraction_counts_native_tool_calls() {
+    use coding_agent_search::connectors::extract_tokens_for_agent;
+    use serde_json::json;
+
+    let row = json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "read_file", "arguments": "{\"path\":\"/tmp/x\"}"}},
+            {"id": "call_2",
+             "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}},
+            {"id": "call_3", "type": "custom",
+             "function": {"name": "not_counted", "arguments": "{}"}},
+            {"id": "call_4", "type": "function",
+             "function": {"name": "", "arguments": "{}"}}
+        ]
+    });
+    let usage = extract_tokens_for_agent("vibe", &row, "", "assistant");
+    assert_eq!(
+        usage.tool_call_count, 2,
+        "function-typed and untyped calls count"
+    );
+    assert!(usage.has_tool_calls);
+
+    // A tool-result row carries no calls of its own.
+    let result_row = json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "file contents"
+    });
+    let usage = extract_tokens_for_agent("vibe", &result_row, "file contents", "tool");
+    assert_eq!(usage.tool_call_count, 0);
+    assert!(!usage.has_tool_calls);
+
+    // The same arm covers the other slugs that showed zero calls.
+    for slug in ["hermes", "copilot_cli"] {
+        let usage = extract_tokens_for_agent(slug, &row, "", "assistant");
+        assert_eq!(usage.tool_call_count, 2, "{slug} shares the catch-all arm");
+    }
+}

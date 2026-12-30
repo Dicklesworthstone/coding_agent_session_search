@@ -37791,8 +37791,10 @@ fn refresh_watch_root_registrations<W: Watcher>(
             // a session it shows or hides may change only the catalog's WAL
             // (GH #591). Poll the catalog the reader would consult; the
             // ordinary root census still reads it. Mirrors are never read.
+            // FAD main keeps mcode_paths crate-private, so the lexical
+            // association is ported in cass's mcode module.
             if !root.origin.is_remote()
-                && let Some(database) = McodeConnector::database_for_root(&root.path)
+                && let Some(database) = crate::connectors::mcode::database_for_root(&root.path)
                 && database != root.path
             {
                 registration_roots.push((*kind, root.with_path(database)));

@@ -96,6 +96,11 @@
       "found": false
     },
     {
+      "name": "craft_agent",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "continue",
       "path": "(not detected)",
       "found": false
@@ -161,11 +166,6 @@
       "found": false
     },
     {
-      "name": "craft_agent",
-      "path": "(not detected)",
-      "found": false
-    },
-    {
       "name": "qwen",
       "path": "(not detected)",
       "found": false
@@ -186,6 +186,11 @@
       "found": false
     },
     {
+      "name": "dsh",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "grok_bot",
       "path": "(not detected)",
       "found": false
@@ -197,6 +202,11 @@
     },
     {
       "name": "maka",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
+      "name": "zcode",
       "path": "(not detected)",
       "found": false
     },
@@ -217,16 +227,6 @@
     },
     {
       "name": "shelley",
-      "path": "(not detected)",
-      "found": false
-    },
-    {
-      "name": "dsh",
-      "path": "(not detected)",
-      "found": false
-    },
-    {
-      "name": "zcode",
       "path": "(not detected)",
       "found": false
     }

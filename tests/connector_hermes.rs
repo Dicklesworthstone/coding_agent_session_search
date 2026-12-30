@@ -177,8 +177,13 @@ fn hermes_happy_path_preserves_session_and_message_fields() {
     assert!(conv.messages[0].content.contains("Hermes state.db"));
     assert_eq!(conv.messages[1].idx, 1);
     assert_eq!(conv.messages[1].role, "assistant");
-    // Assistant author is None at message level (model lives at session level).
-    assert_eq!(conv.messages[1].author, None);
+    // FAD main attributes the session model as the assistant message author
+    // (mirrored in extra["model"]); the previous pin left author None at
+    // message level with the model only at session level.
+    assert_eq!(
+        conv.messages[1].author.as_deref(),
+        Some("claude-3-5-sonnet")
+    );
     assert!(conv.messages[1].content.contains("SQLite"));
 }
 
@@ -730,10 +735,20 @@ fn assert_hermes_profile_upgrade(batched: bool) {
         "independent work conversation",
     );
     let data_dir = temp.path().join("cass-data");
-    let legacy = franken_agent_detection::HermesConnector::new()
+    let mut legacy = franken_agent_detection::HermesConnector::new()
         .scan(&explicit_context(&data_dir, &[&dev_db]))
-        .expect("read profile with the pre-upgrade parser");
+        .expect("read profile with the current parser");
     assert_eq!(legacy.len(), 1);
+    // FAD main now pre-qualifies a profile store's external_id as
+    // profile/{name}/{id}; the pre-upgrade parser emitted the bare session id,
+    // which is what legacy indexed rows hold. Simulate that legacy row
+    // explicitly from metadata instead of relying on the parser's old output.
+    assert_eq!(
+        legacy[0].external_id.as_deref(),
+        Some("profile/dev/shared-session"),
+        "FAD main qualifies profile external ids itself"
+    );
+    legacy[0].external_id = legacy[0].metadata["session_id"].as_str().map(str::to_owned);
     assert_eq!(legacy[0].external_id.as_deref(), Some("shared-session"));
 
     let archive = SqliteStorage::open(&temp.path().join("archive.db")).unwrap();

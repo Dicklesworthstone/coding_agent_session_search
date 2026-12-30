@@ -366,11 +366,13 @@ impl PiFamilyOwnership {
                 )
             })
             .context("unsupported Pi-family prefix provider")?;
-        // GH #621: one budget for admission, prefix capture and the pinned
-        // parser's whole-session read. Invalid configuration fails the scan
-        // before any source callback, as the Codex and Claude budgets do.
+        // GH #621: one budget for admission and prefix capture. The pinned
+        // parser no longer takes a session-read budget: FAD main bounds each
+        // read by the opened snapshot's length instead of a fixed cap, so
+        // sessions past 100 MiB index without any setter. Invalid
+        // configuration still fails the scan before any source callback, as
+        // the Codex and Claude budgets do.
         let limit = pi_family_source_read_budget()?;
-        franken_agent_detection::connectors::pi_wire::set_pi_family_source_byte_budget(limit);
         let should_scan_source = &mut hooks.should_scan_source;
         let on_source_complete = &mut hooks.on_source_complete;
         let consumer_failed = Cell::new(false);
