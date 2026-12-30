@@ -598,6 +598,75 @@ fn assigns_a_keyword(assignment: &str) -> bool {
         .is_some_and(|value| matches!(value.trim_start(), "readonly" | "undefined"))
 }
 
+/// Python's generic types, which annotate a name as `token: Optional[str]`.
+const ANNOTATION_TYPES: [&str; 21] = [
+    "Optional",
+    "Union",
+    "List",
+    "Dict",
+    "Set",
+    "FrozenSet",
+    "Tuple",
+    "Sequence",
+    "Mapping",
+    "Iterable",
+    "Iterator",
+    "Callable",
+    "Type",
+    "Literal",
+    "Annotated",
+    "list",
+    "dict",
+    "set",
+    "frozenset",
+    "tuple",
+    "type",
+];
+
+/// `sender_token : Optional[str]` gives the type of a parameter or field, not
+/// its value (GH #622). The unquoted value stops in front of the `]`, so masking
+/// it hid the name and the type and left the bracket.
+fn annotates_a_type(assignment: &str) -> bool {
+    let Some(separator) = assignment.find([':', '=']) else {
+        return false;
+    };
+    let Some(value) = assignment[separator..].strip_prefix(':') else {
+        return false;
+    };
+    let value = value.trim_start();
+    let value = value.strip_prefix("typing.").unwrap_or(value);
+    value.split_once('[').is_some_and(|(outer, inner)| {
+        ANNOTATION_TYPES.contains(&outer)
+            && inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '['))
+    })
+}
+
+/// In JSON-encoded text a name can follow an escape such as the `\n` of a line
+/// break. The escape's letter is no part of the name, and a mark from it on
+/// leaves `\[REDACTED]`, which is no escape (GH #622). The match starts behind
+/// the escape when the rest still names a credential, and at the backslash when
+/// it does not: `\token=...` can be a tab and `oken`, or a backslash in front of
+/// a token, so it stays hidden.
+fn past_an_escape(
+    pattern: &Regex,
+    input: &str,
+    found: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let before = &input[..found.start];
+    let backslashes = before.len() - before.trim_end_matches('\\').len();
+    if backslashes.is_multiple_of(2) || !input[found.start..].starts_with(['n', 'r', 't', 'b', 'f'])
+    {
+        return found;
+    }
+    let rest = found.start + 1;
+    match pattern.find(&input[rest..]) {
+        Some(again) if again.start() == 0 => rest..rest + again.end(),
+        _ => found.start - 1..found.end,
+    }
+}
+
 /// The assignments `pattern` finds. In `a filter for 'token =' misses it` the
 /// quote behind the `=` closes the one in front of the name, so no value opens
 /// there; the search goes on from that quote, as a secret may follow inside of
@@ -609,7 +678,7 @@ fn assignment_matches<'a>(
     let mut at = 0;
     std::iter::from_fn(move || {
         loop {
-            let found = pattern.find_at(input, at)?.range();
+            let found = past_an_escape(pattern, input, pattern.find_at(input, at)?.range());
             match value_closing_a_quote(input, &found) {
                 Some(value) => at = value,
                 None => {
@@ -924,7 +993,7 @@ fn visit_match_spans<'r>(
             }
             if *generic_assignment
                 && rules != MatchRules::Version012
-                && assigns_a_keyword(&input[start..end])
+                && (assigns_a_keyword(&input[start..end]) || annotates_a_type(&input[start..end]))
             {
                 continue;
             }
@@ -2369,11 +2438,59 @@ mod tests {
                 "after 'token =') x\n- an 'apostrophe' here",
                 "after '[REDACTED]apostrophe' here",
             ),
+            ("sender_token : Optional[str]", "[REDACTED]]"),
+            (r"a\nsender_token=hunter2hunter2", r"a\[REDACTED]"),
         ] {
             let mut projected = text.to_owned();
             project_v012_for_archive_proof(&mut projected);
             assert_eq!(projected, stored, "{text}");
         }
+    }
+
+    #[test]
+    fn gh622_python_type_annotations_name_no_value() {
+        for clean in [
+            "sender_token : Optional[str]\n    Token issued at registration.",
+            "def send_message(thread_id: Optional[str] = None, sender_token: Optional[str] = None) -> None:",
+            "auth_token: typing.Optional[str] = None",
+            "api_key: Dict[str, str]",
+            r#"{"doc":"Thread to reply in.\nsender_token : Optional[str]\n    Token issued at registration.\n"}"#,
+        ] {
+            assert_eq!(redact_content(clean), clean);
+        }
+        for (text, stored) in [
+            (r#"sender_token = "tok-made-up-1234567890abcdef""#, REDACTED),
+            ("sender_token : tok-made-up-1234567890abcdef", REDACTED),
+            // Only a generic type names a type, and only with its bracket.
+            ("sender_token : Optional_tok-1234567890", REDACTED),
+            ("password: Passw0rd[x]", "[REDACTED]]"),
+        ] {
+            assert_eq!(redact_content(text), stored, "{text}");
+        }
+    }
+
+    #[test]
+    fn gh622_a_credential_behind_an_escaped_line_break_keeps_the_escape() {
+        assert_eq!(
+            redact_content(r"Reply.\npassword=hunter2hunter2"),
+            r"Reply.\n[REDACTED]"
+        );
+        // A tab and `oken`, or a backslash and a token: hidden either way.
+        assert_eq!(redact_content(r"a\token=hunter2hunter2"), "a[REDACTED]");
+        // An escaped backslash ends with it: the `n` is text.
+        assert_eq!(
+            redact_content(r"a\\npassword=hunter2hunter2"),
+            r"a\\[REDACTED]"
+        );
+        let stored = redact_content(r#"{"doc":"Reply.\npassword=hunter2hunter2\nend"}"#);
+        assert!(
+            !stored.contains("hunter2") && !stored.contains(r"\["),
+            "{stored}"
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&stored).is_ok(),
+            "{stored}"
+        );
     }
 
     #[test]

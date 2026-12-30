@@ -166,6 +166,33 @@ pub(super) fn is_projection_of(stored: &str, source: &str) -> bool {
     if shown().any(|stored| appears_in(&compact(stored), &source_compact)) {
         return true;
     }
+    // A document inside a JSON string has its line breaks and tabs as escapes,
+    // and writing that document out compact drops them as well (GH #622).
+    let flat = |text: &str| -> String {
+        let mut flat = String::with_capacity(text.len());
+        let mut characters = text.chars();
+        while let Some(character) = characters.next() {
+            if character == '\\' {
+                match characters.next() {
+                    Some('n' | 'r' | 't') => {}
+                    Some(escaped) => {
+                        flat.push(character);
+                        if !escaped.is_whitespace() {
+                            flat.push(escaped);
+                        }
+                    }
+                    None => flat.push(character),
+                }
+            } else if !character.is_whitespace() {
+                flat.push(character);
+            }
+        }
+        flat
+    };
+    let source_flat = flat(source);
+    if shown().any(|stored| appears_in(&flat(stored), &source_flat)) {
+        return true;
+    }
     // Escapes and numbers can change as well. The last released policy can
     // be repeated exactly.
     let mut released = source.to_owned();
@@ -715,6 +742,10 @@ mod tests {
             r#"{"output":"     1\t{\n     2\t  \"note\": \"walrus\",\n     3\t  \"password\": \"pw9\"\n"}"#,
             "  12\t{\"password\":\n  13\t  \"pw9\",\n  14\t \"note\": 1",
             r#"{"note": "walrus", "body": "{\"password\": \"pw9\", \"pin\": 7}", "b": [1"#,
+            // A credential behind an escaped line break (GH #622).
+            r#"{"doc":"Reply.\npassword=hunter2hunter2\nend"}"#,
+            r#"{"output":"Args:\n    sender_token : Optional[str]\n    password=hunter2hunter2\n"}"#,
+            GH622_DOCUMENT_IN_A_STRING,
         ]
         .into_iter()
         .filter_map(|source| {
@@ -724,6 +755,75 @@ mod tests {
         })
         .collect();
         assert!(failing.is_empty(), "stored, source: {failing:#?}");
+    }
+
+    /// A Codex tool output holding an indented JSON document inside a JSON
+    /// string, beside text that a later build masks differently (GH #622).
+    const GH622_DOCUMENT_IN_A_STRING: &str = concat!(
+        "Output:\n",
+        r#"{"a":{"output":"{\n  \"hashed_secret\": \"0123456789abcdef0123456789abcdef01234567\",\n  \"line_number\": 12\n}\n"},"#,
+        r#""b":{"output":"Note: `\"password\": \"...\"` was not recognized, so it stayed.\n"}}"#,
+    );
+
+    /// GH #622: an earlier build wrote the document back on one line and hid
+    /// the rest of the note. Like spacing, the escaped line breaks and tabs it
+    /// dropped are no text of the row; a changed value or word still is.
+    #[test]
+    fn gh622_a_document_written_back_compact_inside_a_string_is_a_projection() {
+        let stored = concat!(
+            "Output:\n",
+            r#"{"a":{"output":"{\"hashed_secret\":\"[REDACTED]\",\"line_number\":12}"},"#,
+            r#""b":{"output":"Note: `\"password\": \"[REDACTED]\", so it stayed.\n"}}"#,
+        );
+        assert!(is_projection_of(stored, GH622_DOCUMENT_IN_A_STRING));
+        for changed in [
+            GH622_DOCUMENT_IN_A_STRING.replace("12", "13"),
+            GH622_DOCUMENT_IN_A_STRING.replace("stayed", "went"),
+        ] {
+            assert!(!is_projection_of(stored, &changed), "{changed}");
+        }
+        for (stored, source) in [
+            (r#"{"doc":"ab"}"#, r#"{"doc":"a\nc"}"#),
+            (r#"{"doc":"a\\b"}"#, r#"{"doc":"a\\nb"}"#),
+        ] {
+            assert!(!is_projection_of(stored, source), "{stored} from {source}");
+        }
+        assert!(is_projection_of(r#"{"doc":"ab"}"#, r#"{"doc":"a\n\tb"}"#));
+    }
+
+    /// GH #622: rows that earlier builds stored for a type annotation, or with
+    /// a mark that began on the letter of an escaped line break, are replaced
+    /// in place by a build that stores them differently. Changed text is not.
+    #[test]
+    fn gh622_annotation_and_escape_rows_of_earlier_builds_are_projections() {
+        for (stored, source) in [
+            (
+                "Parameters\n[REDACTED]]\n    Token issued at registration.\n",
+                "Parameters\nsender_token : Optional[str]\n    Token issued at registration.\n",
+            ),
+            (
+                r#"{"output":"Thread to reply in.\[REDACTED]]\n    Token issued at registration.\n"}"#,
+                r#"{"output":"Thread to reply in.\nsender_token : Optional[str]\n    Token issued at registration.\n"}"#,
+            ),
+            (
+                "def send(thread_id: Optional[str] = None, [REDACTED]] = None) -> None:",
+                "def send(thread_id: Optional[str] = None, sender_token: Optional[str] = None) -> None:",
+            ),
+            (
+                r#"{"doc":"Reply.\[REDACTED]\nend"}"#,
+                r#"{"doc":"Reply.\npassword=hunter2hunter2\nend"}"#,
+            ),
+        ] {
+            assert!(is_projection_of(stored, source), "{stored} from {source}");
+            let changed = source
+                .replace("Reply.", "Answer.")
+                .replace("issued", "made");
+            let changed = changed.replace("send(", "post(");
+            assert!(
+                !is_projection_of(stored, &changed),
+                "{stored} from {changed}"
+            );
+        }
     }
 
     #[test]

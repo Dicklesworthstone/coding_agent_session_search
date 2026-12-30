@@ -357,6 +357,23 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
 - **Words behind a credential in Markdown code stay (#622).** In
   `` `"password": "..."` was not recognized ``, the words after the code were
   hidden along with the value.
+- **A Python type annotation is not a credential (#622).** In
+  `sender_token : Optional[str]` the name and the type were hidden and a `]`
+  stayed behind (`[REDACTED]]`), in docstrings and in signatures. A value that
+  is a generic type such as `Optional[...]`, `Dict[...]` or `list[...]` now
+  stays. `password: Passw0rd[x]` is still hidden.
+- **A credential behind an escaped line break keeps the escape (#622).** In
+  JSON-encoded text a credential's name can follow an escape such as `\n`. The
+  mark began on the escape's letter and left `\[REDACTED]`, which is no JSON
+  escape. It now starts behind the escape when the rest still names a
+  credential, and at the backslash when it does not, so the stored text stays
+  valid JSON.
+- **A document an earlier build stored on one line is replaced in place
+  (#622).** A message holding a JSON document inside a JSON string, which an
+  earlier build had written back without its line breaks, made cass refuse its
+  session after a redaction policy change. Stored and current text are now
+  also compared with escaped line breaks and tabs dropped, so an edit that only
+  adds or removes those in such a message is not seen as a change.
 
 ### Installer
 
