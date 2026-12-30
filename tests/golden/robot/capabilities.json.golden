@@ -62,6 +62,7 @@
     "omp",
     "factory",
     "openclaw",
+    "craft_agent",
     "continue",
     "windsurf",
     "antigravity",
@@ -75,20 +76,19 @@
     "openhands",
     "copilot",
     "copilot_cli",
-    "craft_agent",
     "qwen",
     "grok",
     "devin",
     "alma",
+    "dsh",
     "grok_bot",
     "codebuff",
     "maka",
+    "zcode",
     "goose",
     "crush",
     "hermes",
-    "shelley",
-    "dsh",
-    "zcode"
+    "shelley"
   ],
   "global_flags": [
     {
