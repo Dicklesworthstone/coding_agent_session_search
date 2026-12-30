@@ -236,43 +236,68 @@ impl HermesConnector {
             // This reads every session, whatever its age. A newly discovered
             // profile can hold history older than CASS's global watermark, and
             // session start/end times do not advance on every WAL commit.
-            let read =
-                match franken_agent_detection::HermesConnector::read_store(&store.database, &known)
-                {
-                    Ok(read) => read,
-                    Err(error) => {
-                        // The other stores can still be read. This one is not
-                        // completed, so the next scan tries it again.
-                        tracing::warn!(
-                            database = %store.database.display(),
-                            "could not read a Hermes store: {error:#}"
-                        );
-                        continue;
-                    }
-                };
             // A conversation dropped below means this read did not cover the
             // store as observed; never certify it.
             let mut dropped = false;
             let mut conversations_emitted = 0_usize;
-            for mut conversation in read.conversations {
+            let mut delivery_failed = false;
+            let mut emit = |mut conversation: NormalizedConversation| -> Result<()> {
                 if exclusions.excludes(&conversation.source_path) {
                     dropped = true;
-                    continue;
+                    return Ok(());
                 }
                 conversation.metadata["profile"] =
                     serde_json::json!(store.profile.as_deref().unwrap_or("default"));
                 if store.profile.is_some()
-                    && let Some(session_id) = conversation.external_id.as_deref()
+                    && let Some(session_id) = conversation.metadata["session_id"]
+                        .as_str()
+                        .map(str::to_owned)
                 {
                     // CASS keys by (source, agent, external_id), not by path.
                     // A physical-store namespace also separates equal profile
-                    // names in separately configured homes. Keep the native ID
-                    // in metadata and in the logical database source handle.
+                    // names in separately configured homes. FAD main now
+                    // pre-qualifies external_id as profile/{name}/{id}, so the
+                    // raw session id comes from metadata, not external_id.
                     conversation.external_id =
-                        Some(qualified_profile_id(&store.physical_database, session_id));
+                        Some(qualified_profile_id(&store.physical_database, &session_id));
                 }
-                on_conversation(conversation)?;
+                if let Err(error) = on_conversation(conversation) {
+                    delivery_failed = true;
+                    return Err(error);
+                }
                 conversations_emitted += 1;
+                Ok(())
+            };
+            let read = match franken_agent_detection::HermesConnector::read_store(
+                &store.database,
+                &known,
+                &mut emit,
+            ) {
+                Ok(read) => read,
+                Err(error) => {
+                    // FAD main propagates a refused delivery out of read_store
+                    // (emit(conversation)?), so distinguish it from a store
+                    // read failure: a refused delivery must fail the scan, as
+                    // the pre-callback API did, while an unreadable store lets
+                    // the other stores proceed and is retried next scan.
+                    if delivery_failed {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        database = %store.database.display(),
+                        "could not read a Hermes store: {error:#}"
+                    );
+                    continue;
+                }
+            };
+            // A session that failed to parse keeps its digest out of `read`,
+            // so the next read retries it; the store was not fully covered.
+            if let Some(failure) = read.failure {
+                tracing::warn!(
+                    database = %store.database.display(),
+                    "hermes store read was partial: {failure:#}"
+                );
+                dropped = true;
             }
             tracing::info!(
                 database = %store.database.display(),
