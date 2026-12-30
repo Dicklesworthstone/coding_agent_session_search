@@ -293,6 +293,7 @@ fn is_codex_rollout_file(path: &Path) -> bool {
 
 // Connector re-export stubs — each module file re-exports from FAD.
 pub mod aider;
+pub mod alma;
 pub mod amp;
 pub mod antigravity;
 pub mod chatgpt;
@@ -315,6 +316,7 @@ pub mod goose;
 pub mod grok;
 pub mod hermes;
 pub mod kimi;
+pub mod maka;
 pub mod mcode;
 pub mod muse;
 pub mod omp;
@@ -324,7 +326,31 @@ pub mod openhands;
 pub mod pi_agent;
 pub mod qwen;
 pub mod vibe;
+pub mod windsurf;
 pub mod zcode;
+
+/// Whether `path` lies within the native store folder `store`, as spelled or
+/// once both resolve. The default macOS volume ignores case, so components
+/// compare without regard to ASCII case there. Reads no file contents.
+pub(crate) fn path_within_store(path: &Path, store: &Path) -> bool {
+    fn inside(path: &Path, store: &Path) -> bool {
+        let mut parts = path.components();
+        store.components().all(|want| {
+            parts.next().is_some_and(|part| {
+                if cfg!(target_os = "macos") {
+                    part.as_os_str().eq_ignore_ascii_case(want.as_os_str())
+                } else {
+                    part == want
+                }
+            })
+        })
+    }
+    inside(path, store)
+        || dunce::canonicalize(path).is_ok_and(|path| {
+            inside(&path, store)
+                || dunce::canonicalize(store).is_ok_and(|store| inside(&path, &store))
+        })
+}
 
 /// Constructor function used by the runtime connector registry.
 pub type ConnectorFactory = fn() -> Box<dyn Connector + Send>;
@@ -380,6 +406,10 @@ fn hermes_connector_factory() -> Box<dyn Connector + Send> {
     Box::new(hermes::HermesConnector::new())
 }
 
+fn maka_connector_factory() -> Box<dyn Connector + Send> {
+    Box::new(maka::MakaConnector::new())
+}
+
 /// Return connector factories with CASS-specific wrappers applied.
 ///
 /// Codex passes through CASS's enrichment wrapper so modern `function_call`
@@ -395,6 +425,7 @@ fn hermes_connector_factory() -> Box<dyn Connector + Send> {
 /// Antigravity admits explicitly selected primary transcript files without
 /// widening their scope beyond the owning conversation.
 /// Hermes discovers each named profile and qualifies its session identities.
+/// Maka scopes each session id by its workspace.
 #[must_use]
 pub fn get_connector_factories() -> Vec<(&'static str, ConnectorFactory)> {
     get_connector_registrations()
@@ -451,6 +482,7 @@ pub(crate) fn get_connector_registrations() -> Vec<source_dependencies::Connecto
                 "copilot" => ConnectorRegistration::new(name, copilot_connector_factory),
                 "antigravity" => ConnectorRegistration::new(name, antigravity_connector_factory),
                 "hermes" => ConnectorRegistration::new(name, hermes_connector_factory),
+                "maka" => ConnectorRegistration::new(name, maka_connector_factory),
                 _ => ConnectorRegistration::new(name, factory),
             };
             registration.factory = openclaw::with_wal_freshness(name, registration.factory);

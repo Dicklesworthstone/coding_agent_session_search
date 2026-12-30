@@ -208,13 +208,18 @@ const CONTRACTS: &[DependencyContract] = &[
         // GH#569 reads DeepSeek Harness session logs (dsh).
         // GH#571 reads Craft Agents workspace sessions (connectors).
         // GH#591 reads MiniMax Code v2 sessions (mcode).
+        // Windsurf Cascade hook transcripts and Download Trajectory exports (connectors).
+        // Bonsai desktop sessions: Pi durable SQLite stores, read with pi-durable (GH #549).
+        // GH#572 reads Alma desktop chat threads (alma).
+        // GH#570 reads Apache Maka desktop workspace sessions (maka).
         // Keep the source contract exact until a registry release carries them.
         expected_git: "https://github.com/Dicklesworthstone/franken_agent_detection",
-        expected_rev: "79869f3b40b4d03f56b6d015f3ccba0a26027216",
+        expected_rev: "d6de6c27f8e1bf1da249747e4aef4e10b066b97d",
         expected_version: "0.3.10",
         // Match the always-on SQLite transcript readers in Cargo.toml. Their
         // features are required even for --no-default-features CASS builds.
         expected_features: &[
+            "alma",
             "chatgpt",
             "codebuff",
             "codex-zstd",
@@ -227,6 +232,7 @@ const CONTRACTS: &[DependencyContract] = &[
             "goose",
             "grok-bot",
             "hermes",
+            "maka",
             "mcode",
             "openclaw-sqlite",
             "opencode",

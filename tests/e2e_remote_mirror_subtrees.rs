@@ -127,6 +127,10 @@ fn transcript(agent: &str, id: &str) -> Vec<u8> {
                    "payload": {"role": role, "content": content}}})
         } else if agent == "kimi" {
             json!({"type": "context.append_message", "message": {"role": role, "content": content}})
+        } else if agent == "windsurf" && role == "user" {
+            json!({"type": "user_input", "user_input": {"user_response": content}})
+        } else if agent == "windsurf" {
+            json!({"type": "planner_response", "planner_response": {"response": content}})
         } else {
             json!({"type": "message", "timestamp": time,
                    "message": {"role": role, "content": content}})
@@ -232,6 +236,12 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
             "~/.gemini/tmp",
             "project/chats/session-test.json",
             "gemini-subtree",
+        ),
+        (
+            "windsurf",
+            "~/.windsurf/transcripts",
+            "trajectory-remote.jsonl",
+            "trajectory-remote",
         ),
         (
             "cursor",
@@ -355,7 +365,7 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         assert_eq!(row.source, SOURCE_ID);
         assert_eq!(row.host.as_deref(), Some(HOST));
         assert!(!row.external_id.is_empty());
-        if matches!(agent, "clawdbot" | "kimi" | "kiro") {
+        if matches!(agent, "clawdbot" | "kimi" | "kiro" | "windsurf") {
             assert_eq!(row.external_id, fixture_id);
         }
         assert!(identities.insert((&row.agent, &row.external_id)));
@@ -390,6 +400,7 @@ fn exercise(test_name: &str, trailing_slash: bool, retain_basename: bool) {
         ("prime_agent", 1),
         ("vibe", 2),
         ("gemini", 1),
+        ("windsurf", 1),
         ("cursor", 3),
     ] {
         let marker = format!("{agent}subtreeprobe");

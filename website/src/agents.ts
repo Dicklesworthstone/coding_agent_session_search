@@ -1,5 +1,5 @@
 /**
- * The 38 connectors cass registers at runtime (src/connectors/mod.rs, from
+ * The 42 connectors cass registers at runtime (src/connectors/mod.rs, from
  * franken_agent_detection), with where each looks by default and what it reads.
  * Colors and glyphs follow the TUI (src/ui/app.rs legacy_agent_color and
  * src/ui/components/theme.rs agent_icon) where the TUI defines one.
@@ -28,6 +28,7 @@ export const agents: Agent[] = [
   { slug: "copilot_cli", name: "Copilot CLI", where: "~/.copilot/session-state", format: "JSONL", color: "#50aae6", glyph: "◑" },
   { slug: "pi_agent", name: "Pi-Agent", where: "~/.pi/agent/sessions", format: "Session JSONL or SQLite", color: "#ff8c00", glyph: "△" },
   { slug: "pi_durable", name: "Pi Durable", where: "~/.pi/agent/experimental", format: "SQLite stores", color: "#f59e42", glyph: "▵" },
+  { slug: "bonsai", name: "Bonsai", where: "<config dir>/Bonsai/config/agent/sessions", format: "Pi durable SQLite", color: "#6b8e23", glyph: "B" },
   { slug: "prime_agent", name: "Prime Agent", where: "~/.prime/agent/sessions", format: "Session JSONL", color: "#6366f1", glyph: "▹" },
   { slug: "omp", name: "Oh My Pi", where: "~/.omp/agent/sessions", format: "Session JSONL", color: "#f59e42", glyph: "◉" },
   { slug: "openclaw", name: "OpenClaw", where: "~/.openclaw/agents", format: "SQLite and JSONL", color: "#82bed2", glyph: "⬡" },
@@ -52,10 +53,13 @@ export const agents: Agent[] = [
   { slug: "craft_agent", name: "Craft Agents", where: "~/.craft-agent/workspaces", format: "Session JSONL", color: "#40c4d0", glyph: "◧" },
   { slug: "dsh", name: "DeepSeek Harness", where: "~/.dsh/sessions", format: "Session JSONL, plain or zstd", color: "#4d6bfe", glyph: "◎" },
   { slug: "mcode", name: "MiniMax Code", where: "~/.minimax/v2/sessions", format: "Session JSONL", color: "#e84878", glyph: "M" },
+  { slug: "windsurf", name: "Windsurf Cascade", where: "~/.windsurf/transcripts", format: "Hook transcript JSONL", color: "#00bed9", glyph: "W" },
+  { slug: "alma", name: "Alma", where: "~/Library/Application Support/alma", format: "SQLite", color: "#fabe96", glyph: "◬" },
+  { slug: "maka", name: "Apache Maka", where: "Maka/workspaces", format: "SQLite", color: "#a0e68c", glyph: "◩" },
   { slug: "zcode", name: "ZCode", where: "~/.zcode/cli/db/db.sqlite", format: "SQLite", color: "#78b4ff", glyph: "Z" },
 ];
 
-if (agents.length !== 38) throw new Error(`Expected 38 connectors, listed ${agents.length}`);
+if (agents.length !== 42) throw new Error(`Expected 42 connectors, listed ${agents.length}`);
 export const bySlug = new Map(agents.map((a) => [a.slug, a]));
 export const agent = (slug: string) => {
   const a = bySlug.get(slug);

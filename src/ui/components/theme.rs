@@ -482,6 +482,9 @@ impl ThemePalette {
             "dsh" => (PackedRgba::rgb(16, 20, 50), PackedRgba::rgb(77, 107, 254)), // Royal blue
             "craft_agent" => (PackedRgba::rgb(12, 36, 40), PackedRgba::rgb(64, 196, 208)), // Turquoise
             "mcode" => (PackedRgba::rgb(46, 14, 26), PackedRgba::rgb(232, 72, 120)),       // Rose
+            "alma" => (PackedRgba::rgb(44, 30, 24), PackedRgba::rgb(250, 190, 150)),       // Peach
+            "maka" => (PackedRgba::rgb(20, 38, 22), PackedRgba::rgb(160, 230, 140)), // Light green
+            "windsurf" => (PackedRgba::rgb(6, 32, 38), PackedRgba::rgb(0, 190, 217)), // Cyan
             _ => (colors::BG_DEEP, colors::ACCENT_PRIMARY),
         };
 
@@ -525,6 +528,9 @@ impl ThemePalette {
             "dsh" => "◎",
             "craft_agent" => "◧",
             "mcode" => "M",
+            "alma" => "◬",
+            "maka" => "◩",
+            "windsurf" => "W",
             _ => "•",
         }
     }
@@ -1675,6 +1681,9 @@ mod tests {
         "dsh",
         "craft_agent",
         "mcode",
+        "alma",
+        "maka",
+        "windsurf",
     ];
 
     #[test]

@@ -226,6 +226,7 @@ const MAX_VISIBLE_PANES: usize = 6;
 /// search-backed candidates are currently available.
 const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "aider",
+    "alma",
     "amp",
     "chatgpt",
     "claude_code",
@@ -243,6 +244,7 @@ const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "gemini",
     "goose",
     "kimi",
+    "maka",
     "mcode",
     "opencode",
     "openclaw",
@@ -251,6 +253,7 @@ const INPUT_AUTOCOMPLETE_AGENT_HINTS: &[&str] = &[
     "prime_agent",
     "qwen",
     "vibe",
+    "windsurf",
     "zcode",
 ];
 const PANEL_RATIO_MIN: f64 = 0.25;
@@ -3115,6 +3118,9 @@ fn legacy_agent_color(agent: &str) -> ftui::PackedRgba {
         "dsh" => ftui::PackedRgba::rgb(77, 107, 254),  // royal blue
         "craft_agent" => ftui::PackedRgba::rgb(64, 196, 208), // turquoise
         "mcode" => ftui::PackedRgba::rgb(232, 72, 120), // rose
+        "alma" => ftui::PackedRgba::rgb(250, 190, 150), // peach
+        "maka" => ftui::PackedRgba::rgb(160, 230, 140), // light green
+        "windsurf" => ftui::PackedRgba::rgb(0, 190, 217), // cyan
         _ => ftui::PackedRgba::rgb(169, 169, 169),     // gray fallback
     }
 }

@@ -336,13 +336,35 @@ fn a_durable_store_is_not_raw_mirrored() {
 }
 
 #[test]
+fn a_durable_store_at_schema_version_2_is_indexed() {
+    // GH #549: version 2 only tightens the tasks.status constraint, so the
+    // conversation tables read exactly as in version 1.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    write_store(&default_store_path(&home), 2);
+
+    let (diagnostics, summary) = index_full(&home, &data);
+    assert_eq!(diagnostics, Vec::<Value>::new(), "a readable v2 store");
+    assert_eq!(summary["indexed"], 1, "{summary}");
+    assert_eq!(pi_durable_conversations(&home, &data), 2);
+    let lead = hits(&home, &data, "piduraleleadanswer");
+    assert!(
+        lead.iter()
+            .any(|(_, content)| content.contains("piduraleleadanswer")),
+        "{lead:?}"
+    );
+}
+
+#[test]
 fn a_durable_store_with_an_unsupported_schema_version_is_reported_not_indexed() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let data = tmp.path().join("data");
     fs::create_dir_all(&data).unwrap();
     let store = default_store_path(&home);
-    write_store(&store, 2);
+    write_store(&store, 4);
     let before = fs::read(&store).unwrap();
 
     let (diagnostics, summary) = index_full(&home, &data);
@@ -358,7 +380,7 @@ fn a_durable_store_with_an_unsupported_schema_version_is_reported_not_indexed() 
     );
     let detail = diagnostic["detail"].as_str().unwrap_or_default();
     assert!(
-        detail.starts_with("unsupported_version: ") && detail.contains("durable schema version 2"),
+        detail.starts_with("unsupported_version: ") && detail.contains("durable schema version 4"),
         "{diagnostic}"
     );
     assert_eq!(summary["skipped"], 1, "{summary}");

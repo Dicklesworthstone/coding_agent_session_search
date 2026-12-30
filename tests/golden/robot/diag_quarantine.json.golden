@@ -101,7 +101,17 @@
       "found": false
     },
     {
+      "name": "windsurf",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "antigravity",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
+      "name": "bonsai",
       "path": "(not detected)",
       "found": false
     },
@@ -171,12 +181,22 @@
       "found": false
     },
     {
+      "name": "alma",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
       "name": "grok_bot",
       "path": "(not detected)",
       "found": false
     },
     {
       "name": "codebuff",
+      "path": "(not detected)",
+      "found": false
+    },
+    {
+      "name": "maka",
       "path": "(not detected)",
       "found": false
     },

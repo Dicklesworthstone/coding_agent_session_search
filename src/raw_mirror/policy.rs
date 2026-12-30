@@ -988,9 +988,9 @@ fn capture_with_prefix(
             input.source_path.display()
         );
     }
-    if crate::raw_mirror::zcode_source_is_sensitive(input.source_path)? {
+    if let Some(store) = crate::raw_mirror::sensitive_container_source(input.source_path)? {
         anyhow::bail!(
-            "disabled_sensitive_container: ZCode database and store files cannot be raw-mirrored"
+            "disabled_sensitive_container: {store} database and store files cannot be raw-mirrored"
         );
     }
     let root = ensure_raw_mirror_root(input.data_dir)?;

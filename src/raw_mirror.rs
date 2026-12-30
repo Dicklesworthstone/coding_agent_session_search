@@ -61,20 +61,61 @@ pub fn capture_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// These stores mix conversations with settings, credentials or internal
-/// prompts. Every raw capture and repair path must reject the whole container.
+/// These stores mix conversations with settings, credentials, internal
+/// prompts or capability grants. Every raw capture and repair path must
+/// reject the whole container.
 pub(crate) fn is_sensitive_container_provider(provider: &str) -> bool {
-    matches!(provider, "shelley" | "grok_bot" | "pi_durable" | "zcode")
+    matches!(
+        provider,
+        "shelley" | "grok_bot" | "pi_durable" | "bonsai" | "zcode" | "alma" | "maka"
+    )
 }
 
 /// The provider label is not a sufficient privacy boundary: explicit source
-/// roots can reach another reader's pre-parse fallback. Check the physical
-/// store's ZCode marker too, including future schemas and database sidecars.
-/// Any unreadable SQLite identity fails closed instead of copying unknown data.
-pub(crate) fn zcode_source_is_sensitive(path: &std::path::Path) -> anyhow::Result<bool> {
-    if crate::connectors::zcode::owns_path(path) {
-        return Ok(true);
+/// roots can reach another reader's pre-parse fallback. Name the sensitive
+/// store a candidate physically belongs to, by its native folder or by its
+/// database's own marker, including future schemas and database sidecars:
+/// ZCode, Alma (GH #572) or Maka (GH #570). Any unreadable SQLite identity
+/// fails closed instead of copying unknown data.
+pub(crate) fn sensitive_container_source(
+    path: &std::path::Path,
+) -> anyhow::Result<Option<&'static str>> {
+    if let Some(store) = sensitive_store_folder(path) {
+        return Ok(Some(store));
     }
+    let Some(database) = sqlite_database_for(path)? else {
+        return Ok(None);
+    };
+    if franken_agent_detection::connectors::zcode::is_zcode_container(&database)? {
+        return Ok(Some("ZCode"));
+    }
+    // These two resolve sidecars and aliases of the given path themselves.
+    if crate::connectors::alma::is_alma_container(path)? {
+        return Ok(Some("Alma"));
+    }
+    if crate::connectors::maka::is_maka_container(path)? {
+        return Ok(Some("Maka"));
+    }
+    Ok(None)
+}
+
+/// The sensitive store whose native folder holds `path`, found without
+/// reading any file contents.
+pub(crate) fn sensitive_store_folder(path: &std::path::Path) -> Option<&'static str> {
+    if crate::connectors::zcode::owns_path(path) {
+        Some("ZCode")
+    } else if crate::connectors::alma::owns_path(path) {
+        Some("Alma")
+    } else if crate::connectors::maka::owns_path(path) {
+        Some("Maka")
+    } else {
+        None
+    }
+}
+
+/// The SQLite database that `path` is, or belongs to as a sidecar, when the
+/// database's header says it is one.
+fn sqlite_database_for(path: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
     let database = if let Some(name) = path.file_name()
         && let Some(suffix) = ["-wal", "-shm", "-journal"]
             .into_iter()
@@ -96,15 +137,12 @@ pub(crate) fn zcode_source_is_sensitive(path: &std::path::Path) -> anyhow::Resul
         "raw-mirror source owner is not a regular file"
     );
     if metadata.len() < 16 {
-        return Ok(false);
+        return Ok(None);
     }
     let mut file = store::open_stable_source_file(&database, &metadata)?;
     let mut header = [0; 16];
     std::io::Read::read_exact(&mut file, &mut header)?;
-    if &header != b"SQLite format 3\0" {
-        return Ok(false);
-    }
-    franken_agent_detection::connectors::zcode::is_zcode_container(&database)
+    Ok((&header == b"SQLite format 3\0").then_some(database))
 }
 
 // GH #522: small chunks bound the changing tail of append-oriented transcripts.
@@ -189,9 +227,9 @@ pub(crate) fn capture_codex_prefix(
     // Physical ownership remains authoritative even when a caller labels a
     // sensitive store as a transcript. Check before making another copy of its bytes.
     let result = (|| {
-        if zcode_source_is_sensitive(input.source_path)? {
+        if let Some(store) = sensitive_container_source(input.source_path)? {
             anyhow::bail!(
-                "disabled_sensitive_container: ZCode database and store files cannot be raw-mirrored"
+                "disabled_sensitive_container: {store} database and store files cannot be raw-mirrored"
             );
         }
         store::policy::capture_codex_prefix(

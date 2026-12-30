@@ -78,14 +78,15 @@ use crate::connector_ingest_diagnostics::{
 };
 use crate::connectors::{
     Connector, DiscoveredSourceFile, ScanContext, ScanRoot, aider::AiderConnector,
-    amp::AmpConnector, antigravity::AntigravityConnector, chatgpt::ChatGptConnector,
-    claude_code::ClaudeCodeConnector, clawdbot::ClawdbotConnector, cline::ClineConnector,
-    codex::CodexConnector, copilot::CopilotConnector, copilot_cli::CopilotCliConnector,
-    craft_agent::CraftAgentConnector, cursor::CursorConnector, dsh::DshConnector,
-    factory::FactoryConnector, gemini::GeminiConnector, grok::GrokConnector, kimi::KimiConnector,
-    mcode::McodeConnector, muse::MuseConnector, omp::OmpConnector, openclaw::OpenClawConnector,
-    opencode::OpenCodeConnector, pi_agent::PiAgentConnector, qwen::QwenConnector,
-    vibe::VibeConnector, zcode::ZCodeConnector,
+    alma::AlmaConnector, amp::AmpConnector, antigravity::AntigravityConnector,
+    chatgpt::ChatGptConnector, claude_code::ClaudeCodeConnector, clawdbot::ClawdbotConnector,
+    cline::ClineConnector, codex::CodexConnector, copilot::CopilotConnector,
+    copilot_cli::CopilotCliConnector, craft_agent::CraftAgentConnector, cursor::CursorConnector,
+    dsh::DshConnector, factory::FactoryConnector, gemini::GeminiConnector, grok::GrokConnector,
+    kimi::KimiConnector, maka::MakaConnector, mcode::McodeConnector, muse::MuseConnector,
+    omp::OmpConnector, openclaw::OpenClawConnector, opencode::OpenCodeConnector,
+    pi_agent::PiAgentConnector, qwen::QwenConnector, vibe::VibeConnector,
+    windsurf::WindsurfConnector, zcode::ZCodeConnector,
 };
 use crate::connectors::{NormalizedConversation, NormalizedMessage, NormalizedSnippet};
 use crate::model::conversation_packet::{
@@ -321,9 +322,13 @@ fn should_skip_excluded_source(source_path: &Path) -> bool {
 /// may admit conversations from that store, including relocated stores.
 /// GH #591: MiniMax Code transcripts are Pi-agent records that other readers
 /// can claim the same way, so only its reader admits them.
+/// GH #572, #570: Alma's and Maka's folders also hold their apps' desktop
+/// state, so only their own readers admit sources from them.
 fn should_skip_foreign_store_source(provider: &str, source_path: &Path) -> bool {
     (provider != "zcode" && crate::connectors::zcode::owns_path(source_path))
         || (provider != "mcode" && crate::connectors::mcode::owns_path(source_path))
+        || (provider != "alma" && crate::connectors::alma::owns_path(source_path))
+        || (provider != "maka" && crate::connectors::maka::owns_path(source_path))
 }
 
 /// GH #573: within one connector's scan, a local session source has one
@@ -12413,7 +12418,11 @@ fn can_skip_absent_explicit_watch_once_index_run(opts: &IndexOptions) -> bool {
                 .any(|(kind, _, _, _)| {
                     matches!(
                         kind,
-                        ConnectorKind::OpenClaw | ConnectorKind::OpenCode | ConnectorKind::ZCode
+                        ConnectorKind::OpenClaw
+                            | ConnectorKind::OpenCode
+                            | ConnectorKind::ZCode
+                            | ConnectorKind::Alma
+                            | ConnectorKind::Maka
                     )
                 })
         });
@@ -19994,6 +20003,7 @@ pub(crate) fn mirrored_root_owners(root: &ScanRoot) -> Option<&'static [&'static
             ".gemini" => Some(&["gemini", "antigravity"][..]),
             "antigravity" | "antigravity-cli" => Some(&["antigravity"][..]),
             ".vibe" => Some(&["vibe"][..]),
+            ".windsurf" => Some(&["windsurf"][..]),
             ".continue" => Some(&["continue"][..]),
             ".craft-agent" => Some(&["craft_agent"][..]),
             ".dsh" => Some(&["dsh"][..]),
@@ -20026,15 +20036,37 @@ fn configured_local_store_scan_path(connector: &str, root: &ScanRoot) -> Option<
 /// Whether `connector` scans `root`; see [`mirrored_root_owners`]. ZCode's
 /// local store also holds rollout logs and credentials, so only its schema-
 /// aware reader may inspect an explicitly configured root within that store.
-/// A root within a MiniMax Code data folder is likewise its reader's alone.
+/// A root within a MiniMax Code data folder is likewise its reader's alone,
+/// and so is a root within Alma's or Maka's own folder. Shelley reads a file
+/// root as its configured database and reports one it cannot open as a failed
+/// scan, while a configured source may name any file (a Cascade trajectory
+/// export, notes), so Shelley is offered a file only when it is a SQLite
+/// database.
 fn mirrored_root_may_hold(connector: &str, root: &ScanRoot) -> bool {
+    if connector == "shelley" && root.path.is_file() && !begins_with_sqlite_header(&root.path) {
+        return false;
+    }
     if root.origin.kind == SourceKind::Local && crate::connectors::zcode::owns_path(&root.path) {
         return connector == "zcode";
     }
     if root.origin.kind == SourceKind::Local && crate::connectors::mcode::owns_path(&root.path) {
         return connector == "mcode";
     }
+    if root.origin.kind == SourceKind::Local && crate::connectors::alma::owns_path(&root.path) {
+        return connector == "alma";
+    }
+    if root.origin.kind == SourceKind::Local && crate::connectors::maka::owns_path(&root.path) {
+        return connector == "maka";
+    }
     mirrored_root_owners(root).is_none_or(|owners| owners.contains(&connector))
+}
+
+/// Whether `path` starts with the 16-byte header every SQLite database file has.
+fn begins_with_sqlite_header(path: &Path) -> bool {
+    let mut header = [0_u8; 16];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| &header == b"SQLite format 3\0")
 }
 
 fn explicit_scan_root_since_ts(
@@ -36311,6 +36343,7 @@ impl ConnectorKind {
             "claude" => Some(Self::Claude),
             "clawdbot" => Some(Self::Clawdbot),
             "vibe" => Some(Self::Vibe),
+            "windsurf" => Some(Self::Windsurf),
             "amp" => Some(Self::Amp),
             "opencode" => Some(Self::OpenCode),
             "aider" => Some(Self::Aider),
@@ -36340,8 +36373,11 @@ impl ConnectorKind {
             "hermes" => Some(Self::Hermes),
             "codebuff" => Some(Self::Codebuff),
             "pi_durable" => Some(Self::PiDurable),
+            "bonsai" => Some(Self::Bonsai),
             "continue" => Some(Self::Continue),
             "zcode" => Some(Self::ZCode),
+            "alma" => Some(Self::Alma),
+            "maka" => Some(Self::Maka),
             _ => None,
         }
     }
@@ -36375,6 +36411,7 @@ impl ConnectorKind {
             Self::Claude => "claude",
             Self::Clawdbot => "clawdbot",
             Self::Vibe => "vibe",
+            Self::Windsurf => "windsurf",
             Self::Amp => "amp",
             Self::OpenCode => "opencode",
             Self::Aider => "aider",
@@ -36404,8 +36441,11 @@ impl ConnectorKind {
             Self::Hermes => "hermes",
             Self::Codebuff => "codebuff",
             Self::PiDurable => "pi_durable",
+            Self::Bonsai => "bonsai",
             Self::Continue => "continue",
             Self::ZCode => "zcode",
+            Self::Alma => "alma",
+            Self::Maka => "maka",
         }
     }
 
@@ -36423,6 +36463,7 @@ impl ConnectorKind {
             Self::Claude => Box::new(ClaudeCodeConnector::new()),
             Self::Clawdbot => Box::new(ClawdbotConnector::new()),
             Self::Vibe => Box::new(VibeConnector::new()),
+            Self::Windsurf => Box::new(WindsurfConnector::new()),
             Self::Amp => Box::new(AmpConnector::new()),
             Self::OpenCode => Box::new(OpenCodeConnector::new()),
             Self::Aider => Box::new(AiderConnector::new()),
@@ -36452,8 +36493,11 @@ impl ConnectorKind {
             Self::Hermes => Box::new(crate::connectors::hermes::HermesConnector::new()),
             Self::Codebuff => Box::new(crate::connectors::codebuff::CodebuffConnector::new()),
             Self::PiDurable => Box::new(franken_agent_detection::PiDurableConnector::new()),
+            Self::Bonsai => Box::new(franken_agent_detection::BonsaiConnector::new()),
             Self::Continue => Box::new(crate::connectors::continue_dev::ContinueConnector::new()),
             Self::ZCode => Box::new(ZCodeConnector::new()),
+            Self::Alma => Box::new(AlmaConnector::new()),
+            Self::Maka => Box::new(MakaConnector::new()),
         }
     }
 }
@@ -37223,6 +37267,14 @@ fn is_database_watch_path(kind: ConnectorKind, path: &Path) -> bool {
             && path
                 .file_name()
                 .is_some_and(|name| name == "runtime-state.sqlite"))
+        || (kind == ConnectorKind::Alma
+            && path
+                .file_name()
+                .is_some_and(|name| name == "chat_threads.db"))
+        || (kind == ConnectorKind::Maka
+            && path
+                .file_name()
+                .is_some_and(|name| name == "runtime.sqlite"))
 }
 
 /// Watch rollback-journal commits as well as WAL commits. Keep the archive's
@@ -37744,6 +37796,26 @@ fn refresh_watch_root_registrations<W: Watcher>(
                 && database != root.path
             {
                 registration_roots.push((*kind, root.with_path(database)));
+            }
+            continue;
+        }
+        if matches!(kind, ConnectorKind::Alma | ConnectorKind::Maka) {
+            // Both apps keep their database open while they run, so a commit
+            // may change only its WAL (GH #572, #570). Poll each database the
+            // reader would select. Neither reader reads mirrors or remotes.
+            if !root.origin.is_remote() && root.mirrored_source_path.is_none() {
+                let databases = if *kind == ConnectorKind::Alma {
+                    crate::connectors::alma::database_for_root(&root.path)
+                        .into_iter()
+                        .collect()
+                } else {
+                    crate::connectors::maka::databases_for_root(&root.path)
+                };
+                for database in databases {
+                    if database != root.path && database.is_file() {
+                        registration_roots.push((*kind, root.with_path(database)));
+                    }
+                }
             }
             continue;
         }
@@ -38981,6 +39053,135 @@ mod watch_registration_tests {
                 &mut mirror_watcher,
                 &mirrored,
                 &mut mirror_registered,
+                None
+            )
+            .unwrap()
+            .database_roots
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn gh572_alma_database_joins_polling_and_owns_its_sidecars() {
+        let temp = TempDir::new().unwrap();
+        let store = temp.path().join("alma");
+        fs::create_dir_all(&store).unwrap();
+        let database = store.join("chat_threads.db");
+        fs::write(&database, b"SQLite format 3\0").unwrap();
+        let [wal, _shm, _journal] = database_watch_sidecar_paths(&database);
+        fs::write(&wal, b"wal").unwrap();
+        let settings = store.join("settings.json");
+        fs::write(&settings, b"{}").unwrap();
+
+        // The default root is the database itself. A folder root polls the
+        // same database, and the folder keeps its recursive native watch.
+        for root in [database.clone(), store.clone()] {
+            let roots = vec![(ConnectorKind::Alma, ScanRoot::local(root.clone()))];
+            let mut watcher = recommended_watcher(|_| {}).unwrap();
+            let mut registered = BTreeMap::new();
+            let refreshed =
+                refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None)
+                    .unwrap();
+            assert_eq!(
+                refreshed.database_roots,
+                BTreeSet::from([database.clone()]),
+                "{}",
+                root.display()
+            );
+        }
+
+        // Commits through the database or its WAL are the Alma reader's; the
+        // app's other files beside it are not chats.
+        let roots = vec![(ConnectorKind::Alma, ScanRoot::local(database.clone()))];
+        for event in [database.clone(), wal.clone()] {
+            let classified = classify_paths(vec![event.clone()], &roots, false);
+            assert_eq!(classified.len(), 1, "{}", event.display());
+            assert_eq!(classified[0].0, ConnectorKind::Alma);
+            assert_eq!(classified[0].1.path, database);
+        }
+        assert!(classify_paths(vec![settings], &roots, false).is_empty());
+
+        // A mirrored copy is never read, so nothing in it is polled.
+        let mirrored = vec![(
+            ConnectorKind::Alma,
+            ScanRoot::remote(
+                store.clone(),
+                Origin::remote("laptop"),
+                Some(Platform::Macos),
+            )
+            .with_mirrored_source_path("~/Library/Application Support/alma"),
+        )];
+        let mut mirror_watcher = recommended_watcher(|_| {}).unwrap();
+        let mut mirror_registered = BTreeMap::new();
+        assert!(
+            refresh_watch_root_registrations(
+                &mut mirror_watcher,
+                &mirrored,
+                &mut mirror_registered,
+                None
+            )
+            .unwrap()
+            .database_roots
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn gh570_maka_workspace_databases_join_polling_when_they_arrive() {
+        let temp = TempDir::new().unwrap();
+        let list = temp.path().join("Maka").join("workspaces");
+        let first = list.join("one").join("runtime.sqlite");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, b"SQLite format 3\0").unwrap();
+        let roots = vec![(ConnectorKind::Maka, ScanRoot::local(list.clone()))];
+        let mut watcher = recommended_watcher(|_| {}).unwrap();
+        let mut registered = BTreeMap::new();
+        let before =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert_eq!(before.database_roots, BTreeSet::from([first.clone()]));
+        assert!(registered[&dunce::canonicalize(&list).unwrap()].recursive);
+
+        // A workspace created later joins at the next refresh.
+        let second = list.join("two").join("runtime.sqlite");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&second, b"SQLite format 3\0").unwrap();
+        let after =
+            refresh_watch_root_registrations(&mut watcher, &roots, &mut registered, None).unwrap();
+        assert_eq!(
+            after.database_roots,
+            BTreeSet::from([first.clone(), second.clone()])
+        );
+        assert!(after.reconcile.contains(&second));
+        assert_eq!(
+            registered.len(),
+            1,
+            "the workspaces folder retains recursive native coverage"
+        );
+
+        // A WAL commit in a workspace is the Maka reader's.
+        let [wal, _shm, _journal] = database_watch_sidecar_paths(&second);
+        fs::write(&wal, b"wal").unwrap();
+        let classified = classify_paths(vec![wal], &roots, false);
+        assert_eq!(classified.len(), 1);
+        assert_eq!(classified[0].0, ConnectorKind::Maka);
+        assert_eq!(classified[0].1.path, list);
+
+        // A remote root is never read, so nothing in it is polled.
+        let remote = vec![(
+            ConnectorKind::Maka,
+            ScanRoot::remote(
+                list.clone(),
+                Origin::remote("laptop"),
+                Some(Platform::Linux),
+            ),
+        )];
+        let mut remote_watcher = recommended_watcher(|_| {}).unwrap();
+        let mut remote_registered = BTreeMap::new();
+        assert!(
+            refresh_watch_root_registrations(
+                &mut remote_watcher,
+                &remote,
+                &mut remote_registered,
                 None
             )
             .unwrap()
@@ -42873,6 +43074,18 @@ enum ConnectorKind {
     Continue,
     #[serde(rename = "zc", alias = "ZCode")]
     ZCode,
+    /// Alma desktop chat threads (GH #572).
+    #[serde(rename = "al", alias = "Alma")]
+    Alma,
+    /// Apache Maka desktop workspace sessions (GH #570).
+    #[serde(rename = "mk", alias = "Maka")]
+    Maka,
+    /// Windsurf Cascade hook transcripts and selected Download Trajectory exports.
+    #[serde(rename = "ws", alias = "Windsurf")]
+    Windsurf,
+    /// Bonsai desktop sessions, stored as Pi durable SQLite databases (GH #549).
+    #[serde(rename = "bo", alias = "Bonsai")]
+    Bonsai,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -87624,7 +87837,7 @@ c.close()
             )
             .with_mirrored_source_path(path)
         };
-        let cases: [(&str, &[&str]); 30] = [
+        let cases: [(&str, &[&str]); 32] = [
             ("~/.clawdbot/sessions", &["clawdbot"]),
             ("~/.kimi/sessions", &["kimi"]),
             ("~/.kimi-code/sessions", &["kimi"]),
@@ -87661,6 +87874,8 @@ c.close()
             ("/home/u/.minimax/v2/sessions/2026/12/04", &["mcode"]),
             ("~/.zcode/cli/db/db.sqlite", &["zcode"]),
             (r"C:\Users\u\.zcode\cli\db", &["zcode"]),
+            ("~/.windsurf/transcripts", &["windsurf"]),
+            (r"C:\Users\u\.windsurf\transcripts\t1.jsonl", &["windsurf"]),
         ];
         for (path, owners) in cases {
             let root = remote(path);
@@ -87675,6 +87890,7 @@ c.close()
                 "openclaw",
                 "zcode",
                 "mcode",
+                "windsurf",
             ] {
                 assert_eq!(
                     mirrored_root_may_hold(connector, &root),
@@ -87713,6 +87929,41 @@ c.close()
             assert_eq!(mirrored_root_owners(&root), None, "{root:?}");
             assert!(mirrored_root_may_hold("claude", &root));
             assert!(mirrored_root_may_hold("factory", &root));
+        }
+    }
+
+    #[test]
+    fn mirrored_roots_offer_shelley_a_named_file_only_when_it_is_a_sqlite_database() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let export = dir.path().join("Fix the timeout.md");
+        fs::write(&export, "# Cascade Chat Conversation\n").unwrap();
+        let notes = dir.path().join("notes.txt");
+        fs::write(&notes, "SQLite format 3").unwrap();
+        let database = dir.path().join("history.anything");
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.resize(4096, 0);
+        fs::write(&database, bytes).unwrap();
+        let remote_export = ScanRoot::remote(
+            export.clone(),
+            Origin::remote_with_host("laptop", "user@laptop"),
+            None,
+        );
+        for root in [
+            ScanRoot::local(export.clone()),
+            ScanRoot::local(notes.clone()),
+            remote_export,
+        ] {
+            assert!(!mirrored_root_may_hold("shelley", &root), "{root:?}");
+            assert!(mirrored_root_may_hold("windsurf", &root), "{root:?}");
+        }
+        // A database under any name, a folder, and a path that does not
+        // exist yet are still Shelley's to inspect and report on.
+        for root in [
+            ScanRoot::local(database),
+            ScanRoot::local(dir.path().to_path_buf()),
+            ScanRoot::local(dir.path().join("missing.db")),
+        ] {
+            assert!(mirrored_root_may_hold("shelley", &root), "{root:?}");
         }
     }
 

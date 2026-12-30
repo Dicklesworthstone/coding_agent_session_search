@@ -9,8 +9,10 @@ enum Selection {
 }
 
 fn classify(agent: &str, path: &str) -> Selection {
-    if matches!(agent, "grok_bot" | "grok-bot" | "zcode" | "mcode")
-        || path.chars().any(char::is_control)
+    if matches!(
+        agent,
+        "grok_bot" | "grok-bot" | "zcode" | "mcode" | "alma" | "maka"
+    ) || path.chars().any(char::is_control)
     {
         return Selection::Skip;
     }
@@ -22,10 +24,15 @@ fn classify(agent: &str, path: &str) -> Selection {
     if parts.contains(&"..")
         || parts.contains(&".zcode")
         || parts.contains(&".minimax")
-        || parts.windows(2).any(|p| p == [".config", "muse"])
         || parts
-            .windows(3)
-            .any(|p| p == ["library", "application support", "grok bot"])
+            .windows(2)
+            .any(|p| p == [".config", "muse"] || p == [".config", "maka"])
+        || parts.windows(3).any(|p| {
+            p == ["library", "application support", "grok bot"]
+                || p == ["library", "application support", "alma"]
+                || p == ["library", "application support", "maka"]
+                || p == ["appdata", "roaming", "maka"]
+        })
     {
         return Selection::Skip;
     }
@@ -37,6 +44,9 @@ fn classify(agent: &str, path: &str) -> Selection {
             ] => &["sessions"],
             [.., ".kiro"] => &["sessions/cli"],
             [.., ".vibe"] => &["logs/session"],
+            // Windsurf keeps extensions and settings beside its transcripts.
+            [.., ".windsurf"] => &["transcripts"],
+            [.., ".config", "windsurf"] => return Selection::Skip,
             // Installation hints with no session layout in the Factory connector.
             [.., ".factory-droid"] | [.., ".config", "factory-droid"] => return Selection::Skip,
             [.., ".codex"] => &["sessions", "archived_sessions"],
@@ -183,8 +193,22 @@ mod tests {
             "~/.minimax",
             "/home/me/.minimax/v2/sessions",
             "~/Library/Application Support/Grok Bot/db",
+            "~/Library/Application Support/alma",
+            "/Users/me/Library/Application Support/alma/chat_threads.db",
+            "~/Library/Application Support/Maka/workspaces",
+            "/home/me/.config/maka/workspaces/w/runtime.sqlite",
+            r"C:\Users\me\AppData\Roaming\Maka\workspaces",
         ] {
             assert!(!remote_probe_source_allowed("unknown", path), "{path}");
+        }
+        // Neither desktop store is ever copied from a remote host, whatever
+        // folder its probe reports (GH #572, #570).
+        for agent in ["alma", "maka"] {
+            assert!(
+                !remote_probe_source_allowed(agent, "/srv/history"),
+                "{agent}"
+            );
+            assert!(collect_probe_dirs(vec![(agent, vec!["/srv/history".into()])]).is_empty());
         }
         for path in [
             "~/.grok/sessions",
@@ -193,6 +217,8 @@ mod tests {
             "~/.gemini/antigravity/brain",
             "~/.local/share/amp/threads",
             "~/.config/Code/User/globalStorage/sourcegraph.amp",
+            "~/Library/Application Support/alma-notes",
+            "~/projects/maka",
         ] {
             assert!(remote_probe_source_allowed("unknown", path), "{path}");
         }
@@ -229,6 +255,7 @@ mod tests {
             ("~/.factory", "sessions", "auth.json"),
             ("~/.dsh", "sessions", ".credentials.yaml"),
             ("~/.vibe", "logs/session", "logs/debug"),
+            ("~/.windsurf", "transcripts", "extensions"),
         ] {
             let selected = format!("{root}/{child}");
             assert_eq!(
@@ -261,6 +288,14 @@ mod tests {
                 &format!("{path}/auth.json")
             ));
         }
+        // Windsurf's configuration folder holds no Cascade transcripts.
+        assert!(
+            collect_probe_dirs(vec![("windsurf", vec!["~/.config/windsurf".into()])]).is_empty()
+        );
+        assert!(!remote_probe_source_allowed(
+            "windsurf",
+            "~/.config/windsurf"
+        ));
         assert!(!remote_probe_source_allowed("vibe", "~/.vibe/logs"));
         assert!(remote_probe_source_allowed(
             "vibe",

@@ -4331,7 +4331,15 @@ mod tests {
         let bytes = br#"{"schemaVersion":1,"value":{"entries":[{"kind":"secret-request","content":"excluded-secret"}]}}"#;
         fs::write(&source, bytes).unwrap();
         let modified = fs::metadata(&source).unwrap().modified().unwrap();
-        for provider in ["grok_bot", "shelley", "pi_durable", "zcode"] {
+        for provider in [
+            "grok_bot",
+            "shelley",
+            "pi_durable",
+            "bonsai",
+            "zcode",
+            "alma",
+            "maka",
+        ] {
             for source_path in [&source, &temp.path().join("missing.blob")] {
                 let result = capture_source_file(RawMirrorCaptureInput {
                     data_dir: &data_dir,
@@ -4498,6 +4506,80 @@ mod tests {
             assert!(!data_dir.exists());
         }
         assert_eq!(fs::read(&source)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn gh572_gh570_alma_and_maka_databases_refuse_capture_under_any_provider() -> Result<()> {
+        use crate::franken_sync::Connection;
+
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("archive");
+        let write = |path: &Path, schema: &str| -> Result<Vec<u8>> {
+            let connection = Connection::open(path.to_string_lossy().as_ref())?;
+            connection.execute_batch(&format!("PRAGMA journal_mode=DELETE; {schema}"))?;
+            drop(connection);
+            Ok(fs::read(path)?)
+        };
+        // Renamed copies outside the apps' own folders: only the session
+        // tables identify the stores, whatever else they hold.
+        for (store, schema) in [
+            (
+                "Alma",
+                "CREATE TABLE chat_threads (id TEXT PRIMARY KEY);
+                 CREATE TABLE chat_messages (id TEXT PRIMARY KEY, thread_id TEXT);
+                 CREATE TABLE settings (value TEXT);
+                 INSERT INTO settings VALUES ('provider-key-must-not-be-mirrored');",
+            ),
+            (
+                "Maka",
+                "CREATE TABLE session_metadata (id TEXT PRIMARY KEY);
+                 CREATE TABLE session_messages (id TEXT PRIMARY KEY);
+                 CREATE TABLE capability_grants (value TEXT);
+                 INSERT INTO capability_grants VALUES ('grant-must-not-be-mirrored');",
+            ),
+        ] {
+            let source = temp.path().join(format!("{store}-copy"));
+            let bytes = write(&source, schema)?;
+            for provider in ["opencode", "claude", "unknown"] {
+                let error = crate::raw_mirror::capture_source_file(RawMirrorCaptureInput {
+                    data_dir: &data_dir,
+                    provider,
+                    source_id: "local",
+                    origin_kind: "local",
+                    origin_host: None,
+                    source_path: &source,
+                    db_links: &[],
+                })
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.starts_with(&format!("disabled_sensitive_container: {store} database")),
+                    "another connector's pre-parse fallback must not copy {store}: {error}"
+                );
+                assert!(!data_dir.exists());
+            }
+            assert_eq!(fs::read(&source)?, bytes);
+        }
+
+        // Control: an ordinary SQLite store with neither pair of tables is
+        // still captured under its own provider.
+        let ordinary = temp.path().join("opencode.db");
+        write(
+            &ordinary,
+            "CREATE TABLE session (id TEXT PRIMARY KEY);
+             CREATE TABLE chat_threads (id TEXT PRIMARY KEY);",
+        )?;
+        crate::raw_mirror::capture_source_file(RawMirrorCaptureInput {
+            data_dir: &data_dir,
+            provider: "opencode",
+            source_id: "local",
+            origin_kind: "local",
+            origin_host: None,
+            source_path: &ordinary,
+            db_links: &[],
+        })
+        .expect("an ordinary SQLite store is captured");
         Ok(())
     }
 

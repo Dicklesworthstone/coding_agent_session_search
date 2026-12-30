@@ -782,7 +782,8 @@ impl ConnectorIngestRun {
         sources: &[DiscoveredSourceFile],
         defer_jsonl: bool,
     ) -> Self {
-        let durable_stores = if provider == "pi_durable" {
+        // Bonsai keeps Pi durable stores in its own layout (GH #549).
+        let durable_stores = if matches!(provider, "pi_durable" | "bonsai") {
             sources
                 .iter()
                 .filter(|source| {
@@ -1098,7 +1099,7 @@ impl ConnectorIngestRun {
     }
 
     fn inspect_unproductive_durable_stores(&mut self) {
-        let connector = franken_agent_detection::PiDurableConnector::new();
+        let bonsai = self.provider == "bonsai";
         for root in std::mem::take(&mut self.durable_stores) {
             let unproductive = self
                 .sources
@@ -1108,7 +1109,12 @@ impl ConnectorIngestRun {
                 continue;
             }
             let ctx = ScanContext::with_roots(self.scan_data_dir.clone(), vec![root], None);
-            for found in connector.store_diagnostics(&ctx) {
+            let found = if bonsai {
+                franken_agent_detection::BonsaiConnector::new().store_diagnostics(&ctx)
+            } else {
+                franken_agent_detection::PiDurableConnector::new().store_diagnostics(&ctx)
+            };
+            for found in found {
                 let kind = match found.code {
                     "unsupported_version"
                     | "sqlite_support_not_compiled"

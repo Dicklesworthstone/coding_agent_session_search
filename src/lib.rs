@@ -31287,6 +31287,7 @@ fn print_robot_docs(topic: RobotTopic, wrap: WrapConfig) -> CliResult<()> {
             "  DSH_HOME=<path>                          DeepSeek Harness home (default ~/.dsh); only its sessions directory is read".to_string(),
             "  MINIMAX_DATA_DIR=<path>                  MiniMax Code data folder (default ~/.minimax); transcripts under v2/sessions are read".to_string(),
             "  MAVIS_DATA_DIR=<path>                    older name for MINIMAX_DATA_DIR, used when that is unset".to_string(),
+            "  CASS_ALMA_INCLUDE_CRON=1                 index Alma's scheduled threads and deliveries, which are skipped by default".to_string(),
             "  CASS_QUILL_QUERY_FUEL_BUDGET=<N>         deterministic per-query work ceiling for Quill lexical queries (default 10000000)".to_string(),
             "  CASS_REDACT_MEMO_CAPACITY=<N>            per-worker redaction memo cache entry cap during batched persist (default 4096)".to_string(),
             "  CASS_REDACT_SECRETS=0|1                  legacy redaction toggle (default 1; CASS_INDEX_REDACTION takes precedence)".to_string(),
@@ -58099,6 +58100,8 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
                 "shelley" => "Shelley stores credentials and application settings alongside conversations. Raw mirror capture and linking are disabled; index the original local database directly with CASS_SHELLEY_DB or a local source path.",
                 "grok_bot" => "Grok Bot replicas mix chat with secret and approval payloads. Raw mirror capture and linking are disabled; index the original local replica directly with CASS_GROK_BOT_DATA_ROOT.",
                 "zcode" => "ZCode databases mix conversations with local settings and runtime prompt snapshots. Raw mirror capture and linking are disabled; index the original database with ZCODE_SESSION_DB_PATH or a local source path.",
+                "alma" => "Alma keeps provider credentials in the same database as its chats. Raw mirror capture and linking are disabled; index the original database (default ~/Library/Application Support/alma/chat_threads.db) or a local source path.",
+                "maka" => "Maka workspace databases hold operational state and capability grants alongside sessions. Raw mirror capture and linking are disabled; index the original workspaces folder (default Maka/workspaces in the platform's configuration folder) or a local source path.",
                 _ => "Pi durable stores keep system prompts, agent instructions, task checkpoints and application documents alongside conversations. Raw mirror capture and linking are disabled; index the original store directly (default <agent dir>/experimental/durable-sessions, agent dir from PI_CODING_AGENT_DIR) or a local source path.",
             }
             .to_string(),
@@ -58139,18 +58142,18 @@ fn doctor_raw_mirror_backfill_candidate_receipt(
 
     // An explicit source can have been classified under another provider.
     // Check its physical identity before hashing, linking or recapturing it.
-    if crate::connectors::zcode::owns_path(path)
+    if crate::raw_mirror::sensitive_store_folder(path).is_some()
         || std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
     {
-        match crate::raw_mirror::zcode_source_is_sensitive(path) {
-            Ok(true) => {
+        match crate::raw_mirror::sensitive_container_source(path) {
+            Ok(Some(store)) => {
                 receipt.action = "disabled_sensitive_container".to_string();
-                receipt.warnings.push(
-                    "ZCode store identity forbids raw mirror capture and linking, regardless of the archived provider label.".to_string(),
-                );
+                receipt.warnings.push(format!(
+                    "{store} store identity forbids raw mirror capture and linking, regardless of the archived provider label."
+                ));
                 return receipt;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 receipt.action = "source_content_unverified_db_projection_only".to_string();
                 receipt.db_projection_only = true;
@@ -88620,7 +88623,15 @@ paths = ["~/.claude/projects"]
         std::fs::write(&source_path, bytes).unwrap();
         let before = std::fs::metadata(&source_path).unwrap().modified().unwrap();
         let mut cache = HashMap::new();
-        for provider in ["shelley", "grok_bot", "pi_durable", "zcode"] {
+        for provider in [
+            "shelley",
+            "grok_bot",
+            "pi_durable",
+            "bonsai",
+            "zcode",
+            "alma",
+            "maka",
+        ] {
             for origin in ["local", "ssh"] {
                 for apply in [false, true] {
                     let candidate = DoctorRawMirrorBackfillCandidate {
@@ -88651,6 +88662,8 @@ paths = ["~/.claude/projects"]
                         "shelley" => "CASS_SHELLEY_DB",
                         "grok_bot" => "CASS_GROK_BOT_DATA_ROOT",
                         "zcode" => "ZCODE_SESSION_DB_PATH",
+                        "alma" => "chat_threads.db",
+                        "maka" => "Maka/workspaces",
                         _ => "PI_CODING_AGENT_DIR",
                     };
                     assert!(
@@ -88751,6 +88764,66 @@ paths = ["~/.claude/projects"]
         Ok(())
     }
 
+    #[test]
+    fn gh572_gh570_doctor_refuses_alma_and_maka_tables_under_another_provider_label()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data_dir = temp.path().join("cass-data");
+        for (store, schema) in [
+            (
+                "Alma",
+                "CREATE TABLE chat_threads (id TEXT PRIMARY KEY);
+                 CREATE TABLE chat_messages (id TEXT PRIMARY KEY);",
+            ),
+            (
+                "Maka",
+                "CREATE TABLE session_metadata (id TEXT PRIMARY KEY);
+                 CREATE TABLE session_messages (id TEXT PRIMARY KEY);",
+            ),
+        ] {
+            let source_path = temp.path().join(format!("copied-{store}.sqlite3"));
+            let connection =
+                crate::franken_sync::Connection::open(source_path.to_string_lossy().as_ref())?;
+            connection.execute_batch(&format!("PRAGMA journal_mode=DELETE; {schema}"))?;
+            connection.close()?;
+            let bytes = std::fs::read(&source_path)?;
+            let mut cache = HashMap::new();
+            for apply in [false, true] {
+                let candidate = DoctorRawMirrorBackfillCandidate {
+                    conversation_id: 17,
+                    provider: "opencode".into(),
+                    source_path: Some(source_path.display().to_string()),
+                    source_id: "local".into(),
+                    origin_host: None,
+                    origin_kind: Some("local".into()),
+                    started_at_ms: None,
+                    message_count: 1,
+                };
+                let receipt = doctor_raw_mirror_backfill_candidate_receipt(
+                    &data_dir,
+                    &candidate,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &mut cache,
+                    apply,
+                );
+                assert_eq!(receipt.action, "disabled_sensitive_container", "{store}");
+                assert!(
+                    receipt
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.starts_with(&format!("{store} store identity")))
+                );
+                assert!(!doctor_raw_mirror_backfill_receipt_would_mutate(&receipt));
+                assert!(!receipt.raw_source_captured);
+                assert!(!receipt.raw_mirror_db_linked);
+            }
+            assert!(cache.is_empty());
+            assert_eq!(std::fs::read(&source_path)?, bytes);
+        }
+        assert!(!data_dir.exists());
+        Ok(())
+    }
     #[test]
     fn raw_mirror_backfill_refuses_capture_when_source_content_hash_is_unavailable() {
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -105082,6 +105155,11 @@ fn build_env_var_capabilities() -> Vec<EnvVarCapability> {
             "MAVIS_DATA_DIR",
             None,
             "Older name for MINIMAX_DATA_DIR, used when that is unset or blank.",
+        ),
+        env_var_capability(
+            "CASS_ALMA_INCLUDE_CRON",
+            None,
+            "Set to 1, true or yes to index Alma's scheduled threads and scheduled deliveries into chats, which are skipped by default.",
         ),
         env_var_capability(
             "CASS_OMP_DATA_ROOT",

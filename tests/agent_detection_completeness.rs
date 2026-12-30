@@ -7,7 +7,7 @@
 //! 2. Connector detection round-trip works correctly
 //! 3. Probe script generation uses FAD paths dynamically
 //! 4. Agent counts are consistent across all APIs
-//! 5. Detection-only connectors (windsurf) are properly handled
+//! 5. Every probed agent has a reader: no connector is detection-only
 
 use coding_agent_search::indexer::get_connector_factories;
 use std::collections::HashSet;
@@ -48,10 +48,6 @@ fn probe_slugs() -> HashSet<String> {
         .map(|(slug, _)| slug.to_string())
         .collect()
 }
-
-/// Detection-only connectors: have probe paths and detection entries but
-/// no parser implementation (no entry in `get_connector_factories()`).
-const DETECTION_ONLY: &[&str] = &["windsurf"];
 
 /// Extract a function body from source code, including the braces.
 fn extract_function_body(source: &str, fn_prefix: &str) -> String {
@@ -145,6 +141,8 @@ fn connector_factories_all_instantiate_and_detect() {
         "prime_agent",
         "kiro",
         "devin",
+        "windsurf",
+        "bonsai",
     ] {
         assert!(
             unique.contains(required),
@@ -160,7 +158,7 @@ fn feature_gated_connectors_available() {
     let slugs = factory_fad_slugs();
     for gated in [
         "chatgpt", "cursor", "opencode", "crush", "goose", "hermes", "devin", "shelley",
-        "grok_bot", "codebuff", "zcode", "dsh", "mcode",
+        "grok_bot", "codebuff", "zcode", "dsh", "mcode", "alma", "maka",
     ] {
         assert!(
             slugs.contains(gated),
@@ -168,15 +166,15 @@ fn feature_gated_connectors_available() {
              Check Cargo.toml enables the feature for franken-agent-detection"
         );
     }
-    assert_eq!(slugs.len(), 38, "Expected 38 connector factories");
+    assert_eq!(slugs.len(), 42, "Expected 42 connector factories");
 }
 
 // ---------------------------------------------------------------------------
 // Test 2: Probe path coverage
 // ---------------------------------------------------------------------------
 
-/// Every factory connector must have a corresponding probe path entry.
-/// Detection-only connectors have probe paths but no factory.
+/// Every factory connector must have a corresponding probe path entry, and
+/// every probed agent must have a factory.
 #[test]
 fn probe_paths_cover_all_factory_connectors() {
     let factory = factory_fad_slugs();
@@ -198,23 +196,18 @@ fn probe_paths_cover_all_factory_connectors() {
         "Factory connectors missing from probe paths: {missing:?}"
     );
 
-    // Detection-only connectors must be in probes but NOT in factory
-    for slug in DETECTION_ONLY {
-        assert!(
-            probes.contains(*slug),
-            "Detection-only connector '{slug}' missing from probe paths"
-        );
-        assert!(
-            !factory.contains(*slug),
-            "Detection-only connector '{slug}' should NOT have a factory"
-        );
-    }
+    // A probed agent without a factory is reported as installed and never
+    // indexed, as Windsurf Cascade was until its reader was wired.
+    let unread: Vec<_> = probes.difference(&factory_mapped).cloned().collect();
+    assert!(
+        unread.is_empty(),
+        "Probed agents without a reader: {unread:?}"
+    );
 
     eprintln!(
-        "  Factory: {} connectors, Probes: {} entries, Detection-only: {}",
+        "  Factory: {} connectors, Probes: {} entries",
         factory.len(),
-        probes.len(),
-        DETECTION_ONLY.len()
+        probes.len()
     );
 }
 
@@ -225,7 +218,14 @@ fn probe_paths_are_tilde_relative() {
     for (slug, paths) in &paths {
         if matches!(
             *slug,
-            "shelley" | "pi_durable" | "zcode" | "craft_agent" | "mcode"
+            "shelley"
+                | "pi_durable"
+                | "bonsai"
+                | "zcode"
+                | "craft_agent"
+                | "mcode"
+                | "alma"
+                | "maka"
         ) {
             // A live SQLite database and WAL cannot yet be copied as a
             // consistent remote bundle (GH #415; Pi durable stores, FAD #28).
@@ -234,6 +234,8 @@ fn probe_paths_are_tilde_relative() {
             // folder holds its credentials (GH #571). MiniMax Code keeps raw
             // model calls, snapshots and tool output beside its transcripts,
             // and its reader needs the live visibility catalog (GH #591).
+            // Alma keeps provider credentials in its chat database (GH #572),
+            // and a Maka workspace database holds capability grants (GH #570).
             // Local detection remains available, but advertising these
             // containers as remote paths is unsafe.
             assert!(
@@ -299,13 +301,11 @@ fn detect_installed_agents_report_structure() {
         .map(|e| e.slug.as_str())
         .collect();
 
-    // Detection-only connectors must appear
-    for slug in DETECTION_ONLY {
-        assert!(
-            slugs.contains(slug),
-            "Detection-only connector '{slug}' missing from detection report"
-        );
-    }
+    // Windsurf Cascade, detection-only before its reader was wired, stays detected.
+    assert!(
+        slugs.contains("windsurf"),
+        "windsurf missing from detection report"
+    );
 
     for entry in &report.installed_agents {
         assert!(!entry.slug.is_empty());
@@ -323,7 +323,7 @@ fn detect_installed_agents_report_structure() {
 // ---------------------------------------------------------------------------
 
 /// Detection and probe APIs should enumerate the same set of connectors.
-/// Factory connectors are a subset (they exclude detection-only connectors).
+/// Every factory connector is in the detection report.
 #[test]
 fn agent_counts_consistent_across_apis() {
     let factory = factory_fad_slugs();
@@ -366,11 +366,10 @@ fn agent_counts_consistent_across_apis() {
     }
 
     eprintln!(
-        "  Factories: {}, Detection: {}, Probes: {}, Detection-only: {}",
+        "  Factories: {}, Detection: {}, Probes: {}",
         factory.len(),
         detection.len(),
-        probes.len(),
-        DETECTION_ONLY.len()
+        probes.len()
     );
 }
 

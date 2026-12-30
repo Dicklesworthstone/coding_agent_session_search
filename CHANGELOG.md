@@ -56,6 +56,48 @@ the evidence; [CHANGELOG_RESEARCH.md](CHANGELOG_RESEARCH.md) records coverage.
   when only its catalog changed. Raw model calls, snapshots and spilled tool
   output are not read, and the folder is never offered for remote sync. No
   other reader indexes a transcript inside it, even under a broad source.
+- **Bonsai sessions are indexed (#549).** The new `bonsai` connector reads the
+  Bonsai desktop app's per-session databases under
+  `Bonsai/config/agent/sessions` in the platform configuration folder
+  (`~/Library/Application Support` on macOS). They are Pi durable SQLite
+  stores, and Pi durable stores at schema versions 2 and 3 are now read too,
+  where only version 1 was before. Titles follow renames. A store in a newer
+  format is reported as unsupported instead of being counted as empty. The
+  databases are never raw-mirrored, and older Bonsai `.jsonl` files that have
+  no migrated database are not read.
+- **Windsurf Cascade sessions are indexed.** The new `windsurf` connector reads
+  the plaintext hook transcripts Cascade saves in `~/.windsurf/transcripts`, one
+  conversation per trajectory, with prompts, planner replies, command output,
+  file actions and MCP tool calls. A conversation saved with **Download
+  Trajectory** is indexed when its `.md` file is named in a local source. A
+  remote source copies only the transcript folder, never the rest of
+  `~/.windsurf`. Cascade's encrypted trajectory database is not read.
+- **A source that names a single file no longer fails indexing through the
+  Shelley reader.** Every file a source in `sources.toml` names was offered to
+  every connector, and the Shelley reader treats a named file as its database,
+  so a file that is not a database (such as a saved Cascade conversation) made
+  `cass index` exit with code 9. Shelley is now offered a named file only when
+  it begins with the SQLite header, so a named database it cannot read is
+  still reported.
+- **Alma chats are indexed (#572).** The new `alma` connector reads the Alma
+  desktop app's `chat_threads.db` (on macOS in
+  `~/Library/Application Support/alma`; elsewhere, add the folder that holds
+  it to the `paths` of a local source in `sources.toml`), and watch mode
+  follows it. Incognito threads are left out, and so are scheduled threads
+  and scheduled deliveries unless `CASS_ALMA_INCLUDE_CRON=1`. Attachments are
+  indexed by name. The database
+  also holds provider credentials, so it is never raw-mirrored or offered for
+  remote sync, under any provider, and no other reader indexes a file in
+  Alma's folder.
+- **Apache Maka sessions are indexed (#570).** The new `maka` connector reads
+  each workspace's `runtime.sqlite` under `Maka/workspaces` in the platform's
+  configuration folder, and watch mode follows them, also workspaces added
+  later. Prompts, reasoning, replies, tool calls and their results are
+  indexed in order, chunked records are checked against their digests, and
+  deleted sessions are left out. Two workspaces whose sessions share an id
+  stay two conversations. A workspace database also holds capability
+  grants, so it is never raw-mirrored or offered for remote sync, under any
+  provider, and no other reader indexes a file in Maka's folder.
 - **An active Hermes profile no longer rereads its whole history (#618).** A
   Hermes `state.db` that changed since the last run was parsed in full, however
   little had changed. CASS now records a digest for each session in the store

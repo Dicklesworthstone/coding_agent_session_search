@@ -63,7 +63,9 @@
     "factory",
     "openclaw",
     "continue",
+    "windsurf",
     "antigravity",
+    "bonsai",
     "pi_durable",
     "prime_agent",
     "kimi",
@@ -77,8 +79,10 @@
     "qwen",
     "grok",
     "devin",
+    "alma",
     "grok_bot",
     "codebuff",
+    "maka",
     "goose",
     "crush",
     "hermes",
@@ -4577,6 +4581,10 @@
     {
       "name": "MAVIS_DATA_DIR",
       "description": "Older name for MINIMAX_DATA_DIR, used when that is unset or blank."
+    },
+    {
+      "name": "CASS_ALMA_INCLUDE_CRON",
+      "description": "Set to 1, true or yes to index Alma's scheduled threads and scheduled deliveries into chats, which are skipped by default."
     },
     {
       "name": "CASS_OMP_DATA_ROOT",
